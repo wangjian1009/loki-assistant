@@ -166,6 +166,30 @@ function request(network) {
   return new Promise(resolve => network.request({ method: 'GET', path: '/network/session', query: [] }, { timeout_ms: 10000 }, () => assert.fail('请求不得成功'), resolve));
 }
 
+test('斜杠补全按光标筛选并保留命令词前后的草稿', () => {
+  const { load } = fixture();
+  const { composerCommandAt, composerCommandReplacement } = load(
+    path.join(__dirname, '../../agent-viewer/src/main/ets/ComposerCommand.ets'));
+  const draft = '先看 /revi 再总结';
+  const range = composerCommandAt(draft, 6, 6);
+  assert.deepEqual(range, { start: 3, end: 8, query: 're' });
+  const replacement = composerCommandReplacement(draft, range, 'review');
+  const completed = draft.slice(0, replacement.start) + replacement.text + draft.slice(replacement.end);
+  const caret = replacement.start + replacement.text.length;
+  assert.equal(completed, '先看 /review 再总结');
+  assert.equal(completed.charAt(caret), '再');
+  assert.equal(composerCommandAt(completed, caret, caret), null);
+  const rootCommand = composerCommandAt('/', 1, 1);
+  assert.deepEqual(rootCommand, { start: 0, end: 1, query: '' });
+  assert.deepEqual(composerCommandReplacement('/', rootCommand, 'review'), { start: 0, end: 1, text: '/review ' });
+  assert.deepEqual(composerCommandAt('先看\n/RE', 6, 6), { start: 3, end: 6, query: 're' });
+  assert.deepEqual(composerCommandAt('先看 /审', 5, 5), { start: 3, end: 5, query: '审' });
+  assert.equal(composerCommandAt(draft, 5, 6), null);
+  assert.equal(composerCommandAt('https://example.com', 7, 7), null);
+  assert.equal(composerCommandAt('查看 /usr/local', 7, 7), null);
+  assert.equal(composerCommandAt('查看 \\', 4, 4), null);
+});
+
 test('会话展示保留已收到的问答，按消息 ID 合并正文续片', () => {
   const { load } = fixture();
   const { conversationRows } = load(path.join(__dirname, '../../agent-viewer/src/main/ets/ConversationLayout.ets'));

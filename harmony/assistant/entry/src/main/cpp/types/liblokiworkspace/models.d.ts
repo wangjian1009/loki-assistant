@@ -126,6 +126,15 @@ export interface AgentShellSession { id: string; agent_id: string | null; title:
 export interface AgentShellAgent { id: string; name: string; icon: string | null }
 export interface AgentShellProject { id: string; name: string; path: string | null }
 export interface AgentShellHistorySession { id: string; title: string | null; updated_at: string | null }
+export interface AgentShellCommand { name: string; description: string; input_hint: string | null }
+export interface AgentShellSessionOption { id: string; name: string; description: string | null }
+export interface AgentShellSessionMetadata {
+  commands: AgentShellCommand[]
+  models: AgentShellSessionOption[]
+  current_model_id: string | null
+  modes: AgentShellSessionOption[]
+  current_mode_id: string | null
+}
 export interface AgentShellBlock {
   id: string
   kind: string

@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use loki_services_macros::loki_api;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -33,6 +33,8 @@ use super::{
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const PUSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PUSH_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+const MODEL_CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+const MODEL_CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_IMAGE_SOURCE_BYTES: usize = 4096;
 const MAX_IMAGE_BYTES: usize = 1024 * 1024;
@@ -343,11 +345,230 @@ async fn agent_shell_reply<T: serde::de::DeserializeOwned>(
     emacs: &EmacsService,
     script: &str,
 ) -> Result<T, Response> {
+    read_agent_shell_reply(emacs, script)
+        .await
+        .map_err(ReadError::into_response)
+}
+
+async fn read_agent_shell_reply<T: DeserializeOwned>(
+    emacs: &EmacsService,
+    script: &str,
+) -> Result<T, ReadError> {
     let reply = conversation_gateway(emacs, script)
         .await
-        .and_then(|reply| reply.ok_or(ReadError::Unavailable))
-        .map_err(ReadError::into_response)?;
-    serde_json::from_slice(&reply).map_err(|_| ReadError::InvalidResponse.into_response())
+        .and_then(|reply| reply.ok_or(ReadError::Unavailable))?;
+    serde_json::from_slice(&reply).map_err(|_| ReadError::InvalidResponse)
+}
+
+#[derive(Deserialize, Serialize)]
+struct SessionCommand {
+    name: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_hint: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SessionMetadataOption {
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SessionMetadata {
+    commands: Vec<SessionCommand>,
+    models: Vec<SessionMetadataOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_model_id: Option<String>,
+    modes: Vec<SessionMetadataOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_mode_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SessionMetadataOutcome {
+    Ready(SessionMetadata),
+    Missing,
+    Initializing,
+}
+
+#[derive(Serialize)]
+struct SessionMetadataResponse {
+    api_version: &'static str,
+    #[serde(flatten)]
+    metadata: SessionMetadata,
+}
+
+impl SessionMetadataResponse {
+    fn response(metadata: SessionMetadata) -> Response {
+        (
+            [(CACHE_CONTROL, "no-store")],
+            Json(Self {
+                api_version: API_VERSION,
+                metadata,
+            }),
+        )
+            .into_response()
+    }
+}
+
+fn metadata_initializing_response() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorSource::Business,
+        "agent-shell-metadata-initializing",
+        "Agent Shell 会话正在初始化，稍后可以重新读取元数据。",
+    )
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-session-metadata",
+    method = "GET",
+    path = "/agent-shell/sessions/{session_id}/metadata",
+    access = "paired",
+    summary = "读取 Agent Shell 会话元数据",
+    description = "一次读取指定会话的斜杠命令、可用模型和模式，以及当前模型和模式标识。"
+)]
+async fn read_session_metadata(
+    State(emacs): State<Arc<EmacsService>>,
+    session_id: Result<Path<String>, PathRejection>,
+) -> Result<Response, Response> {
+    let session_id = conversation_session_id(session_id)?;
+    let outcome: SessionMetadataOutcome = agent_shell_reply(
+        &emacs,
+        &conversation_call(
+            "loki-assistant-agent-shell-session-metadata",
+            &[("name", &session_id)],
+        ),
+    )
+    .await?;
+    match outcome {
+        SessionMetadataOutcome::Ready(metadata) => Ok(SessionMetadataResponse::response(metadata)),
+        SessionMetadataOutcome::Missing => Err(ReadError::Missing.into_response()),
+        SessionMetadataOutcome::Initializing => Err(metadata_initializing_response()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSessionModelRequest {
+    model_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SessionModelOutcome {
+    Ready(SessionMetadata),
+    Pending,
+    Missing,
+    Initializing,
+    ModelNotFound,
+    Busy,
+    Failed,
+    OutcomeUnknown,
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-set-session-model",
+    method = "PUT",
+    path = "/agent-shell/sessions/{session_id}/model",
+    access = "paired",
+    summary = "设置 Agent Shell 会话模型",
+    description = "按模型标识设置指定会话的模型，等待 Agent 确认后返回完整会话元数据。"
+)]
+async fn set_session_model(
+    State(emacs): State<Arc<EmacsService>>,
+    session_id: Result<Path<String>, PathRejection>,
+    body: Result<Json<SetSessionModelRequest>, JsonRejection>,
+) -> Result<Response, Response> {
+    let session_id = conversation_session_id(session_id)?;
+    let Json(body) = body
+        .ok()
+        .filter(|Json(body)| valid_creation_id(&body.model_id))
+        .ok_or_else(|| conversation_input_error("模型标识无效。"))?;
+    let outcome = tokio::time::timeout(
+        MODEL_CHANGE_TIMEOUT,
+        await_session_model_change(&emacs, &session_id, &body.model_id),
+    )
+    .await
+    .map_err(|_| model_outcome_unknown_response())??;
+    match outcome {
+        SessionModelOutcome::Ready(metadata)
+            if metadata.current_model_id.as_deref() == Some(body.model_id.as_str()) =>
+        {
+            Ok(SessionMetadataResponse::response(metadata))
+        }
+        SessionModelOutcome::Missing => Err(ReadError::Missing.into_response()),
+        SessionModelOutcome::Initializing => Err(metadata_initializing_response()),
+        SessionModelOutcome::ModelNotFound => Err(error_response(
+            StatusCode::NOT_FOUND,
+            ErrorSource::Business,
+            "agent-shell-model-not-found",
+            "当前 Agent Shell 会话没有此模型。",
+        )),
+        SessionModelOutcome::Busy => Err(session_busy_response()),
+        SessionModelOutcome::Failed => Err(error_response(
+            StatusCode::CONFLICT,
+            ErrorSource::Business,
+            "agent-shell-model-change-failed",
+            "Agent 未能切换会话模型。",
+        )),
+        SessionModelOutcome::Pending
+        | SessionModelOutcome::Ready(_)
+        | SessionModelOutcome::OutcomeUnknown => Err(model_outcome_unknown_response()),
+    }
+}
+
+async fn await_session_model_change(
+    emacs: &EmacsService,
+    session_id: &str,
+    model_id: &str,
+) -> Result<SessionModelOutcome, Response> {
+    let operation_id = Uuid::new_v4().to_string();
+    let change = conversation_call(
+        "loki-assistant-agent-shell-set-session-model",
+        &[
+            ("name", session_id),
+            ("model_id", model_id),
+            ("operation_id", &operation_id),
+        ],
+    );
+    let mut outcome =
+        read_agent_shell_reply(emacs, &change)
+            .await
+            .map_err(|error| match error {
+                ReadError::Timeout | ReadError::InvalidResponse => model_outcome_unknown_response(),
+                error => error.into_response(),
+            })?;
+    if matches!(outcome, SessionModelOutcome::Pending) {
+        let result = conversation_call(
+            "loki-assistant-agent-shell-session-model-result",
+            &[("name", session_id), ("operation_id", &operation_id)],
+        );
+        while matches!(outcome, SessionModelOutcome::Pending) {
+            tokio::time::sleep(MODEL_CHANGE_POLL_INTERVAL).await;
+            outcome = read_agent_shell_reply(emacs, &result)
+                .await
+                .map_err(|_| model_outcome_unknown_response())?;
+        }
+    }
+    Ok(outcome)
+}
+
+fn model_outcome_unknown_response() -> Response {
+    error_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        ErrorSource::Emacs,
+        "agent-shell-model-outcome-unknown",
+        "未能确认会话模型是否已切换，请重新读取会话元数据。",
+    )
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -900,6 +1121,29 @@ enum RestartOutcome {
     Unavailable,
 }
 
+async fn session_action<T: DeserializeOwned>(
+    emacs: &EmacsService,
+    session_id: Result<Path<String>, PathRejection>,
+    function: &'static str,
+) -> Result<T, Response> {
+    let session_id = conversation_session_id(session_id)?;
+    let script = conversation_call(function, &[("name", &session_id)]);
+    conversation_gateway(emacs, &script)
+        .await
+        .and_then(|reply| reply.ok_or(ReadError::Unavailable))
+        .and_then(|reply| serde_json::from_slice(&reply).map_err(|_| ReadError::InvalidResponse))
+        .map_err(ReadError::into_response)
+}
+
+fn session_busy_response() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorSource::Business,
+        "agent-shell-session-busy",
+        "当前会话仍在处理请求，或含有待发送的消息。",
+    )
+}
+
 #[loki_api(
     module = "emacs",
     mount = "Arc<EmacsService>",
@@ -914,30 +1158,17 @@ async fn restart_session(
     State(emacs): State<Arc<EmacsService>>,
     session_id: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Response> {
-    let session_id = conversation_session_id(session_id)?;
-    let outcome = conversation_gateway(
+    let outcome = session_action(
         &emacs,
-        &conversation_call(
-            "loki-assistant-agent-shell-restart-session",
-            &[("name", &session_id)],
-        ),
+        session_id,
+        "loki-assistant-agent-shell-restart-session",
     )
-    .await
-    .and_then(|reply| reply.ok_or(ReadError::Unavailable))
-    .and_then(|reply| {
-        serde_json::from_slice::<RestartOutcome>(&reply).map_err(|_| ReadError::InvalidResponse)
-    })
-    .map_err(ReadError::into_response)?;
+    .await?;
     match outcome {
         RestartOutcome::Accepted => Ok(accepted_response()),
         RestartOutcome::Missing => Err(ReadError::Missing.into_response()),
         RestartOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
-        RestartOutcome::Busy => Err(error_response(
-            StatusCode::CONFLICT,
-            ErrorSource::Business,
-            "agent-shell-session-busy",
-            "当前会话仍在处理请求，或含有待发送的消息。",
-        )),
+        RestartOutcome::Busy => Err(session_busy_response()),
         RestartOutcome::NotRestartable => Err(error_response(
             StatusCode::CONFLICT,
             ErrorSource::Business,
@@ -961,24 +1192,60 @@ async fn clear_buffer(
     State(emacs): State<Arc<EmacsService>>,
     session_id: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Response> {
-    let session_id = conversation_session_id(session_id)?;
-    let outcome = conversation_gateway(
+    let outcome = session_action(
         &emacs,
-        &conversation_call(
-            "loki-assistant-agent-shell-clear-buffer",
-            &[("name", &session_id)],
-        ),
+        session_id,
+        "loki-assistant-agent-shell-clear-buffer",
     )
-    .await
-    .and_then(|reply| reply.ok_or(ReadError::Unavailable))
-    .and_then(|reply| {
-        serde_json::from_slice::<MessageOutcome>(&reply).map_err(|_| ReadError::InvalidResponse)
-    })
-    .map_err(ReadError::into_response)?;
+    .await?;
     match outcome {
         MessageOutcome::Accepted => Ok(accepted_response()),
         MessageOutcome::Missing => Err(ReadError::Missing.into_response()),
         MessageOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CloseOutcome {
+    Accepted,
+    Missing,
+    Busy,
+    NotClosable,
+    Unavailable,
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-close-session",
+    method = "DELETE",
+    path = "/agent-shell/sessions/{session_id}",
+    access = "paired",
+    summary = "关闭 Agent Shell 会话",
+    description = "关闭 Emacs 中指定的 Agent Shell 缓冲区并保留 Agent 的已保存会话历史。"
+)]
+async fn close_session(
+    State(emacs): State<Arc<EmacsService>>,
+    session_id: Result<Path<String>, PathRejection>,
+) -> Result<Response, Response> {
+    let outcome = session_action(
+        &emacs,
+        session_id,
+        "loki-assistant-agent-shell-close-session",
+    )
+    .await?;
+    match outcome {
+        CloseOutcome::Accepted => Ok(accepted_response()),
+        CloseOutcome::Missing => Err(ReadError::Missing.into_response()),
+        CloseOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
+        CloseOutcome::Busy => Err(session_busy_response()),
+        CloseOutcome::NotClosable => Err(error_response(
+            StatusCode::CONFLICT,
+            ErrorSource::Business,
+            "agent-shell-session-not-closable",
+            "Emacs 拒绝关闭当前会话。",
+        )),
     }
 }
 

@@ -479,6 +479,47 @@ impl AgentShell {
         )
     }
 
+    #[napi(
+        ts_args_type = "endpointId: string, sessionId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn session_metadata(
+        &self,
+        endpoint_id: String,
+        session_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let shell = self.inner.clone();
+        forward_request(
+            async move { shell.session_metadata(&endpoint_id, &session_id).await },
+            on_success,
+            on_error,
+        )
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, sessionId: string, modelId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn set_session_model(
+        &self,
+        endpoint_id: String,
+        session_id: String,
+        model_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let shell = self.inner.clone();
+        forward_request(
+            async move {
+                shell
+                    .set_session_model(&endpoint_id, &session_id, &model_id)
+                    .await
+            },
+            on_success,
+            on_error,
+        )
+    }
+
     #[napi(ts_args_type = "changed: (sessions: AgentShellSession[] | null) => void")]
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe::<Option<Vec<AgentShellSession>>>(changed, |changed| {
@@ -529,6 +570,11 @@ impl AgentShell {
     #[napi(ts_return_type = "Promise<ResponsError | null>")]
     pub async fn clear_buffer(&self, session_id: String) -> Result<Value> {
         js_value(self.inner.clear_buffer(&session_id).await.err())
+    }
+
+    #[napi(ts_return_type = "Promise<ResponsError | null>")]
+    pub async fn close_session(&self, session_id: String) -> Result<Value> {
+        js_value(self.inner.close_session(&session_id).await.err())
     }
 
     #[napi]

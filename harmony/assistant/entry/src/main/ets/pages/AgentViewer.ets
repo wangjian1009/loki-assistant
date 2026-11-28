@@ -1,7 +1,7 @@
 import { KeyboardAvoidMode } from '@kit.ArkUI'
-import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerSession, ViewerSessionPreview } from 'agent_viewer'
+import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession, ViewerSessionPreview } from 'agent_viewer'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationView,
-  ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
+  AgentShellSessionMetadata, AgentShellSessionOption, ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
   PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from '../components/AppPage'
@@ -9,7 +9,7 @@ import { deviceConnectionAppearance } from '../components/DeviceConnection'
 import { PopupMenu } from '../components/PopupMenu'
 import { StatusSubscription as DeviceSubscription } from '../workspace/ServiceStatus'
 
-type SessionAction = 'restart' | 'clear-buffer'
+type SessionAction = 'restart' | 'clear-buffer' | 'close'
 type CreationStep = 1 | 2 | 3
 
 const RECENT_PROJECT_COUNT: number = 5
@@ -40,6 +40,16 @@ struct AgentViewer {
   @State private deviceReconnecting: boolean = false
   @State private imagePreview: string = ''
   @State private pendingAction: SessionAction | '' = ''
+  @State private sessionMetadata: AgentShellSessionMetadata | undefined = undefined
+  @State private metadataLoading: boolean = false
+  @State private metadataError: string = ''
+  @State private modelPickerOpen: boolean = false
+  @State private changingModel: string = ''
+  @State private modelError: string = ''
+  private readonly metadataCache: Map<string, AgentShellSessionMetadata> = new Map()
+  private readonly metadataRequests: Map<string, number> = new Map()
+  private metadataVersion: number = 0
+  private modelChangeVersion: number = 0
   @State private creationOpen: boolean = false
   @State private creationLoading: boolean = false
   @State private creating: boolean = false
@@ -106,6 +116,10 @@ struct AgentViewer {
   }
 
   onBackPress(): boolean {
+    if (this.modelPickerOpen) {
+      this.closeModelPicker()
+      return true
+    }
     if (this.creationOpen) {
       this.backInCreation()
       return true
@@ -157,11 +171,15 @@ struct AgentViewer {
           this.detachConversation()
           this.resetAdjacentViews()
           this.closeSessionCreation()
+          this.metadataCache.clear()
+          this.metadataRequests.clear()
+          this.resetModelPicker()
           if (this.endpointId) this.pendingSessionId = ''
           this.endpointId = endpointId
           this.sessions = []
           this.agents = []
           this.selected = ''
+          this.restoreMetadata()
           this.blocks = []
           this.conversationKey += 1
         }
@@ -217,6 +235,18 @@ struct AgentViewer {
       if (this.deviceOnline() && !this.selected) this.notice = { text: '尚未收到会话状态' }
       return
     }
+    const live = new Set<string>(sessions.map(session => session.id))
+    this.metadataCache.forEach((_value, id) => {
+      if (!live.has(id)) this.metadataCache.delete(id)
+    })
+    this.metadataRequests.forEach((_value, id) => {
+      if (!live.has(id)) this.metadataRequests.delete(id)
+    })
+    for (const session of sessions) {
+      if (session.phase === 'starting' && this.sessions.some(item => item.id === session.id && item.phase !== 'starting')) {
+        this.invalidateMetadata(session.id)
+      }
+    }
     this.sessions = sessions.map((session, index): ViewerSession => ({
       id: session.id, agentId: session.agent_id ?? '', title: session.title || '会话 ' + (index + 1), phase: session.phase
     }))
@@ -225,6 +255,8 @@ struct AgentViewer {
       this.resetAdjacentViews()
       if (this.selected) this.conversationKey += 1
       this.selected = ''
+      this.resetModelPicker()
+      this.restoreMetadata()
       this.blocks = []
       this.notice = { text: '电脑上暂无打开的会话' }
     } else if (this.pendingSessionId && this.sessions.some(session => session.id === this.pendingSessionId)) {
@@ -254,6 +286,8 @@ struct AgentViewer {
       ? { sessionId: this.selected, blocks: this.blocks } as ViewerSessionPreview : undefined
     this.detachConversation()
     this.selected = sessionId
+    this.resetModelPicker()
+    this.restoreMetadata()
     this.blocks = incoming?.blocks ?? []
     this.notice = { text: incoming ? (this.blocks.length ? '' : '暂无会话内容') : '正在读取会话' }
     if (outgoing) {
@@ -268,6 +302,108 @@ struct AgentViewer {
     this.previewVersion += 1
     this.previewsLoading.clear()
     this.adjacentViews = []
+  }
+
+  private restoreMetadata(): void {
+    this.sessionMetadata = this.metadataCache.get(this.selected)
+    this.metadataLoading = this.metadataRequests.has(this.selected)
+    this.metadataError = ''
+  }
+
+  private invalidateMetadata(session: string): void {
+    this.metadataCache.delete(session)
+    this.metadataRequests.delete(session)
+    if (session === this.selected) this.restoreMetadata()
+  }
+
+  private loadSessionMetadata(): void {
+    const shell = this.shell
+    const session = this.selected
+    if (!session || this.metadataCache.has(session) || this.metadataRequests.has(session)) return
+    if (!shell || !this.deviceOnline()) {
+      this.metadataError = '电脑未连接'
+      return
+    }
+    const version = ++this.metadataVersion
+    this.metadataRequests.set(session, version)
+    this.metadataLoading = true
+    this.metadataError = ''
+    const success = (value: AgentShellSessionMetadata): void => {
+      if (this.metadataRequests.get(session) !== version) return
+      this.metadataRequests.delete(session)
+      this.metadataCache.set(session, value)
+      if (session === this.selected) this.restoreMetadata()
+    }
+    const failure = (message: string): void => {
+      if (this.metadataRequests.get(session) !== version) return
+      this.metadataRequests.delete(session)
+      if (session === this.selected) {
+        this.metadataLoading = false
+        this.metadataError = message
+      }
+    }
+    try {
+      shell.sessionMetadata(this.endpointId, session, success, (error: ResponsError) => { failure(error.message) })
+    } catch (_) {
+      failure('无法读取会话元数据')
+    }
+  }
+
+  private commandState(): ViewerCommandState {
+    return { commands: this.sessionMetadata?.commands, loading: this.metadataLoading, error: this.metadataError }
+  }
+
+  private currentModelName(): string {
+    const id = this.sessionMetadata?.current_model_id
+    return id ? this.sessionMetadata?.models.find(model => model.id === id)?.name ?? id : ''
+  }
+
+  private openModelPicker(): void {
+    if (!this.selected) return
+    this.getUIContext().getFocusController().clearFocus()
+    this.modelError = ''
+    this.modelPickerOpen = true
+    this.loadSessionMetadata()
+  }
+
+  private resetModelPicker(): void {
+    this.modelChangeVersion += 1
+    this.modelPickerOpen = false
+    this.changingModel = ''
+    this.modelError = ''
+  }
+
+  private closeModelPicker(): void {
+    if (!this.changingModel) this.resetModelPicker()
+  }
+
+  private changeModel(model: AgentShellSessionOption): void {
+    const shell = this.shell
+    const session = this.selected
+    if (!shell || !session || !this.deviceOnline() || this.changingModel ||
+      model.id === this.sessionMetadata?.current_model_id) return
+    const version = ++this.modelChangeVersion
+    this.changingModel = model.id
+    this.modelError = ''
+    try {
+      shell.setSessionModel(this.endpointId, session, model.id, (metadata: AgentShellSessionMetadata) => {
+        if (version !== this.modelChangeVersion) return
+        this.metadataCache.set(session, metadata)
+        this.restoreMetadata()
+        this.resetModelPicker()
+      }, (error: ResponsError) => {
+        if (version !== this.modelChangeVersion) return
+        this.changingModel = ''
+        this.modelError = error.message
+        if (error.outcome === 'unknown' || (error.kind === 'services' &&
+          (error.code === 'agent-shell-model-outcome-unknown' || error.code === 'agent-shell-model-not-found'))) {
+          this.invalidateMetadata(session)
+        }
+      })
+    } catch (_) {
+      this.changingModel = ''
+      this.modelError = '无法设置模型'
+    }
   }
 
   private adjacentIds(): string[] {
@@ -318,16 +454,27 @@ struct AgentViewer {
     if (!shell || !session || !this.deviceOnline() || this.pendingAction) return
     const endpoint = this.endpointId
     this.pendingAction = action
-    let message = action === 'restart' ? '无法重启会话' : '无法清空缓冲区'
+    let message: string
     try {
-      const error = action === 'restart' ? await shell.restartSession(session) : await shell.clearBuffer(session)
-      message = error?.message ?? (action === 'restart' ? '已请求重启会话' : '已清空缓冲区')
+      switch (action) {
+        case 'restart':
+          const error = await shell.restartSession(session)
+          if (!error && endpoint === this.endpointId) this.invalidateMetadata(session)
+          message = error?.message ?? '已请求重启会话'
+          break
+        case 'clear-buffer':
+          message = (await shell.clearBuffer(session))?.message ?? '已清空缓冲区'
+          break
+        case 'close':
+          message = (await shell.closeSession(session))?.message ?? '会话已关闭'
+          break
+      }
     } catch (_) {
-      // 保留当前操作的失败提示。
+      message = '无法执行会话操作'
     } finally {
       this.pendingAction = ''
     }
-    if (this.visible && endpoint === this.endpointId && session === this.selected) {
+    if (this.visible && endpoint === this.endpointId && (session === this.selected || action === 'close')) {
       try { this.getUIContext().getPromptAction().showToast({ message }) }
       catch (_) { console.error('无法显示会话操作结果') }
     }
@@ -751,21 +898,78 @@ struct AgentViewer {
   }
 
   @Builder
+  private modelPickerContent() {
+    Scroll() {
+      Column({ space: 8 }) {
+        if (this.modelError) {
+          Text(this.modelError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
+        }
+        if (this.metadataLoading) {
+          Text('正在读取模型…').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+        } else if (!this.sessionMetadata) {
+          if (this.metadataError) {
+            Text(this.metadataError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
+          }
+          Button(this.modelError ? '刷新模型列表' : '重试', { type: ButtonType.Normal }).height(TOUCH_SIZE)
+            .backgroundColor(SURFACE).fontColor(ACCENT).enabled(this.deviceOnline())
+            .onClick(() => { this.modelError = ''; this.loadSessionMetadata() })
+        } else if (!this.sessionMetadata.models.length) {
+          Text('当前会话没有可选模型').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+        } else {
+          ForEach(this.sessionMetadata.models, (model: AgentShellSessionOption) => {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text(model.name).fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
+                  if (model.description) {
+                    Text(model.description).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+                  }
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                if (this.changingModel === model.id) {
+                  Text('正在设置…').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+                } else if (this.sessionMetadata?.current_model_id === model.id) {
+                  this.choiceCheck()
+                }
+              }.width('100%')
+            }.width('100%').constraintSize({ minHeight: 52 }).padding({ top: 8, bottom: 8, left: 14, right: 14 })
+              .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS)
+              .accessibilitySelected(this.sessionMetadata?.current_model_id === model.id)
+              .enabled(this.deviceOnline() && !this.changingModel)
+              .onClick(() => {
+                if (this.sessionMetadata?.current_model_id === model.id) this.closeModelPicker()
+                else this.changeModel(model)
+              })
+          }, (model: AgentShellSessionOption) => model.id)
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+    }.width('100%').layoutWeight(1).constraintSize({ maxWidth: PAGE_MAX_WIDTH }).align(Alignment.Top)
+  }
+
+  @Builder
+  private modelPickerPage() {
+    AppPage({ title: '模型', onBack: () => { this.closeModelPicker() }, content: () => { this.modelPickerContent() } })
+  }
+
+  @Builder
   private sessionMenu() {
     PopupMenu({
       accessibilityLabel: '更多',
       items: [{
-        id: 'new-session', label: '开启会话', icon: $r('sys.symbol.plus'),
+        id: 'new-session', label: '新建', icon: $r('sys.symbol.plus'),
         enabled: this.deviceOnline() && !this.creating,
         action: () => { this.openSessionCreation() }
       }, {
-        id: 'restart-session', label: this.pendingAction === 'restart' ? '正在重启…' : '重启会话',
+        id: 'restart-session', label: '重启',
         icon: $r('sys.symbol.arrow_clockwise'), enabled: this.deviceOnline() && !!this.selected && !this.pendingAction,
         action: () => { this.performSessionAction('restart') }
       }, {
-        id: 'clear-buffer', label: this.pendingAction === 'clear-buffer' ? '正在清空…' : '清空缓冲区',
+        id: 'clear-buffer', label: '清除',
         icon: $r('sys.symbol.trash'), enabled: this.deviceOnline() && !!this.selected && !this.pendingAction,
         action: () => { this.performSessionAction('clear-buffer') }
+      }, {
+        id: 'close-session', label: '关闭',
+        icon: $r('sys.symbol.xmark'), enabled: this.deviceOnline() && !!this.selected && !this.pendingAction,
+        action: () => { this.performSessionAction('close') }
       }],
       trigger: () => { this.moreIcon() }
     })
@@ -822,6 +1026,8 @@ struct AgentViewer {
         this.notice = { text: '会话连接中断，正在重连' }
         break
       case 'closed': {
+        this.invalidateMetadata(session)
+        this.resetModelPicker()
         const directory = AppStorage.get<string>('lokiAgentImageCache')
         if (directory) {
           this.shell?.clearSessionImages(directory, this.endpointId, session).catch(() => {})
@@ -844,6 +1050,8 @@ struct AgentViewer {
         .hitTestBehavior(HitTestMode.None)
       AgentViewerScreen({ title: $r('app.string.agent_viewer_title'), sessionId: this.selected,
         sessions: this.sessions, agents: this.agents, adjacentViews: this.adjacentViews, blocks: this.blocks,
+        commandState: this.commandState(),
+        modelName: this.currentModelName(),
         notice: this.notice.text,
         canRetry: this.notice.canRetry ?? false,
         connected: this.deviceOnline(),
@@ -856,11 +1064,15 @@ struct AgentViewer {
         conversationKey: this.conversationKey,
         onSelect: (id: string): void => { this.select(id) },
         onSend: (value: string): Promise<string> => this.submit(value),
+        onRequestCommands: (): void => { this.loadSessionMetadata() },
+        onOpenModel: (): void => { this.openModelPicker() },
         readImage: (source: string, session?: string): Promise<string> => this.readImage(source, session),
         onRetry: (): void => { this.openConversation() } })
-        .visibility(this.creationOpen ? Visibility.None : Visibility.Visible)
+        .visibility(this.creationOpen || this.modelPickerOpen ? Visibility.None : Visibility.Visible)
       if (this.creationOpen) {
         this.creationPage()
+      } else if (this.modelPickerOpen) {
+        this.modelPickerPage()
       }
     }.width('100%').height('100%')
   }

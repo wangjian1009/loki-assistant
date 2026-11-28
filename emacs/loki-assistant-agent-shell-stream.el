@@ -538,6 +538,20 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                 "accepted")))))))
     (json-encode (list (cons 'kind kind)))))
 
+(defun loki-assistant-agent-shell-stream--session-busy-p ()
+  "判断当前会话是否有正在执行的任务、排队消息或桌面草稿。"
+  (or (not (eq (agent-shell-status) 'ready))
+      (agent-shell--active-requests-p agent-shell--state)
+      (map-elt agent-shell--state :pending-prompts)
+      (save-restriction
+        (widen)
+        (when-let* ((start (agent-shell--prompt-input-start)))
+          (< start (point-max))))
+      (when-let* ((viewport (agent-shell-viewport--buffer :shell-buffer (current-buffer) :existing-only t)))
+        (with-current-buffer viewport
+          (and (derived-mode-p 'agent-shell-viewport-edit-mode)
+               (not (string-empty-p (or (agent-shell-viewport--prompt) ""))))))))
+
 (defun loki-assistant-agent-shell-restart-session (session-id)
   "在 Emacs 中重启 SESSION-ID 对应的 Agent Shell，沿用原有会话。"
   (let* ((buffer (loki-assistant-agent-shell-stream--session-buffer session-id))
@@ -547,14 +561,7 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
             (with-current-buffer buffer
               (let ((provider-id (agent-shell-session-id)))
                 (cond
-                 ((or (not (eq (agent-shell-status) 'ready))
-                      (agent-shell--active-requests-p agent-shell--state)
-                      (map-elt agent-shell--state :pending-prompts)
-                      (when-let* ((start (agent-shell--prompt-input-start))) (< start (point-max)))
-                      (when-let* ((viewport (agent-shell-viewport--buffer :shell-buffer buffer :existing-only t)))
-                        (with-current-buffer viewport
-                          (and (derived-mode-p 'agent-shell-viewport-edit-mode)
-                               (not (string-empty-p (or (agent-shell-viewport--prompt) "")))))))
+                 ((loki-assistant-agent-shell-stream--session-busy-p)
                   "busy")
                  ((not (and provider-id
                             (or (map-elt agent-shell--state :supports-session-load)
@@ -598,6 +605,25 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                         (set-marker process-position original-position)
                         (set-marker original-position nil)))
                   "unavailable"))))))
+    (json-encode (list (cons 'kind kind)))))
+
+(defun loki-assistant-agent-shell-close-session (session-id)
+  "关闭 SESSION-ID 对应的空闲 Agent Shell 缓冲区，保留历史会话。"
+  (let* ((buffer (loki-assistant-agent-shell-stream--session-buffer session-id))
+         (kind
+          (if (not buffer)
+              "missing"
+            (condition-case nil
+                (with-current-buffer buffer
+                  (if (loki-assistant-agent-shell-stream--session-busy-p)
+                      "busy"
+                    (catch 'loki-assistant-agent-shell-close-confirmation
+                      (let ((decline (lambda (&rest _)
+                                       (throw 'loki-assistant-agent-shell-close-confirmation "not_closable"))))
+                        (cl-letf (((symbol-function 'y-or-n-p) decline)
+                                  ((symbol-function 'yes-or-no-p) decline))
+                          (if (kill-buffer buffer) "accepted" "not_closable"))))))
+              (error "unavailable")))))
     (json-encode (list (cons 'kind kind)))))
 
 (defun loki-assistant-agent-shell-stream--image-reference-p (source)

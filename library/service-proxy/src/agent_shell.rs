@@ -72,6 +72,29 @@ struct AgentShellCreatedSession {
     session_id: String,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct AgentShellCommand {
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct AgentShellSessionOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct AgentShellSessionMetadata {
+    pub commands: Vec<AgentShellCommand>,
+    pub models: Vec<AgentShellSessionOption>,
+    pub current_model_id: Option<String>,
+    pub modes: Vec<AgentShellSessionOption>,
+    pub current_mode_id: Option<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AgentShellBlock {
     pub id: String,
@@ -127,6 +150,38 @@ pub struct AgentShell {
 impl AgentShell {
     pub fn new(proxy: Arc<ServiceProxy>) -> Self {
         Self { proxy }
+    }
+
+    pub async fn session_metadata(
+        &self,
+        endpoint: &str,
+        session_id: &str,
+    ) -> Result<AgentShellSessionMetadata, ResponsError> {
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let request = ServiceRequest::get(format!("{}/metadata", Self::session_path(session_id)?));
+        self.proxy
+            .request::<AgentShellSessionMetadata>(generation, request)
+            .await
+            .map(|response| response.data)
+    }
+
+    pub async fn set_session_model(
+        &self,
+        endpoint: &str,
+        session_id: &str,
+        model_id: &str,
+    ) -> Result<AgentShellSessionMetadata, ResponsError> {
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let request = ServiceRequest {
+            method: Method::PUT,
+            path: format!("{}/model", Self::session_path(session_id)?),
+            query: vec![],
+            body: Some(serde_json::json!({ "model_id": model_id })),
+        };
+        self.proxy
+            .request::<AgentShellSessionMetadata>(generation, request)
+            .await
+            .map(|response| response.data)
     }
 
     pub async fn list_agents(&self, endpoint: &str) -> Result<Vec<AgentShellAgent>, ResponsError> {
@@ -309,21 +364,34 @@ impl AgentShell {
     }
 
     pub async fn restart_session(&self, session_id: &str) -> Result<(), ResponsError> {
-        self.post_session_action(session_id, "restart").await
+        self.request_session_action(
+            Method::POST,
+            format!("{}/restart", Self::session_path(session_id)?),
+        )
+        .await
     }
 
     pub async fn clear_buffer(&self, session_id: &str) -> Result<(), ResponsError> {
-        self.post_session_action(session_id, "clear-buffer").await
+        self.request_session_action(
+            Method::POST,
+            format!("{}/clear-buffer", Self::session_path(session_id)?),
+        )
+        .await
     }
 
-    async fn post_session_action(
+    pub async fn close_session(&self, session_id: &str) -> Result<(), ResponsError> {
+        self.request_session_action(Method::DELETE, Self::session_path(session_id)?)
+            .await
+    }
+
+    async fn request_session_action(
         &self,
-        session_id: &str,
-        action: &str,
+        method: Method,
+        path: String,
     ) -> Result<(), ResponsError> {
         let request = ServiceRequest::<serde_json::Value> {
-            method: Method::POST,
-            path: format!("{}/{action}", Self::session_path(session_id)?),
+            method,
+            path,
             query: vec![],
             body: None,
         };

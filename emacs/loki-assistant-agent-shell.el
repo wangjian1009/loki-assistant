@@ -39,6 +39,7 @@
 (autoload 'loki-assistant-agent-shell-send-message "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-restart-session "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-clear-buffer "loki-assistant-agent-shell-stream")
+(autoload 'loki-assistant-agent-shell-close-session "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-read-image "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-list-history "loki-assistant-agent-shell-history")
 (autoload 'loki-assistant-agent-shell-resume-session "loki-assistant-agent-shell-history")
@@ -52,6 +53,11 @@
 (declare-function agent-shell-cwd "agent-shell-project")
 (declare-function agent-shell-subscribe-to "agent-shell")
 (declare-function agent-shell-viewport--buffer "agent-shell-viewport")
+(declare-function agent-shell--config-option-set-model-id "agent-shell")
+(declare-function agent-shell--get-available-models "agent-shell-config")
+(declare-function agent-shell--current-model-id "agent-shell-config")
+(declare-function agent-shell--current-mode-id "agent-shell-config")
+(declare-function agent-shell--get-available-modes "agent-shell")
 (declare-function loki-assistant-notify "loki-assistant")
 
 (defgroup loki-assistant-agent-shell nil
@@ -458,6 +464,146 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
                  `((kind . "created") (session_id . ,(buffer-name buffer)))
                '((kind . "failed"))))
          (error '((kind . "failed")))))))))
+
+(defun loki-assistant-agent-shell--metadata-options (options id-key)
+  "将 OPTIONS 转为元数据数组，使用 ID-KEY 读取选项标识。"
+  (vconcat
+   (cl-loop for option in (append options nil)
+            for id = (map-elt option id-key)
+            for name = (map-elt option :name)
+            for description = (map-elt option :description)
+            when (and (stringp id) (not (string-empty-p id)))
+            collect `((id . ,id)
+                      (name . ,(if (and (stringp name) (not (string-empty-p name))) name id))
+                      ,@(when (stringp description) `((description . ,description)))))))
+
+(defun loki-assistant-agent-shell--metadata ()
+  "读取当前已初始化会话的元数据。"
+  (let* ((state agent-shell--state)
+         (session (map-elt state :session))
+         (commands (map-elt state :available-commands))
+         (models (if (fboundp 'agent-shell--get-available-models)
+                     (agent-shell--get-available-models state)
+                   (map-elt session :models)))
+         (modes (if (fboundp 'agent-shell--get-available-modes)
+                    (agent-shell--get-available-modes state)
+                  (or (map-elt session :modes)
+                      (map-nested-elt state '(:available-modes :modes)))))
+         (model (if (fboundp 'agent-shell--current-model-id)
+                    (agent-shell--current-model-id state)
+                  (map-elt session :model-id)))
+         (mode (if (fboundp 'agent-shell--current-mode-id)
+                   (agent-shell--current-mode-id state)
+                 (map-elt session :mode-id))))
+    `((kind . "ready")
+      (commands . ,(vconcat
+                    (cl-loop for command in (append commands nil)
+                             for name = (map-elt command 'name)
+                             for description = (map-elt command 'description)
+                             for hint = (map-nested-elt command '(input hint))
+                             when (and (stringp name) (not (string-empty-p name)))
+                             collect `((name . ,name)
+                                       (description . ,(if (stringp description) description ""))
+                                       ,@(when (stringp hint) `((input_hint . ,hint)))))))
+      (models . ,(loki-assistant-agent-shell--metadata-options models :model-id))
+      (modes . ,(loki-assistant-agent-shell--metadata-options modes :id))
+      ,@(when (stringp model) `((current_model_id . ,model)))
+      ,@(when (stringp mode) `((current_mode_id . ,mode))))))
+
+(defun loki-assistant-agent-shell--session-buffer (session-id)
+  "返回 SESSION-ID 对应且仍有效的 Agent Shell buffer。"
+  (let ((buffer (get-buffer session-id)))
+    (and buffer (memq buffer (agent-shell-buffers)) buffer)))
+
+(defun loki-assistant-agent-shell--initialized-p ()
+  "判断当前 Agent Shell 会话是否完成初始化。"
+  (if (fboundp 'agent-shell-initialized-p)
+      (agent-shell-initialized-p)
+    (agent-shell-session-id)))
+
+(defun loki-assistant-agent-shell-session-metadata (session-id)
+  "返回 SESSION-ID 当前支持的命令、模型和模式，编码为 JSON。"
+  (json-serialize
+   (if-let* ((buffer (loki-assistant-agent-shell--session-buffer session-id)))
+       (with-current-buffer buffer
+         (if (loki-assistant-agent-shell--initialized-p)
+             (loki-assistant-agent-shell--metadata)
+           '((kind . "initializing"))))
+     '((kind . "missing")))))
+
+(defvar-local loki-assistant-agent-shell--model-operations nil)
+(defvar-local loki-assistant-agent-shell--pending-model-operation nil)
+
+(defun loki-assistant-agent-shell--finish-model-operation (buffer operation-id state model-id applied)
+  "记录 BUFFER 中 OPERATION-ID 的模型设置结果。"
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (equal operation-id (car loki-assistant-agent-shell--pending-model-operation))
+        (setq loki-assistant-agent-shell--pending-model-operation nil))
+      (let* ((operations loki-assistant-agent-shell--model-operations)
+             (result
+              (cond
+               ((not (eq state agent-shell--state)) '((kind . "outcome_unknown")))
+               (applied
+                (let ((metadata (loki-assistant-agent-shell--metadata)))
+                  (if (equal model-id (alist-get 'current_model_id metadata))
+                      metadata
+                    '((kind . "failed")))))
+               (t '((kind . "failed"))))))
+        (when (and operations (gethash operation-id operations))
+          (puthash operation-id result operations)
+          (run-at-time 30 nil #'remhash operation-id operations))
+        result))))
+
+(defun loki-assistant-agent-shell-set-session-model (session-id model-id operation-id)
+  "通过 Agent Shell 设置 SESSION-ID 的 MODEL-ID，登记 OPERATION-ID。"
+  (json-serialize
+   (if-let* ((buffer (loki-assistant-agent-shell--session-buffer session-id)))
+       (with-current-buffer buffer
+         (let ((state agent-shell--state))
+           (cond
+            ((not (loki-assistant-agent-shell--initialized-p)) '((kind . "initializing")))
+            ((and loki-assistant-agent-shell--model-operations
+                  (gethash operation-id loki-assistant-agent-shell--model-operations)))
+            ((eq state (cdr loki-assistant-agent-shell--pending-model-operation))
+             '((kind . "busy")))
+            (t
+             (let ((metadata (loki-assistant-agent-shell--metadata)))
+               (cond
+                ((equal model-id (alist-get 'current_model_id metadata)) metadata)
+                ((not (seq-find (lambda (model) (equal model-id (alist-get 'id model)))
+                                (alist-get 'models metadata)))
+                 '((kind . "model_not_found")))
+                ((not (eq (agent-shell-status) 'ready)) '((kind . "busy")))
+                (t
+                 (unless loki-assistant-agent-shell--model-operations
+                   (setq loki-assistant-agent-shell--model-operations (make-hash-table :test #'equal)))
+                 (let ((operations loki-assistant-agent-shell--model-operations))
+                   (setq loki-assistant-agent-shell--pending-model-operation (cons operation-id state))
+                   (puthash operation-id '((kind . "pending")) operations)
+                   (condition-case nil
+                       (agent-shell--config-option-set-model-id
+                        :model-id model-id
+                        :on-success (lambda ()
+                                      (loki-assistant-agent-shell--finish-model-operation
+                                       buffer operation-id state model-id t))
+                        :on-failure (lambda (&rest _)
+                                      (loki-assistant-agent-shell--finish-model-operation
+                                       buffer operation-id state model-id nil)))
+                     (error (loki-assistant-agent-shell--finish-model-operation
+                             buffer operation-id state model-id nil)))
+                   (gethash operation-id operations)))))))))
+     '((kind . "missing")))))
+
+(defun loki-assistant-agent-shell-session-model-result (session-id operation-id)
+  "查询 SESSION-ID 中 OPERATION-ID 对应的模型设置结果。"
+  (json-serialize
+   (if-let* ((buffer (loki-assistant-agent-shell--session-buffer session-id)))
+       (with-current-buffer buffer
+         (or (and loki-assistant-agent-shell--model-operations
+                  (gethash operation-id loki-assistant-agent-shell--model-operations))
+             '((kind . "outcome_unknown"))))
+     '((kind . "outcome_unknown")))))
 
 (defvar-local loki-assistant-agent-shell--status-subscription nil)
 (defvar-local loki-assistant-agent-shell--outcome nil)

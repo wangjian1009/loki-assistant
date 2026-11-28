@@ -766,6 +766,273 @@ async fn agent_shell_clear_buffer_calls_the_fixed_emacs_entry() {
 }
 
 #[tokio::test]
+async fn agent_shell_close_uses_the_encoded_session_and_preserves_business_errors() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let cases = [
+        ("accepted", StatusCode::ACCEPTED, None),
+        (
+            "missing",
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-session-not-found"),
+        ),
+        (
+            "busy",
+            StatusCode::CONFLICT,
+            Some("agent-shell-session-busy"),
+        ),
+        (
+            "not_closable",
+            StatusCode::CONFLICT,
+            Some("agent-shell-session-not-closable"),
+        ),
+        (
+            "unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("emacs-unavailable"),
+        ),
+        (
+            "not_restartable",
+            StatusCode::BAD_GATEWAY,
+            Some("invalid-emacs-response"),
+        ),
+    ];
+    let (emacs, runner, _) = service(
+        cases
+            .iter()
+            .map(|(kind, _, _)| conversation_reply(json!({"kind": kind})))
+            .collect(),
+    );
+    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A";
+    for (_, status, code) in cases {
+        let response = routes::router(emacs.clone())
+            .oneshot(Request::delete(route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if code.is_none() {
+            assert_eq!(
+                response.headers()[axum::http::header::CACHE_CONTROL],
+                "no-store"
+            );
+        }
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(code) = code {
+            assert_eq!(reply["error"]["code"], code);
+        } else {
+            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+        }
+    }
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), cases.len());
+    for (_, args) in calls.iter() {
+        assert_conversation_lisp(args);
+        assert!(args[3].contains("loki-assistant-agent-shell-close-session name)"));
+        assert!(args[3].contains(&STANDARD.encode("*中文/\"quoted\"*")));
+    }
+}
+
+#[tokio::test]
+async fn agent_shell_metadata_returns_one_session_snapshot() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let cases = [
+        (
+            json!({
+                "kind": "ready",
+                "commands": [
+                    {"name": "review", "description": "检查改动", "input_hint": "文件路径"},
+                    {"name": "help", "description": "查看帮助"},
+                ],
+                "models": [{"id": "model-a", "name": "Model A", "description": "用于多步任务"}],
+                "current_model_id": "model-a",
+                "modes": [{"id": "plan", "name": "Plan"}],
+                "current_mode_id": "plan",
+            }),
+            StatusCode::OK,
+            None,
+        ),
+        (
+            json!({"kind": "ready", "commands": [], "models": [], "modes": []}),
+            StatusCode::OK,
+            None,
+        ),
+        (
+            json!({"kind": "initializing"}),
+            StatusCode::CONFLICT,
+            Some("agent-shell-metadata-initializing"),
+        ),
+        (
+            json!({"kind": "missing"}),
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-session-not-found"),
+        ),
+        (
+            json!({"kind": "ready", "commands": {}, "models": [], "modes": []}),
+            StatusCode::BAD_GATEWAY,
+            Some("invalid-emacs-response"),
+        ),
+    ];
+    let (emacs, runner, _) = service(
+        cases
+            .iter()
+            .map(|(data, _, _)| conversation_reply(data.clone()))
+            .collect(),
+    );
+    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/metadata";
+    for (mut expected, status, code) in cases {
+        let response = routes::router(emacs.clone())
+            .oneshot(Request::get(route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if code.is_none() {
+            assert_eq!(
+                response.headers()[axum::http::header::CACHE_CONTROL],
+                "no-store"
+            );
+        }
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        if let Some(code) = code {
+            assert_eq!(reply["error"]["code"], code);
+        } else {
+            expected.as_object_mut().unwrap().remove("kind");
+            expected["api_version"] = json!("1");
+            assert_eq!(reply, expected);
+        }
+    }
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    for (_, args) in calls.iter() {
+        assert_conversation_lisp(args);
+        assert!(args[3].contains("loki-assistant-agent-shell-session-metadata name)"));
+        assert!(args[3].contains(&STANDARD.encode("*中文/\"quoted\"*")));
+    }
+}
+
+#[tokio::test]
+async fn agent_shell_set_model_returns_metadata_after_agent_acknowledgment() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let metadata = json!({
+        "commands": [],
+        "models": [{"id": "model-a", "name": "Model A"}],
+        "current_model_id": "model-a",
+        "modes": [],
+    });
+    let mut ready = metadata.clone();
+    ready["kind"] = json!("ready");
+    let (emacs, runner, _) = service(vec![
+        conversation_reply(json!({"kind": "pending"})),
+        conversation_reply(json!({"kind": "pending"})),
+        conversation_reply(ready),
+    ]);
+    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/model";
+    for invalid in [
+        json!({"model_id": "  "}),
+        json!({"model_id": "model-a\n"}),
+        json!({"model_id": "model-a", "unsupported": true}),
+    ] {
+        let (status, body) = request(emacs.clone(), "PUT", route, invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid-request");
+    }
+    assert!(runner.calls.lock().unwrap().is_empty());
+
+    let (status, body) = request(emacs, "PUT", route, json!({"model_id": "model-a"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = metadata;
+    expected["api_version"] = json!("1");
+    assert_eq!(body, expected);
+
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    let (_, script) = &calls[0];
+    assert!(
+        script[3]
+            .contains("loki-assistant-agent-shell-set-session-model name model_id operation_id")
+    );
+    assert!(script[3].contains(&STANDARD.encode("model-a")));
+    let (_, operation_id) = script[3]
+        .split_once(r#"(operation_id (decode-coding-string (base64-decode-string \""#)
+        .unwrap();
+    let (encoded_id, _) = operation_id.split_once(r#"\""#).unwrap();
+    let operation_id = String::from_utf8(STANDARD.decode(encoded_id).unwrap()).unwrap();
+    assert!(uuid::Uuid::parse_str(&operation_id).is_ok());
+    for (_, args) in &calls[1..] {
+        assert!(
+            args[3].contains("loki-assistant-agent-shell-session-model-result name operation_id")
+        );
+        assert!(args[3].contains(encoded_id));
+    }
+    for (_, args) in calls.iter() {
+        assert_conversation_lisp(args);
+        assert!(args[3].contains(&STANDARD.encode("*中文/\"quoted\"*")));
+    }
+}
+
+#[tokio::test]
+async fn agent_shell_set_model_preserves_business_errors_and_times_out_without_resubmitting() {
+    let cases = [
+        (
+            "missing",
+            StatusCode::NOT_FOUND,
+            "agent-shell-session-not-found",
+        ),
+        (
+            "model_not_found",
+            StatusCode::NOT_FOUND,
+            "agent-shell-model-not-found",
+        ),
+        (
+            "initializing",
+            StatusCode::CONFLICT,
+            "agent-shell-metadata-initializing",
+        ),
+        ("busy", StatusCode::CONFLICT, "agent-shell-session-busy"),
+        (
+            "failed",
+            StatusCode::CONFLICT,
+            "agent-shell-model-change-failed",
+        ),
+        (
+            "outcome_unknown",
+            StatusCode::GATEWAY_TIMEOUT,
+            "agent-shell-model-outcome-unknown",
+        ),
+    ];
+    let (emacs, runner, _) = service(
+        cases
+            .iter()
+            .map(|(kind, _, _)| conversation_reply(json!({"kind": kind})))
+            .chain((0..64).map(|_| conversation_reply(json!({"kind": "pending"}))))
+            .collect(),
+    );
+    let route = "/agent-shell/sessions/chat/model";
+    for (_, status, code) in cases {
+        let (actual_status, body) =
+            request(emacs.clone(), "PUT", route, json!({"model_id": "model-a"})).await;
+        assert_eq!(actual_status, status);
+        assert_eq!(body["error"]["code"], code);
+    }
+    tokio::time::pause();
+    let (status, body) = request(emacs, "PUT", route, json!({"model_id": "model-a"})).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body["error"]["code"], "agent-shell-model-outcome-unknown");
+    let calls = runner.calls.lock().unwrap();
+    let timeout_calls = &calls[cases.len()..];
+    assert!(timeout_calls.len() > 1 && timeout_calls.len() < 64);
+    assert!(timeout_calls[0].1[3].contains("loki-assistant-agent-shell-set-session-model"));
+    assert!(
+        timeout_calls[1..].iter().all(|(_, args)| {
+            args[3].contains("loki-assistant-agent-shell-session-model-result")
+        })
+    );
+}
+
+#[tokio::test]
 async fn agent_shell_images_forward_source_and_validate_bridge_data() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -1216,7 +1483,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 20);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 23);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1241,6 +1508,16 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "/agent-shell/sessions",
                 ),
                 (
+                    "agent-shell-session-metadata",
+                    "GET",
+                    "/agent-shell/sessions/{session_id}/metadata",
+                ),
+                (
+                    "agent-shell-set-session-model",
+                    "PUT",
+                    "/agent-shell/sessions/{session_id}/model",
+                ),
+                (
                     "agent-shell-submit-message",
                     "POST",
                     "/agent-shell/sessions/{session_id}/messages",
@@ -1254,6 +1531,11 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "agent-shell-clear-buffer",
                     "POST",
                     "/agent-shell/sessions/{session_id}/clear-buffer",
+                ),
+                (
+                    "agent-shell-close-session",
+                    "DELETE",
+                    "/agent-shell/sessions/{session_id}",
                 ),
                 (
                     "agent-shell-read-image",

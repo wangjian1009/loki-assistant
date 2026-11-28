@@ -127,6 +127,15 @@ export interface AgentShellSession { id: string; agent_id: string | null; title:
 export interface AgentShellAgent { id: string; name: string; icon: string | null }
 export interface AgentShellProject { id: string; name: string; path: string | null }
 export interface AgentShellHistorySession { id: string; title: string | null; updated_at: string | null }
+export interface AgentShellCommand { name: string; description: string; input_hint: string | null }
+export interface AgentShellSessionOption { id: string; name: string; description: string | null }
+export interface AgentShellSessionMetadata {
+  commands: AgentShellCommand[]
+  models: AgentShellSessionOption[]
+  current_model_id: string | null
+  modes: AgentShellSessionOption[]
+  current_mode_id: string | null
+}
 export interface AgentShellBlock {
   id: string
   kind: string
@@ -205,12 +214,15 @@ export class AgentShell {
   listProjects(endpointId: string, onSuccess: (projects: AgentShellProject[]) => void, onError: (error: ResponsError) => void): void
   createSession(endpointId: string, projectId: string, agentId: string, resumeSessionId: string | null, onSuccess: (sessionId: string) => void, onError: (error: ResponsError) => void): void
   listHistory(endpointId: string, projectId: string, agentId: string, onSuccess: (sessions: AgentShellHistorySession[]) => void, onError: (error: ResponsError) => void): void
+  sessionMetadata(endpointId: string, sessionId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
+  setSessionModel(endpointId: string, sessionId: string, modelId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   watchStatus(changed: (sessions: AgentShellSession[] | null) => void): StatusSubscription
   observeConversation(sessionId: string, changed: (view: AgentShellConversationView) => void): ConversationSubscription
   previewConversation(sessionId: string): Promise<AgentShellBlock[]>
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>
   restartSession(sessionId: string): Promise<ResponsError | null>
   clearBuffer(sessionId: string): Promise<ResponsError | null>
+  closeSession(sessionId: string): Promise<ResponsError | null>
   cacheImage(cacheDir: string, sessionId: string, source: string): Promise<string>
   clearSessionImages(cacheDir: string, endpointId: string, sessionId: string): Promise<void>
 }

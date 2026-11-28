@@ -2,6 +2,7 @@ import { AnimatorResult } from '@kit.ArkUI'
 import { OrgRenderer } from 'org_renderer'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentShellStatusIcon, agentShellAppearance } from './AgentShellStatusIcon'
+import { ComposerCommandRange, composerCommandAt, composerCommandReplacement } from './ComposerCommand'
 import { ConversationImagePreview } from './ConversationImagePreview'
 import { ConversationRow, ViewerBlock, conversationRows } from './ConversationLayout'
 
@@ -21,6 +22,18 @@ export interface ViewerAgent {
 export interface ViewerSessionPreview {
   sessionId: string
   blocks: ViewerBlock[]
+}
+
+export interface ViewerCommand {
+  name: string
+  description: string
+  input_hint: string | null
+}
+
+export interface ViewerCommandState {
+  commands?: ViewerCommand[]
+  loading?: boolean
+  error?: string
 }
 
 const BACKGROUND: string = '#111318'
@@ -190,6 +203,8 @@ export struct AgentViewerScreen {
   @Prop agents: ViewerAgent[] = []
   @Prop adjacentViews: ViewerSessionPreview[] = []
   @Prop @Watch('refreshRows') blocks: ViewerBlock[] = []
+  @Prop commandState: ViewerCommandState = {}
+  @Prop modelName: string = ''
   @Prop notice: string = ''
   @Prop canRetry: boolean = false
   @Prop connected: boolean = false
@@ -201,11 +216,15 @@ export struct AgentViewerScreen {
   onSelect: (id: string) => void = () => {}
   onRetry: () => void = () => {}
   onSend: (text: string) => Promise<string> = () => Promise.resolve('无法发送消息')
+  onRequestCommands: () => void = () => {}
+  onOpenModel: () => void = () => {}
   readImage: (source: string, sessionId?: string) => Promise<string> = () => Promise.reject(new Error('图片不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   @State private rows: MessageRow[] = []
   private readonly folds: Map<string, boolean> = new Map()
   @State private draft: string = ''
+  @State private composerFocused: boolean = false
+  @State private activeCommand: ComposerCommandRange | null = null
   @State private pendingMessages: string[] = []
   @State private sendError: string = ''
   @State private imageDownloads: Map<string, boolean> = new Map()
@@ -216,6 +235,7 @@ export struct AgentViewerScreen {
   private followTimer: number = -1
   private following: boolean = true
   private readonly history: Scroller = new Scroller()
+  private readonly composerInput: TextInputController = new TextInputController()
 
   aboutToAppear(): void { this.refreshRows() }
 
@@ -230,6 +250,7 @@ export struct AgentViewerScreen {
     this.rows = []
     this.following = true
     this.draft = ''
+    this.activeCommand = null
     this.pendingMessages = []
     this.sendError = ''
     this.imageDownloads = new Map()
@@ -266,7 +287,7 @@ export struct AgentViewerScreen {
 
   private async send(): Promise<void> {
     const text = this.draft
-    if (!this.sessionId || !text.trim() || this.pendingMessages.includes(text)) return
+    if (!this.sessionId || !text.trim() || text.trim() === '/' || this.pendingMessages.includes(text)) return
     const key = this.conversationKey
     this.pendingMessages = [...this.pendingMessages, text]
     this.sendError = ''
@@ -276,7 +297,10 @@ export struct AgentViewerScreen {
       if (error) {
         this.sendError = error
       } else {
-        if (this.draft === text) this.draft = ''
+        if (this.draft === text) {
+          this.draft = ''
+          this.activeCommand = null
+        }
         this.following = true
         this.followLatest()
       }
@@ -532,18 +556,108 @@ export struct AgentViewerScreen {
       })
   }
 
+  private updateActiveCommand(start: number, end: number): void {
+    const previous = this.activeCommand
+    const command = this.composerFocused ? composerCommandAt(this.draft, start, end) : null
+    this.activeCommand = command
+    if (command && (!previous || previous.start !== command.start)) this.onRequestCommands()
+  }
+
+  private matchingCommands(): ViewerCommand[] {
+    const prefix = this.activeCommand?.query ?? ''
+    return (this.commandState.commands ?? []).filter(command =>
+      command.name.toLowerCase().startsWith(prefix))
+  }
+
+  private updateDraft(text: string): void {
+    this.draft = text
+    const selection = this.composerInput.getSelection()
+    this.updateActiveCommand(selection.start ?? 0, selection.end ?? 0)
+  }
+
+  private insertCommand(command: ViewerCommand): void {
+    const range = this.activeCommand
+    if (!range) return
+    const replacement = composerCommandReplacement(this.draft, range, command.name)
+    this.activeCommand = null
+    this.composerInput.deleteText({ start: replacement.start, end: replacement.end })
+    this.composerInput.addText(replacement.text, { offset: replacement.start })
+    this.composerInput.caretPosition(replacement.start + replacement.text.length)
+  }
+
+  @Builder
+  private commandSuggestions(commands: ViewerCommand[]) {
+    Column() {
+      if (this.commandState.loading) {
+        Text('正在读取命令…').fontSize(13).fontColor(SECONDARY).padding(12)
+      } else if (this.commandState.error) {
+        Row({ space: 8 }) {
+          Text(this.commandState.error).fontSize(13).fontColor(SECONDARY).layoutWeight(1)
+          Button('重试', { type: ButtonType.Normal }).height(44).focusOnTouch(false)
+            .fontSize(13).fontColor(ACCENT).backgroundColor(Color.Transparent)
+            .onClick(() => { this.onRequestCommands() })
+        }.width('100%').padding({ left: 12, right: 4 })
+      } else if (commands.length > 0) {
+        Scroll() {
+          Column() {
+            ForEach(commands, (command: ViewerCommand) => {
+              Button({ type: ButtonType.Normal }) {
+                Column({ space: 2 }) {
+                  Text(`/${command.name}`).fontSize(15).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+                  if (command.description || command.input_hint) {
+                    Text([command.description, command.input_hint ?? ''].filter(text => text.length > 0).join(' · '))
+                      .fontSize(12).fontColor(SECONDARY).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ top: 6, bottom: 6, left: 12, right: 12 })
+                .backgroundColor(Color.Transparent).focusOnTouch(false)
+                .onClick(() => { this.insertCommand(command) })
+            }, (command: ViewerCommand) => command.name)
+          }.width('100%')
+        }.width('100%').constraintSize({ maxHeight: 156 }).scrollBar(BarState.Auto)
+      } else if (this.commandState.commands) {
+        Text(this.commandState.commands.length ? '没有匹配的命令' : '当前会话没有可用命令')
+          .fontSize(13).fontColor(SECONDARY).padding(12)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).margin({ bottom: 4 }).borderRadius(14)
+      .backgroundColor(PANEL).border({ width: 1, color: BORDER }).clip(true)
+  }
+
   @Builder
   private composer() {
     Column({ space: 4 }) {
       if (this.sendError) {
         Text(this.sendError).width('100%').fontSize(12).fontColor(RED)
       }
+      if (this.sessionId && this.activeCommand &&
+        (this.commandState.loading || this.commandState.error || this.commandState.commands)) {
+        this.commandSuggestions(this.matchingCommands())
+      }
       Row({ space: 8 }) {
-        TextInput({ placeholder: '输入消息', text: this.draft }).layoutWeight(1)
+        if (this.sessionId) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 4 }) {
+              Text(this.modelName || '模型').fontSize(13).fontColor(ACCENT)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+              SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([ACCENT]).flexShrink(0)
+            }.constraintSize({ maxWidth: 86 })
+          }.height(44).constraintSize({ minWidth: 44 }).padding({ left: 8, right: 8 })
+            .backgroundColor(PANEL).borderRadius(12).accessibilityText(this.modelName ? `模型，${this.modelName}` : '模型')
+            .enabled(this.connected).onClick(() => { this.onOpenModel() })
+        }
+        TextInput({ placeholder: '输入消息', text: this.draft, controller: this.composerInput }).layoutWeight(1)
           .fontSize(15).fontColor(TEXT).placeholderColor(SECONDARY).backgroundColor(PANEL)
           .height(46).enterKeyType(EnterKeyType.Send).enabled(!!this.sessionId)
-          .onFocus(() => { this.following = true; this.followLatest() })
-          .onChange((text: string) => { this.draft = text })
+          .onFocus(() => {
+            this.composerFocused = true
+            this.following = true
+            this.followLatest()
+            const selection = this.composerInput.getSelection()
+            this.updateActiveCommand(selection.start ?? 0, selection.end ?? 0)
+          })
+          .onBlur(() => { this.composerFocused = false; this.activeCommand = null })
+          .onTextSelectionChange((start: number, end: number) => { this.updateActiveCommand(start, end) })
+          .onChange((text: string) => { this.updateDraft(text) })
           .onSubmit((_key: EnterKeyType, event: SubmitEvent) => {
             event.keepEditableState()
             this.draft = event.text
@@ -552,7 +666,8 @@ export struct AgentViewerScreen {
         Button(this.pendingMessages.includes(this.draft) ? '发送中' : '发送',
           { type: ButtonType.Normal }).height(44)
           .fontSize(14).fontColor('#182143').backgroundColor(ACCENT)
-          .enabled(!!this.sessionId && !!this.draft.trim() && !this.pendingMessages.includes(this.draft))
+          .enabled(!!this.sessionId && !!this.draft.trim() && this.draft.trim() !== '/' &&
+            !this.pendingMessages.includes(this.draft))
           .onClick(() => { this.send() })
       }.width('100%')
     }.width('100%').padding({ top: 4, bottom: 8 })

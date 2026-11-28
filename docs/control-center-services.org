@@ -1014,6 +1014,39 @@ HarmonyOS 的进程级 Rust Workspace 订阅并在内存中维护完整会话。
 
 services 通过配置中的 Emacs server 调用 ~loki-assistant-agent-shell-stream-subscribe~ 建立一次性回环连接。Emacs 在当前 buffer 内容变化时推送已提交和接收的可读内容。旧版 Emacs 扩展通过 ~loki-assistant-agent-shell-stream-read~ 兼容读取。buffer 名称作为数据参数传入。名称编码无效返回 400 ~invalid-request~ ，以普通 JSON 模式调用返回 406 ~agent-shell-stream-required~ ，会话找不到返回 404 ~agent-shell-session-not-found~ 。连接尚未建立时，网关不可用、响应无效或超时分别返回 503、502 或 504，并使用标准错误响应。
 
+** Agent Shell 会话元数据
+
+本机和已绑定设备可通过 ~GET /agent-shell/sessions/{session_id}/metadata~ 一次取得指定会话的斜杠命令、模型和模式。会话标识使用与会话订阅相同的 buffer 名称编码。services 通过 Emacs 的 ~loki-assistant-agent-shell-session-metadata~ 读取当前会话状态。
+
+HTTP 200 响应包含 ~api_version: "1"~ 和下列字段。成功响应带 ~Cache-Control: no-store~ 。HarmonyOS 在输入 ~/~ 需要补全时查询，并按设备和会话在内存中缓存成功结果。
+
+| 字段 | 含义 |
+|------+------|
+| ~commands~ | 斜杠命令数组。每项包含不带开头斜杠的 ~name~ 、 ~description~ 和可选的 ~input_hint~ 。 |
+| ~models~ | 会话可用模型数组。每项包含 ~id~ 、 ~name~ 和可选的 ~description~ 。 |
+| ~current_model_id~ | 当前模型标识。Agent 未提供时省略。 |
+| ~modes~ | 会话可用模式数组。每项包含 ~id~ 、 ~name~ 和可选的 ~description~ 。 |
+| ~current_mode_id~ | 当前模式标识。Agent 未提供时省略。 |
+
+会话已初始化但 Agent 未提供某类选项时，该字段以空数组返回。会话仍在初始化时返回 HTTP 409 ~agent-shell-metadata-initializing~ ，客户端可在初始化完成后重试。会话不存在时返回 HTTP 404 ~agent-shell-session-not-found~ 。路径无效和网关错误沿用会话订阅接口的 400、502、503 和 504。选中的斜杠命令按原文通过消息接口提交。
+
+** Agent Shell 会话模型切换
+
+本机和已绑定设备可通过 ~PUT /agent-shell/sessions/{session_id}/model~ 设置指定会话的模型。请求使用 ~application/json~ ，正文包含 ~model_id~ ，取自本会话元数据中的 ~models~ 列表。Emacs 通过 Agent Shell 的模型切换能力提交变更。services 等待 Agent 确认，成功后返回 HTTP 200 和完整的会话元数据， ~current_model_id~ 为确认后的模型标识。已选中该模型时直接返回当前元数据。
+
+| HTTP 状态 | 错误码 | 含义 |
+|-----------+--------+------|
+| 400 | ~invalid-request~ | 路径编码或请求正文无效。 |
+| 404 | ~agent-shell-session-not-found~ | 会话不存在。 |
+| 404 | ~agent-shell-model-not-found~ | 会话没有此模型。 |
+| 409 | ~agent-shell-metadata-initializing~ | 会话仍在初始化。 |
+| 409 | ~agent-shell-session-busy~ | 会话已有待确认的模型切换或正在处理其他请求。 |
+| 409 | ~agent-shell-model-change-failed~ | Agent 未能切换模型。 |
+| 503 | ~emacs-unavailable~ | 无法通过 Emacs 发起模型切换。 |
+| 504 | ~agent-shell-model-outcome-unknown~ | 未能确认模型是否已切换。 |
+
+等待达到 8 秒、连接断开或返回结果未知时，客户端可重新查询会话元数据核对当前模型。
+
 ** Agent Shell 消息与图片
 
 本机和已绑定设备可通过 ~POST /agent-shell/sessions/{session_id}/messages~ 提交消息。请求使用 ~application/json~ ，正文包含字符串 ~text~ ，以 UTF-8 计算最多 16 KiB，至少含一个非空白字符且不含 NUL。路径使用与会话订阅相同的 buffer 名称编码。services 将原文作为参数传给 Emacs 的 ~loki-assistant-agent-shell-send-message~ ，保留空格和换行。
@@ -1041,6 +1074,12 @@ Emacs 接收消息后返回 HTTP 202，响应为 ~{"api_version":"1","accepted":
 会话含在途请求、排队消息或桌面草稿时，返回 HTTP 409 ~agent-shell-session-busy~ 。会话缺少可恢复的 Agent ID、Agent 不支持恢复或 Emacs 拒绝重启时，返回 HTTP 409 ~agent-shell-session-not-restartable~ 。路径无效、会话不存在与网关错误沿用消息接口的 400、404、502、503 和 504。
 
 本机和已绑定设备可通过 ~POST /agent-shell/sessions/{session_id}/clear-buffer~ 清空缓冲区的历史显示。请求无需正文，清空后返回 HTTP 202 和 ~{"api_version":"1","accepted":true}~ 。操作调用 Emacs 的 ~agent-shell-clear-buffer~ ，保留 Agent 会话、输入提示符和草稿。现有 SSE 连接通过普通 ~snapshot~ 事件获得清空后的内容，并继续推送后续消息。会话输入区或 shell 进程不可用时返回 HTTP 503 ~emacs-unavailable~ ，其他路径与网关错误沿用消息接口。
+
+** Agent Shell 会话关闭
+
+本机和已绑定设备通过 ~DELETE /agent-shell/sessions/{session_id}~ 关闭打开的 Agent Shell 会话。请求只使用路径参数，采用与会话订阅相同的 buffer 名称编码。services 调用 Emacs 的 ~loki-assistant-agent-shell-close-session~ 关闭缓冲区并保留 Agent 已保存的历史。关闭成功返回 HTTP 202 和 ~{"api_version":"1","accepted":true}~ ，响应带 ~Cache-Control: no-store~ 。现有会话订阅收到 ~closed~ 事件后结束。启用状态监控时，最新的 ~emacs/agent_shell~ 列表移除此会话。
+
+如果会话正在执行、等待授权，或含有排队消息或草稿，接口返回 HTTP 409 ~agent-shell-session-busy~ 。如果 Emacs 拒绝关闭缓冲区，接口返回 HTTP 409 ~agent-shell-session-not-closable~ 。路径无效、会话不存在或发生网关错误时，沿用消息接口的 400、404、502、503 和 504。
 
 ** 打开 Emacs 应用
 

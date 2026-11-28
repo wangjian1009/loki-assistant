@@ -6,6 +6,61 @@
 (require 'ert)
 (require 'loki-assistant-agent-shell)
 
+(ert-deftest loki-assistant-agent-shell-metadata-and-model-confirmation ()
+  "校验会话元数据与 Agent Shell 确认模型设置后的回读。"
+  (with-temp-buffer
+    (let ((buffer (current-buffer))
+          (session (buffer-name))
+          (read-json (lambda (text) (json-parse-string text :object-type 'alist)))
+          (initialized nil)
+          captured-success captured-failure requests)
+      (setq-local agent-shell--state
+                  (copy-tree
+                   '((:session . ((:model-id . "first")
+                                  (:models . (((:model-id . "first") (:name . "First"))
+                                              ((:model-id . "second") (:name . "Second"))))
+                                  (:mode-id . "plan")
+                                  (:modes . (((:id . "plan") (:name . "Plan"))))))
+                     (:available-commands . [((name . "compact") (description . "压缩上下文")
+                                              (input . ((hint . "主题"))))]))))
+      (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
+                ((symbol-function 'agent-shell-initialized-p) (lambda (&rest _) initialized))
+                ((symbol-function 'agent-shell-status) (lambda (&rest _) 'ready))
+                ((symbol-function 'agent-shell--config-option-set-model-id)
+                 (lambda (&rest args)
+                   (push (plist-get args :model-id) requests)
+                   (setq captured-success (plist-get args :on-success)
+                         captured-failure (plist-get args :on-failure)))))
+        (should (equal "initializing"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-session-metadata session)))))
+        (setq initialized t)
+        (let ((metadata (funcall read-json (loki-assistant-agent-shell-session-metadata session))))
+          (should (equal "主题" (alist-get 'input_hint (aref (alist-get 'commands metadata) 0))))
+          (should (equal "first" (alist-get 'current_model_id metadata)))
+          (should (equal "plan" (alist-get 'current_mode_id metadata))))
+        (should (equal "model_not_found"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-model session "other" "0")))))
+        (should (equal "pending"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-model session "second" "1")))))
+        (should (equal "busy"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-model session "second" "2")))))
+        (should (equal requests '("second")))
+        (setf (alist-get :model-id (alist-get :session agent-shell--state)) "second")
+        (funcall captured-success)
+        (let ((result (funcall read-json (loki-assistant-agent-shell-session-model-result session "1"))))
+          (should (equal "ready" (alist-get 'kind result)))
+          (should (equal "second" (alist-get 'current_model_id result))))
+        (loki-assistant-agent-shell-set-session-model session "first" "3")
+        (funcall captured-failure)
+        (should (equal "failed"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-session-model-result session "3")))))
+        (should (equal "second" (alist-get :model-id (alist-get :session agent-shell--state))))))))
+
 (ert-deftest loki-assistant-agent-shell-dropped-screenshot-preview ()
   "验证截图拖放与图片粘贴的预览、重名避让及会话项目缓存。"
   (skip-unless (display-graphic-p))
@@ -452,6 +507,44 @@
         (setq status 'ready)
         (should (equal (loki-assistant-agent-shell-restart-session (buffer-name)) "{\"kind\":\"accepted\"}"))
         (should (equal called '(:session-id "provider-id")))))))
+
+(ert-deftest loki-assistant-agent-shell-close-session-protects-drafts-and-respects-query ()
+  (require 'loki-assistant-agent-shell-stream)
+  (let* ((target (generate-new-buffer "*Loki Agent Shell 关闭测试*"))
+         (name (buffer-name target))
+         (status 'blocked)
+         (closed nil))
+    (unwind-protect
+        (with-current-buffer target
+          (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list target)))
+                    ((symbol-function 'agent-shell-status) (lambda () status))
+                    ((symbol-function 'agent-shell--prompt-input-start) #'point-min)
+                    ((symbol-function 'agent-shell-viewport--buffer) #'ignore))
+            (setq-local agent-shell--state nil)
+            (should (equal (loki-assistant-agent-shell-close-session name)
+                           "{\"kind\":\"busy\"}"))
+            (setq status 'ready)
+            (insert "未发送草稿")
+            (should (equal (loki-assistant-agent-shell-close-session name)
+                           "{\"kind\":\"busy\"}"))
+            (erase-buffer)
+            (let ((query (lambda () (y-or-n-p "保存记录？") t)))
+              (add-hook 'kill-buffer-query-functions query nil t)
+              (should (equal (loki-assistant-agent-shell-close-session name)
+                             "{\"kind\":\"not_closable\"}"))
+              (should (buffer-live-p target))
+              (remove-hook 'kill-buffer-query-functions query t))
+            (add-hook 'kill-buffer-hook (lambda () (setq closed t)) nil t)
+            (should (equal (loki-assistant-agent-shell-close-session name)
+                           "{\"kind\":\"accepted\"}"))
+            (should closed)
+            (should-not (buffer-live-p target))
+            (should (equal (loki-assistant-agent-shell-close-session name)
+                           "{\"kind\":\"missing\"}"))))
+      (when (buffer-live-p target)
+        (with-current-buffer target
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer target)))))))
 
 (ert-deftest loki-assistant-agent-shell-restart-stream-follows-same-name ()
   (require 'loki-assistant-agent-shell-stream)

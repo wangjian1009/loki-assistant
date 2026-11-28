@@ -541,9 +541,15 @@ Emacs 模块声明 ~paired~ JSON 接口 ~GET /agent-shell/projects~ 、 ~GET /ag
 
 ~GET /agent-shell/sessions/{session_id}/events~ 是 Emacs 模块声明的 ~paired~ SSE 接口。事件名为 ~agent-shell~ ，事件数据通过 ~sse_events~ 公布。设备用状态数组中的原始 buffer 名选择订阅目标，并在请求路径中将名称编码为单一路径段。 ~recent=10~ 覆盖最近十条会话记录，省略 ~recent~ 覆盖完整历史。客户端可用 ~after~ 从同一会话和范围的已应用版本续订，游标失效后接收新快照。 ~snapshot~ 事件可携带 ~snapshot_end_revision~ 标记快照的最后一批。Emacs 通过回环连接向 services 推送快照和增量内容。内容块可携带 ~parent_id~ 和 ~collapsed~ 以传递分组关系与初始展开状态。 [[file:control-center-services.org::*Agent Shell 会话订阅][Agent Shell 会话订阅协议]]
 
+~GET /agent-shell/sessions/{session_id}/metadata~ 是 Emacs 模块声明的 ~paired~ JSON 接口。该接口一次返回指定会话的斜杠命令、可用模型、可用模式以及当前选择的标识，客户端可按会话缓存。会话正在初始化时返回 HTTP 409，客户端可稍后重试。 [[file:control-center-services.org::*Agent Shell 会话元数据][Agent Shell 会话元数据协议]]
+
+~PUT /agent-shell/sessions/{session_id}/model~ 是 Emacs 模块声明的 ~paired~ JSON 接口。请求以 ~model_id~ 指定模型，Agent 确认切换后返回完整会话元数据。结果未知时可重新查询元数据核对当前模型。 [[file:control-center-services.org::*Agent Shell 会话模型切换][Agent Shell 会话模型切换协议]]
+
 Emacs 模块通过 ~POST /agent-shell/sessions/{session_id}/messages~ 接收会话消息，通过 ~GET /agent-shell/sessions/{session_id}/image~ 读取会话引用的图片。两个接口的访问范围均为 ~paired~ ，会话标识与订阅接口一致。services 通过固定的 Emacs 入口处理这两种操作。消息接口的 HTTP 202 表示 Emacs 已接收消息，由 Agent Shell 按会话状态提交、引导或排队。 [[file:control-center-services.org::*Agent Shell 消息与图片][Agent Shell 消息与图片协议]]
 
 Emacs 模块声明 ~paired~ 会话操作 ~POST /agent-shell/sessions/{session_id}/restart~ 和 ~POST /agent-shell/sessions/{session_id}/clear-buffer~ 。路径使用相同的 buffer 名称，HTTP 202 表示 Emacs 已启动重启或完成缓冲区清空。现有订阅继续接收普通快照。 [[file:control-center-services.org::*Agent Shell 会话重启与缓冲区清空][Agent Shell 会话操作协议]]
+
+Emacs 模块声明 ~paired~ 会话操作 ~DELETE /agent-shell/sessions/{session_id}~ 。路径使用相同的 buffer 名称，HTTP 202 表示 Emacs 已关闭缓冲区。现有订阅收到 ~closed~ 事件后结束，Agent 已保存的历史可通过会话创建接口继续。 [[file:control-center-services.org::*Agent Shell 会话关闭][Agent Shell 会话关闭协议]]
 
 *** 响应示例
 ~GET /stats/meta~ 的响应节选，展示 ~service~ 模块。
