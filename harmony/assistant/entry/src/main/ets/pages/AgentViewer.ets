@@ -1,5 +1,6 @@
 import { KeyboardAvoidMode } from '@kit.ArkUI'
-import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession, ViewerSessionPreview } from 'agent_viewer'
+import { adjacentSessionIndex, AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
+  ViewerSessionPreview } from 'agent_viewer'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationView,
   AgentShellSessionMetadata, AgentShellSessionOption, ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
@@ -408,9 +409,11 @@ struct AgentViewer {
 
   private adjacentIds(): string[] {
     const position = this.sessions.findIndex(session => session.id === this.selected)
-    if (position < 0) return []
-    return this.sessions.slice(Math.max(0, position - 1), position + 2)
-      .filter(session => session.id !== this.selected).map(session => session.id)
+    const previous = adjacentSessionIndex(position, this.sessions.length, -1)
+    const next = adjacentSessionIndex(position, this.sessions.length, 1)
+    if (previous < 0) return []
+    if (previous === next) return [this.sessions[previous].id]
+    return [this.sessions[previous].id, this.sessions[next].id]
   }
 
   private loadAdjacentViews(): void {

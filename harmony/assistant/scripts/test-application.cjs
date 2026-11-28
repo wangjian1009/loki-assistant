@@ -195,6 +195,21 @@ test('斜杠补全按光标筛选并保留命令词前后的草稿', () => {
   assert.equal(composerCommandAt('查看 \\', 4, 4), null);
 });
 
+test('会话滑动在首尾双向循环，仅有两段时两侧指向同一会话', () => {
+  const { load } = fixture();
+  const { adjacentSessionIndex } = load(path.join(__dirname, '../../agent-viewer/src/main/ets/SessionNavigation.ets'));
+  assert.equal(adjacentSessionIndex(0, 3, -1), 2);
+  assert.equal(adjacentSessionIndex(2, 3, 1), 0);
+  assert.equal(adjacentSessionIndex(1, 3, -1), 0);
+  assert.equal(adjacentSessionIndex(1, 3, 1), 2);
+  assert.equal(adjacentSessionIndex(0, 2, -1), 1);
+  assert.equal(adjacentSessionIndex(0, 2, 1), 1);
+  assert.equal(adjacentSessionIndex(0, 1, 1), -1);
+  assert.equal(adjacentSessionIndex(-1, 0, -1), -1);
+  assert.equal(adjacentSessionIndex(-1, 3, 1), -1);
+  assert.equal(adjacentSessionIndex(0, 3, 0), -1);
+});
+
 test('会话展示保留已收到的问答，按消息 ID 合并正文续片', () => {
   const { load } = fixture();
   const { conversationRows } = load(path.join(__dirname, '../../agent-viewer/src/main/ets/ConversationLayout.ets'));

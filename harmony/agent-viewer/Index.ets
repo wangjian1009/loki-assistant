@@ -3,3 +3,4 @@ export { ViewerCommand, ViewerCommandState } from './src/main/ets/AgentViewerScr
 export { ViewerBlock } from './src/main/ets/ConversationLayout'
 export { AgentShellStatusIcon, agentShellAppearance } from './src/main/ets/AgentShellStatusIcon'
 export { AgentAvatar } from './src/main/ets/AgentAvatar'
+export { adjacentSessionIndex } from './src/main/ets/SessionNavigation'

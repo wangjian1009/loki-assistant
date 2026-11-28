@@ -5,6 +5,7 @@ import { AgentShellStatusIcon, agentShellAppearance } from './AgentShellStatusIc
 import { ComposerCommandRange, composerCommandAt, composerCommandReplacement } from './ComposerCommand'
 import { ConversationImagePreview } from './ConversationImagePreview'
 import { ConversationRow, ViewerBlock, conversationRows } from './ConversationLayout'
+import { adjacentSessionIndex } from './SessionNavigation'
 
 export interface ViewerSession {
   id: string
@@ -336,17 +337,13 @@ export struct AgentViewerScreen {
     this.refreshRows()
   }
 
-  private sessionIndex(id: string = this.sessionId): number {
-    return this.sessions.findIndex(session => session.id === id)
-  }
-
   private selected(id: string): ViewerSession | undefined {
-    return this.sessions[this.sessionIndex(id)]
+    return this.sessions.find(session => session.id === id)
   }
 
-  private adjacentSession(direction: number, id: string = this.sessionId): ViewerSession | undefined {
-    const current = this.sessionIndex(id)
-    return current < 0 ? undefined : this.sessions[current + direction]
+  private adjacentSession(direction: number): ViewerSession | undefined {
+    const current = this.sessions.findIndex(session => session.id === this.sessionId)
+    return this.sessions[adjacentSessionIndex(current, this.sessions.length, direction)]
   }
 
   private headerSession(interactive: boolean): string {
@@ -370,11 +367,9 @@ export struct AgentViewerScreen {
   private dragSession(event: GestureEvent): void {
     if (this.preview || this.switchingTo || this.sessions.length < 2 || this.sessionWidth <= 0) return
     const direction = event.offsetX < 0 ? 1 : -1
-    const next = this.adjacentSession(direction)
-    const limit = next ? this.sessionWidth : 26
-    const offset = next ? event.offsetX : event.offsetX * 0.2
-    this.slideDirection = next ? direction : 0
-    this.sessionOffset = Math.min(limit, Math.max(-limit, offset))
+    if (!this.adjacentSession(direction)) return
+    this.slideDirection = direction
+    this.sessionOffset = Math.min(this.sessionWidth, Math.max(-this.sessionWidth, event.offsetX))
   }
 
   private swipeSession(event: GestureEvent): void {
@@ -421,29 +416,10 @@ export struct AgentViewerScreen {
   }
 
   @Builder
-  private sessionArrow(direction: number, interactive: boolean) {
-    Button({ type: ButtonType.Normal }) {
-      SymbolGlyph(direction < 0 ? $r('sys.symbol.chevron_left') : $r('sys.symbol.chevron_right'))
-        .fontSize(12).fontColor([this.adjacentSession(direction, this.headerSession(interactive)) ? ACCENT : DETAIL])
-    }.width(36).height(32).padding(0).borderRadius(8)
-      .backgroundColor(this.adjacentSession(direction, this.headerSession(interactive)) ? PANEL : Color.Transparent)
-      .enabled(!!this.adjacentSession(direction, this.headerSession(interactive)) && !this.switchingTo)
-      .accessibilityText(direction < 0 ? '上一会话' : '下一会话')
-      .onClick(() => { if (interactive) this.switchSession(direction) })
-  }
-
-  @Builder
   private chatHeader(interactive: boolean) {
     Column({ space: 2 }) {
       Row({ space: 10 }) {
         Row({ space: 6 }) {
-          if (this.reconnecting) {
-            LoadingProgress().width(12).height(12).color(this.connectionColor).flexShrink(0)
-              .accessibilityText('设备' + this.connectionLabel + '，正在重新连接')
-          } else {
-            Circle().width(6).height(6).fill(this.connectionColor).flexShrink(0)
-              .accessibilityText('设备' + this.connectionLabel)
-          }
           if (this.selected(this.headerSession(interactive))?.agentId) {
             AgentAvatar({ name: this.agent(this.headerSession(interactive))?.name ??
               this.selected(this.headerSession(interactive))?.agentId ?? '',
@@ -465,25 +441,46 @@ export struct AgentViewerScreen {
           }
         }
       }.width('100%')
-      if (this.selected(this.headerSession(interactive))) {
-        Row({ space: 10 }) {
+      Row({ space: 10 }) {
+        Row({ space: 12 }) {
           Row({ space: 5 }) {
-            AgentShellStatusIcon({ phase: this.headerPhase(interactive), iconSize: 12 })
-            Text(this.connected ? agentShellAppearance(this.headerPhase(interactive)).label : this.connectionLabel)
-              .fontSize(12).fontColor(this.connected ? agentShellAppearance(this.headerPhase(interactive)).color :
-                this.connectionColor)
-          }.layoutWeight(1)
-          if (this.sessions.length > 1) {
+            if (this.reconnecting) {
+              LoadingProgress().width(12).height(12).color(this.connectionColor).flexShrink(0)
+            } else {
+              Circle().width(6).height(6).fill(this.connectionColor).flexShrink(0)
+            }
+            Text(this.connectionLabel).fontSize(12).fontColor(this.connectionColor)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+          }.flexShrink(1).accessibilityGroup(true)
+            .accessibilityText('电脑，' + this.connectionLabel + (this.reconnecting ? '，正在重新连接' : ''))
+          if (this.selected(this.headerSession(interactive))) {
             Row({ space: 5 }) {
-              this.sessionArrow(-1, interactive)
-              Text(`${this.sessionIndex(this.headerSession(interactive)) + 1} / ${this.sessions.length}`)
-                .fontSize(12).fontColor(SECONDARY)
-              this.sessionArrow(1, interactive)
+              AgentShellStatusIcon({ phase: this.headerPhase(interactive), iconSize: 12 })
+                .accessibilityLevel('no-hide-descendants')
+              Text(agentShellAppearance(this.headerPhase(interactive)).label)
+                .fontSize(12).fontColor(agentShellAppearance(this.headerPhase(interactive)).color)
             }.flexShrink(0)
           }
-        }.width('100%')
-      }
+        }.layoutWeight(1)
+        if (this.selected(this.headerSession(interactive))) {
+          this.modelButton(interactive)
+        }
+      }.width('100%')
     }.width('100%').padding({ top: 5, bottom: 6 })
+  }
+
+  @Builder
+  private modelButton(interactive: boolean) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        Text((interactive && this.modelName) || '模型').fontSize(12).fontColor(ACCENT)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([ACCENT]).flexShrink(0)
+      }.constraintSize({ maxWidth: 86 })
+    }.height(20).constraintSize({ minWidth: 44 }).padding({ top: 0, bottom: 0, left: 8, right: 8 }).flexShrink(0)
+      .backgroundColor(PANEL).borderRadius(6)
+      .accessibilityText(interactive && this.modelName ? `模型，${this.modelName}` : '模型')
+      .enabled(interactive && this.connected).onClick(() => { this.onOpenModel() })
   }
 
   private headerPhase(interactive: boolean): string {
@@ -634,17 +631,6 @@ export struct AgentViewerScreen {
         this.commandSuggestions(this.matchingCommands())
       }
       Row({ space: 8 }) {
-        if (this.sessionId) {
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 4 }) {
-              Text(this.modelName || '模型').fontSize(13).fontColor(ACCENT)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-              SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([ACCENT]).flexShrink(0)
-            }.constraintSize({ maxWidth: 86 })
-          }.height(44).constraintSize({ minWidth: 44 }).padding({ left: 8, right: 8 })
-            .backgroundColor(PANEL).borderRadius(12).accessibilityText(this.modelName ? `模型，${this.modelName}` : '模型')
-            .enabled(this.connected).onClick(() => { this.onOpenModel() })
-        }
         TextInput({ placeholder: '输入消息', text: this.draft, controller: this.composerInput }).layoutWeight(1)
           .fontSize(15).fontColor(TEXT).placeholderColor(SECONDARY).backgroundColor(PANEL)
           .height(46).enterKeyType(EnterKeyType.Send).enabled(!!this.sessionId)
