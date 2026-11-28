@@ -404,20 +404,6 @@ struct AgentViewer {
     }
   }
 
-  private advanceCreation(): void {
-    if (this.creating || !this.deviceOnline() || this.projectIndex < 0) return
-    if (this.creationStep === 1) {
-      this.creationStep = 2
-    } else if (this.agentIndex >= 0) {
-      if (this.creationStep === 2) {
-        this.creationStep = 3
-        if (!this.historyRequested) this.loadHistory()
-      } else {
-        this.createSession(this.selectedHistoryId)
-      }
-    }
-  }
-
   private loadHistory(): void {
     const shell = this.shell
     const project = this.projects[this.projectIndex]
@@ -526,11 +512,14 @@ struct AgentViewer {
       .backgroundColor(Color.Transparent)
       .accessibilityText(project.path ? `${project.name}，${project.path}` : project.name)
       .accessibilitySelected(this.projectIndex === index)
+      .enabled(this.deviceOnline())
       .onClick(() => {
+        if (this.creationStep !== 1 || !this.deviceOnline()) return
         if (this.projectIndex !== index) {
           this.projectIndex = index
           this.resetHistory()
         }
+        this.creationStep = 2
       })
   }
 
@@ -546,11 +535,15 @@ struct AgentViewer {
       }.width('100%')
     }.width('100%').constraintSize({ minHeight: TOUCH_SIZE }).padding(0)
       .backgroundColor(Color.Transparent).accessibilitySelected(this.agentIndex === index)
+      .enabled(this.deviceOnline())
       .onClick(() => {
+        if (this.creationStep !== 2 || !this.deviceOnline()) return
         if (this.agentIndex !== index) {
           this.agentIndex = index
           this.resetHistory()
         }
+        this.creationStep = 3
+        if (!this.historyRequested) this.loadHistory()
       })
   }
 
@@ -724,33 +717,37 @@ struct AgentViewer {
         }.width('100%').padding({ left: 16, right: 16, top: this.creationStep === 1 ? 6 : 0, bottom: 16 })
       }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
 
-      Column({ space: 8 }) {
-        if (this.creationError) {
-          Text(this.creationError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
-        } else if (!this.deviceOnline()) {
-          Text(deviceConnectionAppearance(this.deviceStatus).label).fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-            .width('100%')
-        }
-        Button(this.creationActionLabel(), { type: ButtonType.Normal }).height(48).width('100%')
-          .fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium).backgroundColor(ACCENT).borderRadius(PANEL_RADIUS)
-          .enabled(this.deviceOnline() && this.projectIndex >= 0 && !this.creating &&
-            (this.creationStep === 1 || this.agentIndex >= 0))
-          .onClick(() => { this.advanceCreation() })
-      }.width('100%').padding({ left: 16, right: 16, top: 10, bottom: 16 })
+      if (this.creationStep === 3 || !this.deviceOnline()) {
+        Column({ space: 8 }) {
+          if (this.creationError) {
+            Text(this.creationError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
+          } else if (!this.deviceOnline()) {
+            Text(deviceConnectionAppearance(this.deviceStatus).label).fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+              .width('100%')
+          }
+          if (this.creationStep === 3) {
+            Button(this.creationActionLabel(), { type: ButtonType.Normal }).height(48).width('100%')
+              .fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium).backgroundColor(ACCENT).borderRadius(PANEL_RADIUS)
+              .enabled(this.deviceOnline() && !this.creating)
+              .onClick(() => {
+                if (this.creationStep === 3) this.createSession(this.selectedHistoryId)
+              })
+          }
+        }.width('100%').padding({ left: 16, right: 16, top: 10, bottom: 16 })
+      }
     }.layoutWeight(1).width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH })
   }
 
   private creationActionLabel(): string {
-    if (this.creationStep < 3) return '下一步'
     if (this.selectedHistoryId === null) {
-      return this.creating ? '正在创建…' : '开启新会话'
+      return this.creating ? '正在创建…' : '开启会话'
     }
     return this.creating ? '正在恢复…' : '恢复会话'
   }
 
   @Builder
   private creationPage() {
-    AppPage({ title: '新建会话', onBack: () => { this.backInCreation() }, content: () => { this.creationContent() } })
+    AppPage({ title: '开启会话', onBack: () => { this.backInCreation() }, content: () => { this.creationContent() } })
   }
 
   @Builder
@@ -758,7 +755,7 @@ struct AgentViewer {
     PopupMenu({
       accessibilityLabel: '更多',
       items: [{
-        id: 'new-session', label: '新建会话', icon: $r('sys.symbol.plus'),
+        id: 'new-session', label: '开启会话', icon: $r('sys.symbol.plus'),
         enabled: this.deviceOnline() && !this.creating,
         action: () => { this.openSessionCreation() }
       }, {
