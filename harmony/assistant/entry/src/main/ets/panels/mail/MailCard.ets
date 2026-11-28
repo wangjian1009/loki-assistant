@@ -1,77 +1,42 @@
-import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, META_SIZE, PAGE_INSET,
+import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SELECTED_SURFACE, SURFACE,
   TOUCH_SIZE } from '../../components/AppPage'
-import { MailActivity, MailStatus } from 'liblokiworkspace.so'
-import { CurrentDeviceState } from '../../app/CurrentDeviceState'
+import { MailPanelState } from '../../app/MailPanelState'
 
 @Component
 export struct MailCard {
-  @ObjectLink @Watch('dashboardChanged') device: CurrentDeviceState
-  @State private expanded: boolean = false
-  private generation: number = -1
-
-  aboutToAppear(): void { this.dashboardChanged() }
-
-  private get mail(): MailStatus | null {
-    return this.device.dashboard?.mail ?? null
-  }
-
-  private get activity(): MailActivity | null {
-    return this.device.dashboard?.mail_activity ?? null
-  }
-
-  private dashboardChanged(): void {
-    const generation = this.device.dashboard?.generation ?? -1
-    if (generation === this.generation) return
-    this.generation = generation
-    this.expanded = false
-  }
-
-  private async startSync(): Promise<void> {
-    const workspace = this.device.workspace
-    const endpoint = this.device.dashboard?.endpoint_id
-    const generation = this.generation
-    if (!this.device.online || !workspace || !endpoint || this.syncing()) return
-    try {
-      const native = await workspace.open()
-      if (this.device.online && generation === this.generation) native.openMail().startSync(endpoint)
-    } catch (_) {
-      console.error('无法启动邮件同步')
-    }
-  }
-
-  private syncing(): boolean {
-    const phase = this.activity?.sync?.phase
-    return !this.device.dashboard || !!this.activity?.receiving ||
-      (!!phase && phase !== 'completed' && phase !== 'failed' && !this.activity?.error)
-  }
+  @ObjectLink panel: MailPanelState
 
   build() {
     Column({ space: CONTENT_GAP }) {
       Row({ space: CONTENT_GAP }) {
         Column({ space: 2 }) {
           Text('邮件收件箱').fontSize(SECTION_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-          if (typeof this.mail?.unread_count === 'number') {
-            Text(`${this.mail.unread_count} 封未读`).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+          if (this.panel.data.unreadCount !== null) {
+            Text(`${this.panel.data.unreadCount} 封未读`).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Button({ type: ButtonType.Normal }) {
-          Text('同步').fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+          Text(this.panel.data.syncing ? '同步中…' : '同步').fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
             .constraintSize({ minWidth: 56, minHeight: 30 }).padding({ left: CONTENT_GAP, right: CONTENT_GAP })
             .textAlign(TextAlign.Center).backgroundColor(SELECTED_SURFACE).borderRadius(7)
         }.constraintSize({ minHeight: TOUCH_SIZE }).padding(0).backgroundColor(Color.Transparent)
-          .accessibilityText('同步邮件')
-          .flexShrink(0).enabled(this.device.online && !this.syncing()).onClick(() => { this.startSync() })
+          .accessibilityText(this.panel.data.syncing ? '正在同步邮件' : '同步邮件')
+          .flexShrink(0).enabled(this.panel.data.canSync).onClick(() => { this.panel.startSync() })
       }.width('100%')
-      if (this.mail?.unread_subjects?.length) {
-        ForEach(this.mail.unread_subjects.slice(0, this.expanded ? 20 : 2), (subject: string) => {
+      if (this.panel.data.feedback) {
+        Text(this.panel.data.feedback).fontSize(META_SIZE).width('100%')
+          .fontColor(this.panel.data.failed ? ERROR_TEXT : SECONDARY_TEXT)
+      }
+      if (this.panel.data.subjects.length > 0) {
+        ForEach(this.panel.data.subjects.slice(0, this.panel.data.expanded ? 20 : 2), (subject: string) => {
           Divider().color(BORDER).strokeWidth(0.5)
           Text(subject).fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
         }, (subject: string, index: number) => `${index}:${subject}`)
-        if (this.mail.unread_subjects.length > 2) {
-          Button(this.expanded ? '收起' : '查看更多邮件', { type: ButtonType.Normal })
+        if (this.panel.data.subjects.length > 2) {
+          Button(this.panel.data.expanded ? '收起' : '查看更多邮件', { type: ButtonType.Normal })
             .constraintSize({ minHeight: TOUCH_SIZE }).padding({ left: 0, right: PAGE_INSET }).backgroundColor(Color.Transparent)
-            .fontSize(BODY_SIZE).fontColor(ACCENT).onClick(() => { this.expanded = !this.expanded })
+            .fontSize(BODY_SIZE).fontColor(ACCENT).onClick(() => { this.panel.toggleExpanded() })
         }
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(PAGE_INSET)

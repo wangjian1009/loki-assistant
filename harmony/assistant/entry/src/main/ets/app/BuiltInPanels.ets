@@ -31,7 +31,7 @@ function devicePanel(context: CurrentDevicePanelContext) {
 
 @Builder
 function mailPanel(context: CurrentDevicePanelContext) {
-  MailCard({ device: context.device })
+  MailCard({ panel: context.device.mailPanel })
 }
 
 @Builder

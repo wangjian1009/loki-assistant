@@ -1,5 +1,6 @@
 import { StatusSnapshot } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from './Application'
+import { MailPanelState } from './MailPanelState'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 import { Workspace } from '../workspace/Workspace'
 
@@ -9,6 +10,7 @@ export class CurrentDeviceState {
   dashboard: StatusSnapshot | null = null
   active: boolean = false
   online: boolean = false
+  readonly mailPanel: MailPanelState = new MailPanelState()
   private loading: boolean = false
   detailsOpen: boolean = false
   private application?: Application
@@ -28,6 +30,7 @@ export class CurrentDeviceState {
   deactivate(): void {
     this.active = false
     this.online = false
+    this.mailPanel.update(this.workspace, this.dashboard, false)
     this.version += 1
     this.subscription?.cancel()
     this.subscription = undefined
@@ -57,6 +60,7 @@ export class CurrentDeviceState {
         if (current?.dashboard) this.dashboard = current.dashboard
         this.current = current
         this.online = current?.status === 'online'
+        this.mailPanel.update(this.workspace, this.dashboard, this.online)
       }, () => {})
       if (version === this.version) {
         this.subscription = subscription

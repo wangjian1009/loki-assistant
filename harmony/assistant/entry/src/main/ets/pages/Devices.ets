@@ -134,7 +134,7 @@ struct Devices {
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: {
         value: '删除',
-        fontColor: ERROR_TEXT,
+        fontColor: $r('sys.color.ohos_id_color_warning'),
         action: () => {
           this.updateDevices('正在删除设备', (application: Application) => application.remove(computer.endpoint_id))
         }

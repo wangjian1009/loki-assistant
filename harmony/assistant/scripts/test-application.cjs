@@ -55,6 +55,7 @@ function fixture(initial = {}) {
       async open() {
         const handle = { service: null, stopped: false, cancelled: new Set(), generation: 0, watchers: new Set() };
         control.publishStatus = () => publishStatus(handle);
+        control.publishMailActivity = activity => { handle.mailActivity = activity; publishStatus(handle); };
         let sequence = 0;
         const network = {
           request(request, options, success, failure) {
@@ -459,6 +460,46 @@ test('一次获取全部开放状态，手动同步复用托盘路径', async ()
   assert.deepEqual(progress[0].messages, ['更新索引']);
   assert.ok(control.calls.some(call => call.operation === 'start_mail_sync'));
   assert.ok(!control.calls.some(call => call.operation === 'request'));
+});
+
+test('手动同步立即显示进行中，完成和失败后反馈，只更新邮件展示数据', async () => {
+  const { control, create, load } = fixture();
+  const { app } = create();
+  const { CurrentDeviceState } = load(path.join(etsRoot, 'app/CurrentDeviceState.ets'));
+  const device = new CurrentDeviceState();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  control.statusSnapshot = { service: { name: '工作电脑', device_type: 'computer' }, mail: { unread_count: 0 } };
+  await app.addService(JSON.stringify(invitation(1)));
+  device.activate(app);
+  await settle();
+  const panel = device.mailPanel;
+  assert.equal(panel.data.canSync, true);
+  const initialView = panel.data;
+  control.statusSnapshot.slack = { unread_previews: [{ title: '更新' }] };
+  control.publishStatus();
+  await settle();
+  assert.equal(panel.data, initialView);
+
+  const syncing = panel.startSync();
+  assert.equal(panel.data.syncing, true);
+  assert.equal(panel.data.canSync, false);
+  await panel.startSync();
+  await syncing;
+  await settle();
+  assert.equal(control.calls.filter(call => call.operation === 'start_mail_sync').length, 1);
+  control.publishMailActivity({ receiving: true, error: null, sync: { id: 'test', phase: 'completed', messages: [], error: null } });
+  await settle();
+  assert.equal(panel.data.feedback, '同步完成');
+  assert.equal(panel.data.canSync, true);
+
+  await panel.startSync();
+  await settle();
+  control.publishMailActivity({ receiving: false, sync: null, error: { message: '同步请求超时' } });
+  await settle();
+  assert.equal(panel.data.feedback, '同步请求超时');
+  assert.equal(panel.data.failed, true);
+  assert.equal(panel.data.canSync, true);
+  device.deactivate();
 });
 
 test('未绑定配置自动开始绑定，界面只读取 Service 状态并保存凭据', async () => {
