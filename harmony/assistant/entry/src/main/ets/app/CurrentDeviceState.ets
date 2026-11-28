@@ -9,9 +9,7 @@ export class CurrentDeviceState {
   dashboard: StatusSnapshot | null = null
   active: boolean = false
   online: boolean = false
-  loading: boolean = false
-  loaded: boolean = false
-  errorMessage: string = ''
+  private loading: boolean = false
   detailsOpen: boolean = false
   private application?: Application
   private subscription?: StatusSubscription
@@ -59,18 +57,14 @@ export class CurrentDeviceState {
         if (current?.dashboard) this.dashboard = current.dashboard
         this.current = current
         this.online = current?.status === 'online'
-        this.loaded = true
-        this.errorMessage = ''
-      }, (message: string) => {
-        if (version === this.version) { this.errorMessage = message }
-      })
+      }, () => {})
       if (version === this.version) {
         this.subscription = subscription
       } else {
         subscription.cancel()
       }
-    } catch (error) {
-      if (version === this.version) { this.errorMessage = (error as Error).message }
+    } catch (_) {
+      if (version === this.version) { console.error('无法订阅当前设备状态') }
     } finally {
       if (version === this.version) { this.loading = false }
     }

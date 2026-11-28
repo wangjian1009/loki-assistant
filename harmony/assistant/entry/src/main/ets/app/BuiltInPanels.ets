@@ -21,7 +21,7 @@ const apps = createAppLaunchers()
 
 @Builder
 function launcherPanel(context: CurrentDevicePanelContext) {
-  AppLauncherPanel({ device: context.device, registry: apps, editing: context.editing })
+  AppLauncherPanel({ registry: apps, editing: context.editing })
 }
 
 @Builder
@@ -47,12 +47,13 @@ function agentShellPanel(context: CurrentDevicePanelContext) {
 export function createCurrentDevicePanels(): CurrentDevicePanelRegistry {
   const panels = new CurrentDevicePanelRegistry()
   panels.register({ id: 'launcher', title: '应用启动器', supportsEditing: true, render: wrapBuilder(launcherPanel) })
-  panels.register({ id: 'device', title: '设备信息', supportsEditing: false, render: wrapBuilder(devicePanel) })
-  panels.register({ id: 'mail', title: '邮件收件箱', supportsEditing: false,
+  panels.register({ id: 'device', title: '设备信息', supportsEditing: false, dimWhenOffline: true,
+    render: wrapBuilder(devicePanel) })
+  panels.register({ id: 'mail', title: '邮件收件箱', supportsEditing: false, dimWhenOffline: true,
     render: wrapBuilder(mailPanel) })
-  panels.register({ id: 'slack', title: 'Slack 新消息', supportsEditing: false,
+  panels.register({ id: 'slack', title: 'Slack 新消息', supportsEditing: false, dimWhenOffline: true,
     render: wrapBuilder(slackPanel) })
-  panels.register({ id: 'agent-shell', title: 'Agent Shell', supportsEditing: false,
+  panels.register({ id: 'agent-shell', title: 'Agent Shell', supportsEditing: false, dimWhenOffline: true,
     render: wrapBuilder(agentShellPanel) })
   return panels
 }

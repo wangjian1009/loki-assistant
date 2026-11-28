@@ -102,8 +102,6 @@ struct Devices {
     this.errorMessage = ''
     try {
       await action(application)
-      this.computers = await application.list()
-      this.loaded = true
     } catch (error) {
       this.errorMessage = (error as Error).message
     } finally {
@@ -127,6 +125,29 @@ struct Devices {
       this.progress = '正在配置电脑'
       await application.addService(result.originalValue)
     })
+  }
+
+  private confirmRemoval(computer: ComputerDevice): void {
+    this.getUIContext().showAlertDialog({
+      title: '删除设备',
+      message: `从此手机删除“${computer.name}”？删除后可重新扫码添加。`,
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: {
+        value: '删除',
+        fontColor: ERROR_TEXT,
+        action: () => {
+          this.updateDevices('正在删除设备', (application: Application) => application.remove(computer.endpoint_id))
+        }
+      }
+    })
+  }
+
+  @Builder
+  private removalMenu(computer: ComputerDevice) {
+    Button('删除', { type: ButtonType.Normal }).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
+      .width(64).height('100%').padding(0).borderRadius(0).backgroundColor('#49252D')
+      .enabled(!this.working).accessibilityDescription(`删除${computer.name}`)
+      .onClick(() => { this.confirmRemoval(computer) })
   }
 
   @Builder
@@ -163,11 +184,6 @@ struct Devices {
       }.width('100%').constraintSize({ minHeight: TOUCH_SIZE })
       if (computer.status === 'binding_failed') {
         Text(computer.detail).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
-        Button('删除设备', { type: ButtonType.Normal }).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
-          .constraintSize({ minHeight: TOUCH_SIZE }).borderRadius(8).backgroundColor('#523437').enabled(!this.working)
-          .onClick(() => {
-            this.updateDevices('正在删除设备', (application: Application) => application.remove(computer.endpoint_id))
-          })
       }
     }.width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: 6, bottom: 6 })
       .alignItems(HorizontalAlign.Start).backgroundColor(computer.active ? '#222735' : SURFACE)
@@ -175,15 +191,17 @@ struct Devices {
 
   @Builder
   private pageContent() {
-    Scroll() {
-      Column({ space: CONTENT_GAP }) {
-        if (this.progress !== '') {
+    List({ space: CONTENT_GAP }) {
+      if (this.progress !== '') {
+        ListItem() {
           Row({ space: CONTENT_GAP }) {
             LoadingProgress().width(16).height(16).color(ACCENT)
             Text(this.progress).fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
           }.width('100%')
         }
-        if (this.errorMessage !== '') {
+      }
+      if (this.errorMessage !== '') {
+        ListItem() {
           Column({ space: CONTENT_GAP }) {
             Text(this.errorMessage).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
             if (!this.loaded) {
@@ -194,30 +212,37 @@ struct Devices {
           }.width('100%').padding(PAGE_INSET).alignItems(HorizontalAlign.Start)
             .backgroundColor('#362529').borderRadius(PANEL_RADIUS)
         }
-        if (this.loaded) {
+      }
+      if (this.loaded) {
+        ListItem() {
           Text('电脑列表').fontSize(SECTION_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-          if (this.computers.length === 0) {
+        }
+        if (this.computers.length === 0) {
+          ListItem() {
             Column({ space: CONTENT_GAP }) {
               Text('还没有配置电脑').fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
               Text('在电脑上生成绑定二维码后扫码。')
                 .fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
             }.width('100%').padding(PAGE_INSET).alignItems(HorizontalAlign.Start)
               .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
-          } else {
-            Column() {
-              ForEach(this.computers, (computer: ComputerDevice, index: number) => {
-                if (index > 0) {
-                  Divider().color(BORDER).strokeWidth(0.5)
-                }
-                this.computerRow(computer)
-              }, (computer: ComputerDevice, index: number) =>
-                JSON.stringify([index, computer.endpoint_id, computer.name, computer.active, computer.status, computer.detail]))
-            }.width('100%').borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER }).clip(true)
           }
+        } else {
+          ListItemGroup() {
+            ForEach(this.computers, (computer: ComputerDevice) => {
+              ListItem() {
+                this.computerRow(computer)
+              }.swipeAction({
+                end: computer.status === 'binding' ? undefined : { builder: () => { this.removalMenu(computer) } },
+                edgeEffect: SwipeEdgeEffect.None
+              }).accessibilityDescription(computer.status === 'binding' ? '' : '左滑显示删除操作')
+            }, (computer: ComputerDevice) =>
+              JSON.stringify([computer.endpoint_id, computer.name, computer.active, computer.status, computer.detail]))
+          }.divider({ strokeWidth: 0.5, color: BORDER })
+            .borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER }).clip(true)
         }
-      }.width('100%').padding(PAGE_INSET).alignItems(HorizontalAlign.Start)
+      }
     }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH }).layoutWeight(1).align(Alignment.Top)
-      .scrollBar(BarState.Auto).scrollBarColor('#4D576B').scrollBarWidth(3)
+      .padding(PAGE_INSET).scrollBar(BarState.Auto).scrollBarColor('#4D576B').scrollBarWidth(3)
 
     Column() {
       Divider().color(BORDER).strokeWidth(0.5)

@@ -41,7 +41,7 @@ function fixture(initial = {}) {
   function watchStatus(handle, scope, send) {
     const watch = { scope, send };
     handle.watchers.add(watch);
-    publishStatus(handle);
+    if (!control.deferInitialStatus) publishStatus(handle);
     return { cancel() { handle.watchers.delete(watch); } };
   }
   function invoke(handle, method, value) {
@@ -211,7 +211,9 @@ async function observedDevices(app) {
   let subscription;
   try {
     return await new Promise((resolve, reject) => {
-      app.watchDevices(resolve, message => reject(new Error(message)))
+      app.watchDevices(devices => {
+        if (devices.every(device => !device.active || device.status !== 'checking')) resolve(devices);
+      }, message => reject(new Error(message)))
         .then(value => { subscription = value; }, reject);
     });
   } finally {
@@ -310,7 +312,10 @@ test('面板和应用布局按注册清单迁移并保留隐藏项目的位置',
 test('应用保存多台电脑，Network 只恢复选中的一个目标', async () => {
   const fixtureState = fixture(); let { app, workspace } = fixtureState.create();
   await app.addService(JSON.stringify(invitation(1))); await observedDevices(app);
-  await app.addService(JSON.stringify(invitation(2))); await observedDevices(app);
+  await app.addService(JSON.stringify(invitation(2)));
+  assert.equal(fixtureState.control.saved.selected_endpoint_id, id(1));
+  assert.equal(fixtureState.control.bindingStarts.length, 1);
+  await app.select(id(2)); await observedDevices(app);
   let views = await app.list(); assert.equal(views.length, 2); assert.equal(views[0].active, false); assert.equal(views[1].active, true);
   assert.equal((await (await workspace.open()).service()).endpoint_id, id(2));
   assert.equal(fixtureState.control.saved.computers[1].binding.credential.token, credential.token);
@@ -369,6 +374,8 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
 
   await refresh('computer_offline');
   await app.addService(JSON.stringify(invitation(2)));
+  assert.equal(device.current.endpoint_id, id(1));
+  await app.select(id(2));
   await settle();
   assert.equal(device.current.endpoint_id, id(2));
   assert.equal(device.online, false);
@@ -383,6 +390,40 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   await settle();
   assert.equal(device.online, true);
   assert.equal(device.dashboard.endpoint_id, id(2));
+  device.deactivate();
+});
+
+test('删除后重新添加首台电脑，返回首页立即呈现设备管理收到的状态', async () => {
+  const { control, create, load } = fixture();
+  const { app } = create();
+  const { CurrentDeviceState } = load(path.join(etsRoot, 'app/CurrentDeviceState.ets'));
+  const device = new CurrentDeviceState();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  control.deferInitialStatus = true;
+  let managed = [];
+  const manager = await app.watchDevices(devices => { managed = devices; }, assert.fail);
+  assert.deepEqual(managed, []);
+
+  await app.addService(JSON.stringify(invitation(1)));
+  assert.equal(managed[0].active, true);
+  await app.remove(id(1));
+  assert.deepEqual(managed, []);
+
+  control.holdBinding = true;
+  await app.addService(JSON.stringify(invitation(1)));
+  assert.equal(managed[0].active, true);
+  assert.equal(managed[0].status, 'binding');
+  control.statusSnapshot = { service: { name: '重新绑定的电脑', device_type: 'computer' }, mail: { unread_count: 3 } };
+  control.finishBinding();
+  await settle();
+  assert.equal(managed[0].status, 'online');
+
+  manager.cancel();
+  device.activate(app);
+  await settle();
+  assert.equal(device.online, true);
+  assert.equal(device.current.name, '重新绑定的电脑');
+  assert.equal(device.dashboard.mail.unread_count, 3);
   device.deactivate();
 });
 
@@ -504,32 +545,30 @@ test('request 异步交付 Union，不包装成 Error，并支持取消', async 
 test('磁盘提交失败时，应用保留旧选择，不向另一个电脑发送请求', async () => {
   const fixtureState = fixture(); const { app, workspace } = fixtureState.create();
   await app.addService(JSON.stringify(invitation(1))); await app.addService(JSON.stringify(invitation(2)));
+  await app.select(id(2));
   fixtureState.control.failSave = true;
   await assert.rejects(app.select(id(1)), /磁盘写入失败/);
   assert.equal((await (await workspace.open()).service()).endpoint_id, id(2));
   assert.equal(fixtureState.control.saved.selected_endpoint_id, id(2));
 });
 
-test('解除绑定提示删除重加，删除当前设备清除目标并持久化', async () => {
+test('删除当前已绑定设备清除目标并持久化，允许重新扫码', async () => {
   const fixtureState = fixture(); const { app, workspace } = fixtureState.create();
   await app.addService(JSON.stringify(invitation(1)));
-  await assert.rejects(app.remove(id(1)), /先解除绑定/);
-  fixtureState.control.requestError = error('not_bound', 'binding_revoked');
-  const views = await observedDevices(app);
-  assert.equal(views[0].status, 'binding_failed');
-  assert.match(views[0].detail, /删除.*重新扫码绑定/);
-  assert.match((await app.list())[0].detail, /删除.*重新扫码绑定/);
+  assert.equal(fixtureState.control.saved.computers[0].binding.status, 'bound');
   await app.remove(id(1));
   assert.deepEqual(await app.list(), []);
   assert.equal(await (await workspace.open()).service(), null);
   assert.deepEqual(fixtureState.control.saved.computers, []);
   assert.equal(fixtureState.control.saved.selected_endpoint_id, null);
   assert.deepEqual(await fixtureState.create().app.list(), []);
+  await app.addService(JSON.stringify(invitation(1)));
+  assert.equal((await app.list())[0].endpoint_id, id(1));
 });
 
-test('删除其他已解绑设备保留当前目标，磁盘失败保留原记录', async () => {
+test('删除其他已绑定设备保留当前目标，磁盘失败保留原记录', async () => {
   const record = number => ({ endpoint_id: id(number), relay_url: 'https://relay.example/', relay_token: 'secret',
-    binding: number === 1 ? { status: 'failed', error: error('not_bound','binding_revoked') } : { status: 'bound', credential }, pending: null });
+    binding: { status: 'bound', credential }, pending: null });
   const fixtureState = fixture({ computers: [record(1), record(2)], selected_endpoint_id: id(2) });
   const { app, workspace } = fixtureState.create();
   await app.list(); fixtureState.control.failSave = true;

@@ -1,4 +1,5 @@
-import { AutoBinding, BindingState, DeviceConnection, ResponsError, StatusSnapshot } from 'liblokiworkspace.so'
+import { AutoBinding, BindingState, DeviceConnection, ResponsError, StatusSnapshot,
+  StatusSubscription as NativeStatusSubscription } from 'liblokiworkspace.so'
 import { DeviceType, Service, Workspace } from '../workspace/Workspace'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 
@@ -32,6 +33,10 @@ interface StoredComputer {
 }
 interface StoredState { computers?: StoredComputer[]; selected_endpoint_id?: string | null; device_name?: string }
 interface ApplicationState { computers: ComputerRecord[]; selected_endpoint_id: string | null; device_name: string }
+interface DeviceObserver {
+  changed: (computers: ComputerDevice[]) => void
+  failed: (message: string) => void
+}
 function copy(state: ApplicationState): ApplicationState { return JSON.parse(JSON.stringify(state)) as ApplicationState }
 function validName(name: string): boolean {
   return typeof name === 'string' && name.trim().length > 0 &&
@@ -48,6 +53,8 @@ export class Application {
   private stopped: boolean = false
   private operations: Promise<void> = Promise.resolve()
   private latestStatus?: StatusSnapshot
+  private readonly deviceObservers: Set<DeviceObserver> = new Set()
+  private statusSubscription?: NativeStatusSubscription
 
   constructor(workspace: Workspace, deviceName: string = 'HarmonyOS 手机') {
     this.workspace = workspace
@@ -169,34 +176,46 @@ export class Application {
   }
   select(endpointId: string): Promise<void> {
     return this.run(async () => {
-      if (!this.state.computers.some((item: ComputerRecord) => item.endpoint_id === endpointId)) { throw new Error('电脑记录不存在') }
       // 切换前先保存旧目标的自动绑定结果，避免成功凭据遗留在运行时。
       await this.captureService()
-      const latest = copy(this.state)
-      latest.selected_endpoint_id = endpointId
-      const computer = latest.computers.find((item: ComputerRecord) => item.endpoint_id === endpointId)
+      const state = copy(this.state)
+      const computer = state.computers.find((item: ComputerRecord) => item.endpoint_id === endpointId)
       if (!computer) { throw new Error('电脑记录不存在') }
-      await this.save(latest)
-      this.latestStatus = undefined
-      const workspace = await this.workspace.open()
-      workspace.setService(this.service(computer))
-      await this.captureService()
+      if (state.selected_endpoint_id !== endpointId) await this.setCurrentDevice(state, computer)
     })
   }
+
+  private async setCurrentDevice(state: ApplicationState, computer?: ComputerRecord): Promise<void> {
+    const workspace = await this.workspace.open()
+    state.selected_endpoint_id = computer?.endpoint_id ?? null
+    await this.save(state)
+    this.latestStatus = undefined
+    if (computer) {
+      workspace.setService(this.service(computer))
+    } else {
+      workspace.clearService()
+    }
+    await this.captureService()
+    this.publishDevices()
+  }
+
   remove(endpointId: string): Promise<void> {
     return this.run(async () => {
       await this.captureService()
       const state = copy(this.state)
       const computer = state.computers.find((item: ComputerRecord) => item.endpoint_id === endpointId)
       if (!computer) { throw new Error('电脑记录不存在') }
-      if (computer.binding.status === 'bound' || computer.binding.status === 'binding') {
-        throw new Error('请先解除绑定或等待绑定结束后再删除设备')
-      }
       const active = state.selected_endpoint_id === endpointId
+      if (active && computer.binding.status === 'binding') {
+        throw new Error('请等待绑定结束后再删除设备')
+      }
       state.computers = state.computers.filter((item: ComputerRecord) => item.endpoint_id !== endpointId)
-      if (active) { state.selected_endpoint_id = null }
-      await this.save(state)
-      if (active) { this.latestStatus = undefined; (await this.workspace.open()).clearService() }
+      if (active) {
+        await this.setCurrentDevice(state)
+      } else {
+        await this.save(state)
+        this.publishDevices()
+      }
     })
   }
   addService(payload: string): Promise<void> {
@@ -215,13 +234,12 @@ export class Application {
         name: '电脑', device_type: 'computer'
       }
       state.computers.push(computer)
-      state.selected_endpoint_id = computer.endpoint_id
-      await this.save(state)
-      // 添加目标即触发自动绑定，应用不调用独立绑定接口。
-      this.latestStatus = undefined
-      const workspace = await this.workspace.open()
-      workspace.setService(this.service(computer))
-      await this.captureService()
+      if (state.computers.length === 1) {
+        await this.setCurrentDevice(state, computer)
+      } else {
+        await this.save(state)
+        this.publishDevices()
+      }
     })
   }
   private async captureService(): Promise<number | undefined> {
@@ -236,38 +254,65 @@ export class Application {
     if (JSON.stringify(this.state) !== JSON.stringify(state)) await this.save(state)
     return service.generation
   }
-  async watchDevices(listener: (computers: ComputerDevice[]) => void, onError: (message: string) => void): Promise<StatusSubscription> {
-    await this.prepare()
-    let active = true
-    const subscription = (await this.workspace.open()).watchStatus((snapshot: StatusSnapshot) => {
-      this.run(async () => {
-        if (!active) { return }
-        const generation = await this.captureService()
-        if (!active || snapshot.endpoint_id !== this.state.selected_endpoint_id ||
-          (snapshot.endpoint_id !== null && snapshot.generation !== generation)) { return }
-        const selected = this.state.computers.find((item: ComputerRecord) => item.endpoint_id === snapshot.endpoint_id)
-        const computer = snapshot.service
-        if (selected && snapshot.connection === 'online' && computer && validName(computer.name) &&
-          (selected.name !== computer.name || selected.device_type !== computer.device_type)) {
-          const state = copy(this.state)
-          const record = state.computers.find((item: ComputerRecord) => item.endpoint_id === selected.endpoint_id)
-          if (record) {
-            record.name = computer.name
-            record.device_type = computer.device_type
-            await this.save(state)
-          }
+  private publishDevices(): void {
+    if (this.deviceObservers.size === 0) return
+    const devices = this.views()
+    this.deviceObservers.forEach(observer => { observer.changed(devices) })
+  }
+
+  private async applyDeviceStatus(snapshot: StatusSnapshot): Promise<void> {
+    const generation = await this.captureService()
+    if (snapshot.endpoint_id !== this.state.selected_endpoint_id ||
+      (snapshot.endpoint_id !== null && snapshot.generation !== generation)) { return }
+    const selected = this.state.computers.find((item: ComputerRecord) => item.endpoint_id === snapshot.endpoint_id)
+    const computer = snapshot.service
+    if (selected && snapshot.connection === 'online' && computer && validName(computer.name) &&
+      (selected.name !== computer.name || selected.device_type !== computer.device_type)) {
+      const state = copy(this.state)
+      const record = state.computers.find((item: ComputerRecord) => item.endpoint_id === selected.endpoint_id)
+      if (record) {
+        record.name = computer.name
+        record.device_type = computer.device_type
+        await this.save(state)
+      }
+    }
+    this.latestStatus = snapshot
+    this.publishDevices()
+  }
+
+  watchDevices(listener: (computers: ComputerDevice[]) => void, onError: (message: string) => void): Promise<StatusSubscription> {
+    return this.run(async () => {
+      await this.captureService()
+      if (!this.statusSubscription) {
+        const workspace = await this.workspace.open()
+        const subscription: NativeStatusSubscription = workspace.watchStatus((snapshot: StatusSnapshot) => {
+          this.run(async () => {
+            if (this.statusSubscription === subscription) await this.applyDeviceStatus(snapshot)
+          }).catch((error: Error) => {
+            if (this.statusSubscription === subscription) {
+              this.deviceObservers.forEach(observer => { observer.failed(error.message) })
+            }
+          })
+        })
+        this.statusSubscription = subscription
+      }
+      const observer: DeviceObserver = { changed: listener, failed: onError }
+      this.deviceObservers.add(observer)
+      listener(this.views())
+      return new StatusSubscription(() => {
+        this.deviceObservers.delete(observer)
+        if (this.deviceObservers.size === 0) {
+          this.statusSubscription?.cancel()
+          this.statusSubscription = undefined
         }
-        if (!active) { return }
-        this.latestStatus = snapshot
-        listener(this.views())
-      }).catch((error: Error) => {
-        if (active) onError(error.message)
       })
     })
-    return new StatusSubscription(() => { active = false; subscription.cancel() })
   }
   async stop(): Promise<void> {
     this.stopped = true
+    this.deviceObservers.clear()
+    this.statusSubscription?.cancel()
+    this.statusSubscription = undefined
     await this.workspace.stop()
     await this.operations
   }

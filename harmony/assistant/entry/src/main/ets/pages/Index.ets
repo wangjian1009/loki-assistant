@@ -65,7 +65,7 @@ struct Index {
 
   @Builder
   private pageContent() {
-    CurrentDeviceWidgets({ device: this.device, editing: $editing, registry: this.panels })
+    CurrentDeviceWidgets({ device: this.device, online: this.device.online, editing: $editing, registry: this.panels })
   }
 
   @Builder

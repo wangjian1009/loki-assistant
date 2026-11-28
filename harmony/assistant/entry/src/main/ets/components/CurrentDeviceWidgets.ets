@@ -8,6 +8,7 @@ import { ACCENT, BODY_SIZE, CONTENT_GAP, ERROR_TEXT, PAGE_INSET, PAGE_MAX_WIDTH,
 @Component
 export struct CurrentDeviceWidgets {
   @ObjectLink device: CurrentDeviceState
+  @Prop online: boolean = false
   @Link editing: boolean
   registry: CurrentDevicePanelRegistry = new CurrentDevicePanelRegistry()
   @State private layout: ItemLayout = { order: [], hidden: [] }
@@ -64,7 +65,13 @@ export struct CurrentDeviceWidgets {
 
   @Builder
   private widget(panel: CurrentDevicePanel) {
-    panel.render.builder({ device: this.device, editing: this.editing && this.orderReady && panel.supportsEditing })
+    Stack() {
+      Column() {
+        panel.render.builder({ device: this.device, editing: this.editing && this.orderReady && panel.supportsEditing })
+      }.width('100%').enabled(!this.editing || !this.orderReady || panel.supportsEditing)
+        .grayscale(panel.dimWhenOffline && !this.online ? 1 : 0)
+        .opacity(panel.dimWhenOffline && !this.online ? 0.65 : 1)
+    }.width('100%')
   }
 
   private visibleOrder(): string[] {
@@ -108,11 +115,9 @@ export struct CurrentDeviceWidgets {
         if (this.editing && this.orderReady) {
           ForEach(this.visibleOrder(), (widget: string) => {
             ListItem() {
-              Column() {
-                this.widget(this.registry.get(widget))
-              }.width('100%').enabled(this.registry.get(widget).supportsEditing)
-                .accessibilityDescription(this.registry.get(widget).title + '，长按拖动，左滑删除')
+              this.widget(this.registry.get(widget))
             }.swipeAction({ end: { builder: () => { this.panelDelete(widget) } }, edgeEffect: SwipeEdgeEffect.None })
+              .accessibilityDescription(this.registry.get(widget).title + '，长按拖动，左滑删除')
               .onGestureRecognizerJudgeBegin((_event: BaseGestureEvent, current: GestureRecognizer,
                 recognizers: GestureRecognizer[]) => {
                 // 面板内部有横滑手势时，由内部控件处理这次横滑。

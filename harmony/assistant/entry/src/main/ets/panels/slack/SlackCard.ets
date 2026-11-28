@@ -40,11 +40,8 @@ export struct SlackCard {
             .constraintSize({ minHeight: TOUCH_SIZE }).padding({ left: 0, right: PAGE_INSET }).backgroundColor(Color.Transparent)
             .fontSize(BODY_SIZE).fontColor(ACCENT).onClick(() => { this.expanded = !this.expanded })
         }
-      } else {
-        Text(this.slack ? '暂无未读消息' : '尚未收到 Slack 状态').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(PAGE_INSET)
       .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
-      .grayscale(this.device.online ? 0 : 1).opacity(this.device.online ? 1 : 0.65).enabled(this.device.online)
   }
 }
