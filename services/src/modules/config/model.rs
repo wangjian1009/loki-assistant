@@ -86,6 +86,8 @@ pub struct ConfigItemMetadata {
 pub struct ConfigItemOptions {
     #[serde(skip)]
     pub validate_value: Option<fn(&Value) -> Result<(), String>>,
+    #[serde(skip)]
+    pub generate_password: Option<fn() -> Result<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integer_range: Option<IntegerRange>,
     #[serde(skip)]

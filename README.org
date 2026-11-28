@@ -114,6 +114,9 @@ make emacs-test
 | make services-test | 执行 services workspace 测试 |
 | make services-fmt | 检查 services Rust 格式 |
 | make services-run | 运行 services |
+| make webdav-build | 构建当前平台的独立 WebDAV 节点 |
+| make webdav-linux-build | 导出可复制到目标机的 Linux WebDAV 二进制 |
+| make webdav-test | 测试独立 WebDAV 节点 |
 | make relay-image | 校验上游发布包并构建固定版本的 Linux AMD64 中继镜像 |
 | make install-service | 编译并注册 services 到 brew services |
 | make uninstall-service | 停止并卸载 services Homebrew formula |
@@ -150,6 +153,7 @@ make emacs-test
 - [[file:docs/emacs.org][Emacs 包使用说明]]
 - [[file:docs/control-center-services.org][控制中心 services 模块规划]]
 - [[file:docs/identity-network-options.org][身份组网选型与本地验证边界]]
+- [[file:services/webdav/README.org][WebDAV 节点与文件同步]]
 - [[file:docs/relay-deployment.org][云端中继部署与访问边界]]
 
 开发时从所在目录的 ~AGENTS.md~ 阅读目录约定。

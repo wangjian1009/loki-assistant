@@ -75,7 +75,7 @@ pub(super) fn relay_password() -> Password {
     Password::new(RELAY_PASSWORD_PATH.into())
 }
 
-pub(super) async fn relay_token(config: &ConfigService) -> Result<String, ConfigServiceError> {
+pub(crate) async fn relay_token(config: &ConfigService) -> Result<String, ConfigServiceError> {
     Ok(relay_password()
         .read_optional(config)
         .await?

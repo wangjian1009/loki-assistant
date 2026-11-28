@@ -19,9 +19,11 @@ XBLOOM_TARGET := $(PROJECT_ROOT)/apps/xbloom/target
 XBLOOM_APP_DIR ?= $(HOME)/app/xbloom
 XBLOOM_LIBRARY_DIR ?= $(HOME)/library/xbloom
 HARMONY_ASSISTANT_DIR := $(PROJECT_ROOT)/harmony/assistant
+WEBDAV_PLATFORM ?= linux/amd64
+WEBDAV_LINUX_OUTPUT ?= $(PROJECT_ROOT)/.build/webdav/$(subst /,-,$(WEBDAV_PLATFORM))
 
 .PHONY: emacs-deps emacs-load emacs-test emacs-config emacs-devices chrome-build chrome-test export-icons
-.PHONY: relay-image harmony-test install org-daily-build org-daily-test xbloom-build xbloom-test
+.PHONY: relay-image webdav-build webdav-linux-build webdav-test harmony-test install org-daily-build org-daily-test xbloom-build xbloom-test
 
 .PHONY: help configure build test test-mac services-test services-fmt services-run install-service uninstall-service start-service stop-service restart-service service-status run restart-center xcode release deploy harmony-help harmony-deps harmony-check-sdk harmony-build harmony-install harmony-run harmony-deploy harmony-devices harmony-clean clean
 
@@ -48,6 +50,9 @@ help:
 	  'make services-fmt    检查 services Rust 格式' \
 	  'make services-run    运行 services 本地服务' \
 	  'make relay-image     构建 ECS 使用的固定版本 iroh-relay Docker 镜像' \
+	  'make webdav-build    构建独立 WebDAV 节点' \
+	  'make webdav-linux-build 导出 Linux WebDAV 二进制，可指定 WEBDAV_PLATFORM=linux/arm64' \
+	  'make webdav-test     测试独立 WebDAV 节点' \
 	  'make install-service 构建并注册 services 到 brew services' \
 	  'make uninstall-service 停止并卸载 services Homebrew formula' \
 	  'make start-service   通过 brew services 启动 services' \
@@ -230,6 +235,17 @@ services-fmt:
 
 services-run:
 	"$(CARGO)" run --manifest-path "$(PROJECT_ROOT)/services/Cargo.toml"
+
+webdav-build:
+	"$(CARGO)" build --locked --release --manifest-path "$(PROJECT_ROOT)/services/webdav/Cargo.toml"
+
+webdav-linux-build:
+	docker buildx build --platform "$(WEBDAV_PLATFORM)" --target binary \
+	  --output "type=local,dest=$(WEBDAV_LINUX_OUTPUT)" \
+	  -f "$(PROJECT_ROOT)/services/webdav/Dockerfile" "$(PROJECT_ROOT)"
+
+webdav-test:
+	"$(CARGO)" test --locked --manifest-path "$(PROJECT_ROOT)/services/webdav/Cargo.toml"
 
 relay-image:
 	python3 "$(PROJECT_ROOT)/scripts/build-relay-image.py"

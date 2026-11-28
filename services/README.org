@@ -57,6 +57,10 @@ HTTP listener 只监听 loopback；已绑定设备通过认证的 iroh 通道调
 
 * 云端中继安装与管理
 
+当前中转运行在 ~loki-hub~ ，公网入口为 ~https://39.105.153.239~ 。Nginx 将中转请求交给回环监听的 ~loki-relay.service~ ，证书沿用宿主机的公网 IP 自动续期。部署布局与旧入口状态见 [[file:../docs/relay-deployment.org][中继部署设计]]。
+
+** kouki 旧中转安装与管理
+
 ~services/relay/~ 维护独立中继的镜像与安装脚本。根目录 ~make relay-image~ 校验 iroh-relay 1.4.1 上游 Linux AMD64 musl 发布包的固定 SHA256，构建 ~loki/iroh-relay:1.4.1~ 。运行包使用上游发布的可执行文件，不在小内存 ECS 上编译 Rust；上游源码见 [[https://github.com/n0-computer/iroh/tree/v1.4.1/iroh-relay][iroh-relay 1.4.1]]。
 
 服务器安装目录需要镜像压缩包 ~iroh-relay-image.tar.gz~、仅管理员可读的 ~relay.env~、~install.sh~ 和 ~enable-ip-https.sh~。镜像通过 ~docker image save~ 导出并 gzip 压缩；环境文件包含随机生成的 ~IROH_RELAY_ACCESS_TOKEN~ 。在该目录安装容器与 IP HTTPS：

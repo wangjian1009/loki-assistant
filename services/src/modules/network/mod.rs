@@ -1,5 +1,5 @@
 mod config;
-pub(crate) use config::notification_router;
+pub(crate) use config::{notification_router, relay_token};
 mod identity;
 mod pairing;
 mod peers;

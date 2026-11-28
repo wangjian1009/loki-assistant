@@ -24,6 +24,7 @@
 | ~modules/alert~                  | 发布和清理活跃告警，变更时触发系统通知                      | 已实现                           |
 | ~modules/mail~                   | 同步 Maildir、更新 mu 索引、通知新邮件及转交 Emacs 撰写草稿 | 已实现                           |
 | ~modules/network~                | 本地身份、中转注册、绑定邀请和设备绑定                      | 已实现                           |
+| ~modules/webdav~                 | 生成 WebDAV 节点部署文件、管理目录配置并同步本机文件         | 已实现首版同步                   |
 | ~modules/service~                | 配置 HTTP 监听端口，发布本机名称、设备类型和进程启动时间    | 已实现                           |
 | ~modules/password~               | 枚举本地密码库条目并解密 OpenPGP 文件                       | 已实现，只读                     |
 | [[file:slack.org][modules/slack]]                    | 工作区注册、实时消息接收、提及和私信通知、消息查询和发送    | 已实现首期与网页会话接入         |
@@ -61,6 +62,7 @@ services/
     │   ├── emacs/          Lisp 求值、buffer 查询和激活、Emacs 通知转换
     │   ├── mail/           邮件同步、索引、通知与草稿
     │   ├── network/        本地身份、中转注册、配置处理与状态发布
+    │   ├── webdav/         部署凭据、目录配置下发和 WebDAV 文件同步
     │   ├── password/       密码库条目查询与 GPG 解密
     │   ├── status/         状态结构元数据、编译期目录、Rust 发布与 HTTP 查询
 │   ├── notification/   系统通知发送、跳转封装和回执状态
@@ -341,6 +343,30 @@ SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现�
 | 503 | ~network-not-ready~ | 中继未就绪或正在切换配置 |
 
 表中标有 ~source~ 的错误使用对应来源，其余错误的 ~source~ 为 ~business~ 。绑定令牌原文只出现在创建邀请响应与二维码，以及手机提交的加密绑定请求中，不进入状态中心、发现元数据、通知或日志；本机身份私钥始终不导出。
+
+* WebDAV 同步模块
+
+~webdav~ 通过配置中心和状态中心供本机调用。第三方 WebDAV 客户端连接独立节点。services 使用专用 iroh 控制身份验证部署时确定的服务端 Endpoint ID，复用配置中的 ~network.relay_url~ 及密码库中的中转令牌。 [[file:webdav-server.org][WebDAV 节点协议与部署]]
+
+| 用途 | 请求或配置 |
+|------+------------|
+| 查看元数据与待确认编辑 | ~GET /meta/webdav~ 、 ~GET /editing/webdav~ |
+| 创建部署配置并生成 iroh 参数 | ~PUT /editing/webdav/WebDAVServer~ ，保存 ~{}~ 或包含 ~deployment_file~ 的 JSON 对象 |
+| 查看部署配置 | ~GET /data/webdav/WebDAVServer~ |
+| 清除部署配置 | ~DELETE /editing/webdav/WebDAVServer~ |
+| 兼容单值导出 | ~PUT /editing/webdav/deployment_file~ ，保存指向 ~~/.assistant/~ 内的 JSON 字符串路径并导出部署身份 |
+| 查询已生成的公钥 | ~GET /status/webdav/node_id~ |
+| 查询最近一次节点连接上报 | ~GET /status/webdav/connection~ ，读取 ~public_ip~ 和 ~port~ |
+| 新增或修改目录映射 | ~PUT /editing/webdav/directories/{name}~ 或 ~PATCH /editing/webdav/directories/{name}~ |
+| 撤销目录配置 | ~DELETE /editing/webdav/directories/{name}~ |
+
+~WebDAVServer~ 默认未设置，可保存零或一个配置对象。保存配置时生成部署文件，默认路径为 ~~/.assistant/loki-webdav-deploy.json~ 。清除配置后保留已生成的身份和文件，重新创建时可以复用同一身份。
+
+部署配置处理器使用 GPG 密码库保存控制端和 WebDAV 节点的私钥。部署文件交付 WebDAV 节点私钥、控制端公钥和中转连接参数，文件权限为 600。重复导出时复用相同内容的部署文件。参数变化后可导出到新的文件名。节点程序使用部署文件加入 iroh，并从 services 取得目录配置。同步根目录须与 services 私有配置目录分离。
+
+新建同步目录时填写 ~name~ 和 ~local_path~ 。~name~ 为主键，~local_path~ 指向本机已有目录。配置中心为每个目录独立生成随机访问密码并加密保存，已有密码可通过记录接口轮换。节点通过认证的 iroh 控制流报告 ~public_ip~ 和 ~port~ 并拉取当前目录及密码。节点启动时在首次获取目录配置之前暂停 WebDAV 访问。~public_ip~ 在地址未知时为 ~null~ 。移除目录配置会撤销访问权限，服务端文件目录保留。网络暂时不可用时，后台保留已保存的配置并重试，可通过告警中心查看 ~webdav.sync~ 。
+
+同步任务接收服务端变化通知，再通过 WebDAV 操作分发文件。每组本机路径与远端目录映射持有独立状态文件，放在 ~~/.assistant/webdav-sync/~ 。同一台电脑的同步目录不能重叠。单个目录发生冲突或暂时不可用时独立重试，并通过 ~webdav.directory.{name}~ 报告问题。该目录恢复后清除告警。
 
 * 文档模块
 

@@ -844,7 +844,7 @@ impl ConfigService {
                 return Err(ConfigServiceError::RecordExists);
             }
             let value = if let Some(input) = input {
-                let changes = input.as_object().ok_or_else(|| {
+                let mut changes = input.as_object().cloned().ok_or_else(|| {
                     ConfigServiceError::InvalidValue("配置记录必须为 JSON object。".into())
                 })?;
                 let mut record = existing
@@ -861,8 +861,27 @@ impl ConfigService {
                         "不能修改配置记录主键。".into(),
                     ));
                 }
+                if existing.is_none() && previous.is_none() {
+                    if !options.create_fields.is_empty()
+                        && changes
+                            .keys()
+                            .any(|field| !options.create_fields.contains(&field.as_str()))
+                    {
+                        return Err(ConfigServiceError::InvalidValue(
+                            "首次新增只能提交元数据声明的字段。".into(),
+                        ));
+                    }
+                    if let Some(generate) = options.generate_password {
+                        for field in &structure.fields {
+                            if field.data_type.is_password() && !changes.contains_key(&field.key) {
+                                let password = generate().map_err(ConfigServiceError::Storage)?;
+                                changes.insert(field.key.clone(), Value::String(password));
+                            }
+                        }
+                    }
+                }
                 let mut line_changes = BTreeMap::<String, BTreeMap<&str, Option<&str>>>::new();
-                for (key, value) in changes {
+                for (key, value) in &changes {
                     let field = structure
                         .fields
                         .iter()
@@ -908,17 +927,6 @@ impl ConfigService {
                     } else {
                         record.insert(key.clone(), value.clone());
                     }
-                }
-                if existing.is_none()
-                    && previous.is_none()
-                    && !options.create_fields.is_empty()
-                    && changes
-                        .keys()
-                        .any(|field| !options.create_fields.contains(&field.as_str()))
-                {
-                    return Err(ConfigServiceError::InvalidValue(
-                        "首次新增只能提交元数据声明的字段。".into(),
-                    ));
                 }
                 if record
                     .get(key_field)

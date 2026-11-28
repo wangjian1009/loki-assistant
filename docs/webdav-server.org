@@ -1,0 +1,43 @@
+#+TITLE: Loki WebDAV 节点与文件同步
+
+* 使用范围
+
+Loki WebDAV 是独立 Rust 节点。控制中心 services 生成和保存部署身份，通过 iroh 下发导出目录和密码，并把每个远端目录与一个本机目录双向同步。普通客户端通过标准 WebDAV 读写文件。services 通过 iroh 订阅文件变化，连接恢复后可重新比较远端目录状态。
+
+坚果云公开文档介绍了原生客户端自动同步文件操作、离线重连后更新，以及第三方应用凭据和定时 WebDAV 同步。Loki 采用独立目录密码和客户端恢复同步的方式。坚果云的 WebDAV 事件协议没有公开。 [[https://help.jianguoyun.com/?p=416][全平台自动同步]]、[[https://help.jianguoyun.com/?p=2064][第三方 WebDAV 授权]]、[[https://help.jianguoyun.com/?p=2887][FolderSync 指南]]
+
+* 代码目录与技术选型
+
+- ~services/webdav/~ 是独立 Cargo 工作区，输出 ~loki-webdav~ 。 ~axum~ 和 ~tokio~ 承载 HTTP 与 iroh， ~dav-server~ 处理基本 WebDAV， ~cap-std~ 限制文件访问， ~notify~ 监听文件树，SHA-256 生成文件 ~ETag~ 和目录快照版本。
+- ~library/webdav-protocol/~ 定义 iroh ALPN ~loki-assistant/webdav/1~ 、部署文件、认证连接客户端、请求响应和目录快照。
+- ~services/src/modules/webdav/~ 通过现有配置和状态系统生成身份并维护 iroh 控制连接。同步任务为每个目录保存上次成功同步的内容指纹。
+- ~services/webdav/deploy/~ 提供 Linux 用户级 systemd unit 和安装脚本。WebDAV 节点的构建、运行和配置操作见使用说明。 [[file:../services/webdav/README.org][WebDAV 使用说明]]
+
+* 身份与访问控制
+
+1. 在本机 services 创建 ~WebDAVServer~ 配置时生成或恢复两把 iroh 私钥，分别作为节点和控制端的身份。services 通过密码库存储私钥，将节点私钥与控制端 Endpoint ID 输出到权限为 ~0600~ 的部署文件。节点用部署文件中的固定身份启动，只接受该控制端的 iroh 请求。
+2. 控制端以 iroh 加密连接下发目录配置。目录名允许 ASCII 字母、数字、下划线和连字符。创建导出时建立 ~files/<name>/~ 。目录密码由 services 生成并加密持久化，服务端在内存中用 Argon2id 哈希校验。撤销导出关闭该目录的客户端访问，磁盘数据供重新启用或备份。
+3. 普通 WebDAV 路径为 ~/dav/<name>/~ ，用户名为目录名，密码由 services 的对应记录设置。HTTP 后端只绑定回环地址。远程通用客户端可经 SSH 转发，或经站点运维配置的 HTTPS 反向代理访问。iroh 控制和同步直接通过独立 ALPN 连接。
+
+* 文件变更与同步
+
+- 普通客户端通过 ~PROPFIND~ 和 ~Depth: 1~ 枚举目录，通过 ~ETag~ 、条件请求和本地目录快照识别变化。文件读取的正文和 ~ETag~ 来自同一快照。上传暂存在同一文件系统，检查请求成功后原子替换。 [[https://www.rfc-editor.org/rfc/rfc4918.html][RFC 4918]]
+- iroh ~Watch~ 接受上次目录快照版本，等待监听事件后重扫。新版本返回当前目录树及内容指纹，短时空闲超时后客户端重新订阅。首次连接、重连或监听事件遗漏时，通过目录快照重新比较。目录快照包含当前状态，连续写入可能合并，临时文件及符号链接不进入快照。
+- services 使用 iroh 上的 WebDAV 文件操作上传、下载和删除。下载先校验内容指纹，再原子落盘。同步状态区分外部写入、单侧删除和两侧独立编辑。两侧编辑同一路径且结果不同时保留两端内容并报告冲突，用户处理后自动重试。
+- 普通客户端的兼容入口为 WebDAV 列表及读取。文件变化订阅使用 iroh ~Watch~ ，RFC 6578 的 ~sync-collection REPORT~ 与可回放的变更日志留待后续评估。
+
+* 部署
+
+节点可在已有 Linux 主机使用独立用户服务部署，部署文件、目录密码哈希和正文分别存放。本机 services 通过配置的中继连到节点。只有通用 WebDAV 客户端需要额外的 HTTP 入口。 [[file:relay-deployment.org][现有 iroh 中继拓扑]]
+
+** 创建节点与运行配置
+
+本机 ~webdav~ 模块可配置一个 ~WebDAVServer~ 。创建后产生节点的入网 JSON，部署者使用该文件和对应架构的 Linux 二进制在目标设备启动进程。部署者选择数据目录、回环 HTTP 监听地址和可选的公网 IP。
+
+节点启动后用部署文件指定的身份接入 iroh，向控制端 Endpoint ID 发起连接。经过身份校验后，services 记录节点上报的公网 IP 和 WebDAV HTTP 端口，并返回目录名和访问密码。节点获得第一份运行配置后开放对应目录，随后周期性重新获取配置。仅通过中继接入且无法发现公网 IP 时，可在命令行提供公网 IP，未获得该值时状态显示空值。
+
+新建同步目录时填写目录名和本机同步文件夹。services 生成并加密保存访问密码，同步本机文件所用的路径由 services 本身持有，远端目录按名称存放于 ~files/<name>/~ 。
+
+** 编译与部署
+
+Linux 二进制以目标架构和 Cargo 锁文件为构建输入，节点身份文件由 services 单独生成。相同架构的机器可使用同一份程序，部署时使用对应身份文件。支持在目标机直接运行命令行或安装为用户级 systemd 服务。 [[file:../services/webdav/README.org][构建与部署步骤]]

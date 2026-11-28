@@ -1,0 +1,58 @@
+#+TITLE: Loki WebDAV
+
+* 在 services 中创建服务器
+
+启动本机 services。在 Emacs 打开 ~M-x loki-assistant-config~ ，进入“WebDAV 同步”，创建可选的 ~WebDAVServer~ 配置。保存后生成入网 JSON，默认位于 =~/.assistant/loki-webdav-deploy.json= 。也可通过通用配置接口创建。
+
+#+begin_src sh
+curl --fail-with-body -X PUT -H 'Content-Type: application/json' \
+  --data '{}' http://127.0.0.1:47321/editing/webdav/WebDAVServer
+#+end_src
+
+通过 ~GET /status/webdav/node_id~ 查看节点 Endpoint ID。入网 JSON 包含节点私钥、控制端 Endpoint ID 和中转连接参数，文件权限为 ~0600~ 。通过受保护的通道将文件复制到目标机器。
+
+在“同步目录”中创建目录时填写目录名与本机同步文件夹。services 自动生成访问密码并通过配置系统加密保存。节点启动后经 iroh 向 services 上报公网 IP 和 HTTP 端口，取得最新目录名与访问密码并开放 WebDAV。上报结果可从本机 ~GET /status/webdav/connection~ 查询。 [[file:../../docs/control-center-services.org][控制中心接口说明]]
+
+* 构建 Linux 二进制
+
+在开发机用 Docker Buildx 导出与目标架构匹配的 Linux 二进制。默认产物为 ~.build/webdav/linux-amd64/loki-webdav~ 。ARM64 使用 ~WEBDAV_PLATFORM=linux/arm64~ 。构建使用 Cargo 锁文件和 Debian Bookworm，目标系统须有兼容的 glibc。
+
+#+begin_src sh
+make webdav-linux-build
+make webdav-linux-build WEBDAV_PLATFORM=linux/arm64
+#+end_src
+
+也可在目标 Linux 环境用 ~make webdav-build~ 原生构建，产物位于 ~services/webdav/target/release/loki-webdav~ 。开发检查运行 ~make webdav-test~ 。
+
+* 部署到目标机器
+
+将对应架构的二进制和入网 JSON 复制到目标机。在目标机直接运行，最后一个参数可选，用于云主机经 NAT 且 iroh 无法发现公网 IP 的场景。
+
+#+begin_src sh
+chmod 600 ./deployment.json
+./loki-webdav ./deployment.json ./webdav-data 127.0.0.1:47322
+#+end_src
+
+需要常驻运行时，同时复制 ~install-user.sh~ 与 ~loki-webdav.service~ ，在目标机安装用户级 systemd 服务。安装脚本的参数依次为二进制、入网 JSON、HTTP 端口和可选公网 IP。
+
+#+begin_src sh
+loginctl enable-linger "$USER"
+./install-user.sh ./loki-webdav ./deployment.json 47322
+systemctl --user status loki-webdav.service
+curl --fail http://127.0.0.1:47322/healthz
+#+end_src
+
+安装默认使用 =~/.config/loki-webdav/deployment.json= 和 =~/.local/share/loki-webdav/data/= 。WebDAV 文件存放于 ~data/files/<name>/~ ，服务端目录配置通过 iroh 从 services 获取。运行日志可用 ~journalctl --user -u loki-webdav.service~ 查询。
+
+当前节点部署在 ~wangjian@loki-hub~ （公网地址 ~39.105.153.239~ ），HTTP 监听 ~127.0.0.1:47322~ 。中转入口及迁移状态见 [[file:../../docs/relay-deployment.org][中继部署设计]]。
+
+* 通用客户端
+
+从开发机通过 SSH 转发远端 HTTP 服务后，可在 WebDAV 客户端打开 ~http://127.0.0.1:47322/dav/<name>/~ 。用户名填写目录名，密码可在本机密码库读取。
+
+#+begin_src sh
+ssh -N -L 47322:127.0.0.1:47322 wangjian@loki-hub
+pass show 'loki-assistant/network/webdav/directories/<name>'
+#+end_src
+
+services 的配置获取和双向同步由 iroh 承载。 [[file:../../docs/webdav-server.org][节点与文件同步设计]]
