@@ -1,4 +1,4 @@
-import { StatusSnapshot } from 'liblokiworkspace.so'
+import { MailSyncPhase, StatusSnapshot } from 'liblokiworkspace.so'
 import { Workspace } from '../workspace/Workspace'
 
 interface MailPanelData {
@@ -8,13 +8,25 @@ interface MailPanelData {
   canSync: boolean
   syncing: boolean
   feedback: string
+  progressDetail: string
   failed: boolean
+}
+
+function syncProgressText(phase: MailSyncPhase | undefined): string {
+  switch (phase) {
+    case 'queued': return '等待同步'
+    case 'downloading': return '正在下载邮件…'
+    case 'indexing': return '正在更新索引…'
+    case 'refreshing': return '正在刷新未读邮件…'
+    default: return '正在提交同步请求…'
+  }
 }
 
 @Observed
 export class MailPanelState {
   data: MailPanelData = {
-    unreadCount: null, subjects: [], expanded: false, canSync: false, syncing: false, feedback: '', failed: false
+    unreadCount: null, subjects: [], expanded: false, canSync: false, syncing: false,
+    feedback: '', progressDetail: '', failed: false
   }
   private workspace?: Workspace
   private dashboard: StatusSnapshot | null = null
@@ -74,9 +86,18 @@ export class MailPanelState {
     const phase = activity?.sync?.phase
     const failure = this.startError || activity?.error?.message || activity?.sync?.error || ''
     const failed = !!failure || phase === 'failed'
-    const syncing = this.submission !== undefined ||
+    const submitting = this.submission !== undefined
+    const syncing = submitting ||
       (!failed && phase !== 'completed' && (!!activity?.receiving || !!phase))
-    const feedback = syncing ? '' : failed ? failure || '同步失败' : phase === 'completed' ? '同步完成' : ''
+    const messages = activity?.sync?.messages ?? []
+    let feedback = ''
+    if (syncing) {
+      feedback = syncProgressText(submitting ? undefined : phase)
+    } else if (failed) {
+      feedback = failure || '同步失败'
+    } else if (phase === 'completed') {
+      feedback = '同步完成'
+    }
     const next: MailPanelData = {
       unreadCount: mail?.unread_count ?? null,
       subjects: mail?.unread_subjects ?? [],
@@ -84,6 +105,7 @@ export class MailPanelState {
       canSync: this.online && !!this.workspace && !!this.dashboard?.endpoint_id && !syncing,
       syncing,
       feedback,
+      progressDetail: syncing && !submitting && messages.length > 0 ? messages[messages.length - 1].trim() : '',
       failed: !syncing && failed
     }
     if (JSON.stringify(next) !== JSON.stringify(this.data)) this.data = next

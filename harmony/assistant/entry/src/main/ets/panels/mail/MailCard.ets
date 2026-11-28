@@ -28,6 +28,10 @@ export struct MailCard {
         Text(this.panel.data.feedback).fontSize(META_SIZE).width('100%')
           .fontColor(this.panel.data.failed ? ERROR_TEXT : SECONDARY_TEXT)
       }
+      if (this.panel.data.progressDetail) {
+        Text(this.panel.data.progressDetail).fontSize(META_SIZE).width('100%').fontColor(SECONDARY_TEXT)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
       if (this.panel.data.subjects.length > 0) {
         ForEach(this.panel.data.subjects.slice(0, this.panel.data.expanded ? 20 : 2), (subject: string) => {
           Divider().color(BORDER).strokeWidth(0.5)

@@ -483,13 +483,30 @@ test('手动同步立即显示进行中，完成和失败后反馈，只更新�
   const syncing = panel.startSync();
   assert.equal(panel.data.syncing, true);
   assert.equal(panel.data.canSync, false);
+  assert.equal(panel.data.feedback, '正在提交同步请求…');
   await panel.startSync();
   await syncing;
   await settle();
   assert.equal(control.calls.filter(call => call.operation === 'start_mail_sync').length, 1);
+  assert.equal(panel.data.feedback, '正在更新索引…');
+  assert.equal(panel.data.progressDetail, '更新索引');
+  const stages = [
+    ['queued', '等待同步', []],
+    ['downloading', '正在下载邮件…', ['开始下载', '已接收 3 封邮件']],
+    ['indexing', '正在更新索引…', ['已更新 3 封邮件']],
+    ['refreshing', '正在刷新未读邮件…', []]
+  ];
+  for (const [phase, label, messages] of stages) {
+    control.publishMailActivity({ receiving: true, error: null, sync: { id: 'test', phase, messages, error: null } });
+    await settle();
+    assert.equal(panel.data.feedback, label);
+    assert.equal(panel.data.progressDetail, messages.at(-1) ?? '');
+    assert.equal(panel.data.canSync, false);
+  }
   control.publishMailActivity({ receiving: true, error: null, sync: { id: 'test', phase: 'completed', messages: [], error: null } });
   await settle();
   assert.equal(panel.data.feedback, '同步完成');
+  assert.equal(panel.data.progressDetail, '');
   assert.equal(panel.data.canSync, true);
 
   await panel.startSync();
