@@ -7,10 +7,11 @@ use crate::{
 use loki_service_proxy::{
     agent_shell::{AgentShell, AgentShellSession},
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
-    mail::Mail,
+    mail::{Mail, MailActivity, MailStatus},
     service_proxy::{
         ComputerStatus, DeviceConnection, ServiceProxy, ServiceSnapshot, StatusSubscription,
     },
+    slack::SlackStatus,
 };
 use serde_json::Value;
 #[cfg(not(target_env = "ohos"))]
@@ -47,6 +48,9 @@ pub struct DashboardUpdate {
     error: Option<ResponsError>,
     status: Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>>,
     service: Option<ComputerStatus>,
+    mail: Option<MailStatus>,
+    mail_activity: Option<MailActivity>,
+    slack: Option<SlackStatus>,
     agent_shell_sessions: Option<Vec<AgentShellSession>>,
 }
 
@@ -61,6 +65,9 @@ impl From<&ServiceSnapshot> for DashboardUpdate {
             error: snapshot.error.clone(),
             status: snapshot.status.clone(),
             service: ComputerStatus::from_snapshot(snapshot),
+            mail: MailStatus::from_snapshot(snapshot),
+            mail_activity: MailActivity::from_snapshot(snapshot),
+            slack: SlackStatus::from_snapshot(snapshot),
             agent_shell_sessions: AgentShellSession::from_snapshot(snapshot),
         }
     }

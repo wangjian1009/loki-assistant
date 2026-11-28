@@ -114,7 +114,7 @@ export struct DeviceStatus {
         }
       }.width('100%').padding(PAGE_INSET).alignItems(HorizontalAlign.Start)
     }
-    if (this.device.loading && !this.device.loaded) {
+    if (!this.device.loaded && !this.device.errorMessage) {
       Row({ space: CONTENT_GAP }) {
         LoadingProgress().width(16).height(16).color(ACCENT)
         Text('正在读取当前设备').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
@@ -123,18 +123,19 @@ export struct DeviceStatus {
   }
 
   build() {
-    if (this.device.current || this.device.loaded || this.device.loading || this.device.errorMessage) {
-      Column() {
-        if (this.device.current) {
+    Column() {
+      if (this.device.current) {
+        Column() {
           this.summary()
           if (this.device.detailsOpen) {
             this.details()
           }
-        } else if (this.device.loaded) {
-          this.emptyDevice()
-        }
-        this.feedback()
-      }.width('100%').backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
-    }
+        }.width('100%')
+          .grayscale(this.device.online ? 0 : 1).opacity(this.device.online ? 1 : 0.65).enabled(this.device.online)
+      } else if (this.device.loaded) {
+        this.emptyDevice()
+      }
+      this.feedback()
+    }.width('100%').backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
   }
 }

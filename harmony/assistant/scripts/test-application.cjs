@@ -27,6 +27,8 @@ function fixture(initial = {}) {
     const snapshot = { generation: handle.generation, endpoint_id: service?.endpoint_id ?? null,
       checked_at: status || failure ? 123 : 0, error: failure ?? null, status,
       service: status?.service ?? null,
+      mail: status?.mail ?? null, mail_activity: handle.mailActivity ?? null,
+      slack: status?.slack ?? null, agent_shell_sessions: status?.emacs?.agent_shell ?? null,
       connection: control.connection ?? (status ? 'online' : failure ? 'computer_offline' : 'checking'),
       reconnecting: control.reconnecting ?? false };
     for (const watch of handle.watchers) {
@@ -52,6 +54,7 @@ function fixture(initial = {}) {
     Workspace: {
       async open() {
         const handle = { service: null, stopped: false, cancelled: new Set(), generation: 0, watchers: new Set() };
+        control.publishStatus = () => publishStatus(handle);
         let sequence = 0;
         const network = {
           request(request, options, success, failure) {
@@ -155,7 +158,8 @@ function fixture(initial = {}) {
     const module = { exports: {} }; cache.set(filename, module);
     const code = ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText;
     const localRequire = name => name === 'liblokiworkspace.so' ? native : load(path.resolve(path.dirname(filename), `${name}.ets`));
-    vm.runInThisContext(`(function(require,module,exports){${code}\n})`, { filename })(localRequire, module, module.exports);
+    const observed = value => value;
+    vm.runInThisContext(`(function(require,module,exports,Observed){${code}\n})`, { filename })(localRequire, module, module.exports, observed);
     return module.exports;
   }
   const { Workspace } = load(path.join(etsRoot, 'workspace/Workspace.ets'));
@@ -321,26 +325,65 @@ test('应用保存多台电脑，Network 只恢复选中的一个目标', async 
   await app.select(id(1)); assert.equal((await (await workspace.open()).service()).endpoint_id, id(1));
 });
 
-test('设备界面以代理连接状态为准，断线时隐藏缓存面板', async () => {
-  const { control, create } = fixture();
+test('面板断线后保留快照，重连刷新，切换电脑后清空旧快照', async () => {
+  const { control, create, load } = fixture();
   const { app } = create();
-  await app.addService(JSON.stringify(invitation(1)));
-  assert.equal((await observedDevices(app))[0].status, 'online');
-
-  for (const connection of ['local_network_unavailable', 'relay_unavailable', 'computer_offline']) {
+  const { CurrentDeviceState } = load(path.join(etsRoot, 'app/CurrentDeviceState.ets'));
+  const device = new CurrentDeviceState();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const refresh = async connection => {
     control.connection = connection;
-    control.reconnecting = connection !== 'local_network_unavailable';
-    const [view] = await observedDevices(app);
-    assert.equal(view.status, connection);
-    assert.equal(view.reconnecting, control.reconnecting);
-    assert.equal(view.dashboard, undefined);
+    control.reconnecting = connection === 'relay_unavailable' || connection === 'checking';
+    control.publishStatus();
+    await settle();
+  };
+  control.statusSnapshot = {
+    service: { name: '工作电脑', device_type: 'computer' },
+    mail: { unread_count: 1 },
+    slack: { unread_previews: [{ title: '讨论' }] },
+    emacs: { agent_shell: [{ id: 'session-1' }] }
+  };
+  await app.addService(JSON.stringify(invitation(1)));
+  device.activate(app);
+  await settle();
+  assert.equal(device.online, true);
+  assert.equal(device.dashboard.mail.unread_count, 1);
+  assert.equal(device.dashboard.slack.unread_previews[0].title, '讨论');
+  assert.equal(device.dashboard.agent_shell_sessions[0].id, 'session-1');
+  const cached = device.dashboard;
+  device.detailsOpen = true;
+
+  control.statusSnapshot.mail = { unread_count: 2 };
+  for (const connection of ['local_network_unavailable', 'relay_unavailable', 'computer_offline', 'checking']) {
+    await refresh(connection);
+    assert.equal(device.online, false);
+    assert.equal(device.current.status, connection);
+    assert.equal(device.current.reconnecting, control.reconnecting);
+    assert.equal(device.dashboard, cached);
+    assert.equal(device.detailsOpen, true);
   }
 
-  control.connection = 'online';
-  control.reconnecting = false;
-  const [view] = await observedDevices(app);
-  assert.equal(view.status, 'online');
-  assert.equal(view.dashboard.service.name, '工作电脑');
+  await refresh('online');
+  assert.equal(device.online, true);
+  assert.equal(device.dashboard.mail.unread_count, 2);
+
+  await refresh('computer_offline');
+  await app.addService(JSON.stringify(invitation(2)));
+  await settle();
+  assert.equal(device.current.endpoint_id, id(2));
+  assert.equal(device.online, false);
+  assert.equal(device.dashboard, null);
+  assert.equal(device.detailsOpen, false);
+
+  device.deactivate();
+  await refresh('online');
+  assert.equal(device.online, false);
+  assert.equal(device.dashboard, null);
+  device.activate(app);
+  await settle();
+  assert.equal(device.online, true);
+  assert.equal(device.dashboard.endpoint_id, id(2));
+  device.deactivate();
 });
 
 test('一次获取全部开放状态，手动同步复用托盘路径', async () => {

@@ -9,7 +9,6 @@ export interface CurrentDevicePanel {
   id: string
   title: string
   supportsEditing: boolean
-  isAvailable?: (device: CurrentDeviceState) => boolean
   render: WrappedBuilder<[CurrentDevicePanelContext]>
 }
 

@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { productViewManager } from '@kit.StoreKit'
 import { ItemLayout, moveVisibleItem } from '../../app/CurrentDeviceLayout'
+import { CurrentDeviceState } from '../../app/CurrentDeviceState'
 import { DeviceLayoutStore } from '../../app/DeviceLayoutStore'
 import { ACCENT, BODY_SIZE, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
   SECONDARY_TEXT, SELECTED_SURFACE, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
@@ -12,6 +13,7 @@ const EDIT_ACTIONS_WIDTH: number = 96
 
 @Component
 export struct AppLauncherPanel {
+  @ObjectLink device: CurrentDeviceState
   registry: AppLauncherRegistry = new AppLauncherRegistry()
   @Prop @Watch('resetGesture') editing: boolean = false
   @State private layout: ItemLayout = { order: [], hidden: [] }
@@ -245,5 +247,6 @@ export struct AppLauncherPanel {
       }
     }.width('100%').padding(PAGE_INSET)
       .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS)
+      .grayscale(this.device.online ? 0 : 1).opacity(this.device.online ? 1 : 0.65).enabled(this.device.online)
   }
 }

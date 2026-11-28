@@ -87,6 +87,9 @@ export interface ServiceDeviceStatus { name: string; device_type: 'computer' }
 export type DeviceConnection = 'checking' | 'local_network_unavailable' | 'relay_unavailable' | 'computer_offline' | 'online'
 export interface StatusSnapshot {
   agent_shell_sessions: AgentShellSession[] | null
+  mail: MailStatus | null
+  mail_activity: MailActivity | null
+  slack: SlackStatus | null
   generation: number
   endpoint_id: string | null
   checked_at: number

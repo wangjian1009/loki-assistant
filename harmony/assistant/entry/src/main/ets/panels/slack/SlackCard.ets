@@ -1,47 +1,25 @@
 import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, META_SIZE, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
   SECONDARY_TEXT, SECTION_SIZE, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
-import { Slack, SlackPreview, SlackStatus, SlackStatusChanged, StatusSubscription } from 'liblokiworkspace.so'
-import { Workspace } from '../../workspace/Workspace'
+import { SlackPreview, SlackStatus } from 'liblokiworkspace.so'
+import { CurrentDeviceState } from '../../app/CurrentDeviceState'
 
 @Component
 export struct SlackCard {
-  workspace?: Workspace
-  @State private slack: SlackStatus | null = null
+  @ObjectLink @Watch('dashboardChanged') device: CurrentDeviceState
   @State private expanded: boolean = false
-  @State private errorMessage: string = ''
-  private module?: Slack
-  private subscription?: StatusSubscription
-  private version: number = 0
   private generation: number = -1
 
-  aboutToAppear(): void { this.subscribe() }
+  aboutToAppear(): void { this.dashboardChanged() }
 
-  aboutToDisappear(): void {
-    this.version += 1
-    this.subscription?.cancel()
-    this.subscription = undefined
-    this.module = undefined
+  private get slack(): SlackStatus | null {
+    return this.device.dashboard?.slack ?? null
   }
 
-  private async subscribe(): Promise<void> {
-    const workspace = this.workspace
-    if (!workspace) { return }
-    const version = ++this.version
-    try {
-      const native = await workspace.open()
-      if (version !== this.version) { return }
-      this.module = native.openSlack()
-      this.subscription = this.module.watchStatus((update: SlackStatusChanged) => {
-        if (version !== this.version) { return }
-        if (this.generation !== update.generation) {
-          this.generation = update.generation
-          this.expanded = false
-        }
-        this.slack = update.status
-      })
-    } catch (error) {
-      if (version === this.version) { this.errorMessage = (error as Error).message }
-    }
+  private dashboardChanged(): void {
+    const generation = this.device.dashboard?.generation ?? -1
+    if (generation === this.generation) return
+    this.generation = generation
+    this.expanded = false
   }
 
   build() {
@@ -63,9 +41,10 @@ export struct SlackCard {
             .fontSize(BODY_SIZE).fontColor(ACCENT).onClick(() => { this.expanded = !this.expanded })
         }
       } else {
-        Text(this.errorMessage || '暂无未读消息').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+        Text(this.slack ? '暂无未读消息' : '尚未收到 Slack 状态').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(PAGE_INSET)
       .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
+      .grayscale(this.device.online ? 0 : 1).opacity(this.device.online ? 1 : 0.65).enabled(this.device.online)
   }
 }

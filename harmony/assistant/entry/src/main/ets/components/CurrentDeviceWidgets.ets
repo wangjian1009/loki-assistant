@@ -64,21 +64,11 @@ export struct CurrentDeviceWidgets {
 
   @Builder
   private widget(panel: CurrentDevicePanel) {
-    if (!panel.isAvailable || panel.isAvailable(this.device)) {
-      panel.render.builder({ device: this.device, editing: this.editing && this.orderReady && panel.supportsEditing })
-    } else {
-      Text(panel.title).fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).width('100%')
-        .constraintSize({ minHeight: 48 }).padding({ left: PAGE_INSET, right: PAGE_INSET })
-        .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS)
-    }
+    panel.render.builder({ device: this.device, editing: this.editing && this.orderReady && panel.supportsEditing })
   }
 
   private visibleOrder(): string[] {
-    return this.layout.order.filter((id: string) => {
-      if (this.layout.hidden.includes(id)) return false
-      const available = this.registry.get(id).isAvailable
-      return this.editing || !available || available(this.device)
-    })
+    return this.layout.order.filter((id: string) => !this.layout.hidden.includes(id))
   }
 
   @Builder

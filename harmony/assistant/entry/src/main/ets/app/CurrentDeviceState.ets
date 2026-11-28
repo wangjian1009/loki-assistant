@@ -1,3 +1,4 @@
+import { StatusSnapshot } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from './Application'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 import { Workspace } from '../workspace/Workspace'
@@ -5,8 +6,9 @@ import { Workspace } from '../workspace/Workspace'
 @Observed
 export class CurrentDeviceState {
   current?: ComputerDevice
+  dashboard: StatusSnapshot | null = null
   active: boolean = false
-  hasStatus: boolean = false
+  online: boolean = false
   loading: boolean = false
   loaded: boolean = false
   errorMessage: string = ''
@@ -27,7 +29,7 @@ export class CurrentDeviceState {
 
   deactivate(): void {
     this.active = false
-    this.hasStatus = false
+    this.online = false
     this.version += 1
     this.subscription?.cancel()
     this.subscription = undefined
@@ -49,9 +51,14 @@ export class CurrentDeviceState {
       const subscription = await application.watchDevices((devices: ComputerDevice[]) => {
         if (version !== this.version) { return }
         const current = devices.find((computer: ComputerDevice) => computer.active)
-        if (this.current?.endpoint_id !== current?.endpoint_id) { this.collapseDetails() }
+        if (this.current?.endpoint_id !== current?.endpoint_id) {
+          this.collapseDetails()
+          this.dashboard = null
+        }
+        if (current?.status === 'binding_failed') this.dashboard = null
+        if (current?.dashboard) this.dashboard = current.dashboard
         this.current = current
-        this.hasStatus = true
+        this.online = current?.status === 'online'
         this.loaded = true
         this.errorMessage = ''
       }, (message: string) => {

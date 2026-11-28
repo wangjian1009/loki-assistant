@@ -1,67 +1,46 @@
 import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SELECTED_SURFACE, SURFACE,
   TOUCH_SIZE } from '../../components/AppPage'
-import { Mail, MailActivity, MailStatus, MailStatusChanged, StatusSubscription } from 'liblokiworkspace.so'
-import { Workspace } from '../../workspace/Workspace'
+import { MailActivity, MailStatus } from 'liblokiworkspace.so'
+import { CurrentDeviceState } from '../../app/CurrentDeviceState'
 import { mailSyncPhaseText } from './MailModel'
 
 @Component
 export struct MailCard {
-  workspace?: Workspace
-  @State private mail: MailStatus | null = null
-  @State private activity: MailActivity | null = null
-  @State private ready: boolean = false
+  @ObjectLink @Watch('dashboardChanged') device: CurrentDeviceState
   @State private errorMessage: string = ''
   @State private expanded: boolean = false
-  private module?: Mail
-  private subscription?: StatusSubscription
-  private version: number = 0
-  private endpointId: string | null = null
   private generation: number = -1
 
-  aboutToAppear(): void { this.subscribe() }
+  aboutToAppear(): void { this.dashboardChanged() }
 
-  aboutToDisappear(): void {
-    this.version += 1
-    this.subscription?.cancel()
-    this.subscription = undefined
-    this.module = undefined
-    this.ready = false
+  private get mail(): MailStatus | null {
+    return this.device.dashboard?.mail ?? null
   }
 
-  private async subscribe(): Promise<void> {
-    const workspace = this.workspace
-    if (!workspace) { return }
-    const version = ++this.version
+  private get activity(): MailActivity | null {
+    return this.device.dashboard?.mail_activity ?? null
+  }
+
+  private dashboardChanged(): void {
+    const generation = this.device.dashboard?.generation ?? -1
+    if (generation === this.generation) return
+    this.generation = generation
+    this.expanded = false
+    this.errorMessage = ''
+  }
+
+  private async startSync(): Promise<void> {
+    const workspace = this.device.workspace
+    const endpoint = this.device.dashboard?.endpoint_id
+    const generation = this.generation
+    if (!this.device.online || !workspace || !endpoint || this.syncing()) return
+    this.errorMessage = ''
     try {
       const native = await workspace.open()
-      if (version !== this.version) { return }
-      this.module = native.openMail()
-      this.subscription = this.module.watchStatus((update: MailStatusChanged) => {
-        if (version !== this.version) { return }
-        if (this.generation !== update.generation) {
-          this.generation = update.generation
-          this.expanded = false
-        }
-        this.endpointId = update.endpoint_id
-        this.ready = this.endpointId !== null
-        this.mail = update.status
-        this.activity = update.activity
-        this.errorMessage = ''
-      })
+      if (this.device.online && generation === this.generation) native.openMail().startSync(endpoint)
     } catch (error) {
-      if (version === this.version) { this.errorMessage = (error as Error).message }
-    }
-  }
-
-  private startSync(): void {
-    const endpoint = this.endpointId
-    if (!endpoint) { return }
-    try {
-      this.module?.startSync(endpoint)
-      this.errorMessage = ''
-    } catch (error) {
-      this.errorMessage = (error as Error).message
+      if (generation === this.generation) this.errorMessage = (error as Error).message
     }
   }
 
@@ -75,7 +54,7 @@ export struct MailCard {
 
   private syncing(): boolean {
     const phase = this.activity?.sync?.phase
-    return !this.ready || !!this.activity?.receiving ||
+    return !this.device.dashboard || !!this.activity?.receiving ||
       (!!phase && phase !== 'completed' && phase !== 'failed' && !this.activity?.error)
   }
 
@@ -121,5 +100,6 @@ export struct MailCard {
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(PAGE_INSET)
       .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
+      .grayscale(this.device.online ? 0 : 1).opacity(this.device.online ? 1 : 0.65).enabled(this.device.online)
   }
 }

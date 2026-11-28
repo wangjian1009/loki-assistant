@@ -5,7 +5,6 @@ import { DeviceStatus } from '../panels/device/DeviceStatus'
 import { MailCard } from '../panels/mail/MailCard'
 import { SlackCard } from '../panels/slack/SlackCard'
 import { CurrentDevicePanelContext, CurrentDevicePanelRegistry } from './CurrentDevicePanel'
-import { CurrentDeviceState } from './CurrentDeviceState'
 
 function createAppLaunchers(): AppLauncherRegistry {
   const apps = new AppLauncherRegistry()
@@ -22,7 +21,7 @@ const apps = createAppLaunchers()
 
 @Builder
 function launcherPanel(context: CurrentDevicePanelContext) {
-  AppLauncherPanel({ registry: apps, editing: context.editing })
+  AppLauncherPanel({ device: context.device, registry: apps, editing: context.editing })
 }
 
 @Builder
@@ -32,12 +31,12 @@ function devicePanel(context: CurrentDevicePanelContext) {
 
 @Builder
 function mailPanel(context: CurrentDevicePanelContext) {
-  MailCard({ workspace: context.device.workspace })
+  MailCard({ device: context.device })
 }
 
 @Builder
 function slackPanel(context: CurrentDevicePanelContext) {
-  SlackCard({ workspace: context.device.workspace })
+  SlackCard({ device: context.device })
 }
 
 @Builder
@@ -45,18 +44,14 @@ function agentShellPanel(context: CurrentDevicePanelContext) {
   AgentShellPanel({ device: context.device })
 }
 
-function isOnline(device: CurrentDeviceState): boolean {
-  return device.hasStatus && device.current?.status === 'online' && !!device.workspace
-}
-
 export function createCurrentDevicePanels(): CurrentDevicePanelRegistry {
   const panels = new CurrentDevicePanelRegistry()
   panels.register({ id: 'launcher', title: '应用启动器', supportsEditing: true, render: wrapBuilder(launcherPanel) })
   panels.register({ id: 'device', title: '设备信息', supportsEditing: false, render: wrapBuilder(devicePanel) })
   panels.register({ id: 'mail', title: '邮件收件箱', supportsEditing: false,
-    isAvailable: isOnline, render: wrapBuilder(mailPanel) })
+    render: wrapBuilder(mailPanel) })
   panels.register({ id: 'slack', title: 'Slack 新消息', supportsEditing: false,
-    isAvailable: isOnline, render: wrapBuilder(slackPanel) })
+    render: wrapBuilder(slackPanel) })
   panels.register({ id: 'agent-shell', title: 'Agent Shell', supportsEditing: false,
     render: wrapBuilder(agentShellPanel) })
   return panels
