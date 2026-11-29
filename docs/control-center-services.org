@@ -110,6 +110,7 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | GET | ~/xbloom/recipes/{id}~ | 按 Org ID 查询结构化配方 |
 | POST | ~/xbloom/recipes~ | 在当天日记中新建配方 |
 | PUT | ~/xbloom/recipes/{id}~ | 修改日记配方 |
+| POST | ~/xbloom/sync~ | 与已绑定设备同步配方和冲煮日志 |
 | POST | ~/emacs/activate~ | 显示 Emacs 或通过 buffer 查询参数定位目标 |
 | POST | ~/emacs/receiver/status~ | 接收 Emacs 业务状态并通过 Rust 接口发布 |
 | POST | ~/emacs/receiver/notification~ | 接收 Emacs 通知上报，默认展示 macOS 系统通知 |
@@ -592,7 +593,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 
 * xBloom 模块
 
-四个接口均通过本机 loopback 调用。services 定义版本化 JSON 协议，并通过 Emacs gateway 将请求转交 ~loki-assistant-xbloom-service~ 。Emacs 从 Org-roam 索引按文件级标签 ~xbloom-lib~ 找到配方库文件，并从 ~org-roam-dailies-directory~ 枚举日记文件。Emacs 读取磁盘上已保存的 Org 内容，解析带 ~ID~ 及“冲煮参数”和“分段注水”子标题的条目。配方库使用一级标题，带 ~noexport~ 标签的模板条目会被跳过。 [[file:xbloom-recipes.org][Org 配方格式]]
+~/xbloom/recipes~ 下的接口供本机调用。~POST /xbloom/sync~ 允许本机和已绑定设备调用。配方操作通过 Emacs gateway 交给 ~loki-assistant-xbloom-service~ 。Emacs 从 Org-roam 索引按文件级标签 ~xbloom-lib~ 找到配方库文件，并从 ~org-roam-dailies-directory~ 枚举日记文件。Emacs 读取磁盘上已保存的 Org 内容，解析带 ~ID~ 及“冲煮参数”和“分段注水”子标题的条目。配方库使用一级标题，带 ~noexport~ 标签的模板条目会被跳过。 [[file:xbloom-recipes.org][Org 配方格式]]
 
 ** 查询
 
@@ -639,6 +640,28 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
   }
 }
 #+end_src
+
+** 手机同步
+
+~POST /xbloom/sync~ 接收 JSON 对象。传入 ~{}~ 即拉取快照。可选的 ~change~ 提交一项配方修改，可选的 ~entries~ 一次最多追加 50 条冲煮日志。成功返回 HTTP 200，JSON 包含 ~api_version~ （~"1"~）、完整 ~recipes~ 和完整 ~entries~ ，响应使用 ~Cache-Control: no-store~ 。配方同查询结果，每条额外提供 ~revision~ 。客户端在再次提交该条目的修改时使用该版本字符串。
+
+| ~change.kind~ | 请求字段 | 操作 |
+|---------------+----------+------|
+| ~create~ | ~id~ 、 ~recipe~ 、可选 ~based_on_id~ | 用手机生成的 UUID v4 作为 Org ID，在电脑当天日记中新建配方。~based_on_id~ 指向来源配方。 |
+| ~update~ | ~id~ 、 ~base_revision~ 、 ~recipe~ | 使用最近拉取的 ~revision~ 提交完整配方数据。仅可更新日记配方。 |
+
+同一个提交请求可重试。更新时若电脑当前版本已变化，或创建时该 ID 已用于不同版本，则返回 HTTP 409 ~recipe-conflict~ 。更新库配方返回 HTTP 409 ~recipe-read-only~ ，库配方可作为新建日记配方的来源。
+
+| ~entries~ 字段 | 类型与含义 |
+|----------------+------------|
+| ~id~ | 手机为每条记录生成的 UUID v4 |
+| ~brewed_at~ | 冲煮时间，Unix 毫秒整数 |
+| ~method~ | ~studio~ 为 Studio 冲煮，~manual~ 为手动记录 |
+| ~recipe_id~ | 配方的 Org ID，可为 ~null~ |
+| ~title~ | 冲煮记录的名称 |
+| ~note~ | 备注，可为 ~null~ |
+
+services 在 =~/.assistant/xbloom-brews.json= 保存冲煮日志，按 UUID 去重。相同 ID 的不同内容返回 HTTP 409 ~brew-entry-conflict~ 。返回的日志按时间倒序，时间相同按 ID 排序。配方和日志分别持久化，断线后可用原请求重试。
 
 * 密码管理模块
 

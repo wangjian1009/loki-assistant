@@ -171,6 +171,65 @@ export interface AgentShellConversationChange {
   message: string | null
 }
 
+export interface CoffeeBrewing {
+  cup_type: string | null
+  dose_g: number | null
+  water_ratio: number | null
+  water_ml: number | null
+  grinder_enabled: boolean | null
+  grind_size: number | null
+  rpm: number | null
+  bypass_enabled: boolean | null
+  bypass_ml: number | null
+  bypass_temp_c: number | null
+}
+export interface CoffeePour {
+  volume_ml: number | null
+  temperature_c: number | null
+  flow_ml_s: number | null
+  pattern: string | null
+  pause_s: number | null
+  vibrate_before: boolean | null
+  vibrate_after: boolean | null
+}
+export interface CoffeeRecipeData {
+  title: string
+  model: string | null
+  brewing: CoffeeBrewing
+  pours: CoffeePour[]
+}
+export interface CoffeeRecipe {
+  id: string
+  storage: string
+  revision: string
+  data: CoffeeRecipeData
+}
+export interface CoffeeBrewEntry {
+  id: string
+  brewed_at: number
+  method: 'studio' | 'manual'
+  recipe_id: string | null
+  title: string
+  note: string | null
+}
+export interface CoffeeSnapshot {
+  recipes: CoffeeRecipe[]
+  entries: CoffeeBrewEntry[]
+  pending: number
+}
+export interface CoffeeLocalError {
+  kind: 'storage' | 'input'
+  message: string
+}
+export interface CoffeeRemoteError {
+  kind: 'remote'
+  error: ResponsError
+}
+export interface CoffeeResult {
+  snapshot?: CoffeeSnapshot
+  error?: CoffeeLocalError | CoffeeRemoteError
+}
+
 export interface CachedAttachment {
   path: string
   name: string
@@ -188,6 +247,7 @@ export class Workspace {
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
   openMail(): Mail
+  openCoffee(directory: string): Coffee
   openAlert(): Alert
   openSlack(): Slack
   openAgentShell(): AgentShell
@@ -240,6 +300,20 @@ export class Slack {
   private constructor()
   watchStatus(changed: (snapshot: SlackStatusChanged) => void): StatusSubscription
   markRead(endpointId: string, conversationId: string, throughTs: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
+}
+
+export class Coffee {
+  private constructor()
+  snapshot(endpoint: string): Promise<CoffeeResult>
+  sync(endpoint: string): Promise<CoffeeResult>
+  saveRecipe(endpoint: string, id: string | null, recipe: CoffeeRecipeData): Promise<CoffeeResult>
+  recordManual(endpoint: string, recipeId: string | undefined | null, title: string, note?: string | undefined | null): Promise<CoffeeResult>
+  brew(endpoint: string, recipeId: string, write: (bytes: Uint8Array) => Promise<boolean>, read: (timeout: number) => Promise<Uint8Array | null>, ready: () => void, complete: (result: CoffeeResult) => void): CoffeeBrew
+}
+
+export class CoffeeBrew {
+  private constructor()
+  cancel(): void
 }
 
 export class AgentShell {

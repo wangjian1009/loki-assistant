@@ -111,5 +111,38 @@
                          '("official")))
           (should (equal (alist-get 'recipes empty) [])))))))
 
+(ert-deftest loki-assistant-xbloom-service-test-sync-replays-and-rejects-stale-recipes ()
+  (loki-assistant-doc-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (org-roam-dailies-capture-templates
+            '(("d" "日记" entry "* %?"
+               :target (file+head "%<%Y>/%<%m>/%<%F>.org" "#+TITLE: 日记\n"))))
+           (id "ec18d388-b063-461c-aba5-02ce5863ebd6")
+           (create `((operation . "sync") (fingerprint . "create")
+                     (change . ((kind . "create") (id . ,id)
+                                (recipe . ((title . "手机配方")))))))
+           (sync (lambda (request)
+                   (loki-assistant-xbloom-service-test--request (json-serialize request))))
+           (first (funcall sync create))
+           (saved (aref (alist-get 'recipes (alist-get 'result first)) 0))
+           (revision (alist-get 'revision saved))
+           (update `((operation . "sync") (fingerprint . "update")
+                     (change . ((kind . "update") (id . ,id)
+                                (base_revision . ,revision)
+                                (recipe . ((title . "手机修改"))))))))
+      (should (equal (alist-get 'id saved) id))
+      (should (equal (funcall sync create) first))
+      (let ((updated (funcall sync update)))
+        (should (alist-get 'result updated))
+        (should (equal (funcall sync update) updated))
+        (should (equal (alist-get 'error (funcall sync create)) "recipe-conflict")))
+      (funcall sync `((operation . "update") (id . ,id)
+                      (recipe . ((title . "电脑修改")))))
+      (should (equal (alist-get 'error (funcall sync update)) "recipe-conflict"))
+      (let* ((pulled (funcall sync '((operation . "sync"))))
+             (recipe (aref (alist-get 'recipes (alist-get 'result pulled)) 0)))
+        (should-not (equal (alist-get 'revision recipe) revision))
+        (should (equal (alist-get 'title (alist-get 'data recipe)) "电脑修改"))))))
+
 (provide 'loki-assistant-xbloom-service-tests)
 ;;; loki-assistant-xbloom-service-tests.el ends here

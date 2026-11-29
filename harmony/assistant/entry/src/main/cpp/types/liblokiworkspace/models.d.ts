@@ -169,3 +169,62 @@ export interface AgentShellConversationChange {
   splices: AgentShellConversationSplice[]
   message: string | null
 }
+
+export interface CoffeeBrewing {
+  cup_type: string | null
+  dose_g: number | null
+  water_ratio: number | null
+  water_ml: number | null
+  grinder_enabled: boolean | null
+  grind_size: number | null
+  rpm: number | null
+  bypass_enabled: boolean | null
+  bypass_ml: number | null
+  bypass_temp_c: number | null
+}
+export interface CoffeePour {
+  volume_ml: number | null
+  temperature_c: number | null
+  flow_ml_s: number | null
+  pattern: string | null
+  pause_s: number | null
+  vibrate_before: boolean | null
+  vibrate_after: boolean | null
+}
+export interface CoffeeRecipeData {
+  title: string
+  model: string | null
+  brewing: CoffeeBrewing
+  pours: CoffeePour[]
+}
+export interface CoffeeRecipe {
+  id: string
+  storage: string
+  revision: string
+  data: CoffeeRecipeData
+}
+export interface CoffeeBrewEntry {
+  id: string
+  brewed_at: number
+  method: 'studio' | 'manual'
+  recipe_id: string | null
+  title: string
+  note: string | null
+}
+export interface CoffeeSnapshot {
+  recipes: CoffeeRecipe[]
+  entries: CoffeeBrewEntry[]
+  pending: number
+}
+export interface CoffeeLocalError {
+  kind: 'storage' | 'input'
+  message: string
+}
+export interface CoffeeRemoteError {
+  kind: 'remote'
+  error: ResponsError
+}
+export interface CoffeeResult {
+  snapshot?: CoffeeSnapshot
+  error?: CoffeeLocalError | CoffeeRemoteError
+}

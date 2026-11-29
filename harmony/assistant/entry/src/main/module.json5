@@ -16,6 +16,11 @@
       },
       {
         "name": "ohos.permission.GET_NETWORK_INFO"
+      },
+      {
+        "name": "ohos.permission.ACCESS_BLUETOOTH",
+        "reason": "$string:coffee_bluetooth_reason",
+        "usedScene": { "abilities": ["CoffeeAbility"], "when": "inuse" }
       }
     ],
     "abilities": [

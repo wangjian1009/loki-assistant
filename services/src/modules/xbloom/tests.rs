@@ -66,6 +66,17 @@ impl CommandRunner for Runner {
                     assert_eq!(request["recipe"]["pours"][0]["pause_s"], 0.0);
                     json!({"recipe":recipe,"indexed":true})
                 }
+                "sync" => {
+                    if !request["change"].is_null() {
+                        assert_eq!(request["change"]["kind"], "update");
+                        assert_eq!(request["change"]["id"], "日记配方");
+                        assert_eq!(request["change"]["base_revision"], "a".repeat(64));
+                        assert_eq!(request["fingerprint"].as_str().unwrap().len(), 64);
+                    }
+                    let mut recipe = recipe;
+                    recipe["revision"] = json!("b".repeat(64));
+                    json!({"recipes":[recipe]})
+                }
                 op => panic!("意外的 Emacs 操作 {op}"),
             };
             let encoded = STANDARD.encode(serde_json::to_vec(&json!({"result":result})).unwrap());
@@ -81,8 +92,7 @@ impl CommandRunner for Runner {
     }
 }
 
-#[tokio::test]
-async fn recipe_routes_forward_structured_data_to_emacs() {
+fn service(log: Option<PathBuf>) -> XbloomService {
     let mut metadata = EmacsConfig::metadata();
     metadata.items[0].default = Some(json!("/fake/emacsclient"));
     let gateway = EmacsService::with_runner(
@@ -92,7 +102,12 @@ async fn recipe_routes_forward_structured_data_to_emacs() {
         Arc::new(Runner),
         Duration::from_secs(2),
     );
-    let router = XbloomService::new(Arc::new(gateway)).router();
+    XbloomService::new(Arc::new(gateway), log)
+}
+
+#[tokio::test]
+async fn recipe_routes_forward_structured_data_to_emacs() {
+    let router = service(None).router();
     let id = "%E6%97%A5%E8%AE%B0%E9%85%8D%E6%96%B9";
     let detail = format!("/xbloom/recipes/{id}");
     let data = json!({
@@ -145,5 +160,65 @@ async fn recipe_routes_forward_structured_data_to_emacs() {
         assert_eq!(recipe["id"], "日记配方");
         assert_eq!(recipe["data"]["brewing"]["dose_g"], 15.5);
         assert_eq!(recipe["data"]["brewing"]["grinder_enabled"], false);
+    }
+}
+
+#[tokio::test]
+async fn paired_sync_persists_brew_entries_and_rejects_conflicting_replays() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("brew.json");
+    let mut router = service(Some(path.clone())).router();
+    let entry = json!({
+        "id": "ec18d388-b063-461c-aba5-02ce5863ebd6",
+        "brewed_at": 1700000000000_u64,
+        "method": "studio",
+        "recipe_id": "日记配方",
+        "title": "中文咖啡"
+    });
+    let mutation = json!({
+        "kind": "update",
+        "id": "日记配方",
+        "base_revision": "a".repeat(64),
+        "recipe": {"title": "中文咖啡"}
+    });
+    let request = json!({"entries": [entry], "change": mutation});
+    let mut changed = entry.clone();
+    changed["title"] = json!("冲突日志");
+    for (restart, body, status) in [
+        (false, request.clone(), StatusCode::OK),
+        (false, request, StatusCode::OK),
+        (true, json!({}), StatusCode::OK),
+        (false, json!({"entries": [changed]}), StatusCode::CONFLICT),
+        (
+            false,
+            json!({"change": {"kind": "update", "id": "日记配方", "base_revision": "invalid", "recipe": {"title":"中文咖啡"}}}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        if restart {
+            router = service(Some(path.clone())).router();
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/xbloom/sync")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        if status == StatusCode::OK {
+            assert_eq!(payload["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(payload["entries"][0]["id"], entry["id"]);
+            assert_eq!(payload["entries"][0]["title"], entry["title"]);
+            assert_eq!(payload["recipes"][0]["revision"], "b".repeat(64));
+        } else if status == StatusCode::CONFLICT {
+            assert_eq!(payload["error"]["code"], "brew-entry-conflict");
+        }
     }
 }

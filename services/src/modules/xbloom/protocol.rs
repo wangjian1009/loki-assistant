@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +103,66 @@ pub(super) struct Update {
     pub recipe: RecipeData,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sync {
+    pub change: Option<Change>,
+    #[serde(default)]
+    pub entries: Vec<BrewEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Change {
+    Create {
+        id: Uuid,
+        recipe: RecipeData,
+        based_on_id: Option<String>,
+    },
+    Update {
+        id: String,
+        base_revision: String,
+        recipe: RecipeData,
+    },
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BrewEntry {
+    pub id: Uuid,
+    pub brewed_at: u64,
+    method: BrewMethod,
+    pub recipe_id: Option<String>,
+    pub title: String,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BrewMethod {
+    Studio,
+    Manual,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SyncedRecipe {
+    #[serde(flatten)]
+    recipe: Recipe,
+    revision: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct SyncedRecipes {
+    recipes: Vec<SyncedRecipe>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Synced {
+    #[serde(flatten)]
+    pub recipes: SyncedRecipes,
+    pub entries: Vec<BrewEntry>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Query {
@@ -111,10 +172,23 @@ pub(super) struct Query {
 #[derive(Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum Request {
-    List { q: Option<String> },
-    Get { id: String },
-    Create { info: Create },
-    Update { id: String, recipe: RecipeData },
+    List {
+        q: Option<String>,
+    },
+    Get {
+        id: String,
+    },
+    Create {
+        info: Create,
+    },
+    Update {
+        id: String,
+        recipe: RecipeData,
+    },
+    Sync {
+        change: Option<Change>,
+        fingerprint: Option<String>,
+    },
 }
 
 #[derive(Deserialize, Serialize)]

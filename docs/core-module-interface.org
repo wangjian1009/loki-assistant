@@ -188,6 +188,10 @@ impl SseEvent for SyncEvent {
 }
 #+end_src
 
+** xBloom 同步
+
+~POST /xbloom/sync~ 属于 ~xbloom~ 模块，声明 ~access = "paired"~ 。手机通过 Network 提交待同步配方和冲煮日志，再用服务返回的快照更新本地副本。Emacs 维护 Org 配方及版本校验，services 维护按 UUID 去重的冲煮日志。 [[file:control-center-services.org::*手机同步][xBloom 同步协议]]
+
 * 配置
 ** 程序接口
 #+begin_src rust

@@ -10,9 +10,13 @@ use axum::{
 };
 use loki_services_macros::loki_api;
 
+use uuid::Version;
+
 use super::{
     XbloomService,
-    protocol::{self, Create, Detail, Failure, List, Recipe, Request, Saved, Update},
+    protocol::{
+        self, Change, Create, Detail, Failure, List, Recipe, Request, Saved, Sync, Synced, Update,
+    },
     service::Error,
 };
 use crate::{
@@ -150,6 +154,60 @@ async fn update(
     Ok(reply(result))
 }
 
+#[loki_api(
+    module = "xbloom",
+    mount = "XbloomService",
+    id = "sync-recipes",
+    method = "POST",
+    path = "/xbloom/sync",
+    access = "paired",
+    summary = "同步咖啡配方和冲煮日志",
+    description = "同步一项配方修改与一批冲煮日志，返回电脑保存的完整配方和日志。"
+)]
+async fn sync(
+    State(service): State<XbloomService>,
+    body: Result<Json<Sync>, JsonRejection>,
+) -> Result<Json<protocol::Response<Synced>>, Response> {
+    let Json(sync) = body.map_err(|_| invalid_request())?;
+    let change_valid = match &sync.change {
+        None => true,
+        Some(Change::Create {
+            id, based_on_id, ..
+        }) => {
+            id.get_version() == Some(Version::Random) && based_on_id.as_deref().is_none_or(valid_id)
+        }
+        Some(Change::Update {
+            id, base_revision, ..
+        }) => {
+            valid_id(id)
+                && base_revision.len() == 64
+                && base_revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }
+    };
+    if !change_valid || sync.entries.len() > 50 || !sync.entries.iter().all(valid_entry) {
+        return Err(invalid_request());
+    }
+    let result = service.sync(sync).await.map_err(error_response)?;
+    Ok(reply(result))
+}
+
+fn valid_entry(entry: &protocol::BrewEntry) -> bool {
+    entry.id.get_version() == Some(Version::Random)
+        && (1..=253_402_300_799_999).contains(&entry.brewed_at)
+        && entry.recipe_id.as_deref().is_none_or(valid_id)
+        && !entry.title.trim().is_empty()
+        && entry.title.len() <= 512
+        && !entry.title.chars().any(char::is_control)
+        && entry.note.as_ref().is_none_or(|note| {
+            note.len() <= 2048
+                && !note
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+        })
+}
+
 fn reply<T>(result: T) -> Json<protocol::Response<T>> {
     Json(protocol::Response {
         api_version: API_VERSION,
@@ -196,6 +254,18 @@ fn error_response(error: Error) -> Response {
             "xbloom-transport-failed",
             "无法将配方请求交给 Emacs。",
         ),
+        Error::BrewEntryConflict => (
+            S::CONFLICT,
+            Business,
+            "brew-entry-conflict",
+            "相同冲煮日志 ID 已保存了不同内容。",
+        ),
+        Error::BrewStorage => (
+            S::INTERNAL_SERVER_ERROR,
+            Services,
+            "brew-storage-failed",
+            "无法读取或保存冲煮日志。",
+        ),
         Error::Business(failure) => match failure {
             InvalidRequest => (
                 S::BAD_REQUEST,
@@ -213,7 +283,7 @@ fn error_response(error: Error) -> Response {
                 S::CONFLICT,
                 Business,
                 "recipe-conflict",
-                "多个配方使用了相同的 Org ID。",
+                "配方已发生变化或 Org ID 重复，请检查后重试。",
             ),
             RecipeReadOnly => (
                 S::CONFLICT,

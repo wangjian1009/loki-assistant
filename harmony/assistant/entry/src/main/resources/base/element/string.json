@@ -21,6 +21,10 @@
       "value": "咖啡管理"
     },
     {
+      "name": "coffee_bluetooth_reason",
+      "value": "连接 xBloom Studio 并发送冲煮配方"
+    },
+    {
       "name": "agent_viewer_title",
       "value": "AI 远程对话"
     }

@@ -1,3 +1,4 @@
+mod brew_log;
 mod protocol;
 mod routes;
 mod service;
@@ -13,6 +14,6 @@ use crate::modules::discover::registry::ModuleRegistration;
 static XBLOOM_MODULE: ModuleRegistration = ModuleRegistration {
     id: "xbloom",
     name: "xBloom",
-    description: "查询 Org 配方库和日记中的咖啡配方，并在日记中新建和修改配方。",
+    description: "查询 Org 配方库和日记，并与已绑定设备同步配方和冲煮日志。",
     version: env!("CARGO_PKG_VERSION"),
 };

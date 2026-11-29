@@ -17,6 +17,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
+xbloom-device = { version = "0.1.0", path = "../../../../../../library/xbloom/device" }
+xbloom-recipes = { version = "0.1.0", path = "../../../../../../library/xbloom/recipes" }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 base64 = "0.22"

@@ -168,8 +168,8 @@
                              (loki-assistant-xbloom-service--recipe-p headline daily))
                     (funcall visit headline file daily)))))))))))
 
-(defun loki-assistant-xbloom-service--find (id)
-  "查找 ID 对应的唯一配方，返回配方、文件和标题位置。"
+(defun loki-assistant-xbloom-service--find (id &optional missing-ok)
+  "查找 ID 对应的唯一配方及其位置。MISSING-OK 允许配方不存在。"
   (let (found)
     (loki-assistant-xbloom-service--scan
      (lambda (headline file daily)
@@ -177,7 +177,9 @@
        (setq found (list (loki-assistant-xbloom-service--record headline daily)
                          file (org-element-property :begin headline))))
      id)
-    (or found (loki-assistant-xbloom-service--fail "recipe-not-found"))))
+    (if (or found missing-ok)
+        found
+      (loki-assistant-xbloom-service--fail "recipe-not-found"))))
 
 (defun loki-assistant-xbloom-service--list (request)
   "返回符合 REQUEST 查询条件的所有配方。"
@@ -320,8 +322,23 @@
         t)
     (error :false)))
 
-(defun loki-assistant-xbloom-service--create (info)
-  "将 INFO 中的配方写入当天日记。"
+(defun loki-assistant-xbloom-service--revision (recipe)
+  "为已保存的 RECIPE 生成用于同步的版本标识。"
+  (secure-hash 'sha256 (encode-coding-string (json-serialize recipe) 'utf-8)))
+
+(defun loki-assistant-xbloom-service--mark-sync (fingerprint saved)
+  "为当前配方保存同步请求 FINGERPRINT 及写入后的 SAVED 版本。"
+  (when fingerprint
+    (org-entry-put nil "XBLOOM_SYNC"
+                   (concat fingerprint ":" (loki-assistant-xbloom-service--revision saved)))))
+
+(defun loki-assistant-xbloom-service--synced-p (fingerprint recipe)
+  "判断当前标题中 RECIPE 是否已由同一 FINGERPRINT 写入。"
+  (equal (org-entry-get nil "XBLOOM_SYNC")
+         (concat fingerprint ":" (loki-assistant-xbloom-service--revision recipe))))
+
+(defun loki-assistant-xbloom-service--create (info &optional id fingerprint)
+  "将 INFO 中的配方写入日记，可沿用同步请求的 ID 和 FINGERPRINT。"
   (let ((recipe (plist-get info :recipe))
         (based-on (plist-get info :based_on_id))
         saved)
@@ -333,23 +350,25 @@
                 loki-assistant-xbloom-daily-template-key
                 (lambda ()
                   (let ((org-id-method 'uuid))
-                    (org-entry-put nil "ID" (org-id-new)))
+                    (org-entry-put nil "ID" (or id (org-id-new))))
                   (org-entry-put nil "SAVED_ON" (format-time-string "[%F]"))
                   (when based-on (org-entry-put nil "XBLOOM_BASED_ON" based-on))
-                  (setq saved (loki-assistant-xbloom-service--write recipe)))
+                  (setq saved (loki-assistant-xbloom-service--write recipe))
+                  (loki-assistant-xbloom-service--mark-sync fingerprint saved))
                 #'loki-assistant-xbloom-service--daily-failure)
              (error (loki-assistant-xbloom-service--fail "recipe-save-failed")))))
       `((recipe . ,saved) (indexed . ,(loki-assistant-xbloom-service--index file))))))
 
-(defun loki-assistant-xbloom-service--update (id recipe)
-  "完整更新日记中 ID 对应的配方字段。"
+(defun loki-assistant-xbloom-service--update (id recipe &optional base-revision fingerprint)
+  "更新日记中 ID 的 RECIPE，可校验 BASE-REVISION 并记录 FINGERPRINT。"
   (loki-assistant-xbloom-service--validate recipe)
   (pcase-let* ((`(,current ,file ,position) (loki-assistant-xbloom-service--find id))
                (enable-local-variables nil)
                (enable-local-eval nil)
                (org-roam-db-update-on-save nil)
                (visiting (org-find-base-buffer-visiting file))
-               (saved nil))
+               (saved nil)
+               (replayed nil))
     (unless (equal (alist-get 'storage current) "daily")
       (loki-assistant-xbloom-service--fail "recipe-read-only"))
     (loki-assistant-daily-check-buffer visiting #'loki-assistant-xbloom-service--daily-failure)
@@ -359,11 +378,50 @@
            (goto-char position)
            (unless (and (org-at-heading-p) (equal id (org-entry-get nil "ID")))
              (loki-assistant-xbloom-service--daily-failure 'conflict))
-           (atomic-change-group
-             (setq saved (loki-assistant-xbloom-service--write recipe t))
-             (save-buffer))))
+           (let ((on-disk (loki-assistant-xbloom-service--record
+                           (loki-assistant-xbloom--headline) t)))
+             (cond
+              ((and fingerprint (loki-assistant-xbloom-service--synced-p fingerprint on-disk))
+               (setq saved on-disk replayed t))
+              ((and base-revision
+                    (not (equal base-revision (loki-assistant-xbloom-service--revision on-disk))))
+               (loki-assistant-xbloom-service--fail "recipe-conflict"))
+              (t
+               (atomic-change-group
+                 (setq saved (loki-assistant-xbloom-service--write recipe t))
+                 (loki-assistant-xbloom-service--mark-sync fingerprint saved)
+                 (save-buffer)))))))
       (error (loki-assistant-xbloom-service--fail "recipe-save-failed")))
-    `((recipe . ,saved) (indexed . ,(loki-assistant-xbloom-service--index file)))))
+    `((recipe . ,saved) (indexed . ,(or replayed (loki-assistant-xbloom-service--index file))))))
+
+(defun loki-assistant-xbloom-service--sync (request)
+  "应用 REQUEST 的配方操作并返回完整配方及版本。"
+  (when-let* ((change (plist-get request :change))
+              (fingerprint (plist-get request :fingerprint)))
+    (let ((id (plist-get change :id)))
+      (pcase (plist-get change :kind)
+        ("create"
+         (pcase (loki-assistant-xbloom-service--find id t)
+           ('nil (loki-assistant-xbloom-service--create change id fingerprint))
+           (`(,recipe ,file ,position)
+            (with-temp-buffer
+              (insert-file-contents file)
+              (delay-mode-hooks (org-mode))
+              (goto-char position)
+              (unless (and (equal (alist-get 'storage recipe) "daily")
+                           (equal (org-entry-get nil "ID") id)
+                           (loki-assistant-xbloom-service--synced-p fingerprint recipe))
+                (loki-assistant-xbloom-service--fail "recipe-conflict"))))))
+        ("update"
+         (loki-assistant-xbloom-service--update id (plist-get change :recipe)
+                                                 (plist-get change :base_revision) fingerprint))
+        (_ (loki-assistant-xbloom-service--fail "invalid-request")))))
+  (let ((recipes (alist-get 'recipes (loki-assistant-xbloom-service--list nil))))
+    `((recipes . ,(vconcat
+                   (seq-map (lambda (recipe)
+                              (cons (cons 'revision (loki-assistant-xbloom-service--revision recipe))
+                                    recipe))
+                            recipes))))))
 
 (defun loki-assistant-xbloom-service-request (file)
   "处理 FILE 中的配方 JSON 请求，返回 Base64 编码的 JSON。"
@@ -383,6 +441,7 @@
                                ("create" (loki-assistant-xbloom-service--create (plist-get request :info)))
                                ("update" (loki-assistant-xbloom-service--update
                                           (plist-get request :id) (plist-get request :recipe)))
+                               ("sync" (loki-assistant-xbloom-service--sync request))
                                (_ (loki-assistant-xbloom-service--fail "invalid-request"))))))
              (error (loki-assistant-xbloom-service--fail "recipe-read-failed"))))))
     (base64-encode-string (encode-coding-string (json-serialize reply) 'utf-8) t)))

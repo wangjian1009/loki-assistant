@@ -76,6 +76,7 @@ impl Services {
             None,
             llm::Monitor::memory(),
             None,
+            None,
         )
     }
 
@@ -126,6 +127,7 @@ impl Services {
         let notification = NotificationService::load(home.join(".cache/assistant/notification"))?;
         let llm_archive = home.join(".cache/assistant/llm/requests");
         let llm_monitor = llm::Monitor::load(config_path.with_file_name("llm-usage.json"))?;
+        let brew_log = config_path.with_file_name("xbloom-brews.json");
         crate::modules::slack::migrate_legacy_cache(&home.join(".cache"))?;
         let services = Self::with_config(
             config::service::ConfigService::load(config_path)?,
@@ -133,6 +135,7 @@ impl Services {
             Some(password_environment),
             llm_monitor,
             Some(llm_archive),
+            Some(brew_log),
         );
         services.llm.reload_authorization().await?;
         Ok(services)
@@ -144,6 +147,7 @@ impl Services {
         password_environment: Option<password::service::PasswordEnvironment>,
         llm_monitor: llm::Monitor,
         llm_archive: Option<PathBuf>,
+        brew_log: Option<PathBuf>,
     ) -> Self {
         let health = health::Module::new();
         let discover = discover::Module::new();
@@ -171,7 +175,7 @@ impl Services {
             Arc::clone(&status),
         );
         let doc = doc::DocService::new(emacs.service());
-        let xbloom = xbloom::XbloomService::new(emacs.service());
+        let xbloom = xbloom::XbloomService::new(emacs.service(), brew_log);
         let llm = Arc::new(llm::LlmService::new(
             Arc::clone(&base_config),
             llm_monitor,
