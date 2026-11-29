@@ -354,6 +354,7 @@ SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现�
 | 查看已登记的节点 | ~GET /data/webdav/WebDAVServer~ |
 | 查询已登记的公钥 | ~GET /status/webdav/node_id~ |
 | 查询已登记节点最近一次连接上报 | ~GET /status/webdav/connection~ ，读取 ~public_ip~ 和 ~port~ |
+| 查询在线节点已确认的目录访问地址 | ~GET /status/webdav/exports~ ，每项包含 ~name~ 和 ~url~ |
 | 新增或修改目录映射 | ~PUT /editing/webdav/directories/{name}~ 或 ~PATCH /editing/webdav/directories/{name}~ |
 | 撤销目录配置 | ~DELETE /editing/webdav/directories/{name}~ |
 

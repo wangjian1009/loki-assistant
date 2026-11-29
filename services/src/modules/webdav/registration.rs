@@ -27,7 +27,8 @@ use crate::modules::{
 
 use super::config::RegisteredNode;
 use super::{
-    ALERT_ID, CONNECTION, MODULE_ID, RETRY_DELAY, WebDav, config::WEB_DAV_SERVER, publish_node,
+    ALERT_ID, CONNECTION, EXPORTS, MODULE_ID, RETRY_DELAY, WebDav, config::WEB_DAV_SERVER,
+    publish_node,
 };
 
 const MAX_CONNECTIONS: usize = 32;
@@ -117,6 +118,7 @@ impl WebDav {
         let mut network = self.config.subscribe_module("network");
         loop {
             let mut conflicts = BTreeSet::new();
+            let mut sync = ActiveSync::default();
             let online = async {
                 let relay = self.config.value("network", "relay_url").await?;
                 let relay = relay.value.as_str().unwrap_or_default().trim();
@@ -127,7 +129,8 @@ impl WebDav {
                 let token = network::relay_token(&self.config).await?;
                 let endpoint =
                     endpoint(controller_key(&relay, &token), relay, &token, true).await?;
-                self.receive_nodes(endpoint, token, &mut conflicts).await
+                self.receive_nodes(endpoint, token, &mut conflicts, &mut sync)
+                    .await
             };
             let keep_running = tokio::select! {
                 change = network.recv() => change.is_some(),
@@ -141,6 +144,7 @@ impl WebDav {
                     }
                 },
             };
+            sync.update(self, None).await;
             for id in conflicts {
                 let _ = self.alert.clear(&conflict_alert(id)).await;
             }
@@ -155,6 +159,7 @@ impl WebDav {
         endpoint: Endpoint,
         token: String,
         alerts: &mut BTreeSet<EndpointId>,
+        sync: &mut ActiveSync,
     ) -> Result<()> {
         let mut configuration = self.config.subscribe_module(MODULE_ID);
         let mut presence = Presence::new(self.registered_id().await?);
@@ -163,7 +168,6 @@ impl WebDav {
         }
         let (events, mut receiver) = mpsc::channel(MAX_CONNECTIONS);
         let mut sessions = JoinSet::new();
-        let mut sync = ActiveSync::default();
         let mut retry = time::interval(RETRY_DELAY);
         loop {
             let (changed, is_network_event) = tokio::select! {
@@ -204,7 +208,7 @@ impl WebDav {
             {
                 let _ = self.status.publish(MODULE_ID, CONNECTION, json!({ "public_ip": active.node.connection.public_ip, "port": active.node.connection.port })).await;
             }
-            sync.update(self, active.map(|peer| &peer.connection));
+            sync.update(self, active).await;
             let conflicts: BTreeSet<_> = presence
                 .peers
                 .values()
@@ -234,6 +238,7 @@ impl WebDav {
             }
             *alerts = conflicts;
         }
+        sync.update(self, None).await;
         Ok(())
     }
 
@@ -286,25 +291,31 @@ impl WebDav {
 }
 
 #[derive(Default)]
-struct ActiveSync {
+pub(super) struct ActiveSync {
     id: Option<usize>,
     task: Option<JoinHandle<()>>,
 }
 
 impl ActiveSync {
-    fn update(&mut self, service: &Arc<WebDav>, active: Option<&Connection>) {
-        let id = active.map(Connection::stable_id);
+    async fn update(&mut self, service: &Arc<WebDav>, active: Option<&Peer>) {
+        let id = active.map(|peer| peer.connection.stable_id());
         if self.id == id {
             return;
         }
-        if let Some(task) = self.task.take() {
+        if let Some(task) = &mut self.task {
             task.abort();
+            let _ = task.await;
+            self.task = None;
+        }
+        if self.id.is_some() {
+            let _ = service.status.publish(MODULE_ID, EXPORTS, json!([])).await;
         }
         self.id = id;
-        self.task = active.map(|connection| {
-            let connection = connection.clone();
+        self.task = active.map(|peer| {
+            let connection = peer.connection.clone();
+            let http_port = peer.node.connection.port;
             let service = service.clone();
-            tokio::spawn(async move { service.maintain_directories(connection).await })
+            tokio::spawn(async move { service.maintain_directories(connection, http_port).await })
         });
     }
 }

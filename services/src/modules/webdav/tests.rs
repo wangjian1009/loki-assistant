@@ -559,7 +559,12 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
         let service = service.clone();
         async move {
             service
-                .receive_nodes(controller, token.to_owned(), &mut Default::default())
+                .receive_nodes(
+                    controller,
+                    token.to_owned(),
+                    &mut Default::default(),
+                    &mut Default::default(),
+                )
                 .await
         }
     });
@@ -577,6 +582,26 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     let directories = configure(&primary).await;
     assert_eq!(directories.len(), 1);
     assert_eq!(directories[0].name, "notes");
+    let has_exports = async |expected| {
+        status
+            .value("webdav", "exports")
+            .await
+            .is_ok_and(|status| status.value == expected)
+    };
+    let notes_export = json!([{"name": "notes", "url": "http://localhost:47322/dav/notes/"}]);
+    wait_for(async || has_exports(notes_export.clone()).await).await;
+    let (code, body) = request(
+        &status.router(),
+        "GET",
+        "/status/webdav/exports",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["value"],
+        notes_export
+    );
     let [password] = config
         .service()
         .read_record_passwords("webdav", "directories", "notes", ["password"])
@@ -594,6 +619,7 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     .await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(configure(&primary).await.is_empty());
+    wait_for(async || has_exports(json!([])).await).await;
     let directory_alert = async || {
         status
             .value("alert", "active")
@@ -630,6 +656,7 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     .await
     .expect("修复路径后应恢复导出");
     assert!(!directory_alert().await);
+    wait_for(async || has_exports(notes_export.clone()).await).await;
 
     let saved_node = config
         .service()
@@ -682,6 +709,7 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
 
     reconnected.close(0u32.into(), b"registered node offline");
     wait_for(async || !has_conflict().await).await;
+    wait_for(async || has_exports(json!([])).await).await;
     assert!(has_node(first.id()).await);
     let reconnected = announce(&first, &address, token, None).await.unwrap();
     wait_for(has_conflict).await;

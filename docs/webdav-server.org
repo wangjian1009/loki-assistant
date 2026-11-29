@@ -20,6 +20,8 @@ Loki WebDAV 是独立 Rust 节点。节点在部署主机上生成和保存身�
 3. services 只向已登记的在线节点下发目录与密码。运行时支持 ~Configure~ 批量应用目录配置、 ~CreateDirectory~ 创建目录和 ~SetPassword~ 更新密码。目录名允许 ASCII 字母、数字、下划线和连字符。目录密码以 ~loki-assistant/webdav/directories/<name>.gpg~ 保存，节点在内存用 Argon2id 哈希校验。更新密码时，待确认的加密条目和正式条目位于同一目录。升级时 services 将旧配置引用和对应密文迁到 ~loki-assistant/webdav/~ 。撤销目录配置后文件继续保存在 ~files/<name>/~ 。
 4. 普通 WebDAV 路径为 ~/dav/<name>/~ ，用户名为目录名，密码取自 services 的对应配置。HTTP 监听回环地址，可以通过 SSH 转发或已有 HTTPS 反向代理提供通用客户端入口。
 
+从本机调用 ~GET /status/webdav/exports~ 可查询在线节点已确认的目录。响应的 ~value~ 是数组，每项包含目录名 ~name~ 和访问地址 ~url~ ，格式为 ~http://localhost:<port>/dav/<name>/~ 。端口取自节点的 HTTP 监听端口。可在节点本机使用此地址，或将同一端口通过 SSH 转发到客户端本机后使用。没有在线导出时返回空数组。
+
 * 文件变更与同步
 
 通过配置接口修改本机同步目录时，配置监控点重新校验路径。校验失败会发出告警，并从下发的目录列表移除对应目录。节点收到更新后停止提供该目录的 WebDAV 访问，磁盘文件可供恢复。修正路径并提交成功后，services 清除告警，再次下发目录配置。

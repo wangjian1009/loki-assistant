@@ -1,5 +1,6 @@
 mod config;
 mod registration;
+mod status;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -16,7 +17,6 @@ use std::{
 use anyhow::{Context, Result};
 use axum::Router;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use loki_services_macros::loki_status;
 use loki_webdav_protocol::{Client, Directory};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -31,10 +31,7 @@ use crate::{
         config::service::{ConfigService, ModuleSubscription},
         discover::registry::{MODULE_DESCRIPTORS, ModuleRegistration},
         notification::{NotificationService, protocol::NotificationRequest},
-        status::{
-            StatusService,
-            model::{StatusFieldMetadata, StatusItemMetadata, StatusModuleMetadata, StatusSchema},
-        },
+        status::StatusService,
     },
     services::{EXTENSIONS, ExtensionFuture, ExtensionRegistration, ServiceExtension},
 };
@@ -43,6 +40,7 @@ const MODULE_ID: &str = "webdav";
 const ALERT_ID: &str = "webdav.sync";
 const NODE_ID: &str = "node_id";
 const CONNECTION: &str = "connection";
+const EXPORTS: &str = "exports";
 const RETRY_DELAY: Duration = Duration::from_secs(8);
 
 #[linkme::distributed_slice(MODULE_DESCRIPTORS)]
@@ -52,48 +50,6 @@ static DESCRIPTOR: ModuleRegistration = ModuleRegistration {
     description: "接收 WebDAV 节点的上线声明，管理目录访问并同步文件。",
     version: env!("CARGO_PKG_VERSION"),
 };
-
-#[loki_status]
-fn webdav_status() -> StatusModuleMetadata {
-    StatusModuleMetadata {
-        id: MODULE_ID.into(),
-        name: "WebDAV 同步".into(),
-        description: "已登记的 WebDAV 节点及其最近的连接信息。".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        items: vec![
-            StatusItemMetadata::new(
-                NODE_ID,
-                "节点 Endpoint ID",
-                "已登记节点的公钥。",
-                StatusSchema::string(),
-            )
-            .local_only(),
-            StatusItemMetadata::new(
-                CONNECTION,
-                "节点连接信息",
-                "由已认证的 WebDAV 节点报告的公网 IP 和 HTTP 端口。",
-                StatusSchema::Object {
-                    fields: vec![
-                        StatusFieldMetadata::new(
-                            "public_ip",
-                            "公网 IP",
-                            "节点报告的公网 IP，未知时为空。",
-                            StatusSchema::string(),
-                        )
-                        .nullable(),
-                        StatusFieldMetadata::new(
-                            "port",
-                            "WebDAV HTTP 端口",
-                            "节点上正在监听的 WebDAV HTTP 端口。",
-                            StatusSchema::Integer,
-                        ),
-                    ],
-                },
-            )
-            .local_only(),
-        ],
-    }
-}
 
 #[linkme::distributed_slice(EXTENSIONS)]
 static EXTENSION: ExtensionRegistration = ExtensionRegistration {
@@ -137,6 +93,7 @@ impl ServiceExtension for WebDav {
         Box::pin(async move {
             let mut active = BTreeSet::new();
             self.check_local_directories(&mut active).await;
+            let _ = self.status.publish(MODULE_ID, EXPORTS, json!([])).await;
             tokio::select! {
                 _ = self.stopping.notified() => {},
                 _ = self.manage_nodes() => {},
@@ -295,7 +252,7 @@ impl WebDav {
         std::future::pending().await
     }
 
-    async fn maintain_directories(&self, connection: iroh::endpoint::Connection) {
+    async fn maintain_directories(&self, connection: iroh::endpoint::Connection, http_port: u16) {
         let node = connection.remote_id();
         let client = Client::new(connection);
         let mut config = self.config.subscribe_module(MODULE_ID);
@@ -320,6 +277,20 @@ impl WebDav {
             .await;
             let result = match configured {
                 Ok(mappings) => {
+                    let exports: Vec<_> = mappings
+                        .iter()
+                        .map(|mapping| {
+                            let name = &mapping.directory.name;
+                            json!({
+                                "name": name,
+                                "url": format!("http://localhost:{http_port}/dav/{name}/"),
+                            })
+                        })
+                        .collect();
+                    let _ = self
+                        .status
+                        .publish(MODULE_ID, EXPORTS, json!(exports))
+                        .await;
                     let next = mappings
                         .iter()
                         .map(|mapping| mapping.directory.name.clone())

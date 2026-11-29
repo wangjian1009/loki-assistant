@@ -302,7 +302,7 @@ async fn recv(&mut self) -> Option<ConfigChange>;
 
 绑定设备的配置读取、写入结果和预检以元数据投影可公开的值，省略 ~Password~ 及密码引用类型。本机配置中心可通过专用的单字段接口显式读取或更新密码，字段路径与读写限制取自配置元数据。 [[file:config-module.org::*结构中的密码字段][配置密码接口]]
 
-独立业务模块可通过 ~EXTENSIONS~ 注册 ~ServiceExtension~ ，复用组合根注入的配置、状态和告警服务。 ~config_notification_router~ 挂载配置提交处理器， ~run~ 启动模块任务， ~stop~ 通知任务退出。WebDAV 模块用 ~#[loki_config]~ 声明节点记录和目录配置。模块验证上线声明，通过内部配置提交流程在 ~webdav.WebDAVServer~ 中保存 ~node_id~ 和可选的 ~public_ip~ ，随后经 iroh 向该节点下发目录配置。最近一次连接上报保存在内存中，通过本机状态项发布。 [[file:../services/src/services.rs][扩展注册和生命周期]]、[[file:control-center-services.org::*WebDAV 同步模块][WebDAV 同步模块]]
+独立业务模块可通过 ~EXTENSIONS~ 注册 ~ServiceExtension~ ，复用组合根注入的配置、状态和告警服务。 ~config_notification_router~ 挂载配置提交处理器， ~run~ 启动模块任务， ~stop~ 通知任务退出。WebDAV 模块用 ~#[loki_config]~ 声明节点记录和目录配置。模块验证上线声明，通过内部配置提交流程在 ~webdav.WebDAVServer~ 中保存 ~node_id~ 和可选的 ~public_ip~ ，随后经 iroh 向该节点下发目录配置。WebDAV 模块通过本机状态项发布最近一次连接上报，以及在线节点已确认的目录访问地址。 [[file:../services/src/services.rs][扩展注册和生命周期]]、[[file:control-center-services.org::*WebDAV 同步模块][WebDAV 同步模块]]
 
 带通知的配置记录可以注册 ~ConfigItemOptions::generate_password~ 。首次创建记录时，配置中心先校验调用方提交的字段，再调用生成函数填充缺省密码字段。生成值与显式提交的密码一样进入 GPG 暂存与提交事务。已有记录及待确认重试沿用原有凭据。 [[file:../services/src/modules/config/model.rs][配置项编译期选项]]
 
