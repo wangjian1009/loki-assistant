@@ -20,7 +20,7 @@ export function isPreviewImage(mime: string): boolean {
 @Component
 export struct ConversationAttachmentPreview {
   @Prop attachment: ViewerAttachment
-  @Prop orgSource?: string
+  @Prop orgSource: string | undefined = undefined
   parseDocument: (source: string, format: string) => string = () => ''
   onClose: () => void = () => {}
   @State private notice: string = ''
@@ -54,6 +54,7 @@ export struct ConversationAttachmentPreview {
   private async save(): Promise<void> {
     if (this.saving) return
     this.saving = true
+    let message = '附件已保存'
     try {
       const context = this.getUIContext().getHostContext()
       if (!context) throw new Error('无法取得应用上下文')
@@ -67,11 +68,15 @@ export struct ConversationAttachmentPreview {
       } finally {
         await fileIo.close(target)
       }
-      this.getUIContext().getPromptAction().showToast({ message: '附件已保存' })
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '无法保存附件，请重试' })
+      message = '无法保存附件，请重试'
     } finally {
       this.saving = false
+    }
+    try {
+      this.getUIContext().getPromptAction().showToast({ message })
+    } catch (_) {
+      console.warn(message)
     }
   }
 

@@ -102,23 +102,19 @@ function blockLabel(kind: string): string {
 @Observed
 class MessageRow {
   readonly key: string
-  readonly previewSessionId?: string
   content: ConversationRow
 
-  constructor(conversationKey: number | string, content: ConversationRow, previewSessionId?: string) {
+  constructor(conversationKey: number | string, content: ConversationRow) {
     this.key = `${conversationKey}/${content.id}`
-    this.previewSessionId = previewSessionId
     this.content = content
   }
 
-  update(next: ConversationRow): boolean {
+  update(next: ConversationRow): void {
     const current = this.content
     if (current.kind !== next.kind || current.title !== next.title || current.text !== next.text ||
         current.depth !== next.depth || current.foldable !== next.foldable || current.collapsed !== next.collapsed) {
       this.content = next
-      return true
     }
-    return false
   }
 }
 
@@ -211,7 +207,7 @@ export struct AgentViewerScreen {
   @Prop @Watch('resetConversation') conversationKey: number = 0
   @Prop sessions: ViewerSession[] = []
   @Prop agents: ViewerAgent[] = []
-  @Prop adjacentViews: ViewerSessionPreview[] = []
+  @Prop @Watch('refreshPreviewRows') adjacentViews: ViewerSessionPreview[] = []
   @Prop @Watch('refreshRows') blocks: ViewerBlock[] = []
   @Prop commandState: ViewerCommandState = {}
   @Prop modelName: string = ''
@@ -232,6 +228,9 @@ export struct AgentViewerScreen {
     () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   @State private rows: MessageRow[] = []
+  @State private previewRows: MessageRow[] = []
+  @State private previewSession: string = ''
+  private resetSession: string = ''
   private readonly folds: Map<string, boolean> = new Map()
   @State private draft: string = ''
   @State private composerFocused: boolean = false
@@ -245,10 +244,13 @@ export struct AgentViewerScreen {
   private sessionWidth: number = 0
   private followTimer: number = -1
   private following: boolean = true
-  private readonly history: Scroller = new Scroller()
+  private readonly histories: Map<string, Scroller> = new Map()
   private readonly composerInput: TextInputController = new TextInputController()
 
-  aboutToAppear(): void { this.refreshRows() }
+  aboutToAppear(): void {
+    this.resetSession = this.sessionId
+    this.refreshRows()
+  }
 
   aboutToDisappear(): void {
     clearTimeout(this.followTimer)
@@ -258,7 +260,8 @@ export struct AgentViewerScreen {
 
   private resetConversation(): void {
     this.folds.clear()
-    this.rows = []
+    const sameSession = this.resetSession === this.sessionId
+    this.resetSession = this.sessionId
     this.following = true
     this.draft = ''
     this.activeCommand = null
@@ -266,24 +269,38 @@ export struct AgentViewerScreen {
     this.sendError = ''
     this.attachmentDownloads = new Map()
     this.preview = null
-    this.refreshRows()
+    if (sameSession) {
+      this.rows = []
+      this.refreshRows()
+    } else {
+      this.followLatest()
+    }
   }
 
   private refreshRows(): void {
+    this.rows = this.updateRows(this.blocks, this.folds, this.rows, this.conversationKey)
+    this.followLatest()
+  }
+
+  private updateRows(blocks: ViewerBlock[], folds: Map<string, boolean>, previous: MessageRow[],
+    key: number | string): MessageRow[] {
     const existing = new Map<string, MessageRow>()
-    this.rows.forEach(row => existing.set(row.content.id, row))
-    let contentChanged = false
-    const rows = conversationRows(this.blocks, this.folds).map((content: ConversationRow): MessageRow => {
+    previous.forEach(row => existing.set(row.content.id, row))
+    const rows = conversationRows(blocks, folds).map((content: ConversationRow): MessageRow => {
       const row = existing.get(content.id)
-      if (!row) return new MessageRow(this.conversationKey, content)
-      if (row.update(content)) contentChanged = true
+      if (!row) return new MessageRow(key, content)
+      row.update(content)
       return row
     })
-    if (rows.length !== this.rows.length || rows.some((row, index) => row !== this.rows[index])) {
-      this.rows = rows
-      contentChanged = true
-    }
-    if (contentChanged) this.followLatest()
+    return rows.length !== previous.length || rows.some((row, index) => row !== previous[index]) ? rows : previous
+  }
+
+  private history(id: string): Scroller {
+    const existing = this.histories.get(id)
+    if (existing) return existing
+    const scroller = new Scroller()
+    this.histories.set(id, scroller)
+    return scroller
   }
 
   private followLatest(): void {
@@ -291,7 +308,7 @@ export struct AgentViewerScreen {
     this.followTimer = setTimeout(() => {
       this.followTimer = -1
       if (this.following && this.rows.length > 0) {
-        this.history.scrollToIndex(this.rows.length - 1, false, ScrollAlign.END)
+        this.history(this.sessionId).scrollToIndex(this.rows.length - 1, false, ScrollAlign.END)
       }
     }, 16)
   }
@@ -358,18 +375,44 @@ export struct AgentViewerScreen {
     return this.sessions[adjacentSessionIndex(current, this.sessions.length, direction)]
   }
 
-  private headerSession(interactive: boolean): string {
-    if (interactive) return this.sessionId
-    return this.switchingTo || (this.adjacentSession(this.slideDirection)?.id ?? '')
+  private pageIds(): string[] {
+    const adjacent = this.previewSession
+    return adjacent && adjacent !== this.sessionId ? [this.sessionId, adjacent] : [this.sessionId]
+  }
+
+  private isCurrent(id: string): boolean {
+    return id === this.sessionId
+  }
+
+  private refreshPreviewRows(id: string = this.previewSession): void {
+    if (!id) return
+    const blocks = this.adjacentViews.find(view => view.sessionId === id)?.blocks ?? []
+    this.previewRows = this.updateRows(blocks, new Map<string, boolean>(),
+      this.previewSession === id ? this.previewRows : [], id)
+    this.previewSession = id
+  }
+
+  private clearPreview(): void {
+    this.slideDirection = 0
+    this.previewSession = ''
+    this.previewRows = []
+  }
+
+  private pageOffset(id: string): number {
+    return this.sessionOffset + (this.isCurrent(id) ? 0 : this.slideDirection * this.sessionWidth)
   }
 
   private resetSessionOffset(): void {
-    if (this.sessionOffset === 0 || this.switchingTo) return
+    if (this.switchingTo) return
+    if (this.sessionOffset === 0) {
+      this.clearPreview()
+      return
+    }
     this.getUIContext().animateTo({
       duration: 160,
       curve: Curve.EaseOut,
       onFinish: () => {
-        if (this.sessionOffset === 0 && !this.switchingTo) this.slideDirection = 0
+        if (this.sessionOffset === 0 && !this.switchingTo) this.clearPreview()
       }
     }, () => {
       this.sessionOffset = 0
@@ -379,8 +422,12 @@ export struct AgentViewerScreen {
   private dragSession(event: GestureEvent): void {
     if (this.preview || this.switchingTo || this.sessions.length < 2 || this.sessionWidth <= 0) return
     const direction = event.offsetX < 0 ? 1 : -1
-    if (!this.adjacentSession(direction)) return
-    this.slideDirection = direction
+    if (this.slideDirection !== direction) {
+      const adjacent = this.adjacentSession(direction)
+      if (!adjacent) return
+      this.slideDirection = direction
+      this.refreshPreviewRows(adjacent.id)
+    }
     this.sessionOffset = Math.min(this.sessionWidth, Math.max(-this.sessionWidth, event.offsetX))
   }
 
@@ -394,7 +441,7 @@ export struct AgentViewerScreen {
 
   private switchSession(direction: number): void {
     if (this.preview || this.switchingTo) return
-    const next = this.adjacentSession(direction)
+    const next = this.slideDirection === direction ? this.selected(this.previewSession) : this.adjacentSession(direction)
     if (!next) {
       this.resetSessionOffset()
       return
@@ -407,6 +454,7 @@ export struct AgentViewerScreen {
     const outgoing = -direction * this.sessionWidth
     this.switchingTo = target
     this.slideDirection = direction
+    this.refreshPreviewRows(target)
     this.getUIContext().animateTo({
       duration: 205, curve: Curve.EaseOut, onFinish: () => {
         if (this.switchingTo !== target) return
@@ -416,33 +464,37 @@ export struct AgentViewerScreen {
           return
         }
         this.onSelect(target)
-        this.sessionChanged()
       }
     }, () => { this.sessionOffset = outgoing })
   }
 
   private sessionChanged(): void {
+    // 交接时沿用已显示的消息行及其富文本组件。
+    this.rows = this.isCurrent(this.previewSession) ? this.previewRows : []
     this.switchingTo = ''
-    this.slideDirection = 0
     this.sessionOffset = 0
+    this.clearPreview()
+    this.histories.forEach((_scroller, id) => {
+      if (!this.isCurrent(id)) this.histories.delete(id)
+    })
   }
 
   @Builder
-  private chatHeader(interactive: boolean) {
+  private chatHeader(id: string) {
     Column({ space: 2 }) {
       Row({ space: 10 }) {
         Row({ space: 6 }) {
-          if (this.selected(this.headerSession(interactive))?.agentId) {
-            AgentAvatar({ name: this.agent(this.headerSession(interactive))?.name ??
-              this.selected(this.headerSession(interactive))?.agentId ?? '',
-              source: this.agent(this.headerSession(interactive))?.icon ?? '', avatarSize: 20 })
+          if (this.selected(id)?.agentId) {
+            AgentAvatar({ name: this.agent(id)?.name ??
+              this.selected(id)?.agentId ?? '',
+              source: this.agent(id)?.icon ?? '', avatarSize: 20 })
           }
-          Text(this.selected(this.headerSession(interactive))?.title || this.title)
+          Text(this.selected(id)?.title || this.title)
             .fontSize(18).fontWeight(FontWeight.Medium)
             .fontColor(TEXT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
         }.layoutWeight(1)
         if (this.sessionActions) {
-          if (interactive) {
+          if (this.isCurrent(id)) {
             this.sessionActions()
           } else {
             Row({ space: 3 }) {
@@ -465,38 +517,38 @@ export struct AgentViewerScreen {
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           }.flexShrink(1).accessibilityGroup(true)
             .accessibilityText('电脑，' + this.connectionLabel + (this.reconnecting ? '，正在重新连接' : ''))
-          if (this.selected(this.headerSession(interactive))) {
+          if (this.selected(id)) {
             Row({ space: 5 }) {
-              AgentShellStatusIcon({ phase: this.headerPhase(interactive), iconSize: 12 })
+              AgentShellStatusIcon({ phase: this.headerPhase(id), iconSize: 12 })
                 .accessibilityLevel('no-hide-descendants')
-              Text(agentShellAppearance(this.headerPhase(interactive)).label)
-                .fontSize(12).fontColor(agentShellAppearance(this.headerPhase(interactive)).color)
+              Text(agentShellAppearance(this.headerPhase(id)).label)
+                .fontSize(12).fontColor(agentShellAppearance(this.headerPhase(id)).color)
             }.flexShrink(0)
           }
         }.layoutWeight(1)
-        if (this.selected(this.headerSession(interactive))) {
-          this.modelButton(interactive)
+        if (this.selected(id)) {
+          this.modelButton(id)
         }
       }.width('100%')
     }.width('100%').padding({ top: 5, bottom: 6 })
   }
 
   @Builder
-  private modelButton(interactive: boolean) {
+  private modelButton(id: string) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 4 }) {
-        Text((interactive && this.modelName) || '模型').fontSize(12).fontColor(ACCENT)
+        Text((this.isCurrent(id) && this.modelName) || '模型').fontSize(12).fontColor(ACCENT)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
         SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([ACCENT]).flexShrink(0)
       }.constraintSize({ maxWidth: 86 })
     }.height(20).constraintSize({ minWidth: 44 }).padding({ top: 0, bottom: 0, left: 8, right: 8 }).flexShrink(0)
       .backgroundColor(PANEL).borderRadius(6)
-      .accessibilityText(interactive && this.modelName ? `模型，${this.modelName}` : '模型')
-      .enabled(interactive && this.connected).onClick(() => { this.onOpenModel() })
+      .accessibilityText(this.isCurrent(id) && this.modelName ? `模型，${this.modelName}` : '模型')
+      .enabled(this.isCurrent(id) && this.connected).onClick(() => { this.onOpenModel() })
   }
 
-  private headerPhase(interactive: boolean): string {
-    return this.connected ? this.selected(this.headerSession(interactive))?.phase ?? 'unknown' : 'disconnected'
+  private headerPhase(id: string): string {
+    return this.connected ? this.selected(id)?.phase ?? 'unknown' : 'disconnected'
   }
 
   private agent(sessionId: string): ViewerAgent | undefined {
@@ -504,65 +556,63 @@ export struct AgentViewerScreen {
     return this.agents.find(agent => agent.id === id)
   }
 
-  private previewRows(id: string): MessageRow[] {
-    const blocks = this.adjacentViews.find(view => view.sessionId === id)?.blocks ?? []
-    return conversationRows(blocks, new Map<string, boolean>()).map(row => new MessageRow(id, row, id))
+  @Builder
+  private chat(id: string) {
+    Stack() {
+      List({ scroller: this.history(id), space: 8 }) {
+        ForEach(this.isCurrent(id) ? this.rows : this.previewRows, (row: MessageRow) => {
+          ListItem() {
+            ConversationMessage({ row: row, agentName: this.agent(id)?.name ?? '',
+              attachmentStatus: this.isCurrent(id) ? this.attachmentDownloads.get(row.content.id) : undefined,
+              readAttachment: (source: string): Promise<ViewerAttachment> => this.readAttachment(source, id),
+              parseDocument: this.parseDocument,
+              onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },
+              onOpenAttachment: (rowId: string, source: string): void => {
+                if (this.isCurrent(id)) this.openAttachment(rowId, source)
+              },
+              onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() } })
+          }
+        }, (row: MessageRow) => row.key)
+      }.width('100%').height('100%')
+        .contentStartOffset(12).contentEndOffset(COMPOSER_GAP).stackFromEnd(true)
+        .edgeEffect(EdgeEffect.None).scrollBar(this.isCurrent(id) ? BarState.Auto : BarState.Off)
+        .onAreaChange(() => { if (this.isCurrent(id)) this.followLatest() })
+        .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
+          if (this.isCurrent(id) && offset !== 0 && (source === ScrollSource.DRAG ||
+            source === ScrollSource.OTHER_USER_INPUT || source === ScrollSource.SCROLL_BAR)) this.following = false
+        })
+        .onScrollStop(() => {
+          if (this.isCurrent(id) && this.history(id).isAtEnd()) this.following = true
+        })
+      if (!this.isCurrent(id) && !this.adjacentViews.some(view => view.sessionId === id)) {
+        LoadingProgress().width(20).height(20).color(SECONDARY)
+      }
+    }.width('100%').layoutWeight(1)
   }
 
   @Builder
-  private adjacentPage() {
+  private sessionPage(id: string) {
     Column() {
-      this.chatHeader(false)
+      this.chatHeader(id)
       Divider().color(BORDER).strokeWidth(0.5)
-      if (this.adjacentViews.some(view => view.sessionId === this.headerSession(false))) {
-        List({ space: 8 }) {
-          ForEach(this.previewRows(this.headerSession(false)), (row: MessageRow) => {
-            ListItem() {
-              ConversationMessage({ row: row, agentName: this.agent(this.headerSession(false))?.name ?? '',
-                parseDocument: this.parseDocument,
-                readAttachment: (source: string): Promise<ViewerAttachment> => this.readAttachment(source, row.previewSessionId) })
-            }
-          }, (row: MessageRow) => row.key)
-        }.width('100%').layoutWeight(1)
-          .contentStartOffset(12).contentEndOffset(COMPOSER_GAP).stackFromEnd(true)
-        if (!this.adjacentViews.find(view => view.sessionId === this.headerSession(false))?.blocks.length) {
-          Text('暂无会话内容').width('100%').fontSize(13).fontColor(SECONDARY)
-            .padding({ top: 4, bottom: 4 })
-        }
-      } else {
-        Column() {
-          LoadingProgress().width(20).height(20).color(SECONDARY)
-        }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
+      this.chat(id)
+      if (this.isCurrent(id) && this.notice) {
+        Row({ space: 10 }) {
+          Text(this.notice).fontSize(13).fontColor(SECONDARY).layoutWeight(1)
+          if (this.sessionId && this.canRetry) {
+            Button('重试', { type: ButtonType.Normal }).fontSize(13).fontColor(ACCENT)
+              .height(44).backgroundColor(Color.Transparent).onClick(() => { this.onRetry() })
+          }
+        }.width('100%').padding({ top: 4, bottom: 4 })
+      } else if (!this.isCurrent(id) &&
+        this.adjacentViews.some(view => view.sessionId === id && view.blocks.length === 0)) {
+        Text('暂无会话内容').width('100%').fontSize(13).fontColor(SECONDARY)
+          .padding({ top: 4, bottom: 4 })
       }
     }.width('100%').height('100%').backgroundColor(BACKGROUND)
-      .hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
-      .translate({ x: this.sessionOffset + this.slideDirection * this.sessionWidth })
-  }
-
-  @Builder
-  private chat() {
-    List({ scroller: this.history, space: 8 }) {
-      ForEach(this.rows, (row: MessageRow) => {
-        ListItem() {
-          ConversationMessage({ row: row, agentName: this.agent(this.sessionId)?.name ?? '',
-            attachmentStatus: this.attachmentDownloads.get(row.content.id),
-            readAttachment: this.readAttachment, parseDocument: this.parseDocument,
-            onToggle: (item: ConversationRow): void => { this.toggleFold(item) },
-            onOpenAttachment: (rowId: string, source: string): void => { this.openAttachment(rowId, source) },
-            onContentReady: (): void => { this.followLatest() } })
-        }
-      }, (row: MessageRow) => row.key)
-    }.width('100%').layoutWeight(1)
-      .contentStartOffset(12).contentEndOffset(COMPOSER_GAP).stackFromEnd(true)
-      .edgeEffect(EdgeEffect.None).scrollBar(BarState.Auto)
-      .onAreaChange((_oldArea: Area, _newArea: Area) => { this.followLatest() })
-      .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
-        if (offset !== 0 && (source === ScrollSource.DRAG || source === ScrollSource.OTHER_USER_INPUT ||
-          source === ScrollSource.SCROLL_BAR)) this.following = false
-      })
-      .onScrollStop(() => {
-        if (this.history.isAtEnd()) this.following = true
-      })
+      .hitTestBehavior(this.isCurrent(id) ? HitTestMode.Default : HitTestMode.None)
+      .accessibilityLevel(this.isCurrent(id) ? 'auto' : 'no-hide-descendants')
+      .translate({ x: this.pageOffset(id) })
   }
 
   private updateActiveCommand(start: number, end: number): void {
@@ -675,23 +725,9 @@ export struct AgentViewerScreen {
     Stack({ alignContent: Alignment.TopStart }) {
       Column() {
         Stack({ alignContent: Alignment.TopStart }) {
-          if (this.slideDirection && this.headerSession(false)) {
-            this.adjacentPage()
-          }
-          Column() {
-            this.chatHeader(true)
-            Divider().color(BORDER).strokeWidth(0.5)
-            this.chat()
-            if (this.notice) {
-              Row({ space: 10 }) {
-                Text(this.notice).fontSize(13).fontColor(SECONDARY).layoutWeight(1)
-                if (this.sessionId && this.canRetry) {
-                  Button('重试', { type: ButtonType.Normal }).fontSize(13).fontColor(ACCENT)
-                    .height(44).backgroundColor(Color.Transparent).onClick(() => { this.onRetry() })
-                }
-              }.width('100%').padding({ top: 4, bottom: 4 })
-            }
-          }.width('100%').height('100%').translate({ x: this.sessionOffset })
+          ForEach(this.pageIds(), (id: string) => {
+            this.sessionPage(id)
+          }, (id: string) => 'session/' + id)
         }.width('100%').layoutWeight(1)
           .clip(true)
           .onSizeChange((_old: SizeOptions, current: SizeOptions) => {
