@@ -95,14 +95,19 @@ impl Services {
     pub fn migrate_config(
         path: impl AsRef<std::path::Path>,
     ) -> Result<bool, config::service::ConfigServiceError> {
-        config::service::ConfigService::rewrite_storage(
+        let path = path.as_ref();
+        let store = password::service::PasswordEnvironment::store_from_env()
+            .map_err(|error| config::service::ConfigServiceError::Storage(error.to_string()))?;
+        let legacy = config::service::ConfigService::rewrite_storage(
             path,
             |document| {
                 prepare_config_migration(document)?;
                 Ok(true)
             },
             false,
-        )
+        )?;
+        let webdav = crate::modules::webdav::migrate_credentials(path, &store)?;
+        Ok(legacy || webdav)
     }
 
     pub async fn load() -> Result<Self, Box<dyn std::error::Error>> {
@@ -113,6 +118,7 @@ impl Services {
             prepare_config_migration,
             false,
         )?;
+        crate::modules::webdav::migrate_credentials(&config_path, &password_environment.store)?;
         let home = config_path
             .parent()
             .and_then(std::path::Path::parent)

@@ -381,6 +381,23 @@ impl ConfigService {
         Ok(true)
     }
 
+    pub(crate) fn rewrite_values(
+        path: impl AsRef<std::path::Path>,
+        update: impl FnOnce(&mut Value) -> Result<bool, ConfigServiceError>,
+    ) -> Result<bool, ConfigServiceError> {
+        let storage = FileStorage::new(path)?;
+        let Some((values, _)) = storage.read()? else {
+            return Ok(false);
+        };
+        let mut document = json!(values);
+        if !update(&mut document)? {
+            return Ok(false);
+        }
+        storage.write_atomic(&document)?;
+        storage.sync_parent()?;
+        Ok(true)
+    }
+
     pub(crate) async fn editing_snapshot(&self, module: &str) -> Result<Value, ConfigServiceError> {
         let metadata = self.module_metadata(module).await?;
         let values = self.stored_values().await;
@@ -490,8 +507,7 @@ mod tests {
                 "editing": {"revision": operation, "value": value},
             })
         };
-        let password =
-            format!("loki-assistant/network/webdav/directories/pending/{operation}/draft.gpg");
+        let password = format!("loki-assistant/webdav/directories/draft.pending-{operation}.gpg");
         let document = json!({
             "format_version": 2,
             "modules": {
@@ -500,7 +516,7 @@ mod tests {
                         {
                             "name": saved(json!("saved")),
                             "local_path": saved(json!("/tmp/saved")),
-                            "password": saved(json!("loki-assistant/network/webdav/directories/saved.gpg")),
+                            "password": saved(json!("loki-assistant/webdav/directories/saved.gpg")),
                         },
                         {
                             "name": editing(json!("draft")),

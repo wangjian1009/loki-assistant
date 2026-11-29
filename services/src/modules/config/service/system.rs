@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{ConfigService, ConfigServiceError, StoredConfig, StoredValues};
-use crate::modules::password::service::{PasswordError, SYSTEM_PASSWORD_PREFIX, validate_file};
+use crate::modules::password::service::{
+    PasswordError, SYSTEM_PASSWORD_PREFIX, WEBDAV_PASSWORD_PREFIX, validate_file,
+};
 
 pub(super) const SECTION: &str = "_system";
 
@@ -195,7 +197,9 @@ impl Password {
     }
 
     fn validate(&self) -> Result<(), ConfigServiceError> {
-        if !self.0.starts_with(SYSTEM_PASSWORD_PREFIX) {
+        if !self.0.starts_with(SYSTEM_PASSWORD_PREFIX)
+            && !self.0.starts_with(WEBDAV_PASSWORD_PREFIX)
+        {
             return Err(password_error(PasswordError::InvalidPath));
         }
         validate_file(&self.0).map_err(password_error)

@@ -4,7 +4,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use config::migrate_node_registration;
+pub(crate) use config::{migrate_credentials, migrate_node_registration};
 
 use std::{
     collections::BTreeSet,

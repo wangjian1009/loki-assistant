@@ -23,6 +23,7 @@ use crate::process::{Process, WeakProcess};
 use crate::modules::config::{executable, model::ExecutableMetadata};
 
 pub(crate) const SYSTEM_PASSWORD_PREFIX: &str = "loki-assistant/network/";
+pub(crate) const WEBDAV_PASSWORD_PREFIX: &str = "loki-assistant/webdav/";
 
 #[derive(Debug)]
 pub(crate) struct PasswordEnvironment {
@@ -46,15 +47,19 @@ impl PasswordEnvironment {
             &paths,
         )
         .ok_or(PasswordError::Process)?;
-        let store = store_path(
-            std::env::var_os("PASSWORD_STORE_DIR"),
-            std::env::var_os("HOME"),
-        )?;
+        let store = Self::store_from_env()?;
         let mut environment = Self::new(program, store);
         environment.recipients = env_words("PASSWORD_STORE_KEY");
         environment.signing_keys = env_words("PASSWORD_STORE_SIGNING_KEY");
         environment.options = env_words("PASSWORD_STORE_GPG_OPTS");
         Ok(environment)
+    }
+
+    pub(crate) fn store_from_env() -> Result<PathBuf, PasswordError> {
+        store_path(
+            std::env::var_os("PASSWORD_STORE_DIR"),
+            std::env::var_os("HOME"),
+        )
     }
 
     pub(crate) fn new(program: String, store: PathBuf) -> Self {
@@ -632,7 +637,7 @@ impl Store {
         public: bool,
     ) -> Result<CiphertextSnapshot, PasswordError> {
         validate_file(file)?;
-        if public && file.starts_with(SYSTEM_PASSWORD_PREFIX) {
+        if public && internal_path(Path::new(""), Path::new(file)) {
             return Err(PasswordError::EntryNotFound);
         }
         let store = self.store().await?;
@@ -849,8 +854,76 @@ fn checked_file(store: &Path, file: &str) -> Result<PathBuf, PasswordError> {
     Ok(path)
 }
 
+pub(crate) fn copy_ciphertext(
+    store: &Path,
+    source: &str,
+    destination: &str,
+) -> std::io::Result<()> {
+    for file in [source, destination] {
+        validate_file(file).map_err(std::io::Error::other)?;
+        check_write_path(store, file).map_err(std::io::Error::other)?;
+    }
+    let source = store.join(source);
+    let destination = store.join(destination);
+    let contents = match fs::read(&source) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let parent = destination.parent().expect("密码条目路径包含目录");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(parent)?;
+    match fs::hard_link(&source, &destination) {
+        Ok(()) => fs::File::open(parent)?.sync_all(),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            if fs::read(&destination)? == contents {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "新旧密码条目的密文不同。",
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn remove_migrated_ciphertext(
+    store: &Path,
+    source: &str,
+    destination: &str,
+) -> std::io::Result<()> {
+    for file in [source, destination] {
+        validate_file(file).map_err(std::io::Error::other)?;
+        check_write_path(store, file).map_err(std::io::Error::other)?;
+    }
+    let source = store.join(source);
+    if let Ok(contents) = fs::read(&source)
+        && contents == fs::read(store.join(destination))?
+    {
+        fs::remove_file(source)?;
+    }
+    Ok(())
+}
+
 fn internal_path(store: &Path, path: &Path) -> bool {
-    path.starts_with(store.join(SYSTEM_PASSWORD_PREFIX))
+    path.strip_prefix(store).is_ok_and(|relative| {
+        [SYSTEM_PASSWORD_PREFIX, WEBDAV_PASSWORD_PREFIX]
+            .into_iter()
+            .any(|prefix| {
+                let mut components = relative.iter();
+                Path::new(prefix).iter().all(|part| {
+                    components.next().is_some_and(|component| {
+                        component
+                            .as_encoded_bytes()
+                            .eq_ignore_ascii_case(part.as_encoded_bytes())
+                    })
+                })
+            })
+    })
 }
 
 fn list_files(store: &Path, query: &str) -> Result<Vec<String>, PasswordError> {

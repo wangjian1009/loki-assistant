@@ -36,7 +36,7 @@ curl --fail http://127.0.0.1:47322/healthz
 
 #+begin_src sh
 ssh -N -L 47322:127.0.0.1:47322 wangjian@loki-hub
-pass show 'loki-assistant/network/webdav/directories/<name>'
+pass show 'loki-assistant/webdav/directories/<name>'
 #+end_src
 
 services 通过 iroh 下发目录配置、订阅变化并同步文件。 [[file:../../docs/webdav-server.org][节点与文件同步设计]]

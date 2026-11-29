@@ -361,7 +361,7 @@ SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现�
 
 节点程序使用目标机上的中转连接参数加入 iroh，并由 services 向已登记的在线节点下发目录配置。同步根目录须与 services 私有配置目录分离。
 
-新建同步目录时填写 ~name~ 和 ~local_path~ ，可以同时提供 ~password~ 。 ~name~ 为主键， ~local_path~ 指向本机已有目录。省略 ~password~ 时，配置中心为该目录生成随机访问密码。密码经加密保存，可通过记录接口轮换。节点通过认证的 iroh 控制流报告 ~public_ip~ 和 ~port~ 。状态接口中未知的 ~public_ip~ 显示为 ~null~ 。移除目录配置会撤销访问权限，服务端文件目录保留。网络暂时不可用时，后台保留已保存的配置并重试，可通过告警中心查看 ~webdav.sync~ 。
+新建同步目录时填写 ~name~ 和 ~local_path~ ，可以同时提供 ~password~ 。 ~name~ 为主键， ~local_path~ 指向本机已有目录。省略 ~password~ 时，配置中心为该目录生成随机访问密码。密码加密保存在 ~loki-assistant/webdav/directories/<name>.gpg~ ，可通过记录接口轮换。节点通过认证的 iroh 控制流报告 ~public_ip~ 和 ~port~ 。状态接口中未知的 ~public_ip~ 显示为 ~null~ 。移除目录配置会撤销访问权限，服务端文件目录保留。网络暂时不可用时，后台保留已保存的配置并重试，可通过告警中心查看 ~webdav.sync~ 。
 
 同步任务接收服务端变化通知，再通过 WebDAV 操作分发文件。每组本机路径与远端目录映射持有独立状态文件，放在 =~/.assistant/webdav-sync/<node_id>/= 。同一台电脑的同步目录不能重叠。单个目录发生冲突或暂时不可用时独立重试，并通过 ~webdav.directory.{name}~ 报告问题。该目录恢复后清除告警。
 
@@ -674,7 +674,7 @@ OTP 参数解析和 TOTP 计算、剪贴板、最近使用记录、页面填充�
 
 ** 查询接口
 
-~GET /password/entries~ 返回排序、去重后的相对 ~.gpg~ 路径。可选 ~query~ 按完整路径进行不区分大小写的字面子串过滤，不作为命令或正则执行；省略或空字符串表示列出全部。空库、没有匹配项均返回空数组，不读取任何条目明文。
+~GET /password/entries~ 返回排序、去重后的相对 ~.gpg~ 路径。密码查询接口隐藏 ~loki-assistant/network/~ 和 ~loki-assistant/webdav/~ 下的条目及其符号链接别名。可选 ~query~ 按完整路径进行不区分大小写的字面子串过滤，省略或空字符串时列出所有可见条目。空库或没有匹配项时返回空数组。
 
 #+begin_src json
 {"api_version":"1","files":["example.com/alice.gpg","work/example.org.gpg"]}

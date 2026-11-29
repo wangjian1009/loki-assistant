@@ -409,9 +409,17 @@ async fn stores_gpg_output_using_the_nearest_recipients_and_keeps_old_ciphertext
 #[tokio::test]
 async fn hides_internal_credentials_and_their_aliases_from_http() {
     let fixture = Fixture::new();
-    let entry = "loki-assistant/network/identity.gpg";
-    fixture.entry(entry);
-    symlink(fixture.0.join(entry), fixture.0.join("alias.gpg")).unwrap();
+    let entries = [
+        ("loki-assistant/network/identity.gpg", "network-alias.gpg"),
+        (
+            "loki-assistant/webdav/directories/notes.gpg",
+            "webdav-alias.gpg",
+        ),
+    ];
+    for (entry, alias) in entries {
+        fixture.entry(entry);
+        symlink(fixture.0.join(entry), fixture.0.join(alias)).unwrap();
+    }
     let runner = Arc::new(FakeRunner::default());
     let service = configured(&fixture, Arc::clone(&runner));
     let app = routes::router(service);
@@ -419,7 +427,11 @@ async fn hides_internal_credentials_and_their_aliases_from_http() {
         request(app.clone(), "GET", "/password/entries").await.1["files"],
         json!([])
     );
-    for file in [entry, "alias.gpg"] {
+    for file in entries
+        .into_iter()
+        .flat_map(|(entry, alias)| [entry, alias])
+        .chain(["loki-assistant/WEBDAV/directories/notes.gpg"])
+    {
         assert_eq!(
             request(app.clone(), "GET", &entry_uri(file)).await.0,
             StatusCode::NOT_FOUND

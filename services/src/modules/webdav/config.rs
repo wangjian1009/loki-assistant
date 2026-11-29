@@ -1,4 +1,10 @@
-use std::{io, net::IpAddr, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    net::IpAddr,
+    path::{Path as FilePath, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Context;
 use axum::{
@@ -23,10 +29,13 @@ use crate::modules::config::{
     },
     registry::{CONFIG_ITEMS, ConfigItemRegistration},
     service::{
-        ConfigService, ConfigServiceError, NotificationRequest, NotificationValidationError,
+        CONFIG_NOTIFICATION_JOURNAL, ConfigService, ConfigServiceError, NotificationRequest,
+        NotificationValidationError, adjacent_pending_password_path,
     },
 };
-use crate::modules::password::service::SYSTEM_PASSWORD_PREFIX;
+use crate::modules::password::service::{
+    WEBDAV_PASSWORD_PREFIX, copy_ciphertext, remove_migrated_ciphertext,
+};
 
 use super::MODULE_ID;
 
@@ -34,6 +43,7 @@ type ConfigContext = (Arc<ConfigService>, Arc<Notify>);
 
 pub(super) const DIRECTORIES: &str = "directories";
 pub(super) const PASSWORD: &str = "password";
+const OLD_WEBDAV_PASSWORD_PREFIX: &str = "loki-assistant/network/webdav/";
 pub(super) const WEB_DAV_SERVER: &str = "WebDAVServer";
 const DIRECTORY_NOTIFICATION: &str = "/webdav/config/directory";
 const SERVER_NOTIFICATION: &str = "/webdav/config/server";
@@ -180,6 +190,114 @@ fn strip_node_fields(fields: &mut Map<String, Value>) -> bool {
     fields.len() != previous
 }
 
+pub(crate) fn migrate_credentials(
+    config: &FilePath,
+    store: &FilePath,
+) -> Result<bool, ConfigServiceError> {
+    let mut moves = BTreeMap::new();
+    let changed = ConfigService::rewrite_values(config, |document| {
+        let mut rewrite = |reference: &mut Value| {
+            if let Some(source) = reference.as_str()
+                && let Some(destination) = migrated_credential_path(source)
+            {
+                moves.insert(source.to_owned(), destination.clone());
+                *reference = Value::String(destination);
+            }
+        };
+        if let Some(credential) = document
+            .get_mut("_system")
+            .and_then(|system| system.get_mut("webdav_identity"))
+            .and_then(|identity| identity.get_mut("credential"))
+        {
+            rewrite(credential);
+        }
+        if let Some(directories) = document
+            .get_mut(MODULE_ID)
+            .and_then(|module| module.get_mut(DIRECTORIES))
+            .and_then(Value::as_array_mut)
+        {
+            for directory in directories {
+                if let Some(password) = directory.get_mut(PASSWORD) {
+                    rewrite(password);
+                }
+            }
+        }
+        if let Some(entries) = document
+            .get_mut(CONFIG_NOTIFICATION_JOURNAL)
+            .and_then(Value::as_object_mut)
+        {
+            for entry in entries
+                .values_mut()
+                .filter(|entry| entry["module"] == MODULE_ID && entry["item"] == DIRECTORIES)
+            {
+                for slot in ["value", "previous"] {
+                    if let Some(password) = entry
+                        .get_mut(slot)
+                        .and_then(|record| record.get_mut(PASSWORD))
+                    {
+                        rewrite(password);
+                    }
+                }
+            }
+        }
+        for (source, destination) in &moves {
+            copy_ciphertext(store, source, destination).map_err(|error| {
+                ConfigServiceError::Storage(format!("迁移 WebDAV 密码条目失败：{error}"))
+            })?;
+        }
+        Ok(!moves.is_empty())
+    })?;
+    if changed {
+        for (source, destination) in moves {
+            match remove_migrated_ciphertext(store, &source, &destination) {
+                Ok(()) => {
+                    let old_path = store.join(source);
+                    for directory in old_path.ancestors().skip(1).take_while(|directory| {
+                        directory.starts_with(store.join(OLD_WEBDAV_PASSWORD_PREFIX))
+                            || directory.starts_with(
+                                store
+                                    .join(WEBDAV_PASSWORD_PREFIX)
+                                    .join("directories/pending"),
+                            )
+                    }) {
+                        let _ = fs::remove_dir(directory);
+                    }
+                }
+                Err(error) => log::warn!("清理已迁移的 WebDAV 密码条目失败：{error}"),
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn migrated_credential_path(source: &str) -> Option<String> {
+    let (relative, old_prefix) = match source.strip_prefix(OLD_WEBDAV_PASSWORD_PREFIX) {
+        Some(relative) => (relative, true),
+        None => (source.strip_prefix(WEBDAV_PASSWORD_PREFIX)?, false),
+    };
+    if let Some(pending) = relative.strip_prefix("directories/pending/") {
+        let (id, file) = pending.split_once('/')?;
+        if file.contains('/') {
+            return None;
+        }
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        let base = format!("{WEBDAV_PASSWORD_PREFIX}directories/{file}");
+        if base.ends_with(".gpg") {
+            return Some(adjacent_pending_password_path(&base, id));
+        }
+    }
+    if old_prefix
+        && (relative == "identity.gpg"
+            || relative
+                .strip_prefix("directories/")
+                .is_some_and(|name| !name.contains('/') && name.ends_with(".gpg")))
+    {
+        Some(format!("{WEBDAV_PASSWORD_PREFIX}{relative}"))
+    } else {
+        None
+    }
+}
+
 #[linkme::distributed_slice(CONFIG_ITEMS)]
 static DIRECTORY_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
     module_id: MODULE_ID,
@@ -220,7 +338,7 @@ static DIRECTORY_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
                         PASSWORD,
                         "目录访问密码",
                         ConfigDataType::Password {
-                            path: format!("{SYSTEM_PASSWORD_PREFIX}webdav/directories/{{key}}.gpg"),
+                            path: format!("{WEBDAV_PASSWORD_PREFIX}directories/{{key}}.gpg"),
                             key: None,
                         },
                         Some((
@@ -233,6 +351,7 @@ static DIRECTORY_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
         }),
         create_fields: vec!["name", "local_path", PASSWORD],
         generate_password: Some(generate_password),
+        stage_password_in_place: true,
         validate_value: Some(|value| {
             if value.as_array().is_some_and(|directories| {
                 directories
@@ -543,5 +662,84 @@ mod tests {
             );
             assert!(!migrate_node_registration(&mut document).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn moves_legacy_ciphertext_and_resumes_staged_directory_edits() {
+        let temporary = tempfile::tempdir().unwrap();
+        let config = temporary.path().join("config.yml");
+        let store = temporary.path().join("store");
+        let operation = Uuid::new_v4();
+        let old_base = format!("{OLD_WEBDAV_PASSWORD_PREFIX}directories/notes.gpg");
+        let old_candidate =
+            format!("{OLD_WEBDAV_PASSWORD_PREFIX}directories/pending/{operation}/notes.gpg");
+        let old_identity = format!("{OLD_WEBDAV_PASSWORD_PREFIX}identity.gpg");
+        let new_base = format!("{WEBDAV_PASSWORD_PREFIX}directories/notes.gpg");
+        let new_candidate = adjacent_pending_password_path(&new_base, operation);
+        let new_identity = format!("{WEBDAV_PASSWORD_PREFIX}identity.gpg");
+        let files = [
+            (&old_base, &new_base, b"accepted".as_slice()),
+            (&old_candidate, &new_candidate, b"staged".as_slice()),
+            (&old_identity, &new_identity, b"identity".as_slice()),
+        ];
+        for (source, _, ciphertext) in files {
+            let file = store.join(source);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, ciphertext).unwrap();
+        }
+        let settled = |value| json!({"accepted": {"revision": Uuid::nil(), "value": value}});
+        let document = json!({
+            "format_version": 2,
+            "modules": {
+                "webdav": {"directories": [{
+                    "name": settled(json!("notes")),
+                    "local_path": settled(json!("/tmp/notes")),
+                    "password": {
+                        "accepted": {"revision": Uuid::nil(), "value": old_base},
+                        "editing": {"revision": operation, "value": old_candidate},
+                    },
+                }]},
+            },
+            "monitor_states": {"webdav": [{
+                "monitor": "directory", "item": "directories", "instance": "notes",
+                "revision": operation, "status": "pending",
+            }]},
+            "_system": {"webdav_identity": {"credential": old_identity}},
+        });
+        let original = serde_yaml_ng::to_string(&document).unwrap();
+        fs::write(&config, &original).unwrap();
+
+        let conflicting = store.join(&new_base);
+        fs::create_dir_all(conflicting.parent().unwrap()).unwrap();
+        fs::write(&conflicting, b"different").unwrap();
+        assert!(migrate_credentials(&config, &store).is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        assert_eq!(fs::read(&conflicting).unwrap(), b"different");
+        assert!(store.join(&old_base).is_file());
+        fs::remove_file(conflicting).unwrap();
+
+        assert!(migrate_credentials(&config, &store).unwrap());
+        assert!(!migrate_credentials(&config, &store).unwrap());
+        assert!(!store.join(OLD_WEBDAV_PASSWORD_PREFIX).exists());
+        assert!(
+            !store
+                .join(WEBDAV_PASSWORD_PREFIX)
+                .join("directories/pending")
+                .exists()
+        );
+        for (source, destination, ciphertext) in files {
+            assert!(!store.join(source).exists());
+            assert_eq!(fs::read(store.join(destination)).unwrap(), ciphertext);
+        }
+        let stored: Value = serde_yaml_ng::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(stored["webdav"]["directories"][0]["password"], new_base);
+        assert_eq!(
+            stored["_system"]["webdav_identity"]["credential"],
+            new_identity
+        );
+        let pending = &stored[CONFIG_NOTIFICATION_JOURNAL][operation.to_string()];
+        assert_eq!(pending["value"]["password"], new_candidate);
+        assert_eq!(pending["previous"]["password"], new_base);
+        assert!(ConfigService::load(&config).is_ok());
     }
 }

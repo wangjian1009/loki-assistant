@@ -26,6 +26,9 @@ pub(super) mod snapshot;
 mod system;
 pub use notifications::NotificationValidationError;
 use notifications::pending_password_id;
+pub(crate) use notifications::{
+    JOURNAL as CONFIG_NOTIFICATION_JOURNAL, adjacent_pending_password_path,
+};
 pub(crate) use notifications::{NotificationConfirmedFields, NotificationRequest};
 pub(crate) use system::Password;
 
@@ -1707,7 +1710,9 @@ impl ConfigItemOptions {
         let Ok(base) = self.password_path(field, instance) else {
             return false;
         };
-        path == base || (self.monitor.is_some() && pending_password_id(&base, path).is_some())
+        path == base
+            || (self.monitor.is_some()
+                && pending_password_id(&base, path, self.stage_password_in_place).is_some())
     }
 
     fn password_path(&self, key: &str, instance: &str) -> Result<String, ConfigServiceError> {

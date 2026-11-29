@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::*;
 
-pub(super) const JOURNAL: &str = "_pending_config_notifications";
+pub(crate) const JOURNAL: &str = "_pending_config_notifications";
 
 fn invalid_edit_path() -> ConfigServiceError {
     ConfigServiceError::InvalidValue("配置字段路径或操作无效。".into())
@@ -26,7 +26,16 @@ fn pending_password_location(base: &str) -> (String, &str) {
     }
 }
 
-pub(super) fn pending_password_id(base: &str, path: &str) -> Option<Uuid> {
+pub(crate) fn adjacent_pending_password_path(base: &str, id: Uuid) -> String {
+    let name = base.strip_suffix(".gpg").expect("密码条目以 .gpg 结尾");
+    format!("{name}.pending-{id}.gpg")
+}
+
+pub(super) fn pending_password_id(base: &str, path: &str, alongside: bool) -> Option<Uuid> {
+    if alongside {
+        let suffix = path.strip_prefix(base.strip_suffix(".gpg")?)?;
+        return Uuid::parse_str(suffix.strip_prefix(".pending-")?.strip_suffix(".gpg")?).ok();
+    }
     let (prefix, name) = pending_password_location(base);
     let (id, file) = path.strip_prefix(&prefix)?.split_once('/')?;
     if file != name {
@@ -1127,8 +1136,12 @@ impl ConfigService {
                 return Ok((base.to_owned(), None));
             }
         }
-        let (prefix, name) = pending_password_location(base);
-        let path = format!("{prefix}{id}/{name}");
+        let path = if options.stage_password_in_place {
+            adjacent_pending_password_path(base, id)
+        } else {
+            let (prefix, name) = pending_password_location(base);
+            format!("{prefix}{id}/{name}")
+        };
         let backup = self.load_password_entry(&path).await?;
         Ok((path, backup))
     }

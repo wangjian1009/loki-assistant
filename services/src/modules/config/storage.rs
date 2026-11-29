@@ -84,6 +84,13 @@ impl FileStorage {
         target.sync_all().map_err(storage_error)
     }
 
+    pub fn sync_parent(&self) -> Result<(), ConfigServiceError> {
+        let parent = self.path.parent().expect("绝对配置路径应包含父目录");
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(storage_error)
+    }
+
     pub(super) fn write_atomic(
         &self,
         values: &impl serde::Serialize,
