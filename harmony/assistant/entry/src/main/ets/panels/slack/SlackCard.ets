@@ -12,7 +12,7 @@ export struct SlackCard {
   aboutToAppear(): void { this.dashboardChanged() }
 
   private get slack(): SlackStatus | null {
-    return this.device.dashboard?.slack ?? null
+    return this.device.slackStatus
   }
 
   private dashboardChanged(): void {
@@ -43,5 +43,7 @@ export struct SlackCard {
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(PAGE_INSET)
       .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS).border({ width: 0.5, color: BORDER })
+      .grayscale(this.device.online && this.device.slackStale ? 1 : 0)
+      .opacity(this.device.online && this.device.slackStale ? 0.65 : 1)
   }
 }
