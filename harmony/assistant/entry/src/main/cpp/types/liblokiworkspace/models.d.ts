@@ -119,6 +119,7 @@ export interface SlackPreview {
   team_name: string
   unread_count: number
   preview: string
+  through_ts: string | null
 }
 export interface SlackStatus { unread_previews: SlackPreview[] }
 export interface SlackStatusChanged { generation: number; status: SlackStatus | null }

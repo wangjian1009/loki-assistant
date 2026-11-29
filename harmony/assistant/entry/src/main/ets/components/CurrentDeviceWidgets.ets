@@ -4,6 +4,7 @@ import { CurrentDeviceState } from '../app/CurrentDeviceState'
 import { DeviceLayoutStore } from '../app/DeviceLayoutStore'
 import { ACCENT, BODY_SIZE, CONTENT_GAP, ERROR_TEXT, PAGE_INSET, PAGE_MAX_WIDTH,
   PANEL_RADIUS, PRIMARY_TEXT, SURFACE, TOUCH_SIZE } from './AppPage'
+import { SwipeMenuActions } from './SwipeMenu'
 
 @Component
 export struct CurrentDeviceWidgets {
@@ -98,12 +99,8 @@ export struct CurrentDeviceWidgets {
 
   @Builder
   private panelDelete(widget: string) {
-    Stack() {
-      Button('删除', { type: ButtonType.Normal }).fontColor(ERROR_TEXT).fontSize(BODY_SIZE)
-        .width('100%').height('100%').padding(0).backgroundColor('#49252D')
-        .borderRadius(PANEL_RADIUS).accessibilityDescription(this.registry.get(widget).title)
-        .onClick(() => { this.hideWidget(widget) })
-    }.width(64).height('100%').padding({ left: CONTENT_GAP })
+    SwipeMenuActions({ actions: [{ id: 'delete', label: '删除', destructive: true,
+      description: this.registry.get(widget).title, action: () => { this.hideWidget(widget) } }] })
   }
 
   build() {

@@ -166,6 +166,12 @@ fn slack_status_metadata() -> StatusModuleMetadata {
                                 "最新未读消息的纯文本摘要。",
                                 StatusSchema::string(),
                             ),
+                            Field::new(
+                                "through_ts",
+                                "摘要消息时间戳",
+                                "最新未读消息的 Slack 时间戳，用于标记已读。",
+                                StatusSchema::string(),
+                            ),
                         ],
                     }),
                 },
@@ -184,6 +190,8 @@ struct NewConversation {
     unread_count: usize,
     #[serde(skip)]
     preview: String,
+    #[serde(skip)]
+    through_ts: String,
     #[serde(skip)]
     order: (u64, u32),
 }
@@ -283,6 +291,7 @@ impl ProjectsStatus {
                         team_name: account.identity.team_name.clone(),
                         session_id: account.identity.session_id,
                         unread_count,
+                        through_ts: target.ts.clone(),
                         preview: notification::body_with_nicknames(target, users, Some(account))
                             .split_whitespace()
                             .collect::<Vec<_>>()
@@ -361,6 +370,7 @@ impl Entries {
                     "team_name": entry.team_name.chars().take(128).collect::<String>(),
                     "unread_count": entry.unread_count,
                     "preview": entry.preview,
+                    "through_ts": entry.through_ts,
                 })
             })
             .collect();

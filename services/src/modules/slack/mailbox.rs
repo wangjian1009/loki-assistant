@@ -1928,6 +1928,48 @@ impl SlackService {
         }).await
     }
 
+    pub(super) async fn mark_preview_read(
+        &self,
+        session: Uuid,
+        id: String,
+        target: String,
+    ) -> Result<(), Error> {
+        let position = timestamp(&target).ok_or(Error::Invalid)?;
+        self.update_cache(session, move |cache, _| {
+            let room = cache
+                .conversations
+                .get_mut(&id)
+                .ok_or(Error::Conversation)?;
+            if room
+                .read_positions
+                .conversation_through
+                .as_deref()
+                .and_then(timestamp)
+                .is_some_and(|existing| position <= existing)
+            {
+                return Ok(());
+            }
+            if room.deleted.contains(&target)
+                || !(room.messages.contains_key(&target)
+                    || room
+                        .disk
+                        .as_ref()
+                        .is_some_and(|disk| disk.find_message(&id, &target).is_some()))
+            {
+                return Err(Error::ReadPosition);
+            }
+            let previous = room.read_positions.conversation_through.replace(target);
+            if let Some(disk) = &room.disk
+                && disk.save_room(room).is_err()
+            {
+                room.read_positions.conversation_through = previous;
+                return Err(Error::ReadPositionStorage);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(super) async fn enqueue(
         &self,
         session: Uuid,

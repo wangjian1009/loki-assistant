@@ -52,7 +52,7 @@ Slack 确认认证恢复后清理对应告警。清理凭据、打开授权页�
 
 * 通用约定
 
-Slack 业务接口和工作区配置只接受本机调用，客户端可直接发起请求。按会话或工作区操作时，services 使用当前会话。客户端也可用 ~X-Loki-Slack-Session~ 携带响应中的 ~session_id~ ，以便会话变更时收到冲突错误。
+本机可调用 Slack 业务接口和工作区配置。已绑定设备可调用未读摘要的已读接口。按会话或工作区操作时，services 使用当前会话。本机客户端也可用 ~X-Loki-Slack-Session~ 携带响应中的 ~session_id~ ，以便会话变更时收到冲突错误。
 
 会话路径中的 ~id~ 格式为 ~team_id.聊天ID~ 。消息时间戳和线程根时间戳使用 Slack 返回的字符串。
 
@@ -375,6 +375,10 @@ services 将关注记录持久化到本机配置，按复合会话 ID 将关注�
 * 已读位置
 
 ~PUT /slack/conversations/{id}/read-position~ 推进会话顶层已读位置。 ~PUT /slack/conversations/{id}/threads/{thread_ts}/read-position~ 推进线程已读位置。两个接口的 JSON 请求体均包含 ~through_ts~ 。响应包含 ~conversation_id~ 、 ~team_id~ 、 ~thread_ts~ 、 ~read_through_ts~ 和 ~unread_count~ 。
+
+~PUT /slack/conversations/{id}/unread/read-position~ 允许本机和已绑定设备标记首页的未读摘要为已读。请求体为 ~{"through_ts":"<Slack 时间戳>"}~ ，取自 ~GET /status~ 返回的 ~slack.unread_previews~ 条目。成功返回 HTTP 204。services 将指定会话的本机已读位置推进到该时间，覆盖顶层消息和线程回复，并保留时间戳更晚的未读消息。已有的会话或线程已读位置可继续独立推进。会话范围的已读位置持久化到本机缓存，并通过状态订阅刷新未读摘要。重复提交相同或更早的时间戳返回 HTTP 204。
+
+时间戳格式错误返回 ~400 invalid-request~ 。推进位置时，时间戳须对应当前会话中仍存在的缓存消息，否则返回 ~422 slack-invalid-read-position~ 。已读位置落盘失败返回 ~503 slack-read-position-storage-error~ 。
 
 * Slack 新消息通知
 

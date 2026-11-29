@@ -3,12 +3,11 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { productViewManager } from '@kit.StoreKit'
 import { ItemLayout, moveVisibleItem } from '../../app/CurrentDeviceLayout'
 import { DeviceLayoutStore } from '../../app/DeviceLayoutStore'
-import { ACCENT, BODY_SIZE, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
+import { ACCENT, BODY_SIZE, CONTENT_GAP, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
   SELECTED_SURFACE, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
+import { SWIPE_ACTION_GAP, SWIPE_ACTION_WIDTH, SwipeMenu, SwipeMenuAction,
+  SwipeMenuReorder } from '../../components/SwipeMenu'
 import { AppLauncher, AppLauncherRegistry, appWant } from './AppLaunchers'
-
-const DESKTOP_ACTION_WIDTH: number = 52
-const EDIT_ACTIONS_WIDTH: number = 96
 
 @Component
 export struct AppLauncherPanel {
@@ -20,7 +19,7 @@ export struct AppLauncherPanel {
   @State private pinning: boolean = false
   @State private dragged: string = ''
   @State private dragOffset: number = 0
-  private rowWidth: number = 0
+  @State private rowWidth: number = 0
 
   aboutToAppear(): void {
     const ids = this.registry.ids()
@@ -111,24 +110,31 @@ export struct AppLauncherPanel {
     }
   }
 
-  private revealActions(app: AppLauncher, offset: number): void {
-    if (offset < -18) this.openedMenu = app.id
-    if (offset > 18) this.openedMenu = ''
-  }
-
-  private editActionsWidth(): number {
+  private actionWidth(editing: boolean): number {
     const count = this.apps().length
+    const actions = editing ? 2 : 1
     const tileWidth = (this.rowWidth - CONTENT_GAP * (count - 1)) / count
-    return tileWidth > 0 ? Math.min(EDIT_ACTIONS_WIDTH, tileWidth) : EDIT_ACTIONS_WIDTH
+    return tileWidth > 0 ? Math.max(1, Math.min(SWIPE_ACTION_WIDTH, tileWidth / actions - SWIPE_ACTION_GAP)) :
+      SWIPE_ACTION_WIDTH
   }
 
-  @Builder
-  private desktopAction(app: AppLauncher) {
-    Button('桌面', { type: ButtonType.Normal }).fontSize(META_SIZE).fontColor(ACCENT)
-      .layoutWeight(1).constraintSize({ minHeight: TOUCH_SIZE }).padding(0)
-      .backgroundColor(PAGE_BACKGROUND).borderRadius(PANEL_RADIUS)
-      .accessibilityText('添加到桌面').accessibilityDescription(app.label)
-      .enabled(!this.pinning).onClick(() => { this.addToDesktop(app) })
+  private actions(app: AppLauncher, editing: boolean): SwipeMenuAction[] {
+    const items: SwipeMenuAction[] = [{ id: 'desktop', label: '桌面', enabled: !this.pinning,
+      description: `添加${app.label}到桌面`, action: () => { this.addToDesktop(app) } }]
+    if (editing) {
+      items.push({ id: 'delete', label: '删除', destructive: true,
+        description: `删除${app.label}`, action: () => { this.hide(app.id) } })
+    }
+    return items
+  }
+
+  private reorder(app: AppLauncher): SwipeMenuReorder {
+    return {
+      start: () => { this.dragged = app.id },
+      move: (offset: number) => { this.dragOffset = offset },
+      finish: (offset: number) => { this.finishDrag(app, offset) },
+      cancel: () => { this.resetGesture() }
+    }
   }
 
   private finishDrag(app: AppLauncher, offset: number): void {
@@ -166,59 +172,26 @@ export struct AppLauncherPanel {
   }
 
   @Builder
-  private editApp(app: AppLauncher) {
-    Stack({ alignContent: Alignment.End }) {
-      if (this.openedMenu === app.id) {
-        Row() {
-          this.desktopAction(app)
-          Button('删除', { type: ButtonType.Normal }).fontSize(META_SIZE).fontColor(ERROR_TEXT)
-            .layoutWeight(1).constraintSize({ minHeight: TOUCH_SIZE }).padding(0)
-            .backgroundColor('#49252D').borderRadius(PANEL_RADIUS)
-            .accessibilityDescription(app.label).onClick(() => { this.hide(app.id) })
-        }.width(this.editActionsWidth())
-      }
-      Button({ type: ButtonType.Normal }) {
-        this.appLabel(app)
-      }.width('100%').padding(0).backgroundColor(SELECTED_SURFACE).borderRadius(PANEL_RADIUS)
-        .accessibilityText(app.label).accessibilityDescription('长按左右拖动，左滑显示操作')
-        .translate({ x: this.openedMenu === app.id ? -this.editActionsWidth() : 0 })
-        .priorityGesture(
-          GestureGroup(GestureMode.Exclusive,
-            GestureGroup(GestureMode.Sequence,
-              LongPressGesture({ duration: 330 }),
-              PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
-                .onActionStart(() => { this.openedMenu = ''
-                  this.dragged = app.id })
-                .onActionUpdate((event: GestureEvent) => { this.dragOffset = event.offsetX })
-                .onActionEnd((event: GestureEvent) => { this.finishDrag(app, event.offsetX) })
-                .onActionCancel(() => { this.resetGesture() })),
-            PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
-              .onActionEnd((event: GestureEvent) => { this.revealActions(app, event.offsetX) })))
-    }.layoutWeight(1).clip(true).borderRadius(PANEL_RADIUS)
-      .translate({ x: this.dragged === app.id ? this.dragOffset : 0 })
-      .zIndex(this.dragged === app.id ? 1 : 0)
+  private tileContent(app: AppLauncher, editing: boolean) {
+    Button({ type: ButtonType.Normal }) {
+      this.appLabel(app)
+    }.width('100%').padding(0).backgroundColor(SELECTED_SURFACE).borderRadius(PANEL_RADIUS)
+      .accessibilityText(app.label).accessibilityDescription(editing ? '长按左右拖动' : '')
+      .onClick(() => {
+        if (editing) return
+        this.openedMenu = ''
+        this.openApp(app)
+      })
   }
 
   @Builder
-  private launchApp(app: AppLauncher) {
-    Stack({ alignContent: Alignment.End }) {
-      if (this.openedMenu === app.id) {
-        Row() {
-          this.desktopAction(app)
-        }.width(DESKTOP_ACTION_WIDTH)
-      }
-      Button({ type: ButtonType.Normal }) {
-        this.appLabel(app)
-      }.width('100%').padding(0).backgroundColor(SELECTED_SURFACE).borderRadius(PANEL_RADIUS)
-        .accessibilityText(app.label).accessibilityDescription('左滑可添加到桌面')
-        .translate({ x: this.openedMenu === app.id ? -DESKTOP_ACTION_WIDTH : 0 })
-        .onClick(() => {
-          this.openedMenu = ''
-          this.openApp(app)
-        })
-    }.layoutWeight(1).clip(true).borderRadius(PANEL_RADIUS)
-      .gesture(PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
-        .onActionEnd((event: GestureEvent) => { this.revealActions(app, event.offsetX) }))
+  private launcherTile(app: AppLauncher, editing: boolean) {
+    Stack() {
+      SwipeMenu({ itemId: app.id, openedItem: $openedMenu, actions: this.actions(app, editing),
+        buttonWidth: this.actionWidth(editing), reorder: editing ? this.reorder(app) : undefined,
+        content: () => { this.tileContent(app, editing) } })
+    }.layoutWeight(1).translate({ x: this.dragged === app.id ? this.dragOffset : 0 })
+      .zIndex(this.dragged === app.id ? 1 : 0)
   }
 
   build() {
@@ -227,9 +200,9 @@ export struct AppLauncherPanel {
         Row({ space: CONTENT_GAP }) {
           ForEach(this.apps(), (app: AppLauncher) => {
             if (this.editing) {
-              this.editApp(app)
+              this.launcherTile(app, true)
             } else {
-              this.launchApp(app)
+              this.launcherTile(app, false)
             }
           }, (app: AppLauncher) => app.id)
         }.width('100%').onAreaChange((_oldArea: Area, newArea: Area) => { this.rowWidth = Number(newArea.width) })

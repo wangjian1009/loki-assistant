@@ -1134,6 +1134,34 @@ struct ReadPosition {
     module = "slack",
     mount = "Arc<Projects>",
     mount_group = "slack-local",
+    id = "mark-preview-read",
+    method = "PUT",
+    path = "/slack/conversations/{id}/unread/read-position",
+    access = "paired",
+    summary = "标记 Slack 未读摘要为已读",
+    description = "推进指定会话及其线程的本机已读位置至摘要消息时间戳。"
+)]
+async fn read_unread_preview(
+    State(projects): Service,
+    headers: HeaderMap,
+    id: Segment<String>,
+    input: JsonInput<ReadPosition>,
+) -> Result<StatusCode, Error> {
+    let target = input.map_err(|_| Error::Invalid)?.0.through_ts;
+    let (_, id, service) = conversation(&projects, id.map_err(|_| Error::Invalid)?.0).await?;
+    let session = session(&headers, &service).await?;
+    service
+        .request(move |service| {
+            Box::pin(async move { service.mark_preview_read(session, id, target).await })
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[loki_api(
+    module = "slack",
+    mount = "Arc<Projects>",
+    mount_group = "slack-local",
     id = "read-timeline",
     method = "PUT",
     path = "/slack/conversations/{id}/read-position",

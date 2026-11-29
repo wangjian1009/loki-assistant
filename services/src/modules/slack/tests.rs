@@ -409,6 +409,125 @@ async fn ready_service(projects: &Projects, team: &str) -> Arc<super::team::Team
     .unwrap()
 }
 
+async fn verify_paired_preview_read(
+    app: &Router,
+    service: &super::team::Team,
+    status: &StatusService,
+    session: Uuid,
+    now: u64,
+) {
+    use super::{protocol::Message, store::Conversation};
+    use crate::modules::network::remote::{
+        DispatchRequest, HttpDispatcher, RequestContext, RequestDispatcher,
+    };
+
+    let root = format!("{now}.900001");
+    let reply = format!("{now}.900002");
+    let newer = format!("{now}.900003");
+    let root_ts = root.clone();
+    let reply_ts = reply.clone();
+    let newer_ts = newer.clone();
+    let disk = service
+        .update_cache(session, move |cache, _| {
+            let disk = cache.disk.clone().unwrap();
+            let mut room = Conversation::new("CPREVIEW", "public_channel", "预览测试");
+            room.disk = Some(disk.clone());
+            room.ingest(
+                Message::from_slack(&json!({"ts":root_ts,"user":"UYOU","text":"顶层"}), None)
+                    .unwrap(),
+            );
+            room.ingest(
+                Message::from_slack(
+                    &json!({
+                        "ts":reply_ts,"thread_ts":root_ts,"user":"UYOU","text":"线程回复"
+                    }),
+                    None,
+                )
+                .unwrap(),
+            );
+            cache.conversations.insert(room.id.clone(), room);
+            Ok(disk)
+        })
+        .await
+        .unwrap();
+
+    let preview = async || {
+        status
+            .value("slack", "unread_previews")
+            .await
+            .unwrap()
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "TTEAM.CPREVIEW")
+            .cloned()
+    };
+    assert_eq!(preview().await.unwrap()["through_ts"], reply);
+    let root_ts = root.clone();
+    service
+        .update_cache(session, move |cache, _| {
+            let room = cache.conversations.get_mut("CPREVIEW").unwrap();
+            room.ingest(
+                Message::from_slack(
+                    &json!({
+                        "ts":newer_ts,"thread_ts":root_ts,"user":"UYOU","text":"更新的线程回复"
+                    }),
+                    None,
+                )
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let app = app.clone();
+    let dispatcher = HttpDispatcher::new(move || Some(app.clone()));
+    let peer_id = iroh::SecretKey::generate().public();
+    let dispatch = |path: &str, through_ts: &str| {
+        dispatcher.dispatch(
+            RequestContext {
+                request_id: Uuid::new_v4(),
+                peer_id,
+            },
+            DispatchRequest {
+                method: axum::http::Method::PUT,
+                path: path.into(),
+                query: Vec::new(),
+                body: Some(json!({"through_ts":through_ts})),
+                response_mode: Default::default(),
+            },
+        )
+    };
+    let path = "/slack/conversations/TTEAM.CPREVIEW/unread/read-position";
+    assert_eq!(
+        dispatch("/slack/conversations/TTEAM.CPREVIEW/read-position", &root)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        dispatch(path, "1.0").await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        dispatch(path, &reply).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let remaining = preview().await.unwrap();
+    assert_eq!(remaining["unread_count"], 1);
+    assert_eq!(remaining["through_ts"], newer);
+
+    let (fresh, retry) = tokio::join!(dispatch(path, &newer), dispatch(path, &reply));
+    assert_eq!(fresh.status(), StatusCode::NO_CONTENT);
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    assert!(preview().await.is_none());
+    let restored = &disk.rooms()["CPREVIEW"].read_positions;
+    assert_eq!(restored.get(None), Some(newer.as_str()));
+    assert_eq!(restored.get(Some(&root)), Some(newer.as_str()));
+}
+
 async fn wait_download(app: &Router, path: &str, session: Option<Uuid>, state: &str) -> Value {
     timeout(Duration::from_secs(3), async {
         loop {
@@ -711,23 +830,26 @@ async fn socket_notifications_threads_and_idempotent_sends() {
         )
         .await
         .unwrap();
-    let status = Arc::new(StatusService::new());
+    let status_service = Arc::new(StatusService::new());
     config
         .replace("emacs", "emacsclient_path", json!("/usr/bin/true"))
         .await
         .unwrap();
     let emacs = Arc::new(OpenSlackRunner::default());
-    let alert_service = Arc::new(AlertService::new(status.clone(), notification.clone()));
+    let alert_service = Arc::new(AlertService::new(
+        status_service.clone(),
+        notification.clone(),
+    ));
     let start = || {
         let projects = Arc::new(Projects::with_backend(
             Arc::clone(&config),
             Arc::clone(&alert_service),
             Arc::clone(&notification),
-            Arc::clone(&status),
+            Arc::clone(&status_service),
             Arc::new(crate::modules::emacs::service::EmacsService::with_runner(
                 crate::modules::emacs::config::EmacsConfig::new(config.clone()),
                 notification.clone(),
-                status.clone(),
+                status_service.clone(),
                 emacs.clone(),
                 Duration::from_secs(1),
             )),
@@ -737,7 +859,7 @@ async fn socket_notifications_threads_and_idempotent_sends() {
                 open_browser: Arc::new(|_| unreachable!()),
             },
         ));
-        let app = projects.router().merge(status.router());
+        let app = projects.router().merge(status_service.router());
         let worker = tokio::spawn(Arc::clone(&projects).run(47321));
         (projects, app, worker)
     };
@@ -1941,6 +2063,7 @@ async fn socket_notifications_threads_and_idempotent_sends() {
     assert_eq!(code, StatusCode::OK, "{restored_thread}");
     assert_eq!(restored_thread["read_through_ts"], mock.reply);
     assert!(restored_thread["first_unread_ts"].is_null());
+    verify_paired_preview_read(&app, &service, &status_service, fresh_session.unwrap(), now).await;
     assert_eq!(
         invoke(&app, "GET", send, session, None, None).await.0,
         StatusCode::CONFLICT

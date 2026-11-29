@@ -98,6 +98,7 @@ pub(super) struct Conversation {
 #[derive(Clone, Default)]
 pub(super) struct ReadPositions {
     pub baseline: Option<u64>,
+    pub conversation_through: Option<String>,
     pub cursors: BTreeMap<String, String>,
 }
 
@@ -367,9 +368,16 @@ impl Conversation {
 
 impl ReadPositions {
     pub fn get(&self, thread: Option<&str>) -> Option<&str> {
-        self.cursors
+        let cursor = self
+            .cursors
             .get(thread.unwrap_or_default())
-            .map(String::as_str)
+            .map(String::as_str);
+        match (cursor, self.conversation_through.as_deref()) {
+            (Some(cursor), Some(through)) if timestamp(through) > timestamp(cursor) => {
+                Some(through)
+            }
+            (cursor, through) => cursor.or(through),
+        }
     }
 
     pub fn unread(&self, message: &Message, account: &Account) -> bool {

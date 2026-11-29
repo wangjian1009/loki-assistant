@@ -1,4 +1,4 @@
-import { AgentShellSession, AlertStatusChanged, AlertSummary, SlackPreview, SlackStatusChanged, StatusSnapshot,
+import { AgentShellSession, AlertStatusChanged, AlertSummary, ResponsError, SlackPreview, SlackStatusChanged, StatusSnapshot,
   StatusSubscription as NativeStatusSubscription } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from './Application'
 import { MailPanelState } from './MailPanelState'
@@ -64,6 +64,20 @@ export class CurrentDeviceState {
     if (!this.online || !update || update.generation !== this.dashboard?.generation) return
     this.slackStale = update.status == null && this.slackPreviews.length > 0
     if (update.status != null) this.slackPreviews = update.status.unread_previews
+  }
+
+  async markSlackRead(preview: SlackPreview): Promise<void> {
+    const workspace = this.workspace
+    const endpoint = this.current?.endpoint_id
+    const generation = this.dashboard?.generation
+    const throughTs = preview.through_ts
+    if (!workspace || !endpoint || !throughTs || !this.online || this.slackStale) return
+    const native = await workspace.open()
+    if (this.current?.endpoint_id !== endpoint || this.dashboard?.generation !== generation || !this.online) return
+    await new Promise<void>((resolve, reject) => {
+      native.openSlack().markRead(endpoint, preview.id, throughTs, () => { resolve() },
+        (error: ResponsError) => { reject(error) })
+    })
   }
 
   private updateAlerts(): void {

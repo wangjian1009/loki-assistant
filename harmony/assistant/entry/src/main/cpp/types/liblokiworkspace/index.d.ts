@@ -120,6 +120,7 @@ export interface SlackPreview {
   team_name: string
   unread_count: number
   preview: string
+  through_ts: string | null
 }
 export interface SlackStatus { unread_previews: SlackPreview[] }
 export interface SlackStatusChanged { generation: number; status: SlackStatus | null }
@@ -233,6 +234,7 @@ export class Alert {
 export class Slack {
   private constructor()
   watchStatus(changed: (snapshot: SlackStatusChanged) => void): StatusSubscription
+  markRead(endpointId: string, conversationId: string, throughTs: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
 }
 
 export class AgentShell {

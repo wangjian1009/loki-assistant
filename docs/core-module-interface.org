@@ -545,6 +545,8 @@ fn service_status_metadata() -> StatusModuleMetadata {
 
 告警模块批量发布 ~alert/active~ 和 ~alert/active_summaries~ 。已绑定设备可读取全部告警的展示字段，带回调路径的完整告警记录、发布和清理操作仅供本机。 [[file:control-center-services.org::*告警模块][告警字段与访问范围]]
 
+Slack 的 ~PUT /slack/conversations/{id}/unread/read-position~ 是 ~paired~ 接口。调用方使用 ~slack/unread_previews~ 提供的 ~through_ts~ 推进对应会话的已读位置。 [[file:slack-services.org::*已读位置][Slack 已读位置协议]]
+
 Emacs 上报时通过本机 ~POST /emacs/receiver/status~ 调用 ~publish_many_validated~ 。已绑定设备可读取 ~emacs/agent_shell~ 会话状态数组，数组项可包含会话标题 ~title~ 和 Agent 配置标识 ~agent_id~ 。 [[file:control-center-services.org::*Agent Shell 执行状态][Agent Shell 状态字段与访问范围]]
 
 ~GET /agent-shell/agents~ 是 Emacs 模块声明的 ~paired~ JSON 接口。响应只列出当前 Emacs 能找到启动命令的 Agent，提供配置标识、显示名称和可选的 HTTPS 图标地址。客户端通过配置标识将列表项与会话状态关联。 [[file:control-center-services.org::*Agent Shell 支持的 Agent][Agent Shell 列表协议]]

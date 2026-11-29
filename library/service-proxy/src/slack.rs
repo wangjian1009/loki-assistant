@@ -1,6 +1,11 @@
+use http::Method;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription};
+use crate::{
+    network::{InvalidRequestReason, ResponsError, ServiceRequest},
+    service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription},
+};
 use std::sync::Arc;
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -10,6 +15,7 @@ pub struct SlackPreview {
     pub team_name: String,
     pub unread_count: u64,
     pub preview: String,
+    pub through_ts: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -30,6 +36,7 @@ pub struct SlackStatusChanged {
     pub status: Option<SlackStatus>,
 }
 
+#[derive(Clone)]
 pub struct Slack {
     proxy: Arc<ServiceProxy>,
 }
@@ -37,6 +44,34 @@ pub struct Slack {
 impl Slack {
     pub fn new(proxy: Arc<ServiceProxy>) -> Self {
         Self { proxy }
+    }
+
+    pub async fn mark_read(
+        &self,
+        endpoint: &str,
+        conversation_id: &str,
+        through_ts: &str,
+    ) -> Result<(), ResponsError> {
+        let valid_segment = |segment: &str| {
+            !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        };
+        if !conversation_id
+            .split_once('.')
+            .is_some_and(|(team, conversation)| valid_segment(team) && valid_segment(conversation))
+        {
+            return Err(InvalidRequestReason::InvalidPath.into());
+        }
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let request = ServiceRequest {
+            method: Method::PUT,
+            path: format!("/slack/conversations/{conversation_id}/unread/read-position"),
+            query: vec![],
+            body: Some(json!({ "through_ts": through_ts })),
+        };
+        self.proxy
+            .request::<()>(generation, request)
+            .await
+            .map(|_| ())
     }
 
     pub fn watch_status(

@@ -117,6 +117,8 @@ struct RoomInfo {
     participants: Vec<String>,
     #[serde(default)]
     read_baseline: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_conversation_through: Option<String>,
     #[serde(default)]
     read_positions: Vec<ReadCursor>,
 }
@@ -259,6 +261,7 @@ impl DiskCache {
                 title: room.title.clone(),
                 participants: room.participants.clone(),
                 read_baseline: room.read_positions.baseline,
+                read_conversation_through: room.read_positions.conversation_through.clone(),
                 read_positions,
             },
         )
@@ -280,6 +283,9 @@ impl DiskCache {
                 room.participants = info.participants;
                 room.read_positions = ReadPositions {
                     baseline: info.read_baseline,
+                    conversation_through: info
+                        .read_conversation_through
+                        .filter(|target| timestamp(target).is_some()),
                     cursors: info
                         .read_positions
                         .into_iter()

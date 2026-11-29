@@ -410,6 +410,29 @@ impl Slack {
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe::<SlackStatusChanged>(changed, |changed| self.inner.watch_status(changed))
     }
+
+    #[napi(
+        ts_args_type = "endpointId: string, conversationId: string, throughTs: string, onSuccess: () => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn mark_read(
+        &self,
+        endpoint_id: String,
+        conversation_id: String,
+        through_ts: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let slack = self.inner.clone();
+        forward_request(
+            async move {
+                slack
+                    .mark_read(&endpoint_id, &conversation_id, &through_ts)
+                    .await
+            },
+            on_success,
+            on_error,
+        )
+    }
 }
 
 #[napi]

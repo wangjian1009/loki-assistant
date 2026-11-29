@@ -123,6 +123,7 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | DELETE | ~/slack/teams/{team_id}/cache/tasks~ | 本机取消对应工作区的下载和缓存清理。见 [[file:slack-services.org::*附件原件下载与进度查询][下载管理]] |
 | POST | ~/slack/users/{id}/dm~ | 本机按工作区用户打开 Slack 私聊。见 [[file:slack-services.org::*按用户打开私聊][私聊接口]] |
 | POST | ~/slack/teams/{team_id}/reset-credentials~ | 本机确认工作区凭据缺失或失效后重置凭据，配置变更处理器打开授权网页。见 [[file:slack-services.org::*工作区重新授权][重新授权接口]] |
+| PUT | ~/slack/conversations/{id}/unread/read-position~ | 本机或已绑定设备标记 Slack 未读摘要为已读。见 [[file:slack-services.org::*已读位置][已读位置接口]] |
 
 * 配置中心
 
@@ -130,7 +131,7 @@ API 元数据、配置、状态与模块注册的函数原型和通用 HTTP 请�
 
 业务读取使用 ~/data~ ，配置编辑和写入使用 ~/editing~ 。配置模型、模块处理器与保存事务见 [[file:config-module.org][配置模块设计]]。
 
-Slack HTTP 接口和 ~slack~ 配置仅限本机调用。本机请求可直接调用。Slack 工作区的待确认变更通过配置模块的内部通知接入点处理。缺少凭据时，Slack 模块打开 ~/slack/team-setup/{team_id}~ 。该页通过配置模块的 ~PATCH /editing/slack/teams/{team_id}~ 保存凭据。 [[file:slack-services.org::*Team 配置][Slack 工作区配置]]
+~slack~ 配置仅供本机调用。Slack 工作区的待确认变更通过配置模块的内部通知接入点处理。缺少凭据时，Slack 模块打开 ~/slack/team-setup/{team_id}~ 。该页通过配置模块的 ~PATCH /editing/slack/teams/{team_id}~ 保存凭据。 [[file:slack-services.org::*Team 配置][Slack 工作区配置]]
 
 Slack 顶层消息和线程回复通过同一会话订阅推送到 Emacs。Slack 模块管理本机订阅，Emacs gateway 连接已运行的 Emacs server，调用固定的消息分发函数并读取回执。 [[file:slack-services.org::*会话消息订阅][会话消息订阅接口]]
 
@@ -738,7 +739,7 @@ GET /password/entries/example.com/alice.gpg
 
 ~GET /stats/meta~ 返回 ~api_version~ 和 ~modules~ 列表。模块按 ~id~ 排序，每个模块包含 ~id~ 、 ~name~ 、 ~description~ 、 ~version~ 和 ~items~ 。状态项包含 ~key~ 、 ~name~ 、 ~description~ 、 ~remote_access~ 和递归 ~schema~ 。数据路径为 ~/status/{模块 id}/{状态项 key}~ ，嵌套字段使用 ~/status/{模块 id}/{状态项 key}/{层级路径}~ 。本次 services 启动时间可通过 ~GET /status/service~ 查询。
 
-通过 ~StatusItemMetadata::new~ 声明的状态项默认可由绑定设备读取，调用 ~local_only()~ 可将 ~remote_access~ 设为 ~false~ 。手机从 ~GET /status~ 读取 ~service/name~ 、 ~service/device_type~ 、 ~slack/unread_previews~ 、 ~alert/active_summaries~ 和邮件状态。 ~slack/unread_previews~ 包含最近 20 个未读会话的名称、工作区、未读数和最新未读消息的纯文本摘要。Slack 授权、连接和本机打开路径仅限本机。远端元数据、全量快照和模块查询只返回开放项，更新时间取自可见数据。直接查询受限状态项或其嵌套字段返回 403 ~remote-status-forbidden~ 。状态上报接口仅供本机调用。
+通过 ~StatusItemMetadata::new~ 声明的状态项默认可由绑定设备读取，调用 ~local_only()~ 可将 ~remote_access~ 设为 ~false~ 。手机从 ~GET /status~ 读取 ~service/name~ 、 ~service/device_type~ 、 ~slack/unread_previews~ 、 ~alert/active_summaries~ 和邮件状态。 ~slack/unread_previews~ 包含最近 20 个未读会话的名称、工作区、未读数、最新未读消息的纯文本摘要和用于标记已读的消息时间戳 ~through_ts~ 。Slack 授权、连接和本机打开路径仅限本机。远端元数据、全量快照和模块查询只返回开放项，更新时间取自可见数据。直接查询受限状态项或其嵌套字段返回 403 ~remote-status-forbidden~ 。状态上报接口仅供本机调用。
 
 ~schema.data_type~ 支持 ~string~ 、 ~integer~ 、 ~number~ 、 ~boolean~ 、 ~null~ 、 ~object~ 、 ~array~ 和 ~any~ 。object 的 ~fields~ 描述字段的 ~key~ 、中文名称、说明、 ~required~ 、 ~nullable~ 和子 schema；array 的 ~items~ 描述元素结构。string 可带 ~choices~ ，每个枚举项提供机器值 ~value~ 、中文 ~label~ 和 ~description~ 。例如 ~network/my~ 的 ~status~ 字段为 string，列出未配置、未连接、连接成功、连接失败和连接中的五个值及说明。
 

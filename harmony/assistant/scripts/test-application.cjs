@@ -84,7 +84,16 @@ function fixture(initial = {}) {
               startSync(endpoint) { invoke(handle, 'start_mail_sync', endpoint); }
             };
           },
-          openSlack() { return { watchStatus(send) { return watchStatus(handle, 'slack', send); } }; },
+          openSlack() {
+            return {
+              watchStatus(send) { return watchStatus(handle, 'slack', send); },
+              markRead(endpoint, conversation, through, success, failure) {
+                control.slackRead = { endpoint, conversation, through };
+                if (control.slackReadError) failure(control.slackReadError);
+                else success();
+              }
+            };
+          },
           openAlert() { return { watchStatus(send) { return watchStatus(handle, 'alert', send); } }; },
           async shutdown() { invoke(handle, 'stop'); }
         };
@@ -347,6 +356,44 @@ test('应用保存多台电脑，Network 只恢复选中的一个目标', async 
   assert.equal((await (await workspace.open()).service()).binding.credential.token, credential.token);
   assert.equal((await observedDevices(app))[1].status, 'online');
   await app.select(id(1)); assert.equal((await (await workspace.open()).service()).endpoint_id, id(1));
+});
+
+test('Slack 使用所选摘要的时间戳更新已读，未读列表由服务推送刷新', async () => {
+  const { control, create, load } = fixture();
+  const { app } = create();
+  const { CurrentDeviceState } = load(path.join(etsRoot, 'app/CurrentDeviceState.ets'));
+  const device = new CurrentDeviceState();
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const preview = { id: 'T1.C1', title: '讨论', unread_count: 1, through_ts: '12345.123456' };
+  control.statusSnapshot = {
+    service: { name: '工作电脑', device_type: 'computer' },
+    slack: { unread_previews: [preview] }
+  };
+  await app.addService(JSON.stringify(invitation(1)));
+  device.activate(app);
+  await settle();
+  await device.markSlackRead({ ...preview, through_ts: null });
+  assert.equal(control.slackRead, undefined);
+
+  control.slackReadError = error('network', 'receive_failed');
+  await assert.rejects(device.markSlackRead(preview), { reason: 'receive_failed' });
+  assert.deepEqual(device.slackPreviews, [preview]);
+
+  const newer = { ...preview, through_ts: '12346.123456' };
+  control.statusSnapshot.slack.unread_previews = [newer];
+  control.publishStatus();
+  await settle();
+  control.slackReadError = undefined;
+  await device.markSlackRead(preview);
+  assert.deepEqual(control.slackRead, { endpoint: id(1), conversation: 'T1.C1', through: '12345.123456' });
+  assert.deepEqual(device.slackPreviews, [newer]);
+
+  control.statusSnapshot.slack.unread_previews = [];
+  control.publishStatus();
+  await settle();
+  assert.deepEqual(device.slackPreviews, []);
+  device.deactivate();
+  await app.stop();
 });
 
 test('面板断线后保留快照，重连刷新，切换电脑后清空旧快照', async () => {

@@ -5,6 +5,7 @@ import { Application, ComputerDevice } from '../app/Application'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 import { NavigatorManager } from '../app/NavigatorManager'
 import { deviceConnectionAppearance } from '../components/DeviceConnection'
+import { SwipeMenuActions } from '../components/SwipeMenu'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SELECTED_SURFACE, SURFACE,
   TOUCH_SIZE, setSystemColors } from '../components/AppPage'
@@ -23,6 +24,7 @@ struct Devices {
   private subscription?: StatusSubscription
   private subscriptionVersion: number = 0
   private watching: boolean = false
+  private readonly scroller: ListScroller = new ListScroller()
 
   onPageShow(): void {
     this.visible = true
@@ -144,10 +146,11 @@ struct Devices {
 
   @Builder
   private removalMenu(computer: ComputerDevice) {
-    Button('删除', { type: ButtonType.Normal }).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
-      .width(64).height('100%').padding(0).borderRadius(0).backgroundColor('#49252D')
-      .enabled(!this.working).accessibilityDescription(`删除${computer.name}`)
-      .onClick(() => { this.confirmRemoval(computer) })
+    SwipeMenuActions({ actions: [{ id: 'delete', label: '删除', destructive: true, enabled: !this.working,
+      description: `删除${computer.name}`, action: () => {
+        this.scroller.closeAllSwipeActions()
+        this.confirmRemoval(computer)
+      } }] })
   }
 
   @Builder
@@ -191,7 +194,7 @@ struct Devices {
 
   @Builder
   private pageContent() {
-    List({ space: CONTENT_GAP }) {
+    List({ space: CONTENT_GAP, scroller: this.scroller }) {
       if (this.progress !== '') {
         ListItem() {
           Row({ space: CONTENT_GAP }) {
