@@ -6,6 +6,7 @@ use crate::{
 };
 use loki_service_proxy::{
     agent_shell::{AgentShell, AgentShellSession},
+    alert::Alert,
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
     mail::{Mail, MailActivity, MailStatus},
     service_proxy::{
@@ -211,6 +212,10 @@ impl Workspace {
 
     pub fn open_mail(&self) -> Mail {
         self.mail.clone()
+    }
+
+    pub fn open_alert(&self) -> Alert {
+        Alert::new(self.proxy.clone())
     }
 
     pub fn open_agent_shell(&self) -> AgentShell {

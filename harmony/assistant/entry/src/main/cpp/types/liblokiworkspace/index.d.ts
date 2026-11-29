@@ -124,6 +124,18 @@ export interface SlackPreview {
 export interface SlackStatus { unread_previews: SlackPreview[] }
 export interface SlackStatusChanged { generation: number; status: SlackStatus | null }
 
+export type AlertLevel = 'info' | 'warning' | 'error'
+export interface AlertSummary {
+  id: string
+  app: string | null
+  title: string
+  body: string | null
+  level: AlertLevel
+  created_at: number
+  updated_at: number
+}
+export interface AlertStatusChanged { generation: number; alerts: AlertSummary[] | null }
+
 export type AgentShellPhase = 'idle' | 'starting' | 'running' | 'waiting_input' | 'completed' |
   'cancelled' | 'failed' | 'disconnected' | 'unknown'
 export interface AgentShellSession { id: string; agent_id: string | null; title: string | null; phase: AgentShellPhase; stop_reason: string | null }
@@ -170,6 +182,7 @@ export class Workspace {
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
   openMail(): Mail
+  openAlert(): Alert
   openSlack(): Slack
   openAgentShell(): AgentShell
   loadState(): ApplicationData
@@ -210,6 +223,11 @@ export class Mail {
   private constructor()
   startSync(endpoint: string): void
   watchStatus(changed: (snapshot: MailStatusChanged) => void): StatusSubscription
+}
+
+export class Alert {
+  private constructor()
+  watchStatus(changed: (snapshot: AlertStatusChanged) => void): StatusSubscription
 }
 
 export class Slack {

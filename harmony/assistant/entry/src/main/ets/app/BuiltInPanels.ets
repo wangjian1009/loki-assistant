@@ -1,10 +1,12 @@
 import { AgentShellPanel } from '../panels/agent-shell/AgentShellPanel'
+import { AlertPanel } from '../panels/alert/AlertPanel'
 import { AppLauncherPanel } from '../panels/launcher/AppLauncherPanel'
 import { AppLauncherRegistry } from '../panels/launcher/AppLaunchers'
 import { DeviceStatus } from '../panels/device/DeviceStatus'
 import { MailCard } from '../panels/mail/MailCard'
 import { SlackCard } from '../panels/slack/SlackCard'
 import { CurrentDevicePanelContext, CurrentDevicePanelRegistry } from './CurrentDevicePanel'
+import { CurrentDeviceState } from './CurrentDeviceState'
 
 function createAppLaunchers(): AppLauncherRegistry {
   const apps = new AppLauncherRegistry()
@@ -40,6 +42,11 @@ function slackPanel(context: CurrentDevicePanelContext) {
 }
 
 @Builder
+function alertPanel(context: CurrentDevicePanelContext) {
+  AlertPanel({ device: context.device })
+}
+
+@Builder
 function agentShellPanel(context: CurrentDevicePanelContext) {
   AgentShellPanel({ device: context.device })
 }
@@ -49,6 +56,8 @@ export function createCurrentDevicePanels(): CurrentDevicePanelRegistry {
   panels.register({ id: 'launcher', title: '应用启动器', supportsEditing: true, render: wrapBuilder(launcherPanel) })
   panels.register({ id: 'device', title: '设备信息', supportsEditing: false, dimWhenOffline: true,
     render: wrapBuilder(devicePanel) })
+  panels.register({ id: 'alerts', title: '告警', supportsEditing: false, dimWhenOffline: true,
+    isAvailable: (device: CurrentDeviceState): boolean => device.alerts.length > 0, render: wrapBuilder(alertPanel) })
   panels.register({ id: 'mail', title: '邮件收件箱', supportsEditing: false, dimWhenOffline: true,
     render: wrapBuilder(mailPanel) })
   panels.register({ id: 'slack', title: 'Slack 新消息', supportsEditing: false, dimWhenOffline: true,

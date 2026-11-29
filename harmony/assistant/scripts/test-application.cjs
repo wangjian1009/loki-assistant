@@ -36,6 +36,8 @@ function fixture(initial = {}) {
       if (watch.scope === 'mail') watch.send(clone({ generation: snapshot.generation,
         endpoint_id: snapshot.endpoint_id, status: status?.mail ?? null, activity: handle.mailActivity ?? null }));
       if (watch.scope === 'slack') watch.send(clone({ generation: snapshot.generation, status: status?.slack ?? null }));
+      if (watch.scope === 'alert') watch.send(clone({ generation: snapshot.generation,
+        alerts: status?.alert?.active_summaries ?? null }));
     }
   }
   function watchStatus(handle, scope, send) {
@@ -83,6 +85,7 @@ function fixture(initial = {}) {
             };
           },
           openSlack() { return { watchStatus(send) { return watchStatus(handle, 'slack', send); } }; },
+          openAlert() { return { watchStatus(send) { return watchStatus(handle, 'alert', send); } }; },
           async shutdown() { invoke(handle, 'stop'); }
         };
       }
@@ -361,6 +364,10 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   control.statusSnapshot = {
     service: { name: '工作电脑', device_type: 'computer' },
     mail: { unread_count: 1 },
+    alert: { active_summaries: [
+      { id: 'mail.sync', title: '邮件同步失败', level: 'error' },
+      { id: 'webdav.sync', title: '同步等待恢复', level: 'warning' }
+    ] },
     slack: { unread_previews: [{ title: '讨论' }] },
     emacs: { agent_shell: [{ id: 'session-1' }] }
   };
@@ -371,6 +378,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   assert.equal(device.dashboard.mail.unread_count, 1);
   assert.equal(device.dashboard.agent_shell_sessions[0].id, 'session-1');
   assert.equal(device.slackPreviews[0].title, '讨论');
+  assert.deepEqual(device.alerts.map(alert => alert.id), ['mail.sync', 'webdav.sync']);
   assert.equal(device.agentShellSessions[0].id, 'session-1');
   const cached = device.dashboard;
   device.detailsOpen = true;
@@ -383,6 +391,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
     assert.equal(device.current.reconnecting, control.reconnecting);
     assert.equal(device.dashboard, cached);
     assert.equal(device.slackPreviews[0].title, '讨论');
+    assert.equal(device.alerts.length, 2);
     assert.equal(device.agentShellSessions[0].id, 'session-1');
     assert.equal(device.detailsOpen, true);
   }
@@ -407,6 +416,14 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   assert.equal(device.slackStale, false);
   assert.equal(device.agentShellStale, false);
 
+  const activeAlerts = control.statusSnapshot.alert.active_summaries;
+  control.statusSnapshot.alert.active_summaries = [];
+  await refresh('online');
+  assert.deepEqual(device.alerts, []);
+  control.statusSnapshot.alert.active_summaries = activeAlerts;
+  await refresh('online');
+  assert.equal(device.alerts.length, 2);
+
   await refresh('computer_offline');
   await app.addService(JSON.stringify(invitation(2)));
   assert.equal(device.current.endpoint_id, id(1));
@@ -416,6 +433,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   assert.equal(device.online, false);
   assert.equal(device.dashboard, null);
   assert.deepEqual(device.slackPreviews, []);
+  assert.deepEqual(device.alerts, []);
   assert.deepEqual(device.agentShellSessions, []);
   assert.equal(device.detailsOpen, false);
 

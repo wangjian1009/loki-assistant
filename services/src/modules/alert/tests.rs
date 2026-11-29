@@ -2,9 +2,10 @@ use std::{future::pending, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    body::{Body, BodyDataStream, to_bytes},
+    http::{Method, Request, StatusCode},
 };
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 use tower::ServiceExt;
@@ -183,6 +184,125 @@ async fn composed_services_register_alert_routes_and_keep_invalid_requests_out_o
     }
     let (_, after) = request(&app, "GET", "/status/alert/active", Value::Null).await;
     assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn paired_status_stream_includes_all_active_alert_summaries() {
+    use crate::modules::network::remote::{
+        DispatchRequest, HttpDispatcher, RequestContext, RequestDispatcher, ResponseMode,
+    };
+
+    let (sent, _notifications) = mpsc::unbounded_channel();
+    let notification = Arc::new(NotificationService::with_launcher(
+        Arc::new(BlockingLauncher(sent)),
+        Duration::from_secs(30),
+    ));
+    let status = Arc::new(StatusService::new());
+    let alerts = Arc::new(AlertService::new(status.clone(), notification));
+    let app = alerts.router().merge(status.router());
+    let dispatcher = HttpDispatcher::new(move || Some(app.clone()));
+    let context = || RequestContext {
+        request_id: uuid::Uuid::new_v4(),
+        peer_id: iroh::SecretKey::generate().public(),
+    };
+    let response = dispatcher
+        .dispatch(
+            context(),
+            DispatchRequest {
+                method: Method::GET,
+                path: "/status".into(),
+                query: Vec::new(),
+                body: None,
+                response_mode: ResponseMode::Sse,
+            },
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut frames = response.into_body().into_data_stream();
+    assert_eq!(
+        remote_alert_status(&mut frames).await,
+        json!({"active_summaries":[]})
+    );
+
+    let mut summaries = Vec::new();
+    for (id, level, app, body, callback_url) in [
+        (
+            "z.error",
+            AlertLevel::Error,
+            Some("mail"),
+            Some("同步超时。"),
+            Some("/mail/config/open"),
+        ),
+        ("b.warning", AlertLevel::Warning, None, None, None),
+        ("a.info", AlertLevel::Info, None, None, None),
+    ] {
+        let alert = alerts
+            .publish_silent(
+                id,
+                AlertInput {
+                    app: app.map(str::to_owned),
+                    title: "测试告警".into(),
+                    body: body.map(str::to_owned),
+                    callback_url: callback_url.map(str::to_owned),
+                    level,
+                },
+            )
+            .await
+            .unwrap();
+        summaries.insert(
+            0,
+            json!({
+                "id": id,
+                "app": app,
+                "title": "测试告警",
+                "body": body,
+                "level": level,
+                "created_at": alert.created_at,
+                "updated_at": alert.updated_at,
+            }),
+        );
+    }
+    assert_eq!(
+        remote_alert_status(&mut frames).await,
+        json!({"active_summaries": summaries})
+    );
+    assert_eq!(
+        status.value("alert", "active").await.unwrap().value[2]["callback_url"],
+        "/mail/config/open"
+    );
+
+    let response = dispatcher
+        .dispatch(
+            context(),
+            DispatchRequest {
+                method: Method::GET,
+                path: "/status/alert/active/2/callback_url".into(),
+                query: Vec::new(),
+                body: None,
+                response_mode: ResponseMode::Json,
+            },
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    for id in ["a.info", "b.warning", "z.error"] {
+        assert!(alerts.clear(id).await.unwrap());
+    }
+    assert_eq!(
+        remote_alert_status(&mut frames).await,
+        json!({"active_summaries":[]})
+    );
+}
+
+async fn remote_alert_status(frames: &mut BodyDataStream) -> Value {
+    let frame = timeout(Duration::from_secs(1), frames.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: Value = serde_json::from_slice(&frame[4..]).unwrap();
+    assert_eq!(event["event"], "status");
+    event["data"]["status"]["alert"].clone()
 }
 
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {

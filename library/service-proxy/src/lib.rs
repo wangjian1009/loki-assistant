@@ -1,4 +1,5 @@
 pub mod agent_shell;
+pub mod alert;
 pub mod debug_http;
 pub mod error;
 pub mod mail;

@@ -1,5 +1,6 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
+use loki_service_proxy::alert::{Alert as RustAlert, AlertStatusChanged};
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env, Error, Result, Status,
@@ -122,6 +123,13 @@ impl Workspace {
     pub fn open_mail(&self) -> Mail {
         Mail {
             inner: self.inner.open_mail(),
+        }
+    }
+
+    #[napi]
+    pub fn open_alert(&self) -> Alert {
+        Alert {
+            inner: self.inner.open_alert(),
         }
     }
 
@@ -375,6 +383,19 @@ impl Mail {
     #[napi(ts_args_type = "changed: (snapshot: MailStatusChanged) => void")]
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe::<MailStatusChanged>(changed, |changed| self.inner.watch_status(changed))
+    }
+}
+
+#[napi]
+pub struct Alert {
+    inner: RustAlert,
+}
+
+#[napi]
+impl Alert {
+    #[napi(ts_args_type = "changed: (snapshot: AlertStatusChanged) => void")]
+    pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
+        subscribe::<AlertStatusChanged>(changed, |changed| self.inner.watch_status(changed))
     }
 }
 

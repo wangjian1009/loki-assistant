@@ -17,6 +17,7 @@ use crate::modules::discover::registry::ModuleRegistration;
 
 const MODULE_ID: &str = "alert";
 const ACTIVE_KEY: &str = "active";
+const ACTIVE_SUMMARIES_KEY: &str = "active_summaries";
 
 #[linkme::distributed_slice(crate::modules::discover::registry::MODULE_DESCRIPTORS)]
 static ALERT_MODULE: ModuleRegistration = ModuleRegistration {

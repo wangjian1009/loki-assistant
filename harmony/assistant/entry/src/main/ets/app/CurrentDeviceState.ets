@@ -1,4 +1,4 @@
-import { AgentShellSession, SlackPreview, SlackStatusChanged, StatusSnapshot,
+import { AgentShellSession, AlertStatusChanged, AlertSummary, SlackPreview, SlackStatusChanged, StatusSnapshot,
   StatusSubscription as NativeStatusSubscription } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from './Application'
 import { MailPanelState } from './MailPanelState'
@@ -10,6 +10,7 @@ export class CurrentDeviceState {
   current?: ComputerDevice
   dashboard: StatusSnapshot | null = null
   agentShellSessions: AgentShellSession[] = []
+  alerts: AlertSummary[] = []
   slackPreviews: SlackPreview[] = []
   agentShellStale: boolean = false
   slackStale: boolean = false
@@ -20,6 +21,8 @@ export class CurrentDeviceState {
   detailsOpen: boolean = false
   private application?: Application
   private subscription?: StatusSubscription
+  private alertSubscription?: NativeStatusSubscription
+  private latestAlerts?: AlertStatusChanged
   private slackSubscription?: NativeStatusSubscription
   private latestSlack?: SlackStatusChanged
   private version: number = 0
@@ -41,6 +44,9 @@ export class CurrentDeviceState {
     this.version += 1
     this.subscription?.cancel()
     this.subscription = undefined
+    this.alertSubscription?.cancel()
+    this.alertSubscription = undefined
+    this.latestAlerts = undefined
     this.slackSubscription?.cancel()
     this.slackSubscription = undefined
     this.latestSlack = undefined
@@ -60,6 +66,16 @@ export class CurrentDeviceState {
     if (update.status != null) this.slackPreviews = update.status.unread_previews
   }
 
+  private updateAlerts(): void {
+    const update = this.latestAlerts
+    if (!this.online || !update || update.generation !== this.dashboard?.generation) return
+    if (update.alerts !== null) {
+      this.alerts = update.alerts
+    } else if (this.alerts.length > 0) {
+      this.alerts = []
+    }
+  }
+
   async load(): Promise<void> {
     const application = this.application
     if (!application || !this.active || this.loading || this.subscription) { return }
@@ -73,6 +89,7 @@ export class CurrentDeviceState {
           this.collapseDetails()
           this.dashboard = null
           this.agentShellSessions = []
+          this.alerts = []
           this.slackPreviews = []
           this.agentShellStale = false
           this.slackStale = false
@@ -85,6 +102,7 @@ export class CurrentDeviceState {
           this.agentShellStale = snapshot.agent_shell_sessions == null && this.agentShellSessions.length > 0
           if (snapshot.agent_shell_sessions != null) this.agentShellSessions = snapshot.agent_shell_sessions
           this.updateSlack()
+          this.updateAlerts()
         }
         this.mailPanel.update(this.workspace, this.dashboard, this.online)
       }, () => {
@@ -102,8 +120,13 @@ export class CurrentDeviceState {
             this.latestSlack = update
             this.updateSlack()
           })
+          this.alertSubscription = native.openAlert().watchStatus((update: AlertStatusChanged) => {
+            if (version !== this.version) return
+            this.latestAlerts = update
+            this.updateAlerts()
+          })
         } catch (_) {
-          if (version === this.version) console.error('无法订阅 Slack 未读摘要')
+          if (version === this.version) console.error('无法订阅当前设备的面板状态')
         }
       } else {
         subscription.cancel()

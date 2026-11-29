@@ -6,9 +6,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{ACTIVE_KEY, Alert, AlertInput, MODULE_ID};
+use super::{ACTIVE_KEY, ACTIVE_SUMMARIES_KEY, Alert, AlertInput, MODULE_ID};
 use crate::modules::{
     notification::{
         NotificationService,
@@ -40,6 +40,7 @@ struct State {
 impl AlertService {
     pub(crate) fn new(status: Arc<StatusService>, notification: Arc<NotificationService>) -> Self {
         status.post(MODULE_ID, ACTIVE_KEY, json!([]));
+        status.post(MODULE_ID, ACTIVE_SUMMARIES_KEY, json!([]));
         Self {
             process: Process::start(State {
                 active: BTreeMap::new(),
@@ -167,10 +168,27 @@ impl State {
 
     async fn publish_snapshot(&self, active: &BTreeMap<String, Alert>) -> Result<(), StatusError> {
         let alerts = json!(active.values().collect::<Vec<_>>());
+        let summaries = active
+            .values()
+            .map(|alert| {
+                json!({
+                    "id": alert.id,
+                    "app": alert.app,
+                    "title": alert.title,
+                    "body": alert.body,
+                    "level": alert.level,
+                    "created_at": alert.created_at,
+                    "updated_at": alert.updated_at,
+                })
+            })
+            .collect();
         self.status
             .publish_many_validated(BTreeMap::from([(
                 MODULE_ID.to_owned(),
-                BTreeMap::from([(ACTIVE_KEY.to_owned(), alerts)]),
+                BTreeMap::from([
+                    (ACTIVE_KEY.to_owned(), alerts),
+                    (ACTIVE_SUMMARIES_KEY.to_owned(), Value::Array(summaries)),
+                ]),
             )]))
             .await?;
         Ok(())

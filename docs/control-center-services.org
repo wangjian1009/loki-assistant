@@ -738,7 +738,7 @@ GET /password/entries/example.com/alice.gpg
 
 ~GET /stats/meta~ 返回 ~api_version~ 和 ~modules~ 列表。模块按 ~id~ 排序，每个模块包含 ~id~ 、 ~name~ 、 ~description~ 、 ~version~ 和 ~items~ 。状态项包含 ~key~ 、 ~name~ 、 ~description~ 、 ~remote_access~ 和递归 ~schema~ 。数据路径为 ~/status/{模块 id}/{状态项 key}~ ，嵌套字段使用 ~/status/{模块 id}/{状态项 key}/{层级路径}~ 。本次 services 启动时间可通过 ~GET /status/service~ 查询。
 
-通过 ~StatusItemMetadata::new~ 声明的状态项默认可由绑定设备读取，调用 ~local_only()~ 可将 ~remote_access~ 设为 ~false~ 。手机从 ~GET /status~ 读取 ~service/name~ 、 ~service/device_type~ 、 ~slack/unread_previews~ 和邮件状态。 ~slack/unread_previews~ 包含最近 20 个未读会话的名称、工作区、未读数和最新未读消息的纯文本摘要。Slack 授权、连接和本机打开路径仅限本机。远端元数据、全量快照和模块查询只返回开放项，更新时间取自可见数据。直接查询受限状态项或其嵌套字段返回 403 ~remote-status-forbidden~ 。状态上报接口仅供本机调用。
+通过 ~StatusItemMetadata::new~ 声明的状态项默认可由绑定设备读取，调用 ~local_only()~ 可将 ~remote_access~ 设为 ~false~ 。手机从 ~GET /status~ 读取 ~service/name~ 、 ~service/device_type~ 、 ~slack/unread_previews~ 、 ~alert/active_summaries~ 和邮件状态。 ~slack/unread_previews~ 包含最近 20 个未读会话的名称、工作区、未读数和最新未读消息的纯文本摘要。Slack 授权、连接和本机打开路径仅限本机。远端元数据、全量快照和模块查询只返回开放项，更新时间取自可见数据。直接查询受限状态项或其嵌套字段返回 403 ~remote-status-forbidden~ 。状态上报接口仅供本机调用。
 
 ~schema.data_type~ 支持 ~string~ 、 ~integer~ 、 ~number~ 、 ~boolean~ 、 ~null~ 、 ~object~ 、 ~array~ 和 ~any~ 。object 的 ~fields~ 描述字段的 ~key~ 、中文名称、说明、 ~required~ 、 ~nullable~ 和子 schema；array 的 ~items~ 描述元素结构。string 可带 ~choices~ ，每个枚举项提供机器值 ~value~ 、中文 ~label~ 和 ~description~ 。例如 ~network/my~ 的 ~status~ 字段为 string，列出未配置、未连接、连接成功、连接失败和连接中的五个值及说明。
 
@@ -797,7 +797,9 @@ HTTP 状态路由仅提供 GET 查询，POST 和 PUT 返回 405。外部程序�
 
 ~DELETE /alert/{id}~ 使用空请求体。删除成功和 ID 已不存在均返回 HTTP 204。无效 ID 或请求体返回 HTTP 400 ~invalid-request~ 。
 
-告警模块通过共享状态中心发布 ~alert/active~ 。~GET /status/alert/active~ 的 ~value~ 为上述 ~alert~ 对象组成的数组，按 ID 排序。启动时和清理最后一条后均返回空数组。活跃告警仅保存在内存中，重启后由调用方重新发布。告警的读写仅开放给本机。
+告警模块通过共享状态中心发布 ~alert/active~ 和 ~alert/active_summaries~ 。两项均按 ID 排序，启动时和清理最后一条后均返回空数组。活跃告警仅保存在内存中，重启后由调用方重新发布。
+
+已绑定设备可通过 ~GET /status/alert/active_summaries~ 或 ~GET /status~ 的 SSE 订阅读取全部活跃告警的展示字段。每项包含 ~id~ 、 ~app~ 、 ~title~ 、 ~body~ 、 ~level~ 、 ~created_at~ 和 ~updated_at~ 。 ~app~ 和 ~body~ 为缺省值时返回 ~null~ 。本机通过 ~GET /status/alert/active~ 获取含可选 ~callback_url~ 的完整告警记录。发布、清理及读取完整告警记录仅供本机。
 
 首次发布或实际变更时，状态更新后向通知模块提交 ~app~ 、 ~title~ 、 ~body~ 和 ~callback_url~ 。告警发布接口在状态更新后即可返回。通知模块负责后台发送与回执重试。相同内容重发和清理无需触发通知。
 

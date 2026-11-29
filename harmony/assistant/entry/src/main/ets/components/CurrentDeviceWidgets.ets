@@ -37,7 +37,8 @@ export struct CurrentDeviceWidgets {
 
   private moveWidget(from: number, to: number): void {
     const visible = this.visibleOrder()
-    const order = moveVisibleItem(this.layout.order, this.layout.hidden, visible[from], visible[to])
+    const unavailable = this.layout.order.filter((id: string) => !visible.includes(id))
+    const order = moveVisibleItem(this.layout.order, unavailable, visible[from], visible[to])
     if (order !== this.layout.order) this.saveLayout({ order, hidden: this.layout.hidden })
   }
 
@@ -75,13 +76,21 @@ export struct CurrentDeviceWidgets {
   }
 
   private visibleOrder(): string[] {
-    return this.layout.order.filter((id: string) => !this.layout.hidden.includes(id))
+    return this.layout.order.filter((id: string) => !this.layout.hidden.includes(id) && this.isPanelAvailable(id))
+  }
+
+  private hiddenOrder(): string[] {
+    return this.layout.hidden.filter((id: string) => this.isPanelAvailable(id))
+  }
+
+  private isPanelAvailable(id: string): boolean {
+    return this.registry.get(id).isAvailable?.(this.device) ?? true
   }
 
   @Builder
   private panelAddMenu() {
     Menu() {
-      ForEach(this.layout.hidden, (id: string) => {
+      ForEach(this.hiddenOrder(), (id: string) => {
         MenuItem({ content: this.registry.get(id).title }).onClick(() => { this.restoreWidget(id) })
       }, (id: string) => id)
     }
@@ -131,7 +140,7 @@ export struct CurrentDeviceWidgets {
               })
           }, (widget: string) => widget)
             .onMove((from: number, to: number) => { this.moveWidget(from, to) })
-          if (this.layout.hidden.length > 0) {
+          if (this.hiddenOrder().length > 0) {
             ListItem() {
               Row() {
                 Button({ type: ButtonType.Normal }) {

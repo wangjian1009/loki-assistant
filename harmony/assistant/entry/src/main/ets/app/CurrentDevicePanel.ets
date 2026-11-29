@@ -10,6 +10,7 @@ export interface CurrentDevicePanel {
   title: string
   supportsEditing: boolean
   dimWhenOffline?: boolean
+  isAvailable?: (device: CurrentDeviceState) => boolean
   render: WrappedBuilder<[CurrentDevicePanelContext]>
 }
 
