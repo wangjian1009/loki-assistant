@@ -119,11 +119,13 @@ export struct AppLauncherPanel {
   }
 
   private actions(app: AppLauncher, editing: boolean): SwipeMenuAction[] {
-    const items: SwipeMenuAction[] = [{ id: 'desktop', label: '桌面', enabled: !this.pinning,
-      description: `添加${app.label}到桌面`, action: () => { this.addToDesktop(app) } }]
+    const name = this.getUIContext().getHostContext()?.resourceManager.getStringSync(app.label)
+    const items: SwipeMenuAction[] = [{ id: 'desktop', label: '添加到桌面', icon: $r('sys.symbol.plus_square'),
+      enabled: !this.pinning,
+      description: name, action: () => { this.addToDesktop(app) } }]
     if (editing) {
-      items.push({ id: 'delete', label: '删除', destructive: true,
-        description: `删除${app.label}`, action: () => { this.hide(app.id) } })
+      items.push({ id: 'hide', label: '隐藏', icon: $r('sys.symbol.eye_slash'),
+        description: name, action: () => { this.hide(app.id) } })
     }
     return items
   }

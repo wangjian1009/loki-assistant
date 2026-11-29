@@ -32,7 +32,8 @@ export struct SlackCard {
 
   private actions(item: SlackPreview): SwipeMenuAction[] {
     if (!this.canMarkRead(item)) return []
-    return [{ id: 'read', label: '标记为已读', enabled: !this.markingRead, action: () => { this.markRead(item) } }]
+    return [{ id: 'read', label: '标记为已读', icon: $r('sys.symbol.checkmark'),
+      enabled: !this.markingRead, action: () => { this.markRead(item) } }]
   }
 
   private async markRead(item: SlackPreview): Promise<void> {

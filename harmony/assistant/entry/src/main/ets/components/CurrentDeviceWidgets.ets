@@ -98,8 +98,8 @@ export struct CurrentDeviceWidgets {
   }
 
   @Builder
-  private panelDelete(widget: string) {
-    SwipeMenuActions({ actions: [{ id: 'delete', label: '删除', destructive: true,
+  private panelHide(widget: string) {
+    SwipeMenuActions({ actions: [{ id: 'hide', label: '隐藏', icon: $r('sys.symbol.eye_slash'),
       description: this.registry.get(widget).title, action: () => { this.hideWidget(widget) } }] })
   }
 
@@ -122,8 +122,8 @@ export struct CurrentDeviceWidgets {
           ForEach(this.visibleOrder(), (widget: string) => {
             ListItem() {
               this.widget(this.registry.get(widget))
-            }.swipeAction({ end: { builder: () => { this.panelDelete(widget) } }, edgeEffect: SwipeEdgeEffect.None })
-              .accessibilityDescription(this.registry.get(widget).title + '，长按拖动，左滑删除')
+            }.swipeAction({ end: { builder: () => { this.panelHide(widget) } }, edgeEffect: SwipeEdgeEffect.None })
+              .accessibilityDescription(this.registry.get(widget).title + '，长按拖动，左滑隐藏')
               .onGestureRecognizerJudgeBegin((_event: BaseGestureEvent, current: GestureRecognizer,
                 recognizers: GestureRecognizer[]) => {
                 // 面板内部有横滑手势时，由内部控件处理这次横滑。

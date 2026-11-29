@@ -1,11 +1,13 @@
-import { ACCENT, BODY_SIZE, ERROR_TEXT, PANEL_RADIUS, SELECTED_SURFACE, TOUCH_SIZE } from './AppPage'
+import { ACCENT, ERROR_TEXT, PANEL_RADIUS, SELECTED_SURFACE, TOUCH_SIZE } from './AppPage'
 
-export const SWIPE_ACTION_WIDTH: number = 80
+export const SWIPE_ACTION_WIDTH: number = TOUCH_SIZE
 export const SWIPE_ACTION_GAP: number = 4
+const SWIPE_ACTION_SURFACE: number = 32
 
 export interface SwipeMenuAction {
   id: string
-  label: ResourceStr
+  label: string
+  icon: Resource
   destructive?: boolean
   enabled?: boolean
   description?: string
@@ -27,12 +29,15 @@ export struct SwipeMenuActions {
   build() {
     Row({ space: SWIPE_ACTION_GAP }) {
       ForEach(this.actions, (item: SwipeMenuAction) => {
-        Button(item.label, { type: ButtonType.Normal })
-          .width(this.buttonWidth).height(TOUCH_SIZE).padding(0)
-          .fontSize(BODY_SIZE).fontWeight(FontWeight.Medium)
-          .fontColor(item.destructive ? ERROR_TEXT : ACCENT)
-          .backgroundColor(item.destructive ? '#49252D' : SELECTED_SURFACE)
-          .borderRadius(PANEL_RADIUS).enabled(item.enabled !== false)
+        Button({ type: ButtonType.Normal }) {
+          Stack() {
+            SymbolGlyph(item.icon).fontSize(18).fontColor([item.destructive ? ERROR_TEXT : ACCENT])
+              .accessibilityLevel('no')
+          }.width(Math.min(this.buttonWidth, SWIPE_ACTION_SURFACE)).height(SWIPE_ACTION_SURFACE)
+            .backgroundColor(item.destructive ? '#49252D' : SELECTED_SURFACE).borderRadius(8)
+        }.width(this.buttonWidth).height(TOUCH_SIZE).padding(0)
+          .backgroundColor(Color.Transparent).enabled(item.enabled !== false)
+          .accessibilityText(item.label)
           .accessibilityDescription(item.description ?? '')
           .onClick(() => { item.action() })
       }, (item: SwipeMenuAction) => item.id + ':' + (item.enabled !== false))

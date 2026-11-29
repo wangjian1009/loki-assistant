@@ -146,7 +146,8 @@ struct Devices {
 
   @Builder
   private removalMenu(computer: ComputerDevice) {
-    SwipeMenuActions({ actions: [{ id: 'delete', label: '删除', destructive: true, enabled: !this.working,
+    SwipeMenuActions({ actions: [{ id: 'delete', label: '删除设备', icon: $r('sys.symbol.trash'),
+      destructive: true, enabled: !this.working,
       description: `删除${computer.name}`, action: () => {
         this.scroller.closeAllSwipeActions()
         this.confirmRemoval(computer)
