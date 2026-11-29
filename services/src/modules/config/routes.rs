@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{
         HeaderMap, StatusCode,
         header::{AUTHORIZATION, CONTENT_TYPE, IF_NONE_MATCH},
@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use loki_services_macros::loki_api;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
@@ -66,7 +67,15 @@ async fn validate(
         .validate_value(&request.module_id, &request.key, &request.value)
         .await
     {
-        Ok(value) => (Some(value), None),
+        Ok(value) => (
+            Some(project_response(
+                peer.is_some(),
+                &request.module_id,
+                &request.key,
+                value,
+            )),
+            None,
+        ),
         Err(error @ ConfigServiceError::InvalidValue(_)) => (
             None,
             Some(ApiError {
@@ -105,7 +114,7 @@ async fn meta(
             .metadata_for(peer.is_some())
             .await
             .into_iter()
-            .map(Into::into)
+            .map(|module| ModuleMetaResponse::for_audience(module, peer.is_some()))
             .collect(),
     })
 }
@@ -130,7 +139,7 @@ async fn module_meta(
         .await
         .into_iter()
         .find(|metadata| metadata.id == module_id)
-        .map(|metadata| Json(metadata.into()))
+        .map(|metadata| Json(ModuleMetaResponse::for_audience(metadata, peer.is_some())))
         .ok_or_else(|| error_response(ConfigServiceError::ModuleNotFound(module_id)))
 }
 
@@ -154,10 +163,12 @@ async fn module_data(
         .module_values_for(&module_id, remote)
         .await
         .map_err(error_response)?;
-    for (key, value) in &mut values {
-        service
-            .omit_missing_password_entries(&module_id, key, Some(&mut value.value), &mut [])
-            .await;
+    if !remote {
+        for (key, value) in &mut values {
+            service
+                .omit_missing_password_entries(&module_id, key, Some(&mut value.value), &mut [])
+                .await;
+        }
     }
     Ok(Json(ModuleDataResponse { module_id, values }))
 }
@@ -181,14 +192,110 @@ async fn get_value(
         .value_for(&module_id, &key, peer.is_some())
         .await
         .map_err(error_response)?;
-    service
-        .omit_missing_password_entries(&module_id, &key, Some(&mut data.value), &mut [])
-        .await;
+    if peer.is_none() {
+        service
+            .omit_missing_password_entries(&module_id, &key, Some(&mut data.value), &mut [])
+            .await;
+    }
     Ok(Json(ValueResponse {
         module_id,
         key,
         data,
     }))
+}
+
+#[derive(Deserialize)]
+struct PasswordTarget {
+    field: Option<String>,
+    instance: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PasswordUpdate {
+    value: String,
+}
+
+#[loki_api(
+    module = "config",
+    mount = "Arc<ConfigService>",
+    id = "read-password",
+    method = "GET",
+    path = "/config/password/{module_id}/{key}",
+    summary = "读取一个本机配置密码",
+    description = "按配置项、可选字段和记录主键读取单个密码。"
+)]
+async fn read_password(
+    Path((module_id, key)): Path<(String, String)>,
+    State(service): State<Arc<ConfigService>>,
+    peer: Option<Extension<RemoteRequest>>,
+    Query(target): Query<PasswordTarget>,
+) -> Result<Json<Value>, Response> {
+    require_local_password(peer, &module_id, &key)?;
+    let value = service
+        .read_password(
+            &module_id,
+            &key,
+            target.field.as_deref(),
+            target.instance.as_deref(),
+        )
+        .await
+        .map_err(error_response)?;
+    Ok(Json(serde_json::json!({"value": value})))
+}
+
+#[loki_api(
+    module = "config",
+    mount = "Arc<ConfigService>",
+    id = "write-password",
+    method = "PUT",
+    path = "/config/password/{module_id}/{key}",
+    summary = "更新一个本机配置密码",
+    description = "依据元数据更新可写的密码字段，返回处理状态。"
+)]
+async fn write_password(
+    Path((module_id, key)): Path<(String, String)>,
+    State(service): State<Arc<ConfigService>>,
+    peer: Option<Extension<RemoteRequest>>,
+    Query(target): Query<PasswordTarget>,
+    headers: HeaderMap,
+    Json(update): Json<PasswordUpdate>,
+) -> Result<Response, Response> {
+    require_local_password(peer, &module_id, &key)?;
+    if super::registry::item_options(&module_id, &key).requires_local_auth {
+        service
+            .authorize_secret_request(&module_id, &key, bearer(&headers))
+            .await
+            .map_err(error_response)?;
+    }
+    let pending = service
+        .write_password(
+            &module_id,
+            &key,
+            target.field.as_deref(),
+            target.instance.as_deref(),
+            update.value,
+        )
+        .await
+        .map_err(error_response)?;
+    Ok((
+        write_status(pending),
+        Json(serde_json::json!({"status": if pending { "pending" } else { "confirmed" }})),
+    )
+        .into_response())
+}
+
+fn require_local_password(
+    peer: Option<Extension<RemoteRequest>>,
+    module_id: &str,
+    key: &str,
+) -> Result<(), Response> {
+    if peer.is_some() {
+        return Err(error_response(ConfigServiceError::RemoteAccessForbidden {
+            module_id: module_id.into(),
+            key: key.into(),
+        }));
+    }
+    Ok(())
 }
 
 #[loki_api(
@@ -342,6 +449,7 @@ async fn put_value(
             .await
             .map_err(error_response)?
             .expect("写入值已有处理结果");
+        let value = project_response(peer.is_some(), &module_id, &key, value);
         return Ok((
             write_status(pending),
             Json(serde_json::json!({
@@ -355,6 +463,7 @@ async fn put_value(
         .replace(&module_id, &key, value)
         .await
         .map(|value| {
+            let value = project_response(peer.is_some(), &module_id, &key, value);
             Json(ValueResponse {
                 module_id,
                 key,
@@ -403,6 +512,7 @@ async fn post_value(
             .await
             .map_err(error_response)?
             .ok_or_else(|| error_response(ConfigServiceError::ActionNotFound))?;
+        let value = project_response(peer.is_some(), &module_id, &key, value);
         return Ok((
             write_status(pending),
             Json(RecordResponse {
@@ -424,6 +534,7 @@ async fn post_value(
         .partial(&module_id, &key, value)
         .await
         .map(|value| {
+            let value = project_response(peer.is_some(), &module_id, &key, value);
             Json(ValueResponse {
                 module_id,
                 key,
@@ -456,6 +567,13 @@ async fn check_write_access(
         }));
     }
     Ok(())
+}
+
+fn project_response(remote: bool, module: &str, key: &str, mut value: Value) -> Value {
+    if remote {
+        super::remote::project_value(&super::registry::item_options(module, key), &mut value);
+    }
+    value
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -704,6 +822,7 @@ async fn patch_value(
             false,
         )
     };
+    let value = project_response(peer.is_some(), &module_id, &key, value);
     Ok((
         write_status(pending),
         Json(serde_json::json!({
@@ -845,6 +964,306 @@ mod tests {
 
     use super::*;
     use crate::modules::config::model::{ConfigDataType, ConfigItemMetadata, ConfigModuleMetadata};
+    use crate::modules::config::{
+        model::{ConfigItemOptions, ConfigRemoteAccess},
+        registry::{CONFIG_ITEMS, ConfigItemRegistration},
+    };
+
+    #[linkme::distributed_slice(CONFIG_ITEMS)]
+    static PRIVATE_PASSWORD: ConfigItemRegistration = ConfigItemRegistration {
+        module_id: "password_fixture",
+        key: "secret",
+        options: || ConfigItemOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    };
+
+    #[linkme::distributed_slice(CONFIG_ITEMS)]
+    static PASSWORD_STRUCTURE: ConfigItemRegistration = ConfigItemRegistration {
+        module_id: "password_fixture",
+        key: "entry",
+        options: || {
+            ConfigItemOptions {
+            structure: Some(serde_json::from_value(json!({
+                "type_name":"Entry", "fields":[
+                    {"key":"label", "label":"名称", "data_type":"string", "required":true},
+                    {"key":"token", "label":"凭据", "data_type":{"password":{"path":"fixture.gpg","key":"token"}}, "required":false},
+                    {"key":"refs", "label":"引用", "data_type":"list", "required":false,
+                     "list":{"item_type":"password_reference"}}
+                ]
+            })).unwrap()),
+            ..Default::default()
+        }
+        },
+    };
+
+    #[linkme::distributed_slice(CONFIG_ITEMS)]
+    static PASSWORD_LIST: ConfigItemRegistration = ConfigItemRegistration {
+        module_id: "password_fixture",
+        key: "records",
+        options: || {
+            ConfigItemOptions {
+            structure: Some(serde_json::from_value(json!({
+                "type_name":"Entry", "id_field":"id", "fields":[
+                    {"key":"id", "label":"标识", "data_type":"key", "required":true},
+                    {"key":"password", "label":"密码", "data_type":{"password":{"path":"entries/{key}.gpg"}}, "required":false}
+                ]
+            })).unwrap()),
+            ..Default::default()
+        }
+        },
+    };
+
+    fn password_fixture() -> ConfigService {
+        let item = |key: &str,
+                    data_type: Value,
+                    default: Value,
+                    remote_access: ConfigRemoteAccess,
+                    list: Value| {
+            serde_json::from_value(json!({
+                "key":key, "name":key, "description":"测试配置",
+                "data_type":data_type, "remote_access":remote_access, "required":false,
+                "default":default, "list":list,
+            }))
+            .unwrap()
+        };
+        ConfigService::new(ConfigModuleMetadata {
+            id: "password_fixture".into(),
+            name: "密码测试".into(),
+            description: String::new(),
+            version: "0".into(),
+            items: vec![
+                item(
+                    "secret",
+                    json!({"password":{"path":"fixture.gpg"}}),
+                    Value::Null,
+                    ConfigRemoteAccess::ReadWrite,
+                    Value::Null,
+                ),
+                item(
+                    "secret_refs",
+                    json!("list"),
+                    json!(["private.gpg"]),
+                    ConfigRemoteAccess::ReadWrite,
+                    json!({"item_type":"password_reference"}),
+                ),
+                item(
+                    "entry",
+                    json!("structure"),
+                    json!({"label":"名称","token":"fixture.gpg","refs":["private.gpg"]}),
+                    ConfigRemoteAccess::ReadWrite,
+                    Value::Null,
+                ),
+                item(
+                    "records",
+                    json!("list"),
+                    json!([{"id":"a","password":"entries/a.gpg"}]),
+                    ConfigRemoteAccess::Read,
+                    json!({"item_type":"structure"}),
+                ),
+                item(
+                    "local",
+                    json!("string"),
+                    json!("仅本机"),
+                    ConfigRemoteAccess::Local,
+                    Value::Null,
+                ),
+            ],
+        })
+    }
+
+    async fn password_request(
+        app: &Router,
+        remote: bool,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        let request = if remote {
+            request.extension(RemoteRequest)
+        } else {
+            request
+        };
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn remote_config_projects_declared_credentials_out_of_reads_and_writes() {
+        let app = router(Arc::new(password_fixture()));
+        let path = "/data/password_fixture";
+        let (_, local) = password_request(&app, false, "GET", path, Value::Null).await;
+        assert_eq!(local["values"]["entry"]["value"]["token"], "fixture.gpg");
+
+        let (status, remote) = password_request(&app, true, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            remote["values"],
+            json!({
+                "entry":{"value":{"label":"名称"},"source":"default"},
+                "records":{"value":[{"id":"a"}],"source":"default"},
+            })
+        );
+        for key in ["secret", "secret_refs", "local"] {
+            let (status, response) =
+                password_request(&app, true, "GET", &format!("{path}/{key}"), Value::Null).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(response["error"]["code"], "remote-config-forbidden");
+        }
+        let (_, single) =
+            password_request(&app, true, "GET", &format!("{path}/entry"), Value::Null).await;
+        assert_eq!(single["value"], json!({"label":"名称"}));
+
+        let (status, patch) = password_request(
+            &app,
+            true,
+            "PATCH",
+            "/editing/password_fixture/entry",
+            json!({"label":"新名称"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(patch["value"], json!({"label":"新名称"}));
+        let (_, local) =
+            password_request(&app, false, "GET", &format!("{path}/entry"), Value::Null).await;
+        assert_eq!(local["value"]["token"], "fixture.gpg");
+
+        let (_, meta) =
+            password_request(&app, true, "GET", "/meta/password_fixture", Value::Null).await;
+        assert_eq!(meta["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            meta["items"][0]["structure"]["fields"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(meta["items"][0]["default"], json!({"label":"名称"}));
+        assert_eq!(meta["items"][1]["default"], json!([{"id":"a"}]));
+    }
+
+    #[tokio::test]
+    async fn local_password_routes_read_only_the_requested_field_and_respect_write_access() {
+        use crate::modules::password::service::{
+            CommandFuture, CommandOutput, CommandRunner, PasswordEnvironment, PasswordService,
+        };
+        use std::{fs, time::Duration};
+
+        #[derive(Debug)]
+        struct FixtureRunner;
+
+        impl CommandRunner for FixtureRunner {
+            fn run<'a>(
+                &'a self,
+                _program: &'a str,
+                args: &'a [String],
+                input: Option<&'a [u8]>,
+            ) -> CommandFuture<'a> {
+                Box::pin(async move {
+                    let stdout = if args.iter().any(|arg| arg == "--show-only-session-key") {
+                        b"[GNUPG:] SESSION_KEY 9:1111\n".to_vec()
+                    } else if let Some(input) = input {
+                        input.to_vec()
+                    } else {
+                        fs::read(args.last().unwrap()).unwrap()
+                    };
+                    Ok(CommandOutput {
+                        status: Some(0),
+                        stdout,
+                    })
+                })
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        fs::write(
+            fixture.path().join("fixture.gpg"),
+            "首行密码\ntoken: 单字段密码\n",
+        )
+        .unwrap();
+        fs::create_dir(fixture.path().join("entries")).unwrap();
+        fs::write(fixture.path().join("entries/a.gpg"), "记录密码\n").unwrap();
+        let mut environment = PasswordEnvironment::new("fixture".into(), fixture.path().into());
+        environment.recipients = vec!["测试收件人".into()];
+        let passwords = Arc::new(PasswordService::with_fixture_runner(
+            Some(environment),
+            Arc::new(FixtureRunner),
+            Duration::from_secs(1),
+        ));
+        let app = router(Arc::new(
+            password_fixture().with_password_service(passwords),
+        ));
+        let prefix = "/config/password/password_fixture";
+        for (suffix, expected) in [
+            ("secret", "首行密码"),
+            ("entry?field=token", "单字段密码"),
+            ("records?instance=a&field=password", "记录密码"),
+        ] {
+            let path = format!("{prefix}/{suffix}");
+            assert_eq!(
+                password_request(&app, false, "GET", &path, Value::Null).await,
+                (StatusCode::OK, json!({"value":expected})),
+            );
+            assert_eq!(
+                password_request(&app, true, "GET", &path, Value::Null)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                password_request(&app, true, "PUT", &path, json!({"value":"替换"}))
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (status, body) = password_request(
+            &app,
+            false,
+            "PUT",
+            &format!("{prefix}/secret"),
+            json!({"value":"替换"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "config-read-only");
+
+        let (status, body) = password_request(
+            &app,
+            false,
+            "PUT",
+            &format!("{prefix}/entry?field=token"),
+            json!({"value":"替换"}),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({"status":"confirmed"}))
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.path().join("fixture.gpg")).unwrap(),
+            "首行密码\ntoken: 替换\n",
+        );
+        let (_, batch) =
+            password_request(&app, false, "GET", "/data/password_fixture", Value::Null).await;
+        assert_eq!(batch["values"]["secret"]["value"], true);
+        assert!(!batch.to_string().contains("替换"));
+    }
 
     fn service() -> Arc<ConfigService> {
         Arc::new(ConfigService::new(ConfigModuleMetadata {

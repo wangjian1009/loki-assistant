@@ -21,6 +21,7 @@ use super::{
     storage::{FileStorage, StoredValues},
 };
 
+mod credentials;
 mod notifications;
 pub(super) mod snapshot;
 mod system;
@@ -359,7 +360,7 @@ impl ConfigService {
         let mut modules: Vec<_> = self.metadata.values().cloned().collect();
         if remote {
             for module in &mut modules {
-                module.items.retain(|item| item.remote_access.allows_read());
+                module.items.retain(super::remote::readable);
             }
             modules.retain(|module| !module.items.is_empty());
         }
@@ -466,7 +467,7 @@ impl ConfigService {
         for item in metadata
             .items
             .into_iter()
-            .filter(|item| !remote || item.remote_access.allows_read())
+            .filter(|item| !remote || super::remote::readable(item))
         {
             let value = if item.data_type.is_password() {
                 Some(self.secret_value(module_id, &item.key).await)
@@ -474,7 +475,13 @@ impl ConfigService {
                 self.resolve_value(&item, user_values.get(&item.key))
                     .await?
             };
-            if let Some(value) = value {
+            if let Some(mut value) = value {
+                if remote {
+                    super::remote::project_value(
+                        &item_options(module_id, &item.key),
+                        &mut value.value,
+                    );
+                }
                 resolved.insert(item.key, value);
             }
         }
@@ -560,7 +567,7 @@ impl ConfigService {
         item: &ConfigItemMetadata,
         write: bool,
     ) -> Result<(), ConfigServiceError> {
-        if !item.remote_access.allows_read() || (write && !item.remote_access.allows_write()) {
+        if !super::remote::readable(item) || (write && !item.remote_access.allows_write()) {
             return Err(ConfigServiceError::RemoteAccessForbidden {
                 module_id: module_id.to_owned(),
                 key: item.key.clone(),
@@ -606,12 +613,17 @@ impl ConfigService {
                     .cloned()
             })
             .await;
-        self.resolve_value(item, user_value.as_ref())
+        let mut data = self
+            .resolve_value(item, user_value.as_ref())
             .await?
             .ok_or_else(|| ConfigServiceError::ValueNotSet {
                 module_id: module_id.to_owned(),
                 key: key.to_owned(),
-            })
+            })?;
+        if remote {
+            super::remote::project_value(&item_options(module_id, key), &mut data.value);
+        }
+        Ok(data)
     }
 
     async fn resolve_value(
@@ -1245,12 +1257,14 @@ impl ConfigService {
                 .and_then(|module| module.item(key))
                 .map(|item| &item.data_type)
             {
-                Some(ConfigDataType::Password { path, .. }) => self
+                Some(ConfigDataType::Password { path, key }) => self
                     .load_password_entry(path)
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|secret| !secret.trim().is_empty()),
+                    .is_some_and(|secret| {
+                        credentials::password_line(&secret, key.as_deref()).is_some()
+                    }),
                 _ => false,
             }
         };
@@ -1675,14 +1689,10 @@ impl ConfigItemOptions {
         let field = self
             .password_field(key)
             .ok_or(ConfigServiceError::ActionNotFound)?;
-        let value = match field.data_type.password_key() {
-            None => contents.lines().next(),
-            Some(name) => contents.lines().skip(1).find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                (key == name).then(|| value.trim_start())
-            }),
-        };
-        Ok(value.filter(|value| !value.trim().is_empty()))
+        Ok(credentials::password_line(
+            contents,
+            field.data_type.password_key(),
+        ))
     }
 
     fn notification_key_field(&self) -> Result<&str, ConfigServiceError> {
@@ -1803,16 +1813,16 @@ impl ConfigItemMetadata {
                     .filter(|field| field.data_type.is_password())
                 {
                     if let Some(value) = record.get(&field.key) {
-                        let instance = structure
-                            .id_field
-                            .as_ref()
-                            .and_then(|key| record[key].as_str())
-                            .ok_or_else(|| {
-                                ConfigServiceError::InvalidValue("密码字段需要记录标识。".into())
-                            })?;
-                        if !value.as_str().is_some_and(|path| {
-                            options.matches_password_path(&field.key, instance, path)
-                        }) {
+                        let valid = value.as_str().is_some_and(|path| {
+                            if self.data_type == ConfigDataType::Structure {
+                                matches!(&field.data_type, ConfigDataType::Password { path: expected, .. }
+                                    if expected == path && !path.contains("{key}") && validate_file(path).is_ok())
+                            } else {
+                                structure.id_field.as_ref().and_then(|key| record[key].as_str())
+                                    .is_some_and(|instance| options.matches_password_path(&field.key, instance, path))
+                            }
+                        });
+                        if !valid {
                             return Err(ConfigServiceError::InvalidValue(
                                 "密码字段需要有效的存储引用。".into(),
                             ));

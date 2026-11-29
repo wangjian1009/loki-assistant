@@ -3,6 +3,7 @@ pub mod registry;
 
 pub(crate) mod executable;
 mod protocol;
+mod remote;
 mod routes;
 pub mod service;
 mod storage;

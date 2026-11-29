@@ -314,7 +314,7 @@ query 元素为 ~{"name":"...","value":"..."}~ ，支持重复键。无请求体
 
 电脑 network 模块统一完成通用请求到 HTTP request 的转换，通过进程内 Axum Router 调用现有 handler；业务模块不另写远程分发逻辑。Services 组合根调用 ~attach_remote~ 注入共享业务路由工厂，仅持有 Weak 引用。每次请求都校验当前会话、已认证手机的绑定记录以及 ~binding_token~ ，凭据使用常量时间比较，解绑关闭被跟踪连接及其 stream。
 
-~#[loki_api]~ 的 ~access~ 默认 ~local~ ，显式声明 ~paired~ 后允许绑定设备调用。network 按请求方法与实际匹配的 Axum 路由模板检查同一份声明。远端 ~GET /discover~ 和 ~GET /discover/modules~ 只列出含 ~paired~ API 的模块，模块详情也只返回这些 API。远端查询没有开放 API 的模块详情时返回 404 ~module-not-found~ 。配置元数据和状态元数据依据各项的 ~remote_access~ 裁剪，只保留可读项及其所属模块。配置写入默认仅限本机。[[file:config-module.org][配置中心协议]]
+~#[loki_api]~ 的 ~access~ 默认 ~local~ ，显式声明 ~paired~ 后允许绑定设备调用。network 按请求方法与实际匹配的 Axum 路由模板检查同一份声明。远端 ~GET /discover~ 和 ~GET /discover/modules~ 只列出含 ~paired~ API 的模块，模块详情也只返回这些 API。远端查询没有开放 API 的模块详情时返回 404 ~module-not-found~ 。配置元数据和状态元数据依据各项的 ~remote_access~ 裁剪，只保留可读项及其所属模块。配置元数据和数据进一步省略密码字段及其引用。配置写入默认仅限本机。 [[file:config-module.org][配置中心协议]]
 
 network 将 iroh 已认证的 Endpoint ID 写入转发请求的 ~x-loki-device~ 和 ~x-loki-remote-devices~ 请求头，并注入 Axum 请求扩展。发现、配置和状态接口通过该扩展判断请求来源。loopback HTTP 入口移除这两个请求头。~GET /network/session~ 返回当前电脑的身份、在线状态、名称、设备类型和请求方的绑定时间。本机调用该接口返回 401 ~peer-authentication-required~ 。已解绑返回 403 ~peer-not-bound~ ，本机专用 API 返回 403 ~remote-api-forbidden~ ，未知路径返回 404，方法不支持返回 405。
 

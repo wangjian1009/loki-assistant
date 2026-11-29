@@ -332,6 +332,39 @@
     (widget-insert " ")
     button))
 
+(defun loki-assistant-config--password-path (module key)
+  "返回 MODULE 中 KEY 的本机密码操作路径。"
+  (concat "/config/password/" (url-hexify-string module) "/" (url-hexify-string key)))
+
+(defun loki-assistant-config--password-button (module key &optional instance field)
+  "创建显示 MODULE 中 KEY 的 INSTANCE、FIELD 密码的按钮。"
+  (let ((start (point)) overlay)
+    (prog1
+        (loki-assistant-config--button
+         "查看/隐藏密码"
+         (lambda ()
+           (cond
+            ((overlay-get overlay 'after-string)
+             (overlay-put overlay 'after-string nil))
+            ((not (overlay-get overlay 'loki-password-loading))
+             (overlay-put overlay 'loki-password-loading t)
+             (loki-assistant-request
+              'get (loki-assistant-config--password-path module key)
+              :params (append (when instance (list (cons "instance" instance)))
+                              (when field (list (cons "field" field))))
+              :callback
+              (lambda (response)
+                (when (overlay-buffer overlay)
+                  (overlay-put overlay 'loki-password-loading nil)
+                  (let* ((data (plist-get response :data))
+                         (value (and (listp data) (alist-get 'value data))))
+                    (if (and (plist-get response :ok) (stringp value))
+                        (overlay-put overlay 'after-string
+                                     (propertize (concat "  " value " ") 'face 'fixed-pitch))
+                      (message "%s" (loki-assistant-config--error response)))))))))))
+      (setq overlay (make-overlay start (point)))
+      (overlay-put overlay 'evaporate t))))
+
 (defun loki-assistant-config--busy-p ()
   "当前是否有配置项在执行。"
   (cl-some #'loki-assistant-config--entry-busy loki-assistant-config--entries))
@@ -424,6 +457,9 @@
            :format (if (equal type "boolean") "%[%v%]" "%v")
            :notify (lambda (&rest _) (loki-assistant-config--edited entry))))
     (setf (loki-assistant-config--entry-baseline entry) initial)
+    (when (equal type "password")
+      (widget-insert " ")
+      (loki-assistant-config--password-button module key))
     (when (member type '("file_path" "executable"))
       (widget-insert " ")
       (push (loki-assistant-config--button
@@ -457,8 +493,8 @@
     (loki-assistant-config--entry-sync-retry entry)
     (loki-assistant-config--status entry)))
 
-(defun loki-assistant-config--render-read-only-entry (item values)
-  "显示只读的 ITEM 及其生效值 VALUES。"
+(defun loki-assistant-config--render-read-only-entry (module item values)
+  "显示 MODULE 中只读的 ITEM 及其生效值 VALUES。"
   (let* ((stored (alist-get (intern (alist-get 'key item)) values))
          (value (alist-get 'value stored)))
     (widget-insert (propertize (concat (alist-get 'name item) "：") 'face 'bold)
@@ -466,7 +502,10 @@
                          ((equal (loki-assistant-config--data-type item) "password")
                           (if (eq value :false) "未设置" "已保存"))
                          (t (format "%s" value)))
-                   "  只读\n")
+                   "  只读 ")
+    (when (equal (loki-assistant-config--data-type item) "password")
+      (loki-assistant-config--password-button module (alist-get 'key item)))
+    (widget-insert "\n")
     (when-let* ((description (alist-get 'description item)))
       (unless (string-empty-p description)
         (widget-insert "    " description "\n")))
@@ -539,7 +578,7 @@
          ((loki-assistant-config--structure-metadata item)
           (loki-assistant-config--record-insert id item values module))
          ((eq (alist-get 'read_only item) t)
-          (loki-assistant-config--render-read-only-entry item values))
+          (loki-assistant-config--render-read-only-entry id item values))
          (t (loki-assistant-config--render-entry id item values))))))
   (setq loki-assistant-config--entries (nreverse loki-assistant-config--entries))
   (widget-setup)
@@ -824,15 +863,22 @@
            (loki-assistant-config--begin entry 'saving)
            ;; 保存包含配置处理器的执行时间，独立于普通读取请求的超时。
            (loki-assistant-request
-            'put (concat "/editing/" (url-hexify-string module) "/" (url-hexify-string key))
-            :body (loki-assistant-config--json value)
+            'put (if secret
+                     (loki-assistant-config--password-path module key)
+                   (concat "/editing/" (url-hexify-string module) "/" (url-hexify-string key)))
+            :body (loki-assistant-config--json (if secret `((value . ,value)) value))
             :headers headers
             :timeout loki-assistant-config-save-timeout
             :callback
             (lambda (response)
               (in-buffer
                (lambda ()
-                 (let ((stored (plist-get response :data)))
+                 (let* ((data (plist-get response :data))
+                        (status (and secret (listp data) (alist-get 'status data)))
+                        (stored (if (and secret (member status '("confirmed" "pending")))
+                                    `((module_id . ,module) (key . ,key) (source . "user")
+                                      (value . t) (status . ,status))
+                                  data)))
                    (cond
                     ((not (plist-get response :ok)) (save-failed response))
                     ((not (and (listp stored)
@@ -863,9 +909,9 @@
                                       "提交值已保存；仍有新的编辑尚未保存。")
                                      (t "保存成功。"))))))))))))
       (condition-case err
-          (let ((value (loki-assistant-config--value entry)))
-            (when (or secret (eq (alist-get 'requires_local_auth
-                                          (loki-assistant-config--entry-item entry)) t))
+          (let ((value (if secret snapshot (loki-assistant-config--value entry))))
+            (when (eq (alist-get 'requires_local_auth
+                                (loki-assistant-config--entry-item entry)) t)
               (setq headers (list (cons "Authorization"
                                         (concat "Bearer " (loki-assistant--module-api-token module))))))
             (store value))
@@ -1451,6 +1497,12 @@
                   (loki-assistant-config--reference-widget
                    section field (if (vectorp value) (loki-assistant-config--json value) (or value "")) t)
                 (insert (loki-assistant-config--record-display-value field value t))))
+            (when (and password (not unkeyed))
+              (widget-insert " ")
+              (push (loki-assistant-config--password-button
+                     (loki-assistant-config--record-section-module section)
+                     (alist-get 'key record-meta) (unless single id) key)
+                    (loki-assistant-config--record-section-widgets section)))
             (insert "\n")))
         (when-let* ((reason (alist-get 'validation_error record)))
           (insert "  " (propertize reason 'face 'error) "\n"))

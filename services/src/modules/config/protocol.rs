@@ -49,12 +49,36 @@ pub struct ItemMetaResponse {
 
 impl From<ConfigModuleMetadata> for ModuleMetaResponse {
     fn from(module: ConfigModuleMetadata) -> Self {
+        Self::for_audience(module, false)
+    }
+}
+
+impl ModuleMetaResponse {
+    pub(super) fn for_audience(module: ConfigModuleMetadata, remote: bool) -> Self {
         let mut monitors = BTreeMap::new();
         let items = module
             .items
             .into_iter()
-            .map(|metadata| {
-                let options = super::registry::item_options(&module.id, &metadata.key);
+            .map(|mut metadata| {
+                let mut options = super::registry::item_options(&module.id, &metadata.key);
+                if remote {
+                    if let Some(value) = &mut metadata.default {
+                        super::remote::project_value(&options, value);
+                    }
+                    if let Some(dictionary) = &mut metadata.dictionary {
+                        for entry in &mut dictionary.entries {
+                            super::remote::project_value(&options, &mut entry.value);
+                        }
+                    }
+                    if let Some(structure) = &mut options.structure {
+                        structure.fields.retain(|field| {
+                            !super::remote::password_data(&field.data_type, field.list.as_ref())
+                        });
+                        options
+                            .create_fields
+                            .retain(|key| structure.fields.iter().any(|field| field.key == *key));
+                    }
+                }
                 let record = options
                     .structure
                     .as_ref()
@@ -76,7 +100,10 @@ impl From<ConfigModuleMetadata> for ModuleMetaResponse {
                 }
             })
             .collect();
-        let types = super::registry::named_types(&module.id);
+        let mut types = super::registry::named_types(&module.id);
+        if remote {
+            types.retain(|_, kind| !super::remote::password_data(&kind.data_type, None));
+        }
         Self {
             id: module.id,
             name: module.name,
