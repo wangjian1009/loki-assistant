@@ -12,7 +12,7 @@
 | 后端 | ~loki-relay.service~ ，运行由锁定源码构建的 ~iroh-relay 1.4.1~ |
 | 后端配置 | ~/etc/loki-relay/relay.toml~ 和权限为 600 的 ~/etc/loki-relay/relay.env~ |
 
-本机 services 与同机的 ~loki-webdav~ 使用该入口。WebDAV 使用原 Endpoint ID 和数据目录，在新中转上已验证身份上报和配置拉取。 ~kouki~ 上的 WebDAV 服务已卸载。 [[file:../services/webdav/README.org][WebDAV 部署说明]]
+本机 services 与部署在 ~loki-hub~ 的 ~loki-webdav~ 使用该入口。WebDAV 节点在目标机保存独立 Endpoint ID，services 已通过上线声明自动登记。通过公网中转验证了目录配置下发和文件双向同步。 ~kouki~ 上的 WebDAV 服务已卸载。 [[file:../services/webdav/README.org][WebDAV 部署说明]]
 
 当前中转经过 TCP 443。Nginx 代理 ~/relay~ 时传递 WebSocket 升级头，其他业务路径继续由原站点处理。 ~loki-relay.service~ 通过系统级 systemd 开机启动，持有专用动态用户，后端仅监听回环地址。中转使用既有共享令牌，客户端持续校验 TLS。
 

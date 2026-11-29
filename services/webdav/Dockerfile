@@ -1,4 +1,5 @@
-FROM rust:1.92-bookworm AS builder
+ARG RUST_IMAGE=rust:1.92.0-bullseye
+FROM ${RUST_IMAGE} AS builder
 WORKDIR /workspace
 COPY library/webdav-protocol library/webdav-protocol
 COPY services/webdav/Cargo.toml services/webdav/Cargo.lock services/webdav/

@@ -593,15 +593,8 @@
       (error "services 返回了无效的模块配置"))
     values))
 
-(defun loki-assistant-config--version (state slot fallback)
-  "返回 SLOT 的 STATE 值，空槽位使用 FALLBACK。"
-  (let ((version (alist-get state slot)))
-    (cond ((and (consp version) (assq 'value version)) (alist-get 'value version))
-          ((and (consp version) (eq (alist-get 'remove version) t)) :null)
-          (t fallback))))
-
 (defun loki-assistant-config--merge-editing (module values response)
-  "按 MODULE 的元数据，将 RESPONSE 的版本和错误合入 VALUES。"
+  "按 MODULE 的元数据，将 RESPONSE 的候选配置和监控状态合入 VALUES。"
   (let ((body (plist-get response :data)))
     (unless (and (plist-get response :ok)
                  (equal (alist-get 'module_id body) (alist-get 'id module))
@@ -609,11 +602,12 @@
       (error "%s" (or (plist-get response :error-message) "配置编辑快照无效")))
     (dolist (item (append (alist-get 'items module) nil))
       (let* ((key (intern (alist-get 'key item)))
-             (raw (alist-get key (alist-get 'data body)))
+             (raw (alist-get key (alist-get 'data body) :null))
              (stored (or (alist-get key values) (list '(value . :null))))
+             (current (alist-get 'value stored))
              (structure (loki-assistant-config--structure-metadata item))
-             (id-key (let ((key (alist-get 'id_field structure)))
-                       (when (stringp key) key)))
+             (id-field (alist-get 'id_field structure))
+             (id-key (when (stringp id-field) (intern id-field)))
              (states (seq-filter (lambda (state)
                                    (or (equal (alist-get 'item state) (symbol-name key))
                                        (seq-contains-p (alist-get 'related_items state) (symbol-name key))))
@@ -621,33 +615,36 @@
              pending)
         (cond
          (structure
-          (dolist (row (if (equal (loki-assistant-config--data-type item) "structure")
-                           (when (consp raw) (list raw))
-                         (when (vectorp raw) (append raw nil))))
-            (let* ((id (and id-key (alist-get (intern id-key) row)))
-                   (state (seq-find (lambda (state) (equal (alist-get 'instance state) id)) states))
-                   (record (copy-tree row))
-                   (accepted (copy-tree row))
-                   changed)
-              (dolist (field (append (alist-get 'fields structure) nil))
-                (when-let* ((monitor (alist-get 'monitor field))
-                            (name (intern (alist-get 'key field)))
-                            (slot (alist-get name row)))
-                  (let ((before (loki-assistant-config--version 'accepted slot :null)))
-                    (setf (alist-get name accepted) before
-                          (alist-get name record)
-                          (loki-assistant-config--version 'editing slot before))
-                    (when (consp (alist-get 'editing slot)) (push name changed)))))
-              (when state
+          (dolist (state states)
+            (let* ((id (alist-get 'instance state))
+                   (record (if id-key
+                               (and (vectorp raw)
+                                    (seq-find (lambda (row) (equal (alist-get id-key row) id)) raw))
+                             (when (consp raw) raw)))
+                   (accepted (if id-key
+                                 (and (vectorp current)
+                                      (seq-find (lambda (row) (equal (alist-get id-key row) id)) current))
+                               (when (consp current) current))))
+              (when record
                 (push `((key . ,id) (value . ,record) (accepted . ,accepted)
-                        (changed . ,changed) (status . ,(alist-get 'status state))
-                        (operation . ,(alist-get 'record_operation state))
+                        (changed . ,(cl-loop for field in (append (alist-get 'fields structure) nil)
+                                             for name = (intern (alist-get 'key field))
+                                             unless (equal (alist-get name accepted) (alist-get name record))
+                                             collect name))
+                        (status . ,(alist-get 'status state))
+                        (operation . ,(if (seq-contains-p (alist-get 'removed_items state)
+                                                          (symbol-name key))
+                                          "delete"
+                                        (alist-get 'record_operation state)))
                         (error . ,(alist-get 'error state))) pending)))))
-         ((and (alist-get 'monitor item) (consp raw) states)
-          (let* ((state (car states))
-                 (before (alist-get 'value stored)))
-            (push `((value . ,(loki-assistant-config--version 'editing raw before))
-                    (accepted . ,before) (status . ,(alist-get 'status state))
+         ((and (alist-get 'monitor item) states)
+          (let ((state (car states)))
+            (push `((value . ,(if (seq-contains-p (alist-get 'removed_items state)
+                                                      (symbol-name key))
+                                      :null
+                                    raw))
+                    (accepted . ,current)
+                    (status . ,(alist-get 'status state))
                     (error . ,(alist-get 'error state))) pending))))
         (when pending
           (setf (alist-get 'pending stored) pending
@@ -1925,13 +1922,12 @@
 
 (defun loki-assistant-config--yaml-reference (path models)
   "根据 YAML PATH 和 MODELS 返回命名类型引用。"
-  (when (equal (car path) "modules")
-    (let* ((model (seq-find (lambda (entry) (equal (alist-get 'id entry) (nth 1 path))) models))
-           (item (seq-find (lambda (entry) (equal (alist-get 'key entry) (nth 2 path)))
-                           (alist-get 'items model)))
-           (field (seq-find (lambda (entry) (equal (alist-get 'key entry) (nth 3 path)))
-                            (alist-get 'fields (loki-assistant-config--structure-metadata item)))))
-      (loki-assistant-config--field-reference (or field item)))))
+  (let* ((model (seq-find (lambda (entry) (equal (alist-get 'id entry) (nth 0 path))) models))
+         (item (seq-find (lambda (entry) (equal (alist-get 'key entry) (nth 1 path)))
+                         (alist-get 'items model)))
+         (field (seq-find (lambda (entry) (equal (alist-get 'key entry) (nth 2 path)))
+                          (alist-get 'fields (loki-assistant-config--structure-metadata item)))))
+    (loki-assistant-config--field-reference (or field item))))
 
 (defun loki-assistant-config--yaml-scalar ()
   "读取当前行的简单 YAML 标量。"
@@ -1948,7 +1944,7 @@
 
 (defun loki-assistant-config--yaml-reference-options (reference)
   "从当前 YAML 缓冲区读取 REFERENCE 的记录候选。"
-  (let* ((target (cons "modules" (split-string (alist-get 'target reference) "\\.")))
+  (let* ((target (split-string (alist-get 'target reference) "\\."))
          (item (car (last target)))
          (key-field (alist-get 'key_field reference))
          (label-field (alist-get 'label_field reference))
@@ -1968,11 +1964,10 @@
               (when key (push (list (cons 'key key) (cons 'label (or label key))) records))
               (setq key nil label nil))
             (let* ((path (loki-assistant-config--yaml-path))
-                   (field (nth 3 path))
-                   (suffix (nthcdr 4 path))
+                   (field (nth 2 path))
+                   (suffix (nthcdr 3 path))
                    (value (loki-assistant-config--yaml-scalar)))
-              (when (and (stringp value)
-                         (or (null suffix) (equal suffix '("accepted" "value"))))
+              (when (and (stringp value) (null suffix))
                 (when (equal field key-field) (setq key value))
                 (when (equal field label-field) (setq label value))))
             (forward-line 1))

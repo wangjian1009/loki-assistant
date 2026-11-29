@@ -49,8 +49,6 @@ pub(super) struct Pending {
     pub(super) removed_password_entries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) validation_error: Option<NotificationValidationError>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) error_revision: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) related: Vec<Pending>,
 }
@@ -157,7 +155,7 @@ impl ConfigService {
         let values = self.stored_values().await;
         for entry in pending(&values)
             .into_iter()
-            .filter(|entry| entry.error_revision != Some(entry.id))
+            .filter(|entry| entry.validation_error.is_none())
         {
             let service = self.clone();
             tokio::spawn(async move {
@@ -327,6 +325,32 @@ impl ConfigService {
             .await
     }
 
+    pub(crate) async fn notify_write_if_current(
+        &self,
+        module: &str,
+        item: &str,
+        expected: Option<Value>,
+        input: Value,
+    ) -> Result<bool, ConfigServiceError> {
+        let guard = self.reserve_notification(module, item, None).await?;
+        let stored = self.stored_values().await;
+        if stored.get(module).and_then(|items| items.get(item)) != expected.as_ref() {
+            return Ok(false);
+        }
+        let service = self.clone();
+        let (module, item) = (module.to_owned(), item.to_owned());
+        tokio::spawn(async move {
+            let _guard = guard;
+            let mut entry = service
+                .stage_notification(module, item, None, Some(input), false, false, true)
+                .await?
+                .ok_or(ConfigServiceError::ActionNotFound)?;
+            Ok(!service.send_notification(&mut entry).await?)
+        })
+        .await
+        .map_err(|error| ConfigServiceError::Storage(error.to_string()))?
+    }
+
     pub(crate) async fn notify_patch_if_passwords_match<const N: usize>(
         &self,
         module: &str,
@@ -397,8 +421,8 @@ impl ConfigService {
                         .map_or(EditOperation::Remove, |value| EditOperation::Set { value }),
                 }]
             };
-            let revisions = self.edit_batch(module, changes).await?;
-            return Ok(input.map(|value| (value, !revisions.is_empty())));
+            let pending = self.edit_batch(module, changes).await?;
+            return Ok(input.map(|value| (value, pending)));
         }
         let guard = self
             .reserve_notification(&module, &item, instance.as_deref())
@@ -455,7 +479,7 @@ impl ConfigService {
         &self,
         module: String,
         changes: Vec<crate::modules::config::protocol::EditChange>,
-    ) -> Result<Vec<Uuid>, ConfigServiceError> {
+    ) -> Result<bool, ConfigServiceError> {
         use crate::modules::config::protocol::EditOperation;
         let metadata = self.module_metadata(&module).await?;
         let mut edits = BTreeMap::<(String, Option<String>), (bool, Option<Value>)>::new();
@@ -671,17 +695,10 @@ impl ConfigService {
                                     journal.remove(&entry.id.to_string());
                                 }
                                 let mut primary = entries.remove(0);
-                                let error_source = std::iter::once(&primary)
-                                    .chain(entries.iter())
-                                    .find_map(|entry| {
-                                        entry.validation_error.clone().zip(entry.error_revision)
-                                    });
-                                if let Some((error, revision)) = error_source {
-                                    primary.validation_error = Some(error);
-                                    primary.error_revision = Some(revision);
-                                }
+                                primary.validation_error = None;
                                 for entry in &mut entries {
                                     entry.id = primary.id;
+                                    entry.validation_error = None;
                                 }
                                 primary.related = entries;
                                 journal.insert(primary.id.to_string(), json!(primary));
@@ -724,7 +741,7 @@ impl ConfigService {
                         .await
                 })
                 .await?;
-            let revisions = staged.iter().map(|edit| edit.entry.id).collect();
+            let pending = !staged.is_empty();
             tokio::spawn(async move {
                 let _guards = guards;
                 for mut edit in staged {
@@ -735,7 +752,7 @@ impl ConfigService {
                     }
                 }
             });
-            Ok(revisions)
+            Ok(pending)
         })
         .await
         .map_err(|error| ConfigServiceError::Storage(error.to_string()))?
@@ -1050,10 +1067,7 @@ impl ConfigService {
             previous,
             delete,
             removed_password_entries,
-            validation_error: existing
-                .as_ref()
-                .and_then(|entry| entry.validation_error.clone()),
-            error_revision: existing.as_ref().and_then(|entry| entry.error_revision),
+            validation_error: None,
             related: Vec::new(),
         };
         values
@@ -1326,7 +1340,6 @@ impl ConfigService {
                 }
             }
             rejected.validation_error = Some(error.clone());
-            rejected.error_revision = Some(entry.id);
             let service = self.clone();
             let pending = entry.clone();
             let rejection = error.clone();
@@ -1405,9 +1418,6 @@ impl ConfigService {
                         values.get_mut(JOURNAL).expect("待确认操作存在").remove(&id);
                         if result == Outcome::Confirmed {
                             for member in std::iter::once(&*entry).chain(entry.related.iter()) {
-                                if !member.delete {
-                                    super::snapshot::record_acceptance(&mut values, member);
-                                }
                                 service.apply_accepted(&mut values, member).await?;
                             }
                         }
@@ -1652,7 +1662,6 @@ impl ConfigService {
             }
             Body::from(
                 json!({
-                    "revision": entry.id,
                     "accepted": accepted,
                     "editing": editing,
                     "changed": members.iter().map(|member| &member.item).collect::<Vec<_>>(),
@@ -1767,7 +1776,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn shared_monitor_persists_a_single_revision_and_retries_with_the_complete_edit() {
+    async fn shared_monitor_persists_one_group_and_retries_with_the_complete_edit() {
         use crate::modules::config::protocol::{EditChange, EditOperation};
         let path = std::env::temp_dir().join(format!("loki-editing-{}.yml", Uuid::new_v4()));
         let metadata = ConfigModuleMetadata {
@@ -1821,7 +1830,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(group.len(), 1);
+        assert!(group);
         let payload = events.recv().await.unwrap();
         assert_eq!(payload["editing"], json!({"left":1,"right":2}));
         let rejected = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1836,10 +1845,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rejected["monitor_states"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            rejected["data"]["right"]["editing"]["revision"],
-            json!(group[0])
-        );
+        assert_eq!(rejected["data"]["right"], 2);
         assert_eq!(
             service.value("shared_test", "right").await.unwrap().value,
             0
@@ -1861,11 +1867,11 @@ mod tests {
         ));
         let mut changes = service.subscribe();
         service.attach_notifications(&repaired_router);
-        let revision = service
+        let pending = service
             .edit_batch("shared_test".into(), vec![edit("right", 3)])
             .await
             .unwrap();
-        assert_eq!(revision.len(), 1);
+        assert!(pending);
         let accepted = tokio::time::timeout(Duration::from_secs(5), changes.recv())
             .await
             .unwrap()
@@ -1876,10 +1882,7 @@ mod tests {
         );
         let snapshot = service.editing_snapshot("shared_test").await.unwrap();
         assert_eq!(snapshot["monitor_states"], json!([]));
-        assert_eq!(
-            snapshot["data"]["left"]["accepted"]["revision"],
-            json!(revision[0])
-        );
+        assert_eq!(snapshot["data"]["left"], 1);
         std::fs::remove_file(path).unwrap();
     }
 

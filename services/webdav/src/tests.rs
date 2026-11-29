@@ -1,8 +1,6 @@
 use super::*;
 use axum::body::to_bytes;
-use iroh::SecretKey;
 use loki_webdav_protocol::{Client, Entry};
-use std::path::Path;
 
 fn fixture(directory: &Path) -> Arc<Server> {
     Arc::new(Server {
@@ -139,20 +137,15 @@ async fn runtime_directories_password_rotation_and_conditional_upload() {
 async fn iroh_controls_node_and_reports_external_changes() {
     let temp = tempfile::tempdir().unwrap();
     let server = fixture(temp.path());
-    let controller = SecretKey::generate();
-    let node = endpoint(SecretKey::generate(), None, None, true)
+    let controller = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
         .await
         .unwrap();
-    let listener = tokio::spawn(listen_iroh(
-        server.clone(),
-        node.clone(),
-        controller.public(),
-    ));
-    let untrusted = Client::with_addr(SecretKey::generate(), node.addr(), None, None)
-        .await
-        .unwrap();
-    assert!(untrusted.configure(vec![]).await.is_err());
-    let client = Client::with_addr(controller, node.addr(), None, None)
+    let node = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .bind()
         .await
         .unwrap();
     assert_eq!(
@@ -161,52 +154,58 @@ async fn iroh_controls_node_and_reports_external_changes() {
             .status(),
         503
     );
-    let services = client.endpoint().clone();
-    let node_id = node.id();
-    let incoming = tokio::spawn(async move {
-        let connection = services.accept().await.unwrap().await.unwrap();
-        assert_eq!(connection.remote_id(), node_id);
-        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-        let Request::Report(info) = read_frame(&mut recv).await.unwrap() else {
-            panic!("应收到连接上报");
-        };
-        assert_eq!(info.port, 47322);
-        assert_eq!(info.public_ip, Some("8.8.8.8".parse().unwrap()));
-        write_frame(
-            &mut send,
-            &Response::Configuration(vec![Directory {
-                name: "notes".into(),
-                password: "test".into(),
-            }]),
-        )
-        .await
+    let token = "test-relay-token";
+    let socket = controller
+        .bound_sockets()
+        .into_iter()
+        .find(|socket| socket.ip().is_loopback())
         .unwrap();
-        send.finish().unwrap();
-        let _ = send.stopped().await;
-    });
-    let directories = timeout(
-        Duration::from_secs(12),
-        fetch_configuration(
-            &node,
-            &client.endpoint().addr(),
+    let addr = EndpointAddr::new(controller.id()).with_ip_addr(socket);
+    let test_node = node.clone();
+    let outbound = tokio::spawn(async move {
+        announce(
+            &test_node,
+            &addr,
+            token,
             ConnectionInfo {
                 public_ip: Some("8.8.8.8".parse().unwrap()),
                 port: 47322,
             },
-        ),
-    )
+        )
+        .await
+        .unwrap()
+    });
+    let remote = timeout(Duration::from_secs(8), async {
+        controller.accept().await.unwrap().await.unwrap()
+    })
     .await
-    .unwrap()
     .unwrap();
-    server.configure(directories).await.unwrap();
-    incoming.await.unwrap();
+    let (mut send, mut recv) = remote.accept_bi().await.unwrap();
+    let declaration: Announcement = read_frame(&mut recv).await.unwrap();
+    assert!(announcement_mac_rejects_wrong_token(&remote, &declaration));
+    let declaration = declaration.verify(&remote, token).unwrap();
+    assert_eq!(declaration.connection.port, 47322);
+    assert_eq!(declaration.node_id, remote.remote_id());
+    write_frame(&mut send, &Response::Announced).await.unwrap();
+    send.finish().unwrap();
+    let outbound = outbound.await.unwrap();
+    let listener = tokio::spawn(connection(server.clone(), outbound));
+    let client = Client::new(remote);
+    let directory = |password: &str| Directory {
+        name: "notes".into(),
+        password: password.into(),
+    };
+    client.create_directory(directory("initial")).await.unwrap();
+    client.set_password(directory("test")).await.unwrap();
+    assert!(client.watch("notes", "initial", None).await.is_err());
+    client.configure(vec![directory("test")]).await.unwrap();
 
     let (revision, entries) = client.watch("notes", "test", None).await.unwrap().unwrap();
     assert!(entries.is_empty());
+    let _watcher = watch_files(temp.path(), server.changed.clone()).unwrap();
     let (updated, ()) = tokio::join!(client.watch("notes", "test", Some(revision)), async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         fs::write(temp.path().join("notes/external.txt"), "external").unwrap();
-        server.changed.send_replace(());
     },);
     let (_, entries) = updated.unwrap().unwrap();
     let Some(Entry::File(digest)) = entries.get("external.txt") else {
@@ -230,6 +229,34 @@ async fn iroh_controls_node_and_reports_external_changes() {
     assert_eq!(status, 200);
     let data = body.read_to_end(1024).await.unwrap();
     assert_eq!(data, b"external");
-    node.close().await;
+    controller.close().await;
     listener.abort();
+}
+
+fn announcement_mac_rejects_wrong_token(
+    connection: &Connection,
+    announcement: &Announcement,
+) -> bool {
+    Announcement {
+        node: announcement.node.clone(),
+        proof: announcement.proof,
+    }
+    .verify(connection, "wrong-token")
+    .is_err()
+}
+
+#[test]
+fn node_uses_the_same_private_identity_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = node_identity(directory.path()).unwrap().public();
+    let next = node_identity(directory.path()).unwrap().public();
+    assert_eq!(first, next);
+    assert_eq!(
+        fs::metadata(directory.path().join("node.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+    );
 }

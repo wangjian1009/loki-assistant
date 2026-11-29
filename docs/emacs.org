@@ -19,6 +19,8 @@ Loki Assistant 的界面在状态栏显示操作快捷键。按 ~C-c C-q~ 退出
 
 安装 Consult 后，执行 ~M-x loki-assistant-command-map~ 可以打开 minibuffer 命令选择器。也可以绑定快捷键。
 
+选择「日志」后，可继续选择服务日志、托盘日志或同步历史。确认后，Emacs 以只读方式打开 ~~/.assistant/logs/~ 中对应的文件，并自动重读后续变化。
+
 #+begin_src emacs-lisp
 (global-set-key (kbd "C-x C-a") #'loki-assistant-command-map)
 #+end_src

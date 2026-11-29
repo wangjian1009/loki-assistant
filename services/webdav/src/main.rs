@@ -3,8 +3,10 @@ mod storage;
 use std::{
     collections::BTreeMap,
     fs, io,
+    io::Write,
     net::{IpAddr, SocketAddr},
     os::unix::fs::PermissionsExt,
+    path::Path,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -26,10 +28,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_std::fs::Dir;
 use dav_server::{DavHandler, memls::MemLs};
 use http_body_util::BodyExt;
-use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
+use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, endpoint::Connection};
 use loki_webdav_protocol::{
-    ALPN, ConnectionInfo, DeployConfig, Directory, Request, Response, decode_secret, endpoint,
-    inventory, open_dir, peer_address, read_frame, revision, valid_name, valid_path, write_frame,
+    ALPN, Announcement, ConnectionInfo, Directory, Node, Request, Response, SERVICE_TYPE,
+    controller_key, endpoint, inventory, open_dir, read_frame, revision, valid_name, valid_path,
+    write_frame,
 };
 use notify::{RecursiveMode, Watcher};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -141,6 +144,42 @@ impl Server {
             self.changed.send_replace(());
         }
         Ok(())
+    }
+
+    async fn update_directory(&self, directory: Directory, create: bool) -> Result<Response> {
+        ensure!(
+            valid_name(&directory.name) && (1..=1024).contains(&directory.password.len()),
+            "目录名或密码长度无效"
+        );
+        let mut state = self.collections.write().await;
+        let existing = state.get(&directory.name).cloned();
+        if create {
+            ensure!(existing.is_some() || state.len() < 256, "目录数量超过上限");
+        } else {
+            ensure!(existing.is_some(), "目录不存在");
+        }
+        let root = self.root.clone();
+        let name = directory.name.clone();
+        let item = tokio::task::spawn_blocking(move || {
+            if let Some(mut item) = existing {
+                if create {
+                    ensure!(
+                        matches_password(&item.hash, &directory.password),
+                        "目录已存在"
+                    );
+                } else {
+                    item.hash = password_hash(&directory.password)?;
+                }
+                Ok(item)
+            } else {
+                collection(&root, &name, password_hash(&directory.password)?)
+            }
+        })
+        .await??;
+        state.insert(directory.name, item);
+        self.ready.store(true, Ordering::Release);
+        self.changed.send_replace(());
+        Ok(Response::Configured)
     }
 
     async fn authenticate(&self, name: &str, password: &str) -> Option<Collection> {
@@ -338,8 +377,12 @@ async fn stream(
 ) -> Result<()> {
     let request = timeout(Duration::from_secs(10), read_frame(&mut recv)).await??;
     let result = match request {
-        Request::Configure(_) => Ok(Response::Configured),
-        Request::Report(_) => Err(anyhow::anyhow!("连接上报由控制端处理")),
+        Request::Configure(directories) => server
+            .configure(directories)
+            .await
+            .map(|()| Response::Configured),
+        Request::CreateDirectory(directory) => server.update_directory(directory, true).await,
+        Request::SetPassword(directory) => server.update_directory(directory, false).await,
         Request::Watch {
             name,
             password,
@@ -434,22 +477,6 @@ async fn connection(server: Arc<Server>, remote: Connection) {
     }
 }
 
-async fn listen_iroh(server: Arc<Server>, endpoint: Endpoint, controller: EndpointId) {
-    while let Some(incoming) = endpoint.accept().await {
-        let server = server.clone();
-        tokio::spawn(async move {
-            let Ok(Ok(remote)) = timeout(Duration::from_secs(10), incoming).await else {
-                return;
-            };
-            if remote.remote_id() == controller {
-                connection(server, remote).await;
-            } else {
-                remote.close(1u32.into(), b"unauthorized");
-            }
-        });
-    }
-}
-
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -471,98 +498,116 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn fetch_configuration(
+async fn announce(
     endpoint: &Endpoint,
     controller: &EndpointAddr,
+    token: &str,
     info: ConnectionInfo,
-) -> Result<Vec<Directory>> {
-    let connection = endpoint.connect(controller.clone(), ALPN).await?;
-    let (mut send, mut recv) = connection.open_bi().await?;
-    write_frame(&mut send, &Request::Report(info)).await?;
+) -> Result<Connection> {
+    let remote = endpoint.connect(controller.clone(), ALPN).await?;
+    let (mut send, mut recv) = remote.open_bi().await?;
+    let announcement = Announcement::new(
+        &remote,
+        token,
+        Node {
+            service_type: SERVICE_TYPE.to_owned(),
+            node_id: endpoint.id(),
+            connection: info,
+        },
+    )?;
+    write_frame(&mut send, &announcement).await?;
     send.finish()?;
-    match read_frame(&mut recv).await? {
-        Response::Configuration(directories) => Ok(directories),
-        _ => bail!("控制端未返回 WebDAV 配置"),
-    }
+    ensure!(
+        matches!(read_frame(&mut recv).await?, Response::Announced),
+        "services 拒绝 WebDAV 上线声明"
+    );
+    Ok(remote)
 }
 
-async fn poll_configuration(
+async fn report_online(
     server: Arc<Server>,
     endpoint: Endpoint,
     controller: EndpointAddr,
-    advertised_ip: Option<IpAddr>,
-    port: u16,
+    token: String,
+    info: ConnectionInfo,
 ) {
-    let mut connected = None;
     loop {
-        let address = advertised_ip.or_else(|| {
-            endpoint
-                .addr()
-                .ip_addrs()
-                .map(SocketAddr::ip)
-                .find(|ip| public_ip(*ip))
-        });
-        let info = ConnectionInfo {
-            public_ip: address,
-            port,
-        };
-        let result = timeout(
+        if let Ok(Ok(remote)) = timeout(
             Duration::from_secs(15),
-            fetch_configuration(&endpoint, &controller, info),
+            announce(&endpoint, &controller, &token, info.clone()),
         )
-        .await;
-        let ready = match result {
-            Ok(Ok(directories)) => server.configure(directories).await.is_ok(),
-            _ => false,
-        };
-        if connected != Some(ready) {
-            if ready {
-                eprintln!("已向 services 上报连接并获取 WebDAV 配置");
-            } else {
-                eprintln!("暂未从 services 获取 WebDAV 配置，将重试");
-            }
-            connected = Some(ready);
+        .await
+        {
+            eprintln!("已向 services 声明 WebDAV 节点上线");
+            connection(server.clone(), remote).await;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let [config, store, address, extra @ ..] = args.as_slice() else {
-        bail!("用法为 loki-webdav <部署 JSON> <数据目录> <回环监听地址> [公网 IP]");
-    };
-    ensure!(extra.len() <= 1, "公网 IP 最多指定一次");
-    let advertised_ip = extra
-        .first()
-        .map(|value| -> Result<IpAddr> {
-            let ip = value.to_str().context("公网 IP 无效")?.parse()?;
-            ensure!(public_ip(ip), "请填写可路由的公网 IP");
-            Ok(ip)
-        })
-        .transpose()?;
-    let config = PathBuf::from(config);
+fn private_file(path: &Path) -> Result<fs::File> {
+    let metadata = fs::symlink_metadata(path)?;
     ensure!(
-        fs::metadata(&config)?.permissions().mode() & 0o077 == 0,
-        "部署文件必须仅供服务账号读取"
+        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0,
+        "WebDAV 配置或身份必须是仅供服务账号读取的普通文件"
     );
-    let config: DeployConfig = serde_json::from_reader(fs::File::open(config)?)?;
-    let secret = decode_secret(&config.secret_key)?;
-    let controller = config
-        .controller_id
-        .parse()
-        .map_err(|_| anyhow::anyhow!("管理端身份无效"))?;
-    let controller_address = peer_address(controller, config.relay_url.as_deref())?;
-    let address: SocketAddr = address.to_str().context("监听地址无效")?.parse()?;
-    ensure!(address.ip().is_loopback(), "WebDAV 必须监听回环地址");
-    let store = PathBuf::from(store);
-    let files = store.join("files");
-    fs::create_dir_all(&files)?;
-    let root = open_dir(&files)?;
-    let changed = watch::channel(()).0;
+    Ok(fs::File::open(path)?)
+}
+
+fn node_identity(store: &Path) -> Result<SecretKey> {
+    let path = store.join("node.key");
+    match private_file(&path) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            let key = SecretKey::generate();
+            let mut staged = tempfile::NamedTempFile::new_in(store)?;
+            staged.write_all(&key.to_bytes())?;
+            staged.as_file().sync_all()?;
+            match staged.persist_noclobber(&path) {
+                Ok(_) => {
+                    fs::File::open(store)?.sync_all()?;
+                    Ok(key)
+                }
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    read_identity(private_file(&path)?)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        result => read_identity(result?),
+    }
+}
+
+fn read_identity(mut file: fs::File) -> Result<SecretKey> {
+    use io::Read;
+    let mut key = [0; 32];
+    file.read_exact(&mut key)?;
+    ensure!(file.read(&mut [0])? == 0, "WebDAV 节点身份格式无效");
+    Ok(SecretKey::from_bytes(&key))
+}
+
+fn read_relay(path: &Path) -> Result<(RelayUrl, String)> {
+    use io::Read;
+    let mut config = String::new();
+    private_file(path)?
+        .take(16 * 1024)
+        .read_to_string(&mut config)?;
+    let mut lines = config.lines();
+    let relay = lines.next().context("缺少中转地址")?;
+    let relay: RelayUrl = relay.parse().map_err(|_| anyhow::anyhow!("中转地址无效"))?;
+    let token = lines.next().context("缺少中转令牌")?;
+    ensure!(
+        !token.trim().is_empty() && lines.next().is_none(),
+        "中转配置格式无效"
+    );
+    Ok((relay, token.to_owned()))
+}
+
+fn watch_files(files: &Path, changed: watch::Sender<()>) -> Result<notify::RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher({
-        let changed = changed.clone();
         move |event: notify::Result<notify::Event>| {
             use notify::event::{AccessKind, AccessMode, EventKind};
             let relevant = match event {
@@ -581,7 +626,37 @@ async fn main() -> Result<()> {
             }
         }
     })?;
-    watcher.watch(&files, RecursiveMode::Recursive)?;
+    watcher.watch(files, RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let [config, store, address, extra @ ..] = args.as_slice() else {
+        bail!("用法为 loki-webdav <中转配置文件> <数据目录> <回环监听地址> [公网 IP]");
+    };
+    ensure!(extra.len() <= 1, "公网 IP 最多指定一次");
+    let advertised_ip = extra
+        .first()
+        .map(|value| -> Result<IpAddr> {
+            let ip = value.to_str().context("公网 IP 无效")?.parse()?;
+            ensure!(public_ip(ip), "请填写可路由的公网 IP");
+            Ok(ip)
+        })
+        .transpose()?;
+    let (relay, token) = read_relay(Path::new(config))?;
+    let controller =
+        EndpointAddr::new(controller_key(&relay, &token).public()).with_relay_url(relay.clone());
+    let address: SocketAddr = address.to_str().context("监听地址无效")?.parse()?;
+    ensure!(address.ip().is_loopback(), "WebDAV 必须监听回环地址");
+    let store = PathBuf::from(store);
+    let files = store.join("files");
+    fs::create_dir_all(&files)?;
+    let secret = node_identity(&store)?;
+    let root = open_dir(&files)?;
+    let changed = watch::channel(()).0;
+    let _watcher = watch_files(&files, changed.clone())?;
     let server = Arc::new(Server {
         root: Arc::new(root),
         collections: RwLock::new(BTreeMap::new()),
@@ -589,23 +664,19 @@ async fn main() -> Result<()> {
         authentication: Semaphore::new(4),
         ready: AtomicBool::new(false),
     });
-    let endpoint = endpoint(
-        secret,
-        config.relay_url.as_deref(),
-        config.relay_token.as_deref(),
-        true,
-    )
-    .await?;
+    let endpoint = endpoint(secret, relay, &token, false).await?;
     let listener = TcpListener::bind(address).await?;
     let local_address = listener.local_addr()?;
     eprintln!("WebDAV 节点 {}，HTTP 监听 {}", endpoint.id(), local_address);
-    let network = tokio::spawn(listen_iroh(server.clone(), endpoint.clone(), controller));
-    let reporting = tokio::spawn(poll_configuration(
+    let reporting = tokio::spawn(report_online(
         server.clone(),
         endpoint.clone(),
-        controller_address,
-        advertised_ip,
-        local_address.port(),
+        controller,
+        token,
+        ConnectionInfo {
+            public_ip: advertised_ip,
+            port: local_address.port(),
+        },
     ));
     let app = Router::new()
         .route(
@@ -623,7 +694,6 @@ async fn main() -> Result<()> {
             endpoint.close().await;
         })
         .await?;
-    network.abort();
     reporting.abort();
     Ok(())
 }

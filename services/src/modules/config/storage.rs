@@ -26,19 +26,21 @@ impl FileStorage {
         })
     }
 
-    pub fn read(&self) -> Result<Option<Snapshot>, ConfigServiceError> {
-        self.read_typed()
+    pub fn read(&self) -> Result<Option<(StoredValues, bool)>, ConfigServiceError> {
+        let Some(document) = self.read_document()? else {
+            return Ok(None);
+        };
+        if document.get("format_version").is_some() {
+            let snapshot: Snapshot = serde_json::from_value(document).map_err(storage_error)?;
+            Ok(Some((snapshot.decode()?, true)))
+        } else {
+            let values = serde_json::from_value(document).map_err(storage_error)?;
+            Ok(Some((values, false)))
+        }
     }
 
-    pub fn read_legacy(&self) -> Result<Option<StoredValues>, ConfigServiceError> {
-        match self.read() {
-            Ok(Some(snapshot)) => {
-                snapshot.decode()?;
-                Ok(None)
-            }
-            Ok(None) => Ok(None),
-            Err(_) => self.read_typed(),
-        }
+    pub fn read_document(&self) -> Result<Option<Value>, ConfigServiceError> {
+        self.read_typed()
     }
 
     fn read_typed<T: DeserializeOwned>(&self) -> Result<Option<T>, ConfigServiceError> {
@@ -60,9 +62,9 @@ impl FileStorage {
         })
     }
 
-    pub async fn write(&self, snapshot: Snapshot) -> Result<(), ConfigServiceError> {
+    pub async fn write(&self, values: StoredValues) -> Result<(), ConfigServiceError> {
         let storage = self.clone();
-        tokio::task::spawn_blocking(move || storage.write_atomic(snapshot))
+        tokio::task::spawn_blocking(move || storage.write_atomic(&values))
             .await
             .map_err(storage_error)?
     }
@@ -70,7 +72,7 @@ impl FileStorage {
     pub fn back_up(&self) -> Result<(), ConfigServiceError> {
         let backup = self
             .path
-            .with_extension(format!("yml.v1.{}.bak", uuid::Uuid::new_v4()));
+            .with_extension(format!("yml.{}.bak", uuid::Uuid::new_v4()));
         let mut source = open_private_file(&self.path).map_err(storage_error)?;
         let mut target = OpenOptions::new()
             .create_new(true)
@@ -82,7 +84,10 @@ impl FileStorage {
         target.sync_all().map_err(storage_error)
     }
 
-    pub(super) fn write_atomic(&self, snapshot: Snapshot) -> Result<(), ConfigServiceError> {
+    pub(super) fn write_atomic(
+        &self,
+        values: &impl serde::Serialize,
+    ) -> Result<(), ConfigServiceError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let parent = self.path.parent().expect("绝对配置路径应包含父目录");
         fs::DirBuilder::new()
@@ -102,7 +107,7 @@ impl FileStorage {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let text = serde_yaml_ng::to_string(&snapshot).map_err(storage_error)?;
+        let text = serde_yaml_ng::to_string(values).map_err(storage_error)?;
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)

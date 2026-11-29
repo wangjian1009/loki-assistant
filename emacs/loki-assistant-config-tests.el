@@ -639,7 +639,7 @@
           (should (equal (widget-value (cdr (assoc "name" (loki-assistant-config--record-section-inputs section))))
                          "待保存")))))))
 
-(ert-deftest loki-assistant-config-test-inline-record-uses-versioned-snapshot ()
+(ert-deftest loki-assistant-config-test-inline-record-uses-editing-snapshot ()
   (loki-assistant-config-test--with-buffer
     (let* ((module '((id . "test")
                      (items . [((key . "teams") (name . "工作区") (data_type . "list")
@@ -649,13 +649,18 @@
                                                          ((key . "name") (label . "名称") (data_type . "string") (monitor . "team"))
                                                          ((key . "token") (label . "凭据") (data_type . "password") (monitor . "team"))]))))])))
            (snapshot '(:ok t :data ((module_id . "test")
-                                    (data . ((teams . [((team_id . "TTEAM")
-                                                        (name (accepted (value . "旧值")) (editing (value . "候选值")))
-                                                        (token (accepted (value (configured . t))) (editing . :null)))])))
+                                    (data . ((teams . [((team_id . "TTEAM") (name . "候选值")
+                                                        (token (configured . t)))
+                                                       ((team_id . "TDRAFT") (name . "待确认记录"))])))
                                     (monitor_states . [((item . "teams") (instance . "TTEAM")
-                                                        (status . "failed") (error (message . "校验失败")))]))))
+                                                        (status . "failed") (error (message . "校验失败")))
+                                                       ((item . "teams") (instance . "TDRAFT")
+                                                        (record_operation . "create") (status . "failed")
+                                                        (error (message . "待确认记录失败")))]))))
+           (values '((teams (value . [((team_id . "TTEAM") (name . "旧值")
+                                        (token (configured . t)))]) (source . "user"))))
            requests)
-      (loki-assistant-config--render module (loki-assistant-config--merge-editing module nil snapshot))
+      (loki-assistant-config--render module (loki-assistant-config--merge-editing module values snapshot))
       (let* ((section (car loki-assistant-config--record-sections))
              (row (gethash "TTEAM" (loki-assistant-config--record-section-row-inputs section)))
              (name (cadr (assoc "name" row)))
@@ -663,6 +668,7 @@
         (should (string-match-p "旧值 → 候选值" (buffer-string)))
         (should (string-match-p "校验失败" (buffer-string)))
         (should (eq (widget-get password :secret) ?*))
+        (should (string-match-p "TDRAFT  处理失败" (buffer-string)))
         (widget-value-set name "修正值")
         (widget-value-set password "secret")
         (widget-setup)
@@ -774,10 +780,10 @@
                         (structure
                          (fields . [((key . "protocols") (list (item_type (ref . "llm.protocol"))))
                                     ((key . "clients") (list (item_type (ref . "llm.client_id"))))])))]))))
-    (insert "format_version: 2\nmodules:\n  llm:\n    clients:\n"
-            "    - id: 1c30befd-aacd-419b-b0f3-8d72680d275b\n"
-            "      name:\n        accepted:\n          value: Emacs Editor\n"
-            "    monitoring_filter:\n      protocols: [co]\n      clients:\n      - Emac\n")
+    (insert "llm:\n  clients:\n"
+            "  - id: 1c30befd-aacd-419b-b0f3-8d72680d275b\n"
+            "    name: Emacs Editor\n"
+            "  monitoring_filter:\n    protocols: [co]\n    clients:\n    - Emac\n")
     (goto-char (point-min))
     (search-forward "[co")
     (let ((capf (loki-assistant-config--yaml-completion)))

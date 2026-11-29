@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>文件同步通知图标</title>
+  <rect x="8" y="8" width="112" height="112" rx="25" fill="#154842"/>
+  <path d="M34 56a31 31 0 0 1 55-12l7 10m0-17v17H79"
+        fill="none" stroke="#B6F8DD" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M94 72a31 31 0 0 1-55 12l-7-10m0 17V74h17"
+        fill="none" stroke="#78E0BE" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -89,7 +89,7 @@ sudo journalctl -u loki-relay-cert-renew.service
 
 * 配置存储
 
-services 启动时加载 ~~/.assistant/config.yml~ ，首次成功保存时按需创建文件。文件只保存用户设置，按模块和配置项组织，例如：
+services 启动时加载 ~~/.assistant/config.yml~ ，首次成功保存时按需创建文件。生效的用户设置按模块和配置项直接保存为普通 YAML。内部状态和待确认事务分别存放在 ~_system~ 和 ~_pending_config_notifications~ 。旧版带版本槽的配置会在启动时转换。
 
 #+begin_src yaml
 emacs:

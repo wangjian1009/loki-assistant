@@ -100,7 +100,7 @@ def main() -> None:
         export_chrome(sources / "loki-assistant-chrome-v1.svg", staging / chrome_icons)
         notifications = staging / mac_resources / "NotificationAppIcons"
         notifications.mkdir()
-        for app in ("mail", "slack"):
+        for app in ("mail", "slack", "sync"):
             render(sources / f"{app}.svg", notifications / f"{app}.png", 128)
         for generated in staging.rglob("*"):
             if generated.is_file():

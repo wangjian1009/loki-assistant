@@ -2708,6 +2708,7 @@ dependencies = [
  "anyhow",
  "cap-std",
  "hex",
+ "hmac",
  "iroh",
  "serde",
  "serde_json",

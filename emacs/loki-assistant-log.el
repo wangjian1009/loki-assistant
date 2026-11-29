@@ -35,10 +35,15 @@ Logview 识别日志格式后，按 n 或 p 导航，按 l 后选择日志级别
 (defun loki-assistant-logs (source)
   "在 Emacs 中打开 SOURCE 的日志。"
   (interactive
-   (list (completing-read "日志来源：" '("services" "center") nil t nil nil "services")))
+   (list (loki-assistant--read-menu
+          "日志类型："
+          '(("s 服务日志" "services" "services fuwu")
+            ("c 托盘日志" "center" "center tuopan")
+            ("t 同步历史" "sync" "sync tongbu")))))
   (let* ((filename (pcase source
                      ("services" "services.log")
                      ("center" "center.log")
+                     ("sync" "sync.log")
                      (_ (user-error "未知日志来源"))))
          (path (expand-file-name filename "~/.assistant/logs/"))
          (buffer (find-file-noselect path)))

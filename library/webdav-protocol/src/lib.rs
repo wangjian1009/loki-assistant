@@ -1,29 +1,83 @@
 use std::{collections::BTreeMap, io, net::IpAddr, path::Path, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use cap_std::fs::Dir;
+use hmac::{Hmac, Mac};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::Mutex,
     time::timeout,
 };
 
-pub const ALPN: &[u8] = b"loki-assistant/webdav/1";
+pub const ALPN: &[u8] = b"loki-assistant/webdav/2";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
+pub const SERVICE_TYPE: &str = "loki-webdav";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub service_type: String,
+    pub node_id: EndpointId,
+    #[serde(flatten)]
+    pub connection: ConnectionInfo,
+}
+
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeployConfig {
-    pub secret_key: String,
-    pub controller_id: String,
-    pub relay_url: Option<String>,
-    pub relay_token: Option<String>,
+pub struct Announcement {
+    pub node: Node,
+    pub proof: [u8; 32],
+}
+
+type Authentication = Hmac<Sha256>;
+
+fn keyed(token: &str) -> Authentication {
+    Authentication::new_from_slice(token.as_bytes()).expect("HMAC accepts arbitrary key lengths")
+}
+
+pub fn controller_key(relay: &RelayUrl, token: &str) -> SecretKey {
+    let mut key = keyed(token);
+    key.update(b"loki-assistant/webdav/2 controller endpoint\0");
+    key.update(relay.as_str().as_bytes());
+    SecretKey::from_bytes(&key.finalize().into_bytes().into())
+}
+
+fn announcement_mac(connection: &Connection, token: &str) -> Result<Authentication> {
+    let mut channel = [0; 32];
+    connection
+        .export_keying_material(&mut channel, b"loki-assistant/webdav/2 announcement", b"")
+        .map_err(|_| anyhow::anyhow!("无法获取 WebDAV 上线会话的认证信息"))?;
+    let mut mac = keyed(token);
+    mac.update(b"loki-assistant/webdav/2 node proof\0");
+    mac.update(&channel);
+    Ok(mac)
+}
+
+impl Announcement {
+    pub fn new(connection: &Connection, token: &str, node: Node) -> Result<Self> {
+        let proof = announcement_mac(connection, token)?
+            .finalize()
+            .into_bytes()
+            .into();
+        Ok(Self { node, proof })
+    }
+
+    pub fn verify(self, connection: &Connection, token: &str) -> Result<Node> {
+        ensure!(
+            self.node.service_type == SERVICE_TYPE
+                && self.node.node_id == connection.remote_id()
+                && self.node.connection.port != 0,
+            "WebDAV 节点声明无效"
+        );
+        announcement_mac(connection, token)?
+            .verify_slice(&self.proof)
+            .map_err(|_| anyhow::anyhow!("WebDAV 节点认证失败"))?;
+        Ok(self.node)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -44,14 +98,16 @@ pub type Inventory = BTreeMap<String, Entry>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ip: Option<IpAddr>,
     pub port: u16,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
-    Report(ConnectionInfo),
     Configure(Vec<Directory>),
+    CreateDirectory(Directory),
+    SetPassword(Directory),
     Watch {
         name: String,
         password: String,
@@ -70,7 +126,7 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize)]
 pub enum Response {
-    Configuration(Vec<Directory>),
+    Announced,
     Configured,
     Snapshot {
         revision: String,
@@ -145,29 +201,17 @@ pub fn revision(entries: &Inventory) -> Result<String> {
     Ok(digest(serde_json::to_vec(entries)?.as_slice())?)
 }
 
-pub fn decode_secret(value: &str) -> Result<SecretKey> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(value, &mut bytes).context("部署私钥格式无效")?;
-    Ok(SecretKey::from_bytes(&bytes))
-}
-
 pub async fn endpoint(
     secret: SecretKey,
-    relay_url: Option<&str>,
-    relay_token: Option<&str>,
+    relay: RelayUrl,
+    token: &str,
     listen: bool,
 ) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::N0);
-    if let Some(url) = relay_url {
-        let relay: RelayUrl = url.parse().map_err(|_| anyhow::anyhow!("中转地址无效"))?;
-        let mut relays: RelayMap = [relay].into_iter().collect();
-        if let Some(token) = relay_token {
-            relays = relays.with_auth_token(token.to_owned());
-        }
-        builder = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Custom(relays))
-            .clear_ip_transports();
-    }
+    ensure!(!token.is_empty(), "缺少中转令牌");
+    let relays: RelayMap = [relay].into_iter().collect();
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(relays.with_auth_token(token.to_owned())))
+        .clear_ip_transports();
     if listen {
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
@@ -193,75 +237,40 @@ pub async fn write_frame<T: Serialize>(
     Ok(())
 }
 
-pub fn peer_address(node: EndpointId, relay_url: Option<&str>) -> Result<EndpointAddr> {
-    let addr = EndpointAddr::new(node);
-    match relay_url {
-        Some(url) => {
-            Ok(addr.with_relay_url(url.parse().map_err(|_| anyhow::anyhow!("中转地址无效"))?))
-        }
-        None => Ok(addr),
-    }
-}
-
-pub struct Client {
-    endpoint: Endpoint,
-    addr: EndpointAddr,
-    connection: Mutex<Option<Connection>>,
-}
+pub struct Client(Connection);
 
 impl Client {
-    pub async fn connect(
-        secret: SecretKey,
-        node: EndpointId,
-        relay_url: Option<&str>,
-        relay_token: Option<&str>,
-    ) -> Result<Self> {
-        let addr = peer_address(node, relay_url)?;
-        Self::with_addr(secret, addr, relay_url, relay_token).await
-    }
-
-    pub async fn with_addr(
-        secret: SecretKey,
-        addr: EndpointAddr,
-        relay_url: Option<&str>,
-        relay_token: Option<&str>,
-    ) -> Result<Self> {
-        Ok(Self {
-            endpoint: endpoint(secret, relay_url, relay_token, true).await?,
-            addr,
-            connection: Mutex::new(None),
-        })
-    }
-
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
+    pub fn new(connection: Connection) -> Self {
+        Self(connection)
     }
 
     async fn start(&self, request: Request) -> Result<(SendStream, RecvStream)> {
-        let connection = {
-            let mut cached = self.connection.lock().await;
-            if let Some(connection) = cached
-                .as_ref()
-                .filter(|connection| connection.close_reason().is_none())
-            {
-                connection.clone()
-            } else {
-                let connection = timeout(
-                    Duration::from_secs(15),
-                    self.endpoint.connect(self.addr.clone(), ALPN),
-                )
-                .await??;
-                *cached = Some(connection.clone());
-                connection
-            }
-        };
-        let (mut send, recv) = timeout(Duration::from_secs(10), connection.open_bi()).await??;
-        write_frame(&mut send, &request).await?;
+        let (send, recv) = timeout(Duration::from_secs(10), async {
+            let (mut send, recv) = self.0.open_bi().await?;
+            write_frame(&mut send, &request).await?;
+            Ok::<_, anyhow::Error>((send, recv))
+        })
+        .await??;
         Ok((send, recv))
     }
 
     pub async fn configure(&self, directories: Vec<Directory>) -> Result<()> {
-        let (mut send, mut recv) = self.start(Request::Configure(directories)).await?;
+        self.configure_request(Request::Configure(directories))
+            .await
+    }
+
+    pub async fn create_directory(&self, directory: Directory) -> Result<()> {
+        self.configure_request(Request::CreateDirectory(directory))
+            .await
+    }
+
+    pub async fn set_password(&self, directory: Directory) -> Result<()> {
+        self.configure_request(Request::SetPassword(directory))
+            .await
+    }
+
+    async fn configure_request(&self, request: Request) -> Result<()> {
+        let (mut send, mut recv) = self.start(request).await?;
         send.finish()?;
         match timeout(Duration::from_secs(60), read_frame(&mut recv)).await?? {
             Response::Configured => Ok(()),

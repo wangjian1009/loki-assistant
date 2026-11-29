@@ -25,7 +25,7 @@ impl ConfigService {
         let published = self.values.clone();
         self.data
             .call_async(move |mut data| async move {
-                let result = data.write_snapshot(&values, &data.system).await;
+                let result = data.write_values(&values, &data.system).await;
                 if result.is_ok() {
                     data.values = std::sync::Arc::new(values);
                     let next = data.values.clone();
@@ -65,19 +65,18 @@ impl ConfigService {
 }
 
 impl StoredConfig {
-    async fn write_snapshot(
+    async fn write_values(
         &self,
         values: &StoredValues,
         system: &SystemValues,
     ) -> Result<(), ConfigServiceError> {
         if let Some(storage) = &self.storage {
-            let mut snapshot = values.clone();
+            let mut stored = values.clone();
+            stored.retain(|key, items| key != super::notifications::JOURNAL || !items.is_empty());
             if !system.0.is_empty() {
-                snapshot.insert(SECTION.to_owned(), system.0.clone());
+                stored.insert(SECTION.to_owned(), system.0.clone());
             }
-            storage
-                .write(super::snapshot::Snapshot::encode(snapshot))
-                .await?;
+            storage.write(stored).await?;
         }
         Ok(())
     }
@@ -98,7 +97,7 @@ impl StoredConfig {
                 Some(value) => system.0.insert(key.to_owned(), value),
                 None => system.0.remove(key),
             };
-            self.write_snapshot(&self.values, &system).await?;
+            self.write_values(&self.values, &system).await?;
             self.system = system;
         }
         Ok(result)

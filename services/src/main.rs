@@ -25,10 +25,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let migrated = if command == "migrate-llm-client-keys" {
                 Services::migrate_llm_client_keys(path)?
             } else {
-                loki_services::modules::config::service::ConfigService::migrate_storage(path)?
+                Services::migrate_config(path)?
             };
             if migrated {
-                println!("已转换配置文件并备份旧文件。");
+                if command == "migrate-llm-client-keys" {
+                    println!("已转换配置文件并备份旧文件。");
+                } else {
+                    println!("已转换配置文件。");
+                }
             } else {
                 println!("配置文件已使用当前格式或尚未创建。");
             }

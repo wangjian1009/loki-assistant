@@ -14,6 +14,18 @@ use crate::modules::{
     status::StatusService,
 };
 
+#[derive(Debug)]
+struct TestLauncher;
+
+impl crate::platform::macos::notification::NotificationLauncher for TestLauncher {
+    fn launch(
+        &self,
+        _: crate::platform::macos::notification::NotificationContent,
+    ) -> crate::platform::macos::notification::NotificationFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 async fn request(app: &Router, method: &str, uri: &str, body: Body) -> (StatusCode, String) {
     let response = app
         .clone()
@@ -32,7 +44,9 @@ async fn request(app: &Router, method: &str, uri: &str, body: Body) -> (StatusCo
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-fn configured_fixture(fixture: &std::path::Path) -> (Module, Arc<Router>, Arc<StatusService>) {
+fn configured_fixture(
+    fixture: &std::path::Path,
+) -> (Module, Arc<Router>, Arc<tokio::sync::Notify>) {
     let program = fixture.join("gpg");
     fs::write(
         &program,
@@ -76,63 +90,13 @@ esac
             .unwrap()
             .with_password_service(passwords),
     );
-    let status = Arc::new(StatusService::new());
+    let rejected = Arc::new(tokio::sync::Notify::new());
     let notifications = Arc::new(super::config::notification_router((
         config.service(),
-        status.clone(),
+        rejected.clone(),
     )));
     config.service().attach_notifications(&notifications);
-    (config, notifications, status)
-}
-
-#[tokio::test]
-async fn creating_server_configuration_exports_the_bound_identity() {
-    let fixture = tempfile::tempdir().unwrap();
-    let private = super::deployment::private_root().await.unwrap();
-    let export = tempfile::tempdir_in(private).unwrap();
-    let path = export.path().join("deployment.json");
-    let (config, _notifications, status) = configured_fixture(fixture.path());
-    let app = config.router().merge(status.router());
-    let uri = "/editing/webdav/WebDAVServer";
-    let read = "/data/webdav/WebDAVServer";
-    let (status, body) = request(&app, "GET", read, Body::empty()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = request(&app, "PUT", uri, Body::from(r#"{"server":"loki-hub"}"#)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let settings = json!({"deployment_file": path});
-    let (status, body) = request(&app, "PUT", uri, Body::from(settings.to_string())).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let bytes = fs::read(&path).unwrap();
-    let deploy: loki_webdav_protocol::DeployConfig = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let node_id = loki_webdav_protocol::decode_secret(&deploy.secret_key)
-        .unwrap()
-        .public()
-        .to_string();
-    let (status, body) = request(&app, "GET", "/status/webdav/node_id", Body::empty()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let state: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(state["value"], node_id);
-    let (status, body) = request(&app, "GET", read, Body::empty()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let saved: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(saved["value"], settings);
-    assert!(
-        !fs::read_to_string(fixture.path().join("config.yml"))
-            .unwrap()
-            .contains(&deploy.secret_key)
-    );
-    let (status, body) = request(&app, "DELETE", uri, Body::empty()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    let (status, body) = request(&app, "GET", read, Body::empty()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    let (status, body) = request(&app, "PUT", uri, Body::from(settings.to_string())).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(fs::read(path).unwrap(), bytes);
+    (config, notifications, rejected)
 }
 
 #[tokio::test]
@@ -194,6 +158,21 @@ async fn directory_passwords_use_the_monitored_config_edit_flow() {
         .unwrap();
     assert_eq!(password.as_deref(), Some("rotated-notes"));
 
+    let (status, body) = request(
+        &app,
+        "PATCH",
+        uri,
+        Body::from(json!({"password": null}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let [password] = config
+        .service()
+        .read_record_passwords("webdav", "directories", "notes", ["password"])
+        .await
+        .unwrap();
+    assert_eq!(password.as_deref(), Some("rotated-notes"));
+
     let (status, _) = request(&app, "DELETE", uri, Body::empty()).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(
@@ -205,6 +184,24 @@ async fn directory_passwords_use_the_monitored_config_edit_flow() {
             .value,
         json!([])
     );
+
+    let chosen = "custom-directory-password";
+    let (status, body) = request(
+        &app,
+        "PUT",
+        "/editing/webdav/directories/private",
+        Body::from(json!({"local_path": nested, "password": chosen}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(chosen));
+    assert!(!fs::read_to_string(&config_path).unwrap().contains(chosen));
+    let [password] = config
+        .service()
+        .read_record_passwords("webdav", "directories", "private", ["password"])
+        .await
+        .unwrap();
+    assert_eq!(password.as_deref(), Some(chosen));
 }
 
 #[tokio::test(start_paused = true)]
@@ -227,83 +224,357 @@ async fn a_failed_directory_retries_while_other_work_continues() {
 }
 
 #[tokio::test]
-async fn only_the_bound_iroh_node_can_receive_directory_configuration() {
-    use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
-    use loki_webdav_protocol::{ALPN, ConnectionInfo, Request, Response, read_frame, write_frame};
+async fn missing_local_directory_alerts_cover_failed_edits_and_saved_paths() {
+    use crate::modules::{alert::AlertService, notification::NotificationService};
 
-    async fn endpoint() -> Endpoint {
-        Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await
-            .unwrap()
+    let fixture = tempfile::tempdir().unwrap();
+    let (config, _notifications, directory_rejected) = configured_fixture(fixture.path());
+    let status = Arc::new(StatusService::new());
+    let saved = fixture.path().join("saved");
+    let draft = fixture.path().join("draft");
+    fs::create_dir(&saved).unwrap();
+    let router = config.router();
+    for (name, path, expected) in [
+        ("saved", &saved, StatusCode::OK),
+        ("draft", &draft, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (code, body) = request(
+            &router,
+            "PUT",
+            &format!("/editing/webdav/directories/{name}"),
+            Body::from(json!({ "local_path": path }).to_string()),
+        )
+        .await;
+        assert_eq!(code, expected, "{body}");
+        if name == "draft" {
+            assert!(body.contains("本机同步目录不存在"), "{body}");
+        }
+    }
+    fs::remove_dir(&saved).unwrap();
+
+    let notification = Arc::new(NotificationService::with_launcher(
+        Arc::new(TestLauncher),
+        Duration::from_secs(1),
+    ));
+    let service = super::WebDav {
+        config: config.service(),
+        alert: Arc::new(AlertService::new(status.clone(), notification.clone())),
+        notification,
+        status: status.clone(),
+        stopping: tokio::sync::Notify::new(),
+        directory_rejected,
+        blocked_directories: tokio::sync::watch::Sender::new(Default::default()),
+    };
+    let monitor =
+        tokio::spawn(async move { service.monitor_local_directories(Default::default()).await });
+    let alerts_with_count = async |count| {
+        loop {
+            let alerts = status.value("alert", "active").await.unwrap().value;
+            if alerts.as_array().unwrap().len() == count {
+                break alerts;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let alerts = tokio::time::timeout(super::RETRY_DELAY / 2, alerts_with_count(2))
+        .await
+        .expect("启动时应检查两条目录记录");
+    for (alert, name, source, path) in [
+        (&alerts[0], "draft", "待确认配置", &draft),
+        (&alerts[1], "saved", "已生效配置", &saved),
+    ] {
+        assert_eq!(alert["id"], format!("webdav.local-directory.{name}"));
+        assert_eq!(
+            alert["body"],
+            format!(
+                "目录 {name} 的{source}中的本机路径 {} 不存在。",
+                path.display()
+            )
+        );
     }
 
-    async fn report(
-        endpoint: &Endpoint,
-        target: EndpointAddr,
-        port: u16,
-    ) -> anyhow::Result<Response> {
-        let connection = endpoint.connect(target, ALPN).await?;
-        let (mut send, mut recv) = connection.open_bi().await?;
-        write_frame(
-            &mut send,
-            &Request::Report(ConnectionInfo {
-                public_ip: None,
-                port,
-            }),
+    let repaired = fixture.path().join("repaired");
+    fs::create_dir(&repaired).unwrap();
+    tokio::time::timeout(super::RETRY_DELAY / 2, async {
+        let (code, body) = request(
+            &router,
+            "PATCH",
+            "/editing/webdav/directories/draft",
+            Body::from(json!({ "local_path": repaired }).to_string()),
         )
-        .await?;
-        send.finish()?;
-        read_frame(&mut recv).await
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let alerts = alerts_with_count(1).await;
+        assert_eq!(alerts[0]["id"], "webdav.local-directory.saved");
+
+        let (code, body) = request(
+            &router,
+            "DELETE",
+            "/editing/webdav/directories/saved",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+        alerts_with_count(0).await;
+    })
+    .await
+    .expect("配置提交事件应在下一次定时检查前更新告警");
+    monitor.abort();
+}
+
+#[tokio::test]
+async fn local_file_changes_upload_while_the_remote_is_idle() {
+    use iroh::{
+        Endpoint, EndpointAddr,
+        endpoint::{Connection, presets::Minimal},
+    };
+    use loki_webdav_protocol::{
+        ALPN, Client, Entry, Inventory, Request, Response, digest, read_frame, write_frame,
+    };
+
+    async fn next_upload(peer: &Connection, entries: &mut Inventory) -> (Option<String>, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                let response = match read_frame(&mut recv).await.unwrap() {
+                    Request::Watch { since: None, .. } => Response::Snapshot {
+                        revision: entries.len().to_string(),
+                        entries: entries.clone(),
+                    },
+                    Request::Watch { since: Some(_), .. } => {
+                        tokio::spawn(async move {
+                            let _ = send.stopped().await;
+                        });
+                        continue;
+                    }
+                    Request::Dav {
+                        method,
+                        path,
+                        if_match,
+                        if_none_match,
+                        ..
+                    } => {
+                        assert_eq!(method, "PUT");
+                        assert_eq!(path, "notes.txt");
+                        if if_match.is_none() {
+                            assert_eq!(if_none_match.as_deref(), Some("*"));
+                        }
+                        let body = recv.read_to_end(1024).await.unwrap();
+                        entries.insert(path, Entry::File(digest(body.as_slice()).unwrap()));
+                        write_frame(&mut send, &Response::Dav { status: 201 })
+                            .await
+                            .unwrap();
+                        send.finish().unwrap();
+                        return (if_match, body);
+                    }
+                    _ => panic!("收到非预期的同步请求"),
+                };
+                write_frame(&mut send, &response).await.unwrap();
+                send.finish().unwrap();
+            }
+        })
+        .await
+        .expect("本地改动未触发上传")
     }
 
     let fixture = tempfile::tempdir().unwrap();
-    let (config, _notifications, status) = configured_fixture(fixture.path());
+    let local = fixture.path().join("local");
+    fs::create_dir(&local).unwrap();
+    let state = fixture.path().join("state.json");
+    let remote = Endpoint::builder(Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let endpoint = Endpoint::builder(Minimal).bind().await.unwrap();
+    let socket = remote
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.ip().is_loopback())
+        .unwrap();
+    let address = EndpointAddr::new(remote.id()).with_ip_addr(socket);
+    let (outbound, peer) = tokio::join!(endpoint.connect(address, ALPN), async {
+        remote.accept().await.unwrap().await.unwrap()
+    });
+    let path = local.join("notes.txt");
+    let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let sync = tokio::spawn({
+        let path = path.clone();
+        async move {
+            let client = Client::new(outbound.unwrap());
+            super::sync::run(
+                &client,
+                "notes",
+                "test",
+                &local,
+                &state,
+                |action, file| reported.send((action.to_owned(), file.to_owned())).unwrap(),
+                async move {
+                    fs::write(path, "first").unwrap();
+                    // 让文件事件在首轮同步结束前送达。
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                },
+            )
+            .await
+        }
+    });
+    let mut entries = Inventory::new();
+    assert_eq!(
+        next_upload(&peer, &mut entries).await,
+        (None, b"first".to_vec())
+    );
+    fs::write(path, "second").unwrap();
+    let previous = digest(b"first".as_slice()).unwrap();
+    assert_eq!(
+        next_upload(&peer, &mut entries).await,
+        (Some(format!("\"{previous}\"")), b"second".to_vec())
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reports.recv())
+                .await
+                .unwrap(),
+            Some(("上传".into(), "notes.txt".into())),
+        );
+    }
+    sync.abort();
+}
+
+#[tokio::test]
+async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
+    use iroh::{EndpointAddr, RelayUrl, SecretKey, endpoint::Connection};
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+    use loki_webdav_protocol::{
+        ALPN, Announcement, ConnectionInfo, Directory, Node, Request, Response, SERVICE_TYPE,
+        controller_key, endpoint, read_frame, write_frame,
+    };
+
+    async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !check().await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("节点状态未及时更新");
+    }
+
+    async fn announce(
+        node: &iroh::Endpoint,
+        controller: &EndpointAddr,
+        token: &str,
+        public_ip: Option<std::net::IpAddr>,
+    ) -> anyhow::Result<Connection> {
+        let connection = node.connect(controller.clone(), ALPN).await?;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        let announcement = Announcement::new(
+            &connection,
+            token,
+            Node {
+                service_type: SERVICE_TYPE.into(),
+                node_id: node.id(),
+                connection: ConnectionInfo {
+                    public_ip,
+                    port: 47322,
+                },
+            },
+        )?;
+        write_frame(&mut send, &announcement).await?;
+        send.finish()?;
+        anyhow::ensure!(matches!(read_frame(&mut recv).await?, Response::Announced));
+        Ok(connection)
+    }
+
+    async fn configure(connection: &Connection) -> Vec<Directory> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                if let Request::Configure(directories) = read_frame(&mut recv).await.unwrap() {
+                    write_frame(&mut send, &Response::Configured).await.unwrap();
+                    send.finish().unwrap();
+                    break directories;
+                }
+            }
+        })
+        .await
+        .expect("节点未收到目录配置")
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let (config, _notifications, directory_rejected) = configured_fixture(fixture.path());
+    let status = Arc::new(StatusService::new());
     let local = fixture.path().join("notes");
     fs::create_dir(&local).unwrap();
     let (saved, body) = request(
         &config.router(),
         "PUT",
         "/editing/webdav/directories/notes",
-        Body::from(json!({"local_path": local}).to_string()),
+        Body::from(json!({ "local_path": local }).to_string()),
     )
     .await;
     assert_eq!(saved, StatusCode::OK, "{body}");
+    let notification = Arc::new(
+        crate::modules::notification::NotificationService::with_launcher(
+            Arc::new(TestLauncher),
+            Duration::from_secs(1),
+        ),
+    );
     let service = Arc::new(super::WebDav {
         config: config.service(),
         alert: Arc::new(crate::modules::alert::AlertService::new(
             Arc::clone(&status),
-            Arc::new(crate::modules::notification::NotificationService::new()),
+            Arc::clone(&notification),
         )),
+        notification,
         status: Arc::clone(&status),
         stopping: tokio::sync::Notify::new(),
+        directory_rejected,
+        blocked_directories: tokio::sync::watch::Sender::new(Default::default()),
     });
-    let controller = endpoint().await;
-    let node = endpoint().await;
-    let untrusted = endpoint().await;
-    let listener =
-        tokio::spawn(Arc::clone(&service).receive_reports(controller.clone(), node.id()));
-    let denied = tokio::time::timeout(
-        Duration::from_secs(5),
-        report(&untrusted, controller.addr(), 9),
-    )
-    .await
-    .expect("应在认证失败后拒绝请求");
-    assert!(denied.is_err());
-    assert!(status.value("webdav", "connection").await.is_err());
+    let monitor = tokio::spawn({
+        let service = service.clone();
+        async move { service.monitor_local_directories(Default::default()).await }
+    });
+    let mut relay_config = ServerConfig::default();
+    relay_config.relay = Some(RelayConfig::new(
+        "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let relay = Server::spawn(relay_config).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let token = "webdav-test-token";
+    let key = controller_key(&url, token);
+    let address = EndpointAddr::new(key.public()).with_relay_url(url.clone());
+    let controller = endpoint(key, url.clone(), token, true).await.unwrap();
+    let first = endpoint(SecretKey::generate(), url.clone(), token, false)
+        .await
+        .unwrap();
+    let second = endpoint(SecretKey::generate(), url, token, false)
+        .await
+        .unwrap();
+    let listener = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .receive_nodes(controller, token.to_owned(), &mut Default::default())
+                .await
+        }
+    });
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            announce(&first, &address, "wrong-token", None)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
 
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        report(&node, controller.addr(), 47322),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let Response::Configuration(directories) = response else {
-        panic!("应收到目录配置");
-    };
+    let primary = announce(&first, &address, token, None).await.unwrap();
+    let directories = configure(&primary).await;
     assert_eq!(directories.len(), 1);
     assert_eq!(directories[0].name, "notes");
     let [password] = config
@@ -312,15 +583,125 @@ async fn only_the_bound_iroh_node_can_receive_directory_configuration() {
         .await
         .unwrap();
     assert_eq!(password.as_deref(), Some(directories[0].password.as_str()));
-    assert_eq!(
-        status.value("webdav", "connection").await.unwrap().value,
-        json!({"public_ip": null, "port": 47322})
-    );
-    assert!(
+    let router = config.router();
+    let route = "/editing/webdav/directories/notes";
+    let (code, body) = request(
+        &router,
+        "PATCH",
+        route,
+        Body::from(json!({"local_path": fixture.path().join("missing")}).to_string()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(configure(&primary).await.is_empty());
+    let directory_alert = async || {
         status
-            .value_for("webdav", "connection", true)
+            .value("alert", "active")
             .await
-            .is_err()
-    );
+            .unwrap()
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|alert| alert["id"] == "webdav.local-directory.notes")
+    };
+    assert!(directory_alert().await);
+
+    let repaired = fixture.path().join("repaired");
+    fs::create_dir(&repaired).unwrap();
+    let (code, body) = request(
+        &router,
+        "PATCH",
+        route,
+        Body::from(json!({"local_path": repaired}).to_string()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let directories = configure(&primary).await;
+            if let Some(directory) = directories.first() {
+                assert_eq!(directory.name, "notes");
+                assert_eq!(Some(directory.password.as_str()), password.as_deref());
+                break;
+            }
+        }
+    })
+    .await
+    .expect("修复路径后应恢复导出");
+    assert!(!directory_alert().await);
+
+    let saved_node = config
+        .service()
+        .value("webdav", "WebDAVServer")
+        .await
+        .unwrap();
+    assert_eq!(saved_node.value, json!({ "node_id": first.id() }));
+    let connection = status.value("webdav", "connection").await.unwrap();
+    assert_eq!(connection.value["port"], 47322);
+
+    let has_node = async |id| {
+        config
+            .service()
+            .value("webdav", "WebDAVServer")
+            .await
+            .is_ok_and(|config| config.value["node_id"] == json!(id))
+    };
+    let has_conflict = async || {
+        status
+            .value("alert", "active")
+            .await
+            .ok()
+            .and_then(|value| value.value.as_array().cloned())
+            .is_some_and(|alerts| {
+                alerts
+                    .iter()
+                    .any(|alert| alert["id"] == format!("webdav.node-conflict.{}", second.id()))
+            })
+    };
+    wait_for(async || has_node(first.id()).await).await;
+    primary.close(0u32.into(), b"restart");
+    let public_ip = "192.0.2.1".parse().unwrap();
+    let reconnected = announce(&first, &address, token, Some(public_ip))
+        .await
+        .unwrap();
+    let has_registered_ip = async || {
+        config
+            .service()
+            .value("webdav", "WebDAVServer")
+            .await
+            .is_ok_and(|config| {
+                config.value == json!({ "node_id": first.id(), "public_ip": public_ip })
+            })
+    };
+    wait_for(has_registered_ip).await;
+
+    let competing = announce(&second, &address, token, None).await.unwrap();
+    wait_for(has_conflict).await;
+    assert!(has_node(first.id()).await);
+
+    reconnected.close(0u32.into(), b"registered node offline");
+    wait_for(async || !has_conflict().await).await;
+    assert!(has_node(first.id()).await);
+    let reconnected = announce(&first, &address, token, None).await.unwrap();
+    wait_for(has_conflict).await;
+    assert!(has_registered_ip().await);
+
+    competing.close(0u32.into(), b"offline");
+    wait_for(async || !has_conflict().await).await;
+    assert!(has_node(first.id()).await);
+
+    let replacement = announce(&second, &address, token, None).await.unwrap();
+    wait_for(has_conflict).await;
+    config
+        .service()
+        .notify_write("webdav".into(), "WebDAVServer".into(), None, None, false)
+        .await
+        .unwrap();
+    wait_for(async || has_node(second.id()).await && !has_conflict().await).await;
+
+    replacement.close(0u32.into(), b"test ended");
+    reconnected.close(0u32.into(), b"test ended");
     listener.abort();
+    monitor.abort();
 }

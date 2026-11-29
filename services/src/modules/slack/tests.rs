@@ -3406,8 +3406,8 @@ async fn project_workflow_uses_metadata_isolated_passwords_and_team_validation()
                 .iter()
                 .find(|team| team["team_id"] == "TWEB")
                 .unwrap();
-            assert_eq!(record["token"]["editing"]["remove"], true);
-            assert_eq!(record["d_cookie"]["editing"]["remove"], true);
+            assert!(record.get("token").is_none());
+            assert!(record.get("d_cookie").is_none());
             assert_eq!(
                 passwords.fetch(password_path).await.unwrap(),
                 "xoxc-TWEB\nd_cookie: refreshed-web-cookie\n"

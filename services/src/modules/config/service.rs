@@ -266,12 +266,7 @@ impl ConfigService {
         metadata: Vec<ConfigModuleMetadata>,
     ) -> Result<Self, ConfigServiceError> {
         let storage = FileStorage::new(path)?;
-        let mut values = storage
-            .read()?
-            .map(snapshot::Snapshot::decode)
-            .transpose()?
-            .unwrap_or_default();
-        let system_values = values.remove(system::SECTION).unwrap_or_default();
+        let (mut values, legacy) = storage.read()?.unwrap_or_default();
         for (module_id, entries) in &mut values {
             // 保留其他版本或插件的配置，仅校验当前已知配置项。
             if let Some(module) = metadata.iter().find(|module| &module.id == module_id) {
@@ -287,6 +282,10 @@ impl ConfigService {
                 }
             }
         }
+        if legacy {
+            storage.write_atomic(&values)?;
+        }
+        let system_values = values.remove(system::SECTION).unwrap_or_default();
         Ok(Self::with_data(
             metadata,
             StoredConfig {
@@ -2373,7 +2372,7 @@ mod tests {
             .unwrap();
         let stored: Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            stored["modules"],
+            stored,
             json!({"module_a":{"config_b":{"enabled":false,"count":0}}})
         );
         assert_eq!(

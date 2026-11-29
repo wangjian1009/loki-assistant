@@ -616,7 +616,12 @@ pub(crate) fn migrate_client_keys(document: &mut Value) -> Result<bool, ConfigSe
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let Some(records) = document["modules"][MODULE][CLIENTS].as_array_mut() else {
+    let Some(records) = document
+        .get_mut("modules")
+        .and_then(|modules| modules.get_mut(MODULE))
+        .and_then(|module| module.get_mut(CLIENTS))
+        .and_then(Value::as_array_mut)
+    else {
         return Ok(false);
     };
     for record in records {

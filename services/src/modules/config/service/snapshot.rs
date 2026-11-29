@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -10,9 +10,8 @@ use super::{
 use crate::modules::config::{registry::item_options, storage::FileStorage};
 
 const FORMAT_VERSION: u32 = 2;
-const REVISIONS: &str = "_accepted_config_revisions";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::modules::config) struct Snapshot {
     format_version: u32,
@@ -23,7 +22,7 @@ pub(in crate::modules::config) struct Snapshot {
     system: Map<String, Value>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct MonitorState {
     monitor: String,
     item: String,
@@ -47,7 +46,7 @@ struct MonitorState {
     removed_password_entries: Vec<String>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum MonitorStatus {
     Pending,
@@ -55,28 +54,28 @@ enum MonitorStatus {
     Failed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RecordOperation {
     Create,
     Delete,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VersionedField {
     accepted: Option<VersionedValue>,
     editing: Option<VersionedValue>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct VersionedValue {
     revision: Uuid,
     #[serde(flatten)]
     change: FieldChange,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum FieldChange {
     Set { value: Value },
@@ -84,16 +83,6 @@ enum FieldChange {
 }
 
 impl VersionedValue {
-    fn new(revision: Uuid, value: Option<&Value>) -> Self {
-        let change = match value {
-            Some(value) => FieldChange::Set {
-                value: value.clone(),
-            },
-            None => FieldChange::Remove { remove: true },
-        };
-        Self { revision, change }
-    }
-
     fn value(self) -> Option<Value> {
         match self.change {
             FieldChange::Set { value } => Some(value),
@@ -103,42 +92,6 @@ impl VersionedValue {
 }
 
 impl MonitorState {
-    fn from_entry(entry: &Pending, monitor: &str, is_new_record: bool) -> Self {
-        let record_operation = if entry.delete {
-            Some(RecordOperation::Delete)
-        } else if is_new_record {
-            Some(RecordOperation::Create)
-        } else {
-            None
-        };
-        Self {
-            monitor: monitor.into(),
-            item: entry.item.clone(),
-            unset_items: Vec::new(),
-            related_items: entry
-                .related
-                .iter()
-                .map(|entry| entry.item.clone())
-                .collect(),
-            removed_items: std::iter::once(entry)
-                .chain(entry.related.iter())
-                .filter(|entry| entry.instance.is_none() && entry.delete)
-                .map(|entry| entry.item.clone())
-                .collect(),
-            instance: entry.instance.clone(),
-            revision: entry.id,
-            status: if entry.error_revision == Some(entry.id) {
-                MonitorStatus::Failed
-            } else {
-                MonitorStatus::Pending
-            },
-            record_operation,
-            error: entry.validation_error.clone(),
-            error_revision: entry.error_revision,
-            removed_password_entries: entry.removed_password_entries.clone(),
-        }
-    }
-
     fn to_entry(&self, module: &str, item: &str, value: Value, previous: Option<Value>) -> Pending {
         let key = self.instance.clone().unwrap_or_else(|| {
             value
@@ -159,8 +112,10 @@ impl MonitorState {
             } else {
                 self.removed_items.iter().any(|removed| removed == item)
             },
-            validation_error: self.error.clone(),
-            error_revision: self.error_revision,
+            validation_error: self.error.clone().filter(|_| {
+                self.error_revision == Some(self.revision)
+                    || matches!(self.status, MonitorStatus::Failed)
+            }),
             removed_password_entries: self.removed_password_entries.clone(),
             related: Vec::new(),
         }
@@ -168,135 +123,6 @@ impl MonitorState {
 }
 
 impl Snapshot {
-    pub(super) fn encode(mut values: StoredValues) -> Self {
-        let system = values.remove(system::SECTION).unwrap_or_default();
-        let groups = pending(&values);
-        let edits: Vec<_> = groups
-            .iter()
-            .flat_map(|entry| std::iter::once(entry).chain(entry.related.iter()))
-            .collect();
-        values.remove(JOURNAL);
-        let revisions = values.remove(REVISIONS).unwrap_or_default();
-        let mut monitor_states = std::collections::BTreeMap::<String, Vec<MonitorState>>::new();
-
-        for entry in &groups {
-            let options = item_options(&entry.module, &entry.item);
-            if let Some(monitor) = options.monitor {
-                let mut state = MonitorState::from_entry(
-                    entry,
-                    monitor.id,
-                    entry.instance.is_some() && entry.previous.is_none(),
-                );
-                state.unset_items = std::iter::once(entry)
-                    .chain(entry.related.iter())
-                    .filter(|edit| {
-                        !values
-                            .get(&edit.module)
-                            .is_some_and(|items| items.contains_key(&edit.item))
-                    })
-                    .map(|edit| edit.item.clone())
-                    .collect();
-                monitor_states
-                    .entry(entry.module.clone())
-                    .or_default()
-                    .push(state);
-                values.entry(entry.module.clone()).or_default();
-            }
-        }
-
-        for (module, items) in &mut values {
-            let current: std::collections::HashSet<_> = items.keys().cloned().collect();
-            for edit in edits.iter().filter(|edit| &edit.module == module) {
-                items.entry(edit.item.clone()).or_insert_with(|| {
-                    if edit.instance.is_some() {
-                        json!([])
-                    } else {
-                        Value::Null
-                    }
-                });
-            }
-            for (item, value) in items {
-                let options = item_options(module, item);
-                let Some(monitor) = options.monitor else {
-                    continue;
-                };
-                let item_edits: Vec<_> = edits
-                    .iter()
-                    .filter(|edit| &edit.module == module && &edit.item == item)
-                    .copied()
-                    .collect();
-                if let Some(structure) = &options.structure
-                    && let Some(key) = &structure.id_field
-                    && let Some(records) = value.as_array_mut()
-                {
-                    let known: std::collections::HashSet<_> = records
-                        .iter()
-                        .filter_map(|record| record[key].as_str().map(str::to_owned))
-                        .collect();
-                    for record in records.iter_mut() {
-                        let Some(instance) = record[key].as_str().map(str::to_owned) else {
-                            continue;
-                        };
-                        let edit = item_edits
-                            .iter()
-                            .find(|edit| edit.instance.as_deref() == Some(&instance))
-                            .copied();
-                        *record = encode_fields(
-                            module,
-                            item,
-                            Some(&instance),
-                            record.as_object(),
-                            edit,
-                            &revisions,
-                        );
-                    }
-                    for edit in item_edits.iter().filter(|edit| {
-                        !edit.delete
-                            && edit
-                                .instance
-                                .as_ref()
-                                .is_some_and(|instance| !known.contains(instance))
-                    }) {
-                        records.push(encode_fields(
-                            module,
-                            item,
-                            edit.instance.as_deref(),
-                            None,
-                            Some(edit),
-                            &revisions,
-                        ));
-                    }
-                } else if options.structure.is_some() && value.is_object() {
-                    *value = encode_fields(
-                        module,
-                        item,
-                        None,
-                        value.as_object(),
-                        item_edits.first().copied(),
-                        &revisions,
-                    );
-                } else {
-                    let edit = item_edits.first().copied();
-                    let accepted = current.contains(item).then_some(&*value);
-                    let revision = accepted_revision(&revisions, module, item, None, None);
-                    *value = encode_field(
-                        accepted,
-                        revision,
-                        edit.map(|edit| (edit.id, (!edit.delete).then_some(&edit.value))),
-                    );
-                }
-                debug_assert!(!monitor.id.is_empty());
-            }
-        }
-
-        Self {
-            format_version: FORMAT_VERSION,
-            modules: values,
-            monitor_states,
-            system,
-        }
-    }
-
     pub(in crate::modules::config) fn decode(self) -> Result<StoredValues, ConfigServiceError> {
         if self.format_version != FORMAT_VERSION {
             return Err(ConfigServiceError::Storage("不支持的配置文件版本。".into()));
@@ -304,7 +130,6 @@ impl Snapshot {
         let mut values = self.modules;
         let mut journal = Map::new();
         let mut candidates = std::collections::BTreeMap::<Uuid, Vec<Pending>>::new();
-        let mut revisions = Map::new();
         for (module, items) in &mut values {
             let states = self
                 .monitor_states
@@ -328,24 +153,27 @@ impl Snapshot {
                     && let Some(key) = &structure.id_field
                     && let Some(records) = value.as_array_mut()
                 {
+                    let monitored_id = structure
+                        .fields
+                        .iter()
+                        .any(|field| field.key == *key && field.monitor.is_some());
                     let mut accepted_records = Vec::with_capacity(records.len());
                     for record in records.drain(..) {
-                        let instance = record[key].as_str().ok_or_else(invalid_snapshot)?;
+                        let instance = record_instance(&record[key], monitored_id)
+                            .ok_or_else(invalid_snapshot)?;
                         let state = item_states
                             .iter()
                             .find(|state| state.instance.as_deref() == Some(instance))
                             .copied();
-                        let (accepted, candidate) = decode_fields(
-                            module,
-                            item,
-                            Some(instance),
-                            &record,
-                            state,
-                            &mut revisions,
-                        )?;
+                        let (accepted, candidate) = decode_fields(&record, structure, state)?;
                         let is_new = state.is_some_and(|state| {
                             state.record_operation == Some(RecordOperation::Create)
                         });
+                        if candidate[key].as_str() != Some(instance)
+                            || (!is_new && accepted[key].as_str() != Some(instance))
+                        {
+                            return Err(invalid_snapshot());
+                        }
                         if let Some(state) = state {
                             let previous = (!is_new).then(|| accepted.clone());
                             let entry = state.to_entry(module, item, candidate, previous);
@@ -364,13 +192,12 @@ impl Snapshot {
                     } else {
                         *records = accepted_records;
                     }
-                } else if options.structure.is_some()
+                } else if let Some(structure) = &options.structure
                     && value.is_object()
                     && value.get("accepted").is_none()
                 {
                     let state = item_states.first().copied();
-                    let (accepted, candidate) =
-                        decode_fields(module, item, None, value, state, &mut revisions)?;
+                    let (accepted, candidate) = decode_fields(value, structure, state)?;
                     if let Some(state) = state {
                         let previous = (accepted
                             .as_object()
@@ -382,8 +209,7 @@ impl Snapshot {
                     *value = accepted;
                 } else {
                     let slot = read_field(value, item_states.first().copied())?;
-                    let accepted =
-                        decode_accepted(slot.accepted, &mut revisions, module, item, None, None)?;
+                    let accepted = decode_accepted(slot.accepted)?;
                     if let Some(state) = item_states.first() {
                         let candidate = slot
                             .editing
@@ -427,73 +253,54 @@ impl Snapshot {
         if !candidates.is_empty() {
             return Err(invalid_snapshot());
         }
-        values.insert(JOURNAL.into(), journal);
-        values.insert(REVISIONS.into(), revisions);
-        values.insert(system::SECTION.into(), self.system);
+        if !journal.is_empty() {
+            values.insert(JOURNAL.into(), journal);
+        }
+        if !self.system.is_empty() {
+            values.insert(system::SECTION.into(), self.system);
+        }
         Ok(values)
     }
 }
 
-fn encode_fields(
-    module: &str,
-    item: &str,
-    instance: Option<&str>,
-    accepted: Option<&Map<String, Value>>,
-    edit: Option<&Pending>,
-    revisions: &Map<String, Value>,
-) -> Value {
-    let candidate = edit.and_then(|edit| edit.value.as_object());
-    let mut result = accepted.or(candidate).cloned().unwrap_or_default();
-    let options = item_options(module, item);
-    let structure = options.structure.expect("字段级监控需要结构元数据");
-    for field in structure
-        .fields
-        .iter()
-        .filter(|field| field.monitor.is_some())
-    {
-        let before = accepted.and_then(|fields| fields.get(&field.key));
-        let after = candidate.and_then(|fields| fields.get(&field.key));
-        let revision = accepted_revision(revisions, module, item, instance, Some(&field.key));
-        let editing = edit
-            .filter(|edit| !edit.delete && before != after)
-            .map(|edit| (edit.id, after));
-        if before.is_some() || editing.is_some() {
-            result.insert(field.key.clone(), encode_field(before, revision, editing));
-        }
+fn record_instance(value: &Value, monitored: bool) -> Option<&str> {
+    if monitored && value.is_object() {
+        // 完整的版本与编辑状态校验由 decode_fields 完成。
+        let accepted = &value["accepted"];
+        let slot = if accepted.is_null() {
+            &value["editing"]
+        } else {
+            accepted
+        };
+        slot["value"].as_str()
+    } else {
+        value.as_str()
     }
-    Value::Object(result)
 }
 
 fn decode_fields(
-    module: &str,
-    item: &str,
-    instance: Option<&str>,
     value: &Value,
+    structure: &crate::modules::config::model::StructureMetadata,
     state: Option<&MonitorState>,
-    revisions: &mut Map<String, Value>,
 ) -> Result<(Value, Value), ConfigServiceError> {
     let mut accepted = value.as_object().ok_or_else(invalid_snapshot)?.clone();
     let mut candidate = accepted.clone();
-    let options = item_options(module, item);
-    let structure = options.structure.expect("字段级监控需要结构元数据");
     for field in structure
         .fields
         .iter()
         .filter(|field| field.monitor.is_some())
     {
+        if structure.id_field.as_ref() == Some(&field.key)
+            && accepted.get(&field.key).is_some_and(Value::is_string)
+        {
+            continue;
+        }
         let Some(value) = accepted.remove(&field.key) else {
             continue;
         };
         candidate.remove(&field.key);
         let slot = read_field(&value, state)?;
-        let current = decode_accepted(
-            slot.accepted,
-            revisions,
-            module,
-            item,
-            instance,
-            Some(&field.key),
-        )?;
+        let current = decode_accepted(slot.accepted)?;
         let next = match slot.editing {
             Some(edit) => edit.value(),
             None => current.clone(),
@@ -506,17 +313,6 @@ fn decode_fields(
         }
     }
     Ok((Value::Object(accepted), Value::Object(candidate)))
-}
-
-fn encode_field(
-    accepted: Option<&Value>,
-    revision: Uuid,
-    editing: Option<(Uuid, Option<&Value>)>,
-) -> Value {
-    json!(VersionedField {
-        accepted: accepted.map(|value| VersionedValue::new(revision, Some(value))),
-        editing: editing.map(|(revision, value)| VersionedValue::new(revision, value)),
-    })
 }
 
 fn read_field(
@@ -534,80 +330,16 @@ fn read_field(
     Ok(slot)
 }
 
-fn decode_accepted(
-    value: Option<VersionedValue>,
-    revisions: &mut Map<String, Value>,
-    module: &str,
-    item: &str,
-    instance: Option<&str>,
-    field: Option<&str>,
-) -> Result<Option<Value>, ConfigServiceError> {
-    let Some(value) = value else { return Ok(None) };
-    let FieldChange::Set { value: current } = value.change else {
-        return Err(invalid_snapshot());
-    };
-    revisions.insert(
-        revision_key(module, item, instance, field),
-        json!(value.revision),
-    );
-    Ok(Some(current))
-}
-
-fn revision_key(module: &str, item: &str, instance: Option<&str>, field: Option<&str>) -> String {
-    json!([module, item, instance, field]).to_string()
-}
-
-fn accepted_revision(
-    revisions: &Map<String, Value>,
-    module: &str,
-    item: &str,
-    instance: Option<&str>,
-    field: Option<&str>,
-) -> Uuid {
-    revisions
-        .get(&revision_key(module, item, instance, field))
-        .and_then(Value::as_str)
-        .and_then(|revision| Uuid::parse_str(revision).ok())
-        .unwrap_or_else(Uuid::nil)
+fn decode_accepted(value: Option<VersionedValue>) -> Result<Option<Value>, ConfigServiceError> {
+    match value.map(|value| value.change) {
+        Some(FieldChange::Set { value }) => Ok(Some(value)),
+        Some(FieldChange::Remove { .. }) => Err(invalid_snapshot()),
+        None => Ok(None),
+    }
 }
 
 fn invalid_snapshot() -> ConfigServiceError {
     ConfigServiceError::Storage("配置文件中的编辑状态无效。".into())
-}
-
-pub(super) fn record_acceptance(values: &mut StoredValues, entry: &Pending) {
-    let revisions = values.entry(REVISIONS.into()).or_default();
-    let options = item_options(&entry.module, &entry.item);
-    let fields = options
-        .structure
-        .iter()
-        .flat_map(|structure| &structure.fields)
-        .filter(|field| field.monitor.is_some());
-    if options.structure.is_some() {
-        for field in fields {
-            if entry
-                .previous
-                .as_ref()
-                .and_then(|record| record.get(&field.key))
-                != entry.value.get(&field.key)
-            {
-                revisions.insert(
-                    revision_key(
-                        &entry.module,
-                        &entry.item,
-                        entry.instance.as_deref(),
-                        Some(&field.key),
-                    ),
-                    json!(entry.id),
-                );
-            }
-        }
-    } else {
-        revisions.insert(
-            revision_key(&entry.module, &entry.item, None, None),
-            json!(entry.id),
-        );
-    }
 }
 
 impl ConfigService {
@@ -615,54 +347,100 @@ impl ConfigService {
         path: impl AsRef<std::path::Path>,
         update: impl FnOnce(&mut Value) -> Result<bool, ConfigServiceError>,
     ) -> Result<bool, ConfigServiceError> {
+        Self::rewrite_storage(path, update, true)
+    }
+
+    pub(crate) fn rewrite_storage(
+        path: impl AsRef<std::path::Path>,
+        update: impl FnOnce(&mut Value) -> Result<bool, ConfigServiceError>,
+        back_up: bool,
+    ) -> Result<bool, ConfigServiceError> {
         let storage = FileStorage::new(path)?;
-        let Some(snapshot) = storage.read()? else {
+        let Some(mut document) = storage.read_document()? else {
             return Ok(false);
         };
-        let mut document = json!(snapshot);
-        if !update(&mut document)? {
+        if document.get("format_version").is_none() || !update(&mut document)? {
             return Ok(false);
         }
         let snapshot: Snapshot =
             serde_json::from_value(document).map_err(|_| invalid_snapshot())?;
-        snapshot.clone().decode()?;
-        storage.back_up()?;
-        storage.write_atomic(snapshot)?;
+        let values = snapshot.decode()?;
+        if back_up {
+            storage.back_up()?;
+        }
+        storage.write_atomic(&values)?;
         Ok(true)
     }
 
     pub fn migrate_storage(path: impl AsRef<std::path::Path>) -> Result<bool, ConfigServiceError> {
         let storage = FileStorage::new(path)?;
-        let Some(legacy) = storage.read_legacy()? else {
+        let Some((values, true)) = storage.read()? else {
             return Ok(false);
         };
-        let snapshot = Snapshot::encode(legacy.clone());
-        let mut restored = snapshot.decode()?;
-        restored.remove(REVISIONS);
-        let mut original = legacy;
-        for section in [system::SECTION, JOURNAL] {
-            if restored.get(section).is_some_and(Map::is_empty) && !original.contains_key(section) {
-                restored.remove(section);
-            }
-            if original.get(section).is_some_and(Map::is_empty) && !restored.contains_key(section) {
-                original.remove(section);
-            }
-        }
-        if restored != original {
-            return Err(ConfigServiceError::Storage(
-                "转换后的配置与原文件不一致。".into(),
-            ));
-        }
-        storage.back_up()?;
-        storage.write_atomic(Snapshot::encode(original))?;
+        storage.write_atomic(&values)?;
         Ok(true)
     }
 
     pub(crate) async fn editing_snapshot(&self, module: &str) -> Result<Value, ConfigServiceError> {
         let metadata = self.module_metadata(module).await?;
-        let mut snapshot = Snapshot::encode(self.stored_values().await);
-        let mut data = snapshot.modules.remove(module).unwrap_or_default();
+        let values = self.stored_values().await;
+        let mut data = values.get(module).cloned().unwrap_or_default();
         data.retain(|key, _| metadata.item(key).is_some());
+        let mut states = Vec::new();
+        for edit in pending(&values)
+            .into_iter()
+            .filter(|edit| edit.module == module)
+        {
+            let Some(monitor) = item_options(module, &edit.item).monitor else {
+                continue;
+            };
+            for member in std::iter::once(&edit).chain(&edit.related) {
+                if !member.delete {
+                    let options = item_options(module, &member.item);
+                    if let Some(instance) = member.instance.as_deref()
+                        && let Some(key) =
+                            options.structure.and_then(|structure| structure.id_field)
+                    {
+                        let records = data.entry(member.item.clone()).or_insert_with(|| json!([]));
+                        if let Some(records) = records.as_array_mut() {
+                            if let Some(record) =
+                                records.iter_mut().find(|record| record[&key] == instance)
+                            {
+                                *record = member.value.clone();
+                            } else {
+                                records.push(member.value.clone());
+                            }
+                        }
+                    } else {
+                        data.insert(member.item.clone(), member.value.clone());
+                    }
+                }
+            }
+            let removed_items = std::iter::once(&edit)
+                .chain(&edit.related)
+                .filter(|member| member.instance.is_none() && member.delete)
+                .map(|member| &member.item)
+                .collect::<Vec<_>>();
+            let record_operation = edit.instance.as_ref().and_then(|_| {
+                if edit.delete {
+                    Some("delete")
+                } else if edit.previous.is_none() {
+                    Some("create")
+                } else {
+                    None
+                }
+            });
+            states.push(json!({
+                "monitor": monitor.id,
+                "item": edit.item,
+                "related_items": edit.related.iter().map(|member| &member.item).collect::<Vec<_>>(),
+                "removed_items": removed_items,
+                "instance": edit.instance,
+                "status": if edit.validation_error.is_some() { "failed" } else { "pending" },
+                "record_operation": record_operation,
+                "error": edit.validation_error,
+            }));
+        }
         for (key, value) in &mut data {
             let options = item_options(module, key);
             if let Some(structure) = &options.structure {
@@ -672,18 +450,8 @@ impl ConfigService {
                         .iter()
                         .filter(|field| field.data_type.is_password())
                     {
-                        if let Some(slot) = record.get_mut(&field.key) {
-                            if field.monitor.is_some() {
-                                for state in ["accepted", "editing"] {
-                                    if let Some(value) =
-                                        slot.get_mut(state).and_then(|slot| slot.get_mut("value"))
-                                    {
-                                        *value = json!({"configured": true});
-                                    }
-                                }
-                            } else {
-                                *slot = json!({"configured": true});
-                            }
+                        if let Some(value) = record.get_mut(&field.key) {
+                            *value = json!({"configured": true});
                         }
                     }
                 };
@@ -699,15 +467,99 @@ impl ConfigService {
                 *value = json!({"configured": true});
             }
         }
-        let mut monitor_states = snapshot.monitor_states.remove(module).unwrap_or_default();
-        for state in &mut monitor_states {
-            state.removed_password_entries.clear();
-            state.unset_items.clear();
-        }
-        Ok(json!({
-            "module_id": module,
-            "data": data,
-            "monitor_states": monitor_states,
-        }))
+        Ok(json!({"module_id": module, "data": data, "monitor_states": states}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migrates_versioned_record_ids_and_preserves_rejected_edits() {
+        let operation = Uuid::new_v4();
+        let saved = |value| {
+            json!({
+                "accepted": {"revision": Uuid::nil(), "value": value},
+                "editing": null,
+            })
+        };
+        let editing = |value| {
+            json!({
+                "accepted": null,
+                "editing": {"revision": operation, "value": value},
+            })
+        };
+        let password =
+            format!("loki-assistant/network/webdav/directories/pending/{operation}/draft.gpg");
+        let document = json!({
+            "format_version": 2,
+            "modules": {
+                "webdav": {
+                    "directories": [
+                        {
+                            "name": saved(json!("saved")),
+                            "local_path": saved(json!("/tmp/saved")),
+                            "password": saved(json!("loki-assistant/network/webdav/directories/saved.gpg")),
+                        },
+                        {
+                            "name": editing(json!("draft")),
+                            "local_path": editing(json!("/tmp/draft")),
+                            "password": editing(json!(password)),
+                        },
+                    ],
+                },
+                "plugin": {"count": 42},
+            },
+            "_system": {"test": "保留"},
+            "monitor_states": {
+                "webdav": [{
+                    "monitor": "directory",
+                    "item": "directories",
+                    "instance": "draft",
+                    "record_operation": "create",
+                    "status": "failed",
+                    "revision": operation,
+                    "error_revision": operation,
+                    "error": {"code": "invalid-path", "message": "需要修正本机目录。"},
+                }],
+            },
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yml");
+        std::fs::write(&path, serde_yaml_ng::to_string(&document).unwrap()).unwrap();
+
+        let service = ConfigService::load(&path).unwrap();
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        let disk: Value = serde_yaml_ng::from_str(&persisted).unwrap();
+        assert!(disk.get("format_version").is_none());
+        assert!(disk.get("monitor_states").is_none());
+        assert!(!persisted.contains("revision"));
+        assert_eq!(disk["_system"], document["_system"]);
+        assert_eq!(disk["plugin"]["count"], 42);
+        assert_eq!(disk["webdav"]["directories"].as_array().unwrap().len(), 1);
+        assert_eq!(disk["webdav"]["directories"][0]["name"], "saved");
+        assert_eq!(
+            disk[JOURNAL][operation.to_string()]["value"]["password"],
+            password
+        );
+
+        let draft = service.editing_snapshot("webdav").await.unwrap();
+        assert_eq!(draft["data"]["directories"][1]["name"], "draft");
+        assert_eq!(
+            draft["data"]["directories"][1]["password"],
+            json!({"configured":true})
+        );
+        assert_eq!(draft["monitor_states"][0]["error"]["code"], "invalid-path");
+        assert!(!draft.to_string().contains("revision"));
+        assert_eq!(
+            ConfigService::load(&path)
+                .unwrap()
+                .editing_snapshot("webdav")
+                .await
+                .unwrap(),
+            draft,
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), persisted);
     }
 }

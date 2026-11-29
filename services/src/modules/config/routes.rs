@@ -198,7 +198,7 @@ async fn get_value(
     method = "GET",
     path = "/editing/{module_id}",
     summary = "获取模块的配置编辑快照",
-    description = "返回已确认值、候选值、版本以及业务监控错误。"
+    description = "返回配置编辑值以及业务监控错误。"
 )]
 async fn module_editing(
     Path(module_id): Path<String>,
@@ -294,18 +294,18 @@ async fn edit_module(
             .await
             .map_err(error_response)?;
     }
-    let revisions = service
+    let pending = service
         .edit_batch(module_id.clone(), request.changes)
         .await
         .map_err(error_response)?;
-    let status = if revisions.is_empty() {
-        StatusCode::OK
-    } else {
+    let status = if pending {
         StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
     };
     Ok((
         status,
-        Json(serde_json::json!({"module_id": module_id, "revisions": revisions})),
+        Json(serde_json::json!({"module_id": module_id, "pending": pending})),
     )
         .into_response())
 }

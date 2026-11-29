@@ -12,6 +12,7 @@
                 "Loki Assistant 命令: "
                 '(("c 服务配置" loki-assistant-config "fuwupeizhi fwpz")
                   ("d 设备管理" loki-assistant-devices "shebeiguanli sbgl")
+                  ("l 日志" loki-assistant-logs "rizhi rz")
                   ("r 稍后阅读" loki-assistant-read-later "shaohouyuedu shyd")
                   ("u LLM 用量" loki-assistant-llm-usage "llmyongliang llmyl yl")))))
     (call-interactively command)))

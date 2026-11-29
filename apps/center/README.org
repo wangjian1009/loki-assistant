@@ -49,6 +49,8 @@ Slack 通知使用 ~app: "slack"~ 和内置的 ~slack.png~ 。使用 ~make expor
 
 新邮件通知使用 ~app: "mail"~ 。~make export-icons~ 从深绿底的信封 SVG 母版生成 ~mail.png~ 。 [[file:../../resources/icons/mail.svg][邮件图标母版]]
 
+文件同步通知使用 ~app: "sync"~ 和双向箭头图标。 [[file:../../resources/icons/sync.svg][同步图标母版]]
+
 未提供 ~app~ 或找不到对应资源时继续展示文字通知；图标附件不改变系统通知来源名称及来源应用图标。
 
 * 构建与运行

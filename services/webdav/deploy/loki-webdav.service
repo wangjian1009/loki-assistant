@@ -3,7 +3,7 @@ Description=Loki WebDAV
 
 [Service]
 Type=simple
-ExecStart=%h/.local/lib/loki-webdav/loki-webdav %h/.config/loki-webdav/deployment.json %h/.local/share/loki-webdav/data 127.0.0.1:47322
+ExecStart=%h/.local/lib/loki-webdav/loki-webdav %h/.config/loki-webdav/relay.conf %h/.local/share/loki-webdav/data 127.0.0.1:47322
 Restart=on-failure
 RestartSec=3
 UMask=0077

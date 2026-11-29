@@ -269,7 +269,7 @@ async fn storage_failure_keeps_invitation_available_and_corrupt_records_are_pres
     assert_eq!(manager.list().await.unwrap().len(), 1);
     fs::remove_dir(&path).unwrap();
     fs::rename(backup, &path).unwrap();
-    let corrupt = "format_version: 2\nmodules: {}\n_system:\n  network_peers: 损坏的记录\n";
+    let corrupt = "_system:\n  network_peers: 损坏的记录\n";
     fs::write(&path, corrupt).unwrap();
     assert!(
         PairingService::new(fixture.stored_config())

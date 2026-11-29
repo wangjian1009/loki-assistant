@@ -60,6 +60,14 @@ pub struct Services {
 /// 与需求文档中的 CoreService 名称兼容的别名。
 pub type CoreService = Services;
 
+fn prepare_config_migration(
+    document: &mut serde_json::Value,
+) -> Result<bool, config::service::ConfigServiceError> {
+    let llm_changed = llm::migrate_client_keys(document)?;
+    let webdav_changed = crate::modules::webdav::migrate_node_registration(document)?;
+    Ok(llm_changed || webdav_changed)
+}
+
 impl Services {
     pub fn build() -> Self {
         Self::with_config(
@@ -74,12 +82,37 @@ impl Services {
     pub fn migrate_llm_client_keys(
         path: impl AsRef<std::path::Path>,
     ) -> Result<bool, config::service::ConfigServiceError> {
-        config::service::ConfigService::update_storage(path, llm::migrate_client_keys)
+        config::service::ConfigService::update_storage(path, |document| {
+            if llm::migrate_client_keys(document)? {
+                crate::modules::webdav::migrate_node_registration(document)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    pub fn migrate_config(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<bool, config::service::ConfigServiceError> {
+        config::service::ConfigService::rewrite_storage(
+            path,
+            |document| {
+                prepare_config_migration(document)?;
+                Ok(true)
+            },
+            false,
+        )
     }
 
     pub async fn load() -> Result<Self, Box<dyn std::error::Error>> {
         let password_environment = password::service::PasswordEnvironment::from_env()?;
         let config_path = config::service::ConfigService::storage_path()?;
+        config::service::ConfigService::rewrite_storage(
+            &config_path,
+            prepare_config_migration,
+            false,
+        )?;
         let home = config_path
             .parent()
             .and_then(std::path::Path::parent)

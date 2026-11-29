@@ -13,6 +13,7 @@ struct Sync<'a> {
     name: &'a str,
     password: &'a str,
     root: Arc<Dir>,
+    on_file_synced: &'a (dyn Fn(&str, &str) + Send + std::marker::Sync),
 }
 
 fn file_tag(entry: Option<&Entry>) -> Option<String> {
@@ -112,6 +113,11 @@ impl Sync<'_> {
             (200..300).contains(&status),
             "WebDAV {method} {path} 返回 {status}"
         );
+        match (before, after) {
+            (_, Some(Entry::File(_))) => (self.on_file_synced)("上传", path),
+            (Some(Entry::File(_)), None) => (self.on_file_synced)("删除远端", path),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -157,6 +163,7 @@ impl Sync<'_> {
                 "文件在下载期间被本机修改"
             );
             self.root.rename(&temporary.name, &self.root, path)?;
+            (self.on_file_synced)("下载", path);
         } else {
             ensure!(
                 current(&self.root, path)?.as_ref() == before,
@@ -165,7 +172,10 @@ impl Sync<'_> {
             match (before, after) {
                 (_, Some(Entry::Directory)) => self.root.create_dir(path)?,
                 (Some(Entry::Directory), None) => self.root.remove_dir(path)?,
-                (Some(Entry::File(_)), None) => self.root.remove_file(path)?,
+                (Some(Entry::File(_)), None) => {
+                    self.root.remove_file(path)?;
+                    (self.on_file_synced)("删除本机", path);
+                }
                 _ => {}
             }
         }
@@ -261,6 +271,7 @@ pub async fn run(
     password: &str,
     local: &Path,
     state: &Path,
+    on_file_synced: impl Fn(&str, &str) + Send + std::marker::Sync,
     ready: impl std::future::Future<Output = ()> + Send,
 ) -> Result<()> {
     let sync = Sync {
@@ -268,6 +279,7 @@ pub async fn run(
         name,
         password,
         root: Arc::new(open_dir(local)?),
+        on_file_synced: &on_file_synced,
     };
     let (changed, mut events) = watch::channel(());
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -291,7 +303,6 @@ pub async fn run(
     let mut remote = None;
     let mut ready = Some(ready);
     loop {
-        events.borrow_and_update();
         let since = remote
             .as_ref()
             .map(|(revision, _): &(String, Inventory)| revision.clone());

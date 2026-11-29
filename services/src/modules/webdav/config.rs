@@ -1,5 +1,6 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{io, net::IpAddr, path::PathBuf, sync::Arc};
 
+use anyhow::Context;
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -8,8 +9,11 @@ use axum::{
     routing::post,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use iroh::EndpointId;
 use loki_services_macros::loki_config;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 
 use crate::modules::config::{
     model::{
@@ -18,28 +22,37 @@ use crate::modules::config::{
         StructureMetadata,
     },
     registry::{CONFIG_ITEMS, ConfigItemRegistration},
-    service::{ConfigService, NotificationRequest, NotificationValidationError},
+    service::{
+        ConfigService, ConfigServiceError, NotificationRequest, NotificationValidationError,
+    },
 };
-use crate::modules::{password::service::SYSTEM_PASSWORD_PREFIX, status::StatusService};
+use crate::modules::password::service::SYSTEM_PASSWORD_PREFIX;
 
-use super::{MODULE_ID, deployment, publish_node};
+use super::MODULE_ID;
 
-type ConfigContext = (Arc<ConfigService>, Arc<StatusService>);
+type ConfigContext = (Arc<ConfigService>, Arc<Notify>);
 
-pub(super) const DEPLOYMENT_FILE: &str = "deployment_file";
 pub(super) const DIRECTORIES: &str = "directories";
 pub(super) const PASSWORD: &str = "password";
 pub(super) const WEB_DAV_SERVER: &str = "WebDAVServer";
-const EXPORT_NOTIFICATION: &str = "/webdav/config/deployment";
 const DIRECTORY_NOTIFICATION: &str = "/webdav/config/directory";
 const SERVER_NOTIFICATION: &str = "/webdav/config/server";
-const DEFAULT_DEPLOYMENT_FILE: &str = "~/.assistant/loki-webdav-deploy.json";
+const DEPLOYMENT_FILE: &str = "deployment_file";
+
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegisteredNode {
+    pub(super) node_id: EndpointId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) public_ip: Option<IpAddr>,
+}
 
 #[linkme::distributed_slice(CONFIG_ITEMS)]
 static SERVER_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
     module_id: MODULE_ID,
     key: WEB_DAV_SERVER,
     options: || ConfigItemOptions {
+        read_only: true,
         monitor: Some(ConfigMonitor {
             id: "server",
             endpoint: SERVER_NOTIFICATION,
@@ -50,39 +63,122 @@ static SERVER_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
             add_label: None,
             type_name: WEB_DAV_SERVER.into(),
             show_all_fields: true,
-            fields: vec![StructureField {
-                monitor: Some("server".into()),
-                required: false,
-                default_template: Some(DEFAULT_DEPLOYMENT_FILE.into()),
-                ..field(DEPLOYMENT_FILE, "部署文件", ConfigDataType::String, None)
-            }],
+            fields: vec![
+                node_field("node_id", "节点 Endpoint ID", true),
+                node_field("public_ip", "公网 IP", false),
+            ],
         }),
-        validate_value: Some(|value| {
-            if value
-                .as_object()
-                .is_some_and(|fields| fields.keys().all(|key| key == DEPLOYMENT_FILE))
-            {
-                Ok(())
-            } else {
-                Err("WebDAVServer 仅接受 deployment_file 字段。".into())
-            }
-        }),
+        validate_value: Some(validate_node),
         ..ConfigItemOptions::default()
     },
 };
 
-#[linkme::distributed_slice(CONFIG_ITEMS)]
-static DEPLOYMENT_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
-    module_id: MODULE_ID,
-    key: DEPLOYMENT_FILE,
-    options: || ConfigItemOptions {
-        monitor: Some(ConfigMonitor {
-            id: "deployment",
-            endpoint: EXPORT_NOTIFICATION,
-        }),
-        ..ConfigItemOptions::default()
-    },
-};
+fn node_field(key: &str, label: &str, required: bool) -> StructureField {
+    StructureField {
+        monitor: Some("server".into()),
+        required,
+        ..field(key, label, ConfigDataType::String, None)
+    }
+}
+
+fn validate_node(value: &Value) -> Result<(), String> {
+    serde_json::from_value::<RegisteredNode>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "WebDAV 节点记录无效。".into())
+}
+
+pub(crate) fn migrate_node_registration(document: &mut Value) -> Result<bool, ConfigServiceError> {
+    let Some(module) = document
+        .get_mut("modules")
+        .and_then(|modules| modules.get_mut(MODULE_ID))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(false);
+    };
+    let mut changed = module.remove(DEPLOYMENT_FILE).is_some();
+    let mut discard_server_state = false;
+    if let Some(record) = module
+        .get_mut(WEB_DAV_SERVER)
+        .and_then(Value::as_object_mut)
+    {
+        if record.contains_key("accepted") {
+            // 初次登记等待确认时，整份候选记录保存在同一个版本槽中。
+            for version in ["accepted", "editing"] {
+                let Some(slot) = record.get_mut(version) else {
+                    continue;
+                };
+                if let Some(fields) = slot.get_mut("value").and_then(Value::as_object_mut)
+                    && strip_node_fields(fields)
+                {
+                    changed = true;
+                    if !fields.contains_key("node_id") {
+                        *slot = Value::Null;
+                        discard_server_state |= version == "editing";
+                    }
+                }
+            }
+            if record.values().all(Value::is_null) {
+                module.remove(WEB_DAV_SERVER);
+                changed = true;
+                discard_server_state = true;
+            }
+        } else {
+            let removed_fields = strip_node_fields(record);
+            changed |= removed_fields;
+            if !record.contains_key("node_id") {
+                module.remove(WEB_DAV_SERVER);
+                changed = true;
+                discard_server_state = true;
+            } else if removed_fields
+                && let Some(node_id) = record.get("node_id")
+                && node_id["accepted"].is_null()
+                && let Some(id) = node_id["editing"].get("value").and_then(Value::as_str)
+            {
+                // 旧部署记录的首个节点声明仍待确认，按尚无已登记节点的编辑保存。
+                let mut candidate = json!({"node_id": id});
+                if let Some(slot) = record.get("public_ip") {
+                    let version = if slot["editing"].is_null() {
+                        "accepted"
+                    } else {
+                        "editing"
+                    };
+                    if let Some(ip) = slot[version].get("value") {
+                        candidate["public_ip"] = ip.clone();
+                    }
+                }
+                *record = Map::from_iter([
+                    ("accepted".into(), Value::Null),
+                    (
+                        "editing".into(),
+                        json!({
+                            "revision": node_id["editing"]["revision"],
+                            "value": candidate,
+                        }),
+                    ),
+                ]);
+            }
+        }
+    }
+    if let Some(states) = document
+        .get_mut("monitor_states")
+        .and_then(|states| states.get_mut(MODULE_ID))
+        .and_then(Value::as_array_mut)
+    {
+        let previous = states.len();
+        states.retain(|state| {
+            state["item"] != DEPLOYMENT_FILE
+                && !(discard_server_state && state["item"] == WEB_DAV_SERVER)
+        });
+        changed |= states.len() != previous;
+    }
+    Ok(changed)
+}
+
+fn strip_node_fields(fields: &mut Map<String, Value>) -> bool {
+    let previous = fields.len();
+    fields.retain(|key, _| matches!(key.as_str(), "node_id" | "public_ip"));
+    fields.len() != previous
+}
 
 #[linkme::distributed_slice(CONFIG_ITEMS)]
 static DIRECTORY_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
@@ -118,22 +214,36 @@ static DIRECTORY_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
                         "请输入绝对路径或 ~/ 开头的目录。",
                     )),
                 ),
-                field(
-                    PASSWORD,
-                    "目录访问密码",
-                    ConfigDataType::Password {
-                        path: format!("{SYSTEM_PASSWORD_PREFIX}webdav/directories/{{key}}.gpg"),
-                        key: None,
-                    },
-                    Some((
-                        r"^[^\x00\r\n]{1,256}$",
-                        "请输入 1 至 256 个字符的单行密码。",
-                    )),
-                ),
+                StructureField {
+                    required: false,
+                    ..field(
+                        PASSWORD,
+                        "目录访问密码",
+                        ConfigDataType::Password {
+                            path: format!("{SYSTEM_PASSWORD_PREFIX}webdav/directories/{{key}}.gpg"),
+                            key: None,
+                        },
+                        Some((
+                            r"^[^\x00\r\n]{1,256}$",
+                            "请输入 1 至 256 个字符的单行密码。新建时留空将自动生成。",
+                        )),
+                    )
+                },
             ],
         }),
-        create_fields: vec!["name", "local_path"],
+        create_fields: vec!["name", "local_path", PASSWORD],
         generate_password: Some(generate_password),
+        validate_value: Some(|value| {
+            if value.as_array().is_some_and(|directories| {
+                directories
+                    .iter()
+                    .all(|directory| directory[PASSWORD].is_string())
+            }) {
+                Ok(())
+            } else {
+                Err("每个 WebDAV 同步目录都需要访问密码。".into())
+            }
+        }),
         ..ConfigItemOptions::default()
     },
 };
@@ -173,22 +283,15 @@ fn webdav_configuration() -> ConfigModuleMetadata {
     ConfigModuleMetadata {
         id: MODULE_ID.into(),
         name: "WebDAV 同步".into(),
-        description: "生成 WebDAV 节点部署文件并管理需要同步的目录。".into(),
+        description: "查看已登记的 WebDAV 节点，管理需要同步的目录。".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         items: vec![
             item(
                 WEB_DAV_SERVER,
                 "WebDAVServer",
-                "保存后生成 WebDAV 节点接入 iroh 所需的本地部署文件。",
+                "由 services 根据在线节点声明登记。",
                 ConfigDataType::Structure,
                 None,
-            ),
-            item(
-                DEPLOYMENT_FILE,
-                "部署文件",
-                "在 ~/.assistant 内选择文件路径，保存后生成仅本机用户可读的部署文件。",
-                ConfigDataType::String,
-                Some(json!("")),
             ),
             item(
                 DIRECTORIES,
@@ -230,14 +333,13 @@ fn item(
 }
 
 pub(super) fn notification_router(context: ConfigContext) -> Router {
+    async fn confirm_node() -> StatusCode {
+        StatusCode::NO_CONTENT
+    }
     Router::new()
         .route(
             &format!("{SERVER_NOTIFICATION}/{{value}}"),
-            post(export_server).delete(|| async { StatusCode::NO_CONTENT }),
-        )
-        .route(
-            &format!("{EXPORT_NOTIFICATION}/{{value}}"),
-            post(export_deployment).delete(export_deployment),
+            post(confirm_node).delete(confirm_node),
         )
         .route(
             &format!("{DIRECTORY_NOTIFICATION}/{{name}}"),
@@ -247,7 +349,8 @@ pub(super) fn notification_router(context: ConfigContext) -> Router {
 }
 
 async fn validate_directory(
-    State((config, _)): State<ConfigContext>,
+    State((config, directory_rejected)): State<ConfigContext>,
+    Extension(change): Extension<NotificationRequest>,
     Path(name): Path<String>,
     Json(value): Json<Value>,
 ) -> Response {
@@ -275,50 +378,14 @@ async fn validate_directory(
     .await;
     match outcome {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => rejected("webdav-directory", error),
-    }
-}
-
-async fn export_deployment(
-    State((config, status)): State<ConfigContext>,
-    Extension(change): Extension<NotificationRequest>,
-    Path(path): Path<String>,
-) -> Response {
-    if change.deleted || path.trim().is_empty() || path == "\0" {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    export_identity(config, status, change, &path).await
-}
-
-async fn export_server(
-    State((config, status)): State<ConfigContext>,
-    Extension(change): Extension<NotificationRequest>,
-    Json(value): Json<Value>,
-) -> Response {
-    let path = value[DEPLOYMENT_FILE]
-        .as_str()
-        .filter(|path| !path.trim().is_empty())
-        .unwrap_or(DEFAULT_DEPLOYMENT_FILE);
-    export_identity(config, status, change, path).await
-}
-
-async fn export_identity(
-    config: Arc<ConfigService>,
-    status: Arc<StatusService>,
-    change: NotificationRequest,
-    path: &str,
-) -> Response {
-    match deployment::export(&config, path).await {
-        Ok(node) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
-            change.settle_with(&mut response, move |confirmed| async move {
-                if confirmed {
-                    publish_node(&status, &node).await;
-                }
+        Err(error) => {
+            // 等配置中心记录校验结果后，再更新告警和导出列表。
+            tokio::spawn(async move {
+                change.confirmed().await;
+                directory_rejected.notify_one();
             });
-            response
+            rejected("webdav-directory", error)
         }
-        Err(error) => rejected("webdav-deployment-file", error),
     }
 }
 
@@ -344,21 +411,137 @@ pub(super) fn absolute_path(value: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) async fn canonical_sync_path(value: &str) -> anyhow::Result<PathBuf> {
-    use anyhow::Context;
+#[derive(Debug, thiserror::Error)]
+#[error("本机同步目录不存在")]
+pub(super) struct LocalDirectoryMissing;
 
+pub(super) fn is_missing_directory(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+pub(super) async fn canonical_sync_path(value: &str) -> anyhow::Result<PathBuf> {
     let path = absolute_path(value)?;
-    let path = tokio::fs::canonicalize(path)
-        .await
-        .context("无法打开本机同步目录")?;
+    let path = match tokio::fs::canonicalize(path).await {
+        Err(error) if is_missing_directory(&error) => return Err(LocalDirectoryMissing.into()),
+        result => result.context("无法打开本机同步目录")?,
+    };
     anyhow::ensure!(
         tokio::fs::metadata(&path).await?.is_dir(),
         "本机同步路径必须是目录"
     );
-    let private = deployment::private_root().await?;
+    let private = private_root().await?;
     anyhow::ensure!(
         !path.starts_with(&private) && !private.starts_with(&path),
         "本机同步目录不能覆盖 services 私有配置目录"
     );
     Ok(path)
+}
+
+pub(super) async fn private_root() -> anyhow::Result<PathBuf> {
+    let config = ConfigService::storage_path()?;
+    let directory = config.parent().context("无法定位 services 私有配置目录")?;
+    tokio::fs::create_dir_all(directory).await?;
+    Ok(tokio::fs::canonicalize(directory).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn migrates_saved_registration_without_archiving_removed_fields() {
+        let node_id = iroh::SecretKey::from_bytes(&[41; 32]).public();
+        let field = |value| {
+            json!({
+                "accepted": {"revision": Uuid::nil(), "value": value},
+                "editing": null,
+            })
+        };
+        let record = json!({"node_id": node_id, "public_ip": "192.0.2.14"});
+        let document = json!({
+            "format_version": 2,
+            "modules": {
+                "webdav": {
+                    "WebDAVServer": {
+                        "node_id": field(record["node_id"].clone()),
+                        "public_ip": field(record["public_ip"].clone()),
+                        "service_type": field(json!("loki-webdav")),
+                        "port": field(json!(47322)),
+                        "deployment_file": field(json!("/tmp/webdav.yml")),
+                    },
+                    "deployment_file": field(json!("/tmp/another-webdav.yml")),
+                    "directories": [],
+                },
+            },
+            "monitor_states": {},
+            "_system": {},
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yml");
+        std::fs::write(&path, serde_yaml_ng::to_string(&document).unwrap()).unwrap();
+
+        assert!(ConfigService::rewrite_storage(&path, migrate_node_registration, false).unwrap());
+        assert!(!ConfigService::rewrite_storage(&path, migrate_node_registration, false).unwrap());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        let migrated: Value =
+            serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let module = &migrated["webdav"];
+        assert_eq!(
+            module,
+            &json!({
+                "WebDAVServer": {
+                    "node_id": record["node_id"],
+                    "public_ip": record["public_ip"],
+                },
+                "directories": [],
+            }),
+        );
+        let loaded = ConfigService::load(&path).unwrap();
+        assert_eq!(
+            loaded.value(MODULE_ID, WEB_DAV_SERVER).await.unwrap().value,
+            record,
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_deployment_and_pending_registration() {
+        let node_id = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let mut document = json!({
+            "modules": {"webdav": {"WebDAVServer": {"deployment_file": {}}}},
+            "monitor_states": {"webdav": [{"item": "WebDAVServer"}, {"item": "directories"}]},
+        });
+        assert!(migrate_node_registration(&mut document).unwrap());
+        assert!(document["modules"]["webdav"].get(WEB_DAV_SERVER).is_none());
+        assert_eq!(
+            document["monitor_states"]["webdav"],
+            json!([{"item": "directories"}])
+        );
+
+        let revision = Uuid::new_v4();
+        for pending in [
+            json!({
+                "accepted": null,
+                "editing": {"revision": revision, "value": {"node_id": node_id, "port": 47322}},
+            }),
+            json!({
+                "node_id": {"accepted": null, "editing": {"revision": revision, "value": node_id}},
+                "deployment_file": {},
+            }),
+        ] {
+            document["modules"]["webdav"][WEB_DAV_SERVER] = pending;
+            assert!(migrate_node_registration(&mut document).unwrap());
+            assert_eq!(
+                document["modules"]["webdav"][WEB_DAV_SERVER],
+                json!({
+                    "accepted": null,
+                    "editing": {"revision": revision, "value": {"node_id": node_id}},
+                }),
+            );
+            assert!(!migrate_node_registration(&mut document).unwrap());
+        }
+    }
 }

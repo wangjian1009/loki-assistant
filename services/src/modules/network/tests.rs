@@ -257,7 +257,7 @@ async fn creates_private_identity_atomically_and_reuses_it_across_instances() {
 async fn corrupt_current_identity_is_not_overwritten() {
     let fixture = Fixture::new();
     let path = fixture.root.join("config.yml");
-    let corrupted = "format_version: 2\nmodules: {}\n_system:\n  network_identity: 损坏的身份\n";
+    let corrupted = "_system:\n  network_identity: 损坏的身份\n";
     fs::write(&path, corrupted).unwrap();
     assert!(identity::ensure(&fixture.stored_config()).await.is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), corrupted);
@@ -419,10 +419,7 @@ async fn failed_registration_preserves_old_connection_and_candidate_settings() {
         json!("https://old.example")
     );
     let editing = module.service().editing_snapshot("network").await.unwrap();
-    assert_eq!(
-        editing["data"]["relay_url"]["editing"]["value"],
-        "https://failed.example"
-    );
+    assert_eq!(editing["data"]["relay_url"], "https://failed.example");
     assert_eq!(editing["monitor_states"][0]["status"], "failed");
     assert!(
         !fixture.registrar.sessions.lock().unwrap()[0]

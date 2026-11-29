@@ -666,7 +666,7 @@ async fn persists_bindings_and_partial_usage_without_leaking_credentials() {
     assert!(!stored.contains("shared-upstream-token"));
     let stored: Value = serde_yaml_ng::from_str(&stored).unwrap();
     assert_eq!(
-        stored["modules"]["llm"]["providers"][0]["token"]["accepted"]["value"],
+        stored["llm"]["providers"][0]["token"],
         "loki-assistant/llm/shared.gpg"
     );
     assert!(directory.0.join("loki-assistant/llm/shared.gpg").is_file());

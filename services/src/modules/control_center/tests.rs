@@ -209,7 +209,7 @@ async fn failed_handler_returns_http_error_without_modifying_config_or_notifying
     assert!(
         fs::read_to_string(&path)
             .unwrap()
-            .contains("monitor_states")
+            .contains("_pending_config_notifications")
     );
     assert_eq!(
         module
