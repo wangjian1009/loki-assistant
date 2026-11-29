@@ -1,3 +1,5 @@
+import { ConversationPreviewButton } from './ConversationPreviewButton'
+
 const FIT_SCALE: number = 1
 const MAX_SCALE: number = 5
 const SCALE_TOLERANCE: number = 0.001
@@ -44,13 +46,11 @@ export struct ConversationImagePreview {
   build() {
     Column() {
       Row() {
-        Button(this.atActualSize() ? '适应屏幕' : '1:1', { type: ButtonType.Normal })
-          .height(44).fontColor('#F1F3FA').backgroundColor('#1B1F28').onClick(() => { this.toggleZoom() })
-          .enabled(this.imageWidth > 0 && this.imageHeight > 0)
+        ConversationPreviewButton({ label: this.atActualSize() ? '适应屏幕' : '1:1',
+          available: this.imageWidth > 0 && this.imageHeight > 0, onPress: () => { this.toggleZoom() } })
         Blank()
-        Button('关闭', { type: ButtonType.Normal })
-          .height(44).fontColor('#F1F3FA').backgroundColor('#1B1F28').onClick(() => { this.onClose() })
-      }.width('100%').padding(12)
+        ConversationPreviewButton({ label: '关闭', onPress: this.onClose })
+      }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
 
       Scroll() {
         Image('file://' + this.source)

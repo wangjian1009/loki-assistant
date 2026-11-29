@@ -1,6 +1,6 @@
-import { fileIo, fileUri, picker } from '@kit.CoreFileKit'
-import { filePreview } from '@kit.PreviewKit'
+import { fileIo, picker } from '@kit.CoreFileKit'
 import { OrgRenderer } from 'org_renderer'
+import { ConversationPreviewButton } from './ConversationPreviewButton'
 
 export interface ViewerAttachment {
   path: string
@@ -23,33 +23,7 @@ export struct ConversationAttachmentPreview {
   @Prop orgSource: string | undefined = undefined
   parseDocument: (source: string, format: string) => string = () => ''
   onClose: () => void = () => {}
-  @State private notice: string = ''
   @State private saving: boolean = false
-  @State private opening: boolean = false
-
-  aboutToAppear(): void {
-    if (this.orgSource === undefined) this.openSystemPreview()
-  }
-
-  private async openSystemPreview(): Promise<void> {
-    if (this.opening) return
-    this.opening = true
-    this.notice = ''
-    try {
-      const context = this.getUIContext().getHostContext()
-      if (!context) throw new Error('无法取得应用上下文')
-      const uri = fileUri.getUriFromPath(this.attachment.path)
-      if (!await filePreview.canPreview(context, uri)) {
-        this.notice = '此文件无法在设备上预览'
-        return
-      }
-      await filePreview.openPreview(context, { uri, title: this.attachment.name, mimeType: this.attachment.mime })
-    } catch (_) {
-      this.notice = '此文件无法在设备上预览'
-    } finally {
-      this.opening = false
-    }
-  }
 
   private async save(): Promise<void> {
     if (this.saving) return
@@ -85,26 +59,24 @@ export struct ConversationAttachmentPreview {
       Row({ space: 8 }) {
         Text(this.attachment.name).fontSize(18).fontWeight(FontWeight.Medium).fontColor('#F1F3FA')
           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Button('另存为', { type: ButtonType.Normal }).height(44).fontColor('#C2CCFF').backgroundColor('#1B1F28')
-          .enabled(!this.saving).onClick(() => { this.save() })
-        Button('关闭', { type: ButtonType.Normal }).height(44).fontColor('#F1F3FA').backgroundColor('#1B1F28')
-          .onClick(() => { this.onClose() })
-      }.width('100%').padding(12)
+        if (this.orgSource === undefined) {
+          ConversationPreviewButton({ label: '另存为', available: !this.saving, onPress: () => { this.save() } })
+        }
+        ConversationPreviewButton({ label: '关闭', onPress: this.onClose })
+      }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
       Divider().color('#303744').strokeWidth(0.5)
       if (this.orgSource !== undefined) {
-        Scroll() {
-          OrgRenderer({ source: this.orgSource, format: 'org', parse: this.parseDocument })
-        }.width('100%').layoutWeight(1).align(Alignment.TopStart).padding(16).edgeEffect(EdgeEffect.None)
+        if (this.orgSource.trim()) {
+          Scroll() {
+            OrgRenderer({ source: this.orgSource, format: 'org', parse: this.parseDocument })
+          }.width('100%').layoutWeight(1).align(Alignment.TopStart).padding(16).edgeEffect(EdgeEffect.None)
+        } else {
+          Text('此 Org 文件没有正文').fontSize(14).fontColor('#A8B1C4')
+            .width('100%').layoutWeight(1).textAlign(TextAlign.Center)
+        }
       } else {
-        Column({ space: 12 }) {
-          if (this.opening) {
-            LoadingProgress().width(20).height(20).color('#C2CCFF').accessibilityText('正在打开附件')
-          } else if (this.notice) {
-            Text(this.notice).fontSize(14).fontColor('#A8B1C4')
-          } else {
-            Button('预览', { type: ButtonType.Normal }).height(44).fontColor('#C2CCFF').backgroundColor('#1B1F28')
-              .onClick(() => { this.openSystemPreview() })
-          }
+        Column() {
+          Text('此文件无法在设备上预览').fontSize(14).fontColor('#A8B1C4')
         }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
       }
     }.width('100%').height('100%').backgroundColor('#111318')

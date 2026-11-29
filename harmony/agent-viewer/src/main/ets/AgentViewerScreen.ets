@@ -1,5 +1,6 @@
 import { AnimatorResult } from '@kit.ArkUI'
-import { fileIo } from '@kit.CoreFileKit'
+import { fileIo, fileUri } from '@kit.CoreFileKit'
+import { filePreview } from '@kit.PreviewKit'
 import { OrgRenderer } from 'org_renderer'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentShellStatusIcon, agentShellAppearance } from './AgentShellStatusIcon'
@@ -124,11 +125,10 @@ class MessageRow {
 struct ConversationMessage {
   @ObjectLink row: MessageRow
   @Prop agentName: string = ''
-  @Prop attachmentStatus: boolean | undefined = undefined
   readAttachment: (source: string) => Promise<ViewerAttachment> = () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   onToggle: (row: ConversationRow) => void = () => {}
-  onOpenAttachment: (rowId: string, source: string) => void = () => {}
+  onOpenAttachment: (source: string) => void = () => {}
   onContentReady: () => void = () => {}
   @State private inlineImageDownloads: number = 0
 
@@ -178,14 +178,10 @@ struct ConversationMessage {
             OrgRenderer({ source: this.row.content.text, format: this.row.content.kind === 'user' ? 'markdown' : 'auto',
               subdued: this.row.content.foldable, parse: this.parseDocument,
               readImage: (source: string): Promise<string> => this.readInlineImage(source),
-              onOpenAttachment: (source: string): void => { this.onOpenAttachment(this.row.content.id, source) },
+              onOpenAttachment: this.onOpenAttachment,
               onContentReady: (): void => { this.onContentReady() } })
-            if (this.attachmentStatus === true) {
-              AttachmentDownloadProgress()
-            } else if (this.inlineImageDownloads > 0) {
+            if (this.inlineImageDownloads > 0) {
               AttachmentDownloadProgress({ label: '正在下载图片' })
-            } else if (this.attachmentStatus === false) {
-              Text('附件下载或读取失败，重新点击可重试').fontSize(12).fontColor(RED)
             }
           } else {
             Text(this.row.content.text).width('100%').fontSize(15).fontColor(TEXT)
@@ -243,7 +239,8 @@ export struct AgentViewerScreen {
   @State private activeCommand: ComposerCommandRange | null = null
   @State private pendingMessages: string[] = []
   @State private sendError: string = ''
-  @State private attachmentDownloads: Map<string, boolean> = new Map()
+  @State private attachmentLoading: boolean = false
+  @State private failedAttachment: string = ''
   @State private sessionOffset: number = 0
   @State private switchingTo: string = ''
   @State private slideDirection: number = 0
@@ -267,7 +264,8 @@ export struct AgentViewerScreen {
     this.activeCommand = null
     this.pendingMessages = []
     this.sendError = ''
-    this.attachmentDownloads = new Map()
+    this.attachmentLoading = false
+    this.failedAttachment = ''
     this.preview = null
   }
 
@@ -368,22 +366,36 @@ export struct AgentViewerScreen {
     }
   }
 
-  private async openAttachment(rowId: string, source: string): Promise<void> {
-    if (this.attachmentDownloads.get(rowId) === true) return
+  private async openAttachment(source: string, session: string): Promise<void> {
+    if (!this.isCurrent(session) || this.attachmentLoading || this.preview || this.switchingTo) return
     const key = this.conversationKey
-    this.attachmentDownloads.set(rowId, true)
-    this.followLatest()
+    this.attachmentLoading = true
+    this.failedAttachment = ''
     try {
-      const attachment = await this.readAttachment(source)
-      const orgSource = attachment.name.toLowerCase().endsWith('.org') ?
-        await fileIo.readText(attachment.path) : undefined
-      if (key !== this.conversationKey) return
-      this.attachmentDownloads.delete(rowId)
-      if (!this.preview && !this.switchingTo) this.preview = { attachment, orgSource }
+      const attachment = await this.readAttachment(source, session)
+      if (key !== this.conversationKey || !this.isCurrent(session)) return
+      const isOrg = attachment.mime === 'text/org' || attachment.name.toLowerCase().endsWith('.org')
+      if (!isOrg && !isPreviewImage(attachment.mime)) {
+        try {
+          const context = this.getUIContext().getHostContext()
+          const uri = fileUri.getUriFromPath(attachment.path)
+          if (context && await filePreview.canPreview(context, uri)) {
+            if (key !== this.conversationKey || !this.isCurrent(session)) return
+            await filePreview.openPreview(context, { uri, title: attachment.name, mimeType: attachment.mime })
+            return
+          }
+        } catch (_) {
+          // 系统预览不可用时，仍可另存已下载的附件。
+        }
+      }
+      const orgSource = isOrg ? await fileIo.readText(attachment.path) : undefined
+      if (key === this.conversationKey && this.isCurrent(session)) {
+        this.preview = { attachment, orgSource }
+      }
     } catch (_) {
-      if (key === this.conversationKey) this.attachmentDownloads.set(rowId, false)
+      if (key === this.conversationKey && this.isCurrent(session)) this.failedAttachment = source
     } finally {
-      if (key === this.conversationKey) this.followLatest()
+      if (key === this.conversationKey && this.isCurrent(session)) this.attachmentLoading = false
     }
   }
 
@@ -585,13 +597,10 @@ export struct AgentViewerScreen {
         ForEach(this.rowsFor(id), (row: MessageRow) => {
           ListItem() {
             ConversationMessage({ row: row, agentName: this.agent(id)?.name ?? '',
-              attachmentStatus: this.isCurrent(id) ? this.attachmentDownloads.get(row.content.id) : undefined,
               readAttachment: (source: string): Promise<ViewerAttachment> => this.readAttachment(source, id),
               parseDocument: this.parseDocument,
               onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },
-              onOpenAttachment: (rowId: string, source: string): void => {
-                if (this.isCurrent(id)) this.openAttachment(rowId, source)
-              },
+              onOpenAttachment: (source: string): void => { this.openAttachment(source, id) },
               onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() } })
           }
         }, (row: MessageRow) => row.key)
@@ -614,6 +623,19 @@ export struct AgentViewerScreen {
     Column() {
       this.chatHeader(id)
       Divider().color(BORDER).strokeWidth(0.5)
+      if (this.isCurrent(id)) {
+        if (this.attachmentLoading) {
+          Row() {
+            AttachmentDownloadProgress()
+          }.width('100%').padding({ top: 8, bottom: 8 })
+        } else if (this.failedAttachment) {
+          Row({ space: 8 }) {
+            Text('无法下载或读取附件').fontSize(12).fontColor(RED).layoutWeight(1)
+            Button('重试', { type: ButtonType.Normal }).height(44).fontColor(ACCENT).backgroundColor(PANEL)
+              .onClick(() => { this.openAttachment(this.failedAttachment, id) })
+          }.width('100%')
+        }
+      }
       this.chat(id)
       if (this.noticeFor(id)) {
         Text(this.noticeFor(id)).width('100%').fontSize(13).fontColor(SECONDARY)
@@ -754,7 +776,7 @@ export struct AgentViewerScreen {
         .accessibilityLevel(this.preview ? 'no-hide-descendants' : 'auto')
 
       if (this.preview) {
-        if (isPreviewImage(this.preview.attachment.mime)) {
+        if (this.preview.orgSource === undefined && isPreviewImage(this.preview.attachment.mime)) {
           ConversationImagePreview({ source: this.preview.attachment.path, onClose: () => { this.preview = null } })
         } else {
           ConversationAttachmentPreview({ attachment: this.preview.attachment, orgSource: this.preview.orgSource,
