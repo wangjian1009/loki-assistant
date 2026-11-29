@@ -449,12 +449,14 @@ impl WebDav {
                     |action, path| {
                         let message = format!("{} / {path}", directory.name);
                         log::info!(target: "loki_services::webdav_sync", "{action}成功 {message}");
-                        self.notification.trigger(NotificationRequest {
-                            title: format!("文件同步完成 · {action}"),
-                            body: Some(message),
-                            app: Some("sync".into()),
-                            callback_url: None,
-                        });
+                        if action != "上传" {
+                            self.notification.trigger(NotificationRequest {
+                                title: format!("文件同步完成 · {action}"),
+                                body: Some(message),
+                                app: Some("sync".into()),
+                                callback_url: None,
+                            });
+                        }
                     },
                     async {
                         let _ = self.alert.clear(alert).await;
