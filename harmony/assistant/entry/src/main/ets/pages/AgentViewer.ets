@@ -1,7 +1,7 @@
 import { KeyboardAvoidMode } from '@kit.ArkUI'
-import { adjacentSessionIndex, AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
+import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
   ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview } from 'agent_viewer'
-import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationView,
+import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationChange,
   AgentShellSessionMetadata, AgentShellSessionOption, ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
@@ -17,7 +17,6 @@ const RECENT_PROJECT_COUNT: number = 5
 
 interface ConversationNotice {
   text: string
-  canRetry?: boolean
 }
 
 function viewerBlock(block: AgentShellBlock): ViewerBlock {
@@ -32,10 +31,9 @@ struct AgentViewer {
   @StorageLink('lokiAgentSessionRequest') @Watch('applySessionRequest') private sessionRequest: string = ''
   @State private sessions: ViewerSession[] = []
   @State private agents: ViewerAgent[] = []
-  @State private blocks: ViewerBlock[] = []
-  @State private adjacentViews: ViewerSessionPreview[] = []
+  @State private conversationViews: ViewerSessionPreview[] = []
   @State private selected: string = ''
-  @State private notice: ConversationNotice = { text: '正在读取会话' }
+  @State private notice: ConversationNotice = { text: '' }
   @State private conversationKey: number = 0
   @State private deviceStatus: string = 'inactive'
   @State private deviceReconnecting: boolean = false
@@ -75,15 +73,13 @@ struct AgentViewer {
   private visible: boolean = false
   private active: boolean = false
   private lifetime: number = 0
-  private streamVersion: number = 0
   private agentRequestVersion: number = 0
   private agentsRequested: boolean = false
   private endpointId: string = ''
   private shell?: AgentShell
   private devices?: DeviceSubscription
-  private conversation?: ConversationSubscription
-  private readonly previewsLoading: Set<string> = new Set()
-  private previewVersion: number = 0
+  private readonly conversations: Map<string, ConversationSubscription> = new Map()
+  private nextRevision: number = 0
 
   private deviceOnline(): boolean { return this.deviceStatus === 'online' }
 
@@ -133,6 +129,7 @@ struct AgentViewer {
   aboutToDisappear(): void {
     this.visible = false
     this.foregroundChanged()
+    this.clearConversations()
     this.shell = undefined
   }
 
@@ -145,10 +142,8 @@ struct AgentViewer {
       this.watch(lifetime)
     } else {
       this.resetAgentRequest()
-      this.detachConversation()
       this.devices?.cancel()
       this.devices = undefined
-      this.resetAdjacentViews()
     }
   }
 
@@ -169,8 +164,7 @@ struct AgentViewer {
         const endpointId = current?.endpoint_id ?? ''
         if (endpointId !== this.endpointId) {
           this.resetAgentRequest()
-          this.detachConversation()
-          this.resetAdjacentViews()
+          this.clearConversations()
           this.closeSessionCreation()
           this.metadataCache.clear()
           this.metadataRequests.clear()
@@ -181,16 +175,13 @@ struct AgentViewer {
           this.agents = []
           this.selected = ''
           this.restoreMetadata()
-          this.blocks = []
           this.conversationKey += 1
         }
         this.deviceStatus = current?.status ?? 'inactive'
         this.deviceReconnecting = current?.reconnecting ?? false
         if (!current || !this.deviceOnline()) {
           this.resetAgentRequest()
-          if (current && this.selected) {
-            if (!this.conversation) this.openConversation()
-          } else {
+          if (!current || !this.selected) {
             this.notice = { text: current ? deviceConnectionAppearance(current.status).label : '请在设备管理中选择一台电脑' }
           }
         } else {
@@ -251,14 +242,20 @@ struct AgentViewer {
     this.sessions = sessions.map((session, index): ViewerSession => ({
       id: session.id, agentId: session.agent_id ?? '', title: session.title || '会话 ' + (index + 1), phase: session.phase
     }))
+    this.conversations.forEach((subscription, id) => {
+      if (!live.has(id)) {
+        subscription.cancel()
+        this.conversations.delete(id)
+      }
+    })
+    if (this.conversationViews.some(view => !live.has(view.sessionId))) {
+      this.conversationViews = this.conversationViews.filter(view => live.has(view.sessionId))
+    }
     if (this.sessions.length === 0) {
-      this.detachConversation()
-      this.resetAdjacentViews()
       if (this.selected) this.conversationKey += 1
       this.selected = ''
       this.resetModelPicker()
       this.restoreMetadata()
-      this.blocks = []
       this.notice = { text: '电脑上暂无打开的会话' }
     } else if (this.pendingSessionId && this.sessions.some(session => session.id === this.pendingSessionId)) {
       const id = this.pendingSessionId
@@ -268,41 +265,23 @@ struct AgentViewer {
       const first = this.sessions.find(session => session.phase === 'running' || session.phase === 'waiting_input')
         ?? this.sessions[0]
       this.select(first.id)
-    } else if (!this.conversation) {
-      this.openConversation()
     }
-    this.loadAdjacentViews()
   }
 
-  private detachConversation(): void {
-    this.streamVersion += 1
-    this.conversation?.cancel()
-    this.conversation = undefined
+  private clearConversations(): void {
+    this.conversations.forEach(subscription => subscription.cancel())
+    this.conversations.clear()
+    this.conversationViews = []
   }
 
   private select(sessionId: string): void {
     if (this.selected === sessionId) return
-    const incoming = this.adjacentViews.find(view => view.sessionId === sessionId)
-    const outgoing = this.selected && this.blocks.length > 0
-      ? { sessionId: this.selected, blocks: this.blocks } as ViewerSessionPreview : undefined
-    this.detachConversation()
     this.selected = sessionId
+    this.notice = { text: '' }
     this.resetModelPicker()
     this.restoreMetadata()
-    this.blocks = incoming?.blocks ?? []
-    this.notice = { text: incoming ? (this.blocks.length ? '' : '暂无会话内容') : '正在读取会话' }
-    if (outgoing) {
-      this.adjacentViews = [...this.adjacentViews.filter(view => view.sessionId !== outgoing.sessionId), outgoing]
-    }
     this.conversationKey += 1
-    this.openConversation()
-    this.loadAdjacentViews()
-  }
-
-  private resetAdjacentViews(): void {
-    this.previewVersion += 1
-    this.previewsLoading.clear()
-    this.adjacentViews = []
+    this.registerConversation(sessionId)
   }
 
   private restoreMetadata(): void {
@@ -404,37 +383,6 @@ struct AgentViewer {
     } catch (_) {
       this.changingModel = ''
       this.modelError = '无法设置模型'
-    }
-  }
-
-  private adjacentIds(): string[] {
-    const position = this.sessions.findIndex(session => session.id === this.selected)
-    const previous = adjacentSessionIndex(position, this.sessions.length, -1)
-    const next = adjacentSessionIndex(position, this.sessions.length, 1)
-    if (previous < 0) return []
-    if (previous === next) return [this.sessions[previous].id]
-    return [this.sessions[previous].id, this.sessions[next].id]
-  }
-
-  private loadAdjacentViews(): void {
-    const shell = this.shell
-    if (!shell || !this.active || !this.deviceOnline()) return
-    const ids = this.adjacentIds()
-    this.adjacentViews = this.adjacentViews.filter(view => ids.includes(view.sessionId))
-    for (const id of ids) {
-      if (this.previewsLoading.has(id) || this.adjacentViews.some(view => view.sessionId === id)) continue
-      this.previewsLoading.add(id)
-      const version = this.previewVersion
-      shell.previewConversation(id).then((blocks: AgentShellBlock[]) => {
-        if (version === this.previewVersion && this.adjacentIds().includes(id)) {
-          this.adjacentViews = [...this.adjacentViews.filter(view => view.sessionId !== id),
-            { sessionId: id, blocks: blocks.map(viewerBlock) }]
-        }
-      }).catch(() => {
-        // 会话切换后仍使用常规订阅获取正文。
-      }).finally(() => {
-        if (version === this.previewVersion) this.previewsLoading.delete(id)
-      })
     }
   }
 
@@ -996,53 +944,56 @@ struct AgentViewer {
     return shell.cacheAttachment(directory, session, source)
   }
 
-  private openConversation(): void {
+  private registerConversation(session: string): void {
     const shell = this.shell
-    const session = this.selected
-    if (!shell || !session || !this.active) return
-    this.detachConversation()
-    if (!this.blocks.length || this.notice.canRetry) {
-      this.notice = { text: this.blocks.length ? '' : '正在读取会话' }
-    }
-    const version = this.streamVersion
+    if (!shell || this.conversations.has(session)) return
     try {
-      this.conversation = shell.observeConversation(session, (view: AgentShellConversationView) => {
-        if (version === this.streamVersion && session === this.selected) this.receive(view, session)
+      const subscription = shell.registerConversation(session, (change: AgentShellConversationChange) => {
+        if (this.conversations.get(session) === subscription) this.applyConversationChange(session, change)
       })
+      this.conversations.set(session, subscription)
     } catch (_) {
-      this.notice = { text: '无法打开会话', canRetry: true }
+      this.notice = { text: '无法打开会话' }
     }
   }
 
-  private receive(view: AgentShellConversationView, session: string): void {
-    if (view.phase !== 'loading' || !this.blocks.length) {
-      this.blocks = view.blocks.map(viewerBlock)
+  private applyConversationChange(session: string, change: AgentShellConversationChange): void {
+    const previous = this.conversationViews.find(view => view.sessionId === session)
+    let blocks = previous?.blocks ?? []
+    if (change.splices.length) {
+      blocks = blocks.slice()
+      for (const splice of change.splices) {
+        blocks.splice(splice.index, splice.delete_count, ...splice.blocks.map(viewerBlock))
+      }
     }
-    switch (view.phase) {
-      case 'loading':
-        if (!this.blocks.length) this.notice = { text: '正在读取会话' }
-        break
+
+    let notice = ''
+    switch (change.phase) {
       case 'ready':
-        this.notice = { text: this.blocks.length ? '' : '暂无会话内容' }
-        break
-      case 'reconnecting':
-        this.notice = { text: '会话连接中断，正在重连' }
+        if (!blocks.length) notice = '暂无会话内容'
         break
       case 'closed': {
         this.invalidateMetadata(session)
-        this.resetModelPicker()
+        if (this.selected === session) this.resetModelPicker()
         const directory = AppStorage.get<string>('lokiAgentAttachmentCache')
         if (directory) {
           this.shell?.clearSessionAttachments(directory, this.endpointId, session).catch(() => {})
         }
-        this.conversationKey += 1
-        this.notice = { text: '会话已关闭' }
+        notice = '会话已关闭'
         break
       }
       case 'error':
-        this.notice = { text: view.message || '无法读取会话', canRetry: true }
+        notice = change.message || '无法读取会话'
+        break
+      default:
         break
     }
+    const view: ViewerSessionPreview = {
+      sessionId: session, blocks, notice, revision: change.splices.length ? ++this.nextRevision : previous?.revision ?? 0
+    }
+    if (previous && previous.revision === view.revision && previous.notice === notice) return
+    this.conversationViews = previous ?
+      this.conversationViews.map(item => item.sessionId === session ? view : item) : [...this.conversationViews, view]
   }
 
   build() {
@@ -1052,11 +1003,10 @@ struct AgentViewer {
         .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .hitTestBehavior(HitTestMode.None)
       AgentViewerScreen({ title: $r('app.string.agent_viewer_title'), sessionId: this.selected,
-        sessions: this.sessions, agents: this.agents, adjacentViews: this.adjacentViews, blocks: this.blocks,
+        sessions: this.sessions, agents: this.agents, conversations: this.conversationViews,
         commandState: this.commandState(),
         modelName: this.currentModelName(),
         notice: this.notice.text,
-        canRetry: this.notice.canRetry ?? false,
         connected: this.deviceOnline(),
         preview: $attachmentPreview,
         sessionActions: () => { this.sessionMenu() },
@@ -1069,8 +1019,7 @@ struct AgentViewer {
         onSend: (value: string): Promise<string> => this.submit(value),
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
-        readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session),
-        onRetry: (): void => { this.openConversation() } })
+        readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session) })
         .visibility(this.creationOpen || this.modelPickerOpen ? Visibility.None : Visibility.Visible)
       if (this.creationOpen) {
         this.creationPage()

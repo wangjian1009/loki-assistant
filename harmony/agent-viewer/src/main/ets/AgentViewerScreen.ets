@@ -26,6 +26,8 @@ export interface ViewerAgent {
 export interface ViewerSessionPreview {
   sessionId: string
   blocks: ViewerBlock[]
+  notice: string
+  revision: number
 }
 
 export interface ViewerCommand {
@@ -200,19 +202,24 @@ struct ConversationMessage {
   }
 }
 
+interface RenderedConversation {
+  sessionId: string
+  rows: MessageRow[]
+  notice: string
+  revision: number
+}
+
 @Component
 export struct AgentViewerScreen {
   @Prop title: ResourceStr
   @Prop @Watch('sessionChanged') sessionId: string = ''
   @Prop @Watch('resetConversation') conversationKey: number = 0
-  @Prop sessions: ViewerSession[] = []
-  @Prop agents: ViewerAgent[] = []
-  @Prop @Watch('refreshPreviewRows') adjacentViews: ViewerSessionPreview[] = []
-  @Prop @Watch('refreshRows') blocks: ViewerBlock[] = []
+  @Prop @Watch('refreshPresentation') sessions: ViewerSession[] = []
+  @Prop @Watch('refreshPresentation') agents: ViewerAgent[] = []
+  @Prop @Watch('refreshPresentation') conversations: ViewerSessionPreview[] = []
   @Prop commandState: ViewerCommandState = {}
   @Prop modelName: string = ''
   @Prop notice: string = ''
-  @Prop canRetry: boolean = false
   @Prop connected: boolean = false
   @Prop connectionColor: string = SECONDARY
   @Prop connectionLabel: string = '离线'
@@ -220,18 +227,17 @@ export struct AgentViewerScreen {
   @Link preview: ViewerAttachmentPreview | null
   @BuilderParam sessionActions?: () => void
   onSelect: (id: string) => void = () => {}
-  onRetry: () => void = () => {}
   onSend: (text: string) => Promise<string> = () => Promise.resolve('无法发送消息')
   onRequestCommands: () => void = () => {}
   onOpenModel: () => void = () => {}
   readAttachment: (source: string, sessionId?: string) => Promise<ViewerAttachment> =
     () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
-  @State private rows: MessageRow[] = []
-  @State private previewRows: MessageRow[] = []
+  @State private rendered: RenderedConversation[] = []
+  @State private shownSessions: ViewerSession[] = []
+  @State private shownAgents: ViewerAgent[] = []
   @State private previewSession: string = ''
-  private resetSession: string = ''
-  private readonly folds: Map<string, boolean> = new Map()
+  private readonly folds: Map<string, Map<string, boolean>> = new Map()
   @State private draft: string = ''
   @State private composerFocused: boolean = false
   @State private activeCommand: ComposerCommandRange | null = null
@@ -241,16 +247,13 @@ export struct AgentViewerScreen {
   @State private sessionOffset: number = 0
   @State private switchingTo: string = ''
   @State private slideDirection: number = 0
-  private sessionWidth: number = 0
+  @State private sessionWidth: number = 0
   private followTimer: number = -1
   private following: boolean = true
   private readonly histories: Map<string, Scroller> = new Map()
   private readonly composerInput: TextInputController = new TextInputController()
 
-  aboutToAppear(): void {
-    this.resetSession = this.sessionId
-    this.refreshRows()
-  }
+  aboutToAppear(): void { this.refreshPresentation() }
 
   aboutToDisappear(): void {
     clearTimeout(this.followTimer)
@@ -259,9 +262,6 @@ export struct AgentViewerScreen {
   }
 
   private resetConversation(): void {
-    this.folds.clear()
-    const sameSession = this.resetSession === this.sessionId
-    this.resetSession = this.sessionId
     this.following = true
     this.draft = ''
     this.activeCommand = null
@@ -269,17 +269,44 @@ export struct AgentViewerScreen {
     this.sendError = ''
     this.attachmentDownloads = new Map()
     this.preview = null
-    if (sameSession) {
-      this.rows = []
-      this.refreshRows()
-    } else {
-      this.followLatest()
-    }
   }
 
-  private refreshRows(): void {
-    this.rows = this.updateRows(this.blocks, this.folds, this.rows, this.conversationKey)
-    this.followLatest()
+  private rowsFor(id: string): MessageRow[] {
+    return this.rendered.find(item => item.sessionId === id)?.rows ?? []
+  }
+
+  private noticeFor(id: string): string {
+    return (this.isCurrent(id) ? this.notice : '') || this.rendered.find(item => item.sessionId === id)?.notice || ''
+  }
+
+  private refreshPresentation(): void {
+    if (this.slideDirection || this.switchingTo) return
+    this.shownSessions = this.sessions
+    this.shownAgents = this.agents
+    this.refreshConversations()
+  }
+
+  private refreshConversations(foldedSession?: string): void {
+    if (this.slideDirection || this.switchingTo) return
+    const next = this.conversations.map((view): RenderedConversation => {
+      const previous = this.rendered.find(item => item.sessionId === view.sessionId)
+      if (view.sessionId !== foldedSession && previous?.revision === view.revision && previous.notice === view.notice) {
+        return previous
+      }
+      const rows = this.updateRows(view.blocks, this.folds.get(view.sessionId) ?? new Map<string, boolean>(),
+        previous?.rows ?? [], view.sessionId)
+      return { sessionId: view.sessionId, rows, notice: view.notice, revision: view.revision }
+    })
+    const previousRevision = this.rendered.find(item => item.sessionId === this.sessionId)?.revision
+    if (next.length !== this.rendered.length || next.some((item, index) => item !== this.rendered[index])) {
+      this.rendered = next
+    }
+    if (previousRevision !== next.find(item => item.sessionId === this.sessionId)?.revision || foldedSession) {
+      this.followLatest()
+    }
+    this.folds.forEach((_folds, id) => {
+      if (!next.some(item => item.sessionId === id)) this.folds.delete(id)
+    })
   }
 
   private updateRows(blocks: ViewerBlock[], folds: Map<string, boolean>, previous: MessageRow[],
@@ -304,11 +331,11 @@ export struct AgentViewerScreen {
   }
 
   private followLatest(): void {
-    if (!this.following || this.followTimer !== -1 || this.rows.length === 0) return
+    if (!this.following || this.followTimer !== -1 || this.rowsFor(this.sessionId).length === 0) return
     this.followTimer = setTimeout(() => {
       this.followTimer = -1
-      if (this.following && this.rows.length > 0) {
-        this.history(this.sessionId).scrollToIndex(this.rows.length - 1, false, ScrollAlign.END)
+      if (this.following && this.rowsFor(this.sessionId).length > 0) {
+        this.history(this.sessionId).scrollToIndex(this.rowsFor(this.sessionId).length - 1, false, ScrollAlign.END)
       }
     }, 16)
   }
@@ -361,45 +388,41 @@ export struct AgentViewerScreen {
   }
 
   private toggleFold(row: ConversationRow): void {
-    this.folds.set(row.id, !row.collapsed)
+    const folds = this.folds.get(this.sessionId) ?? new Map<string, boolean>()
+    folds.set(row.id, !row.collapsed)
+    this.folds.set(this.sessionId, folds)
     if (!row.collapsed) this.following = true
-    this.refreshRows()
+    this.refreshConversations(this.sessionId)
   }
 
   private selected(id: string): ViewerSession | undefined {
-    return this.sessions.find(session => session.id === id)
+    return this.shownSessions.find(session => session.id === id)
   }
 
   private adjacentSession(direction: number): ViewerSession | undefined {
-    const current = this.sessions.findIndex(session => session.id === this.sessionId)
-    return this.sessions[adjacentSessionIndex(current, this.sessions.length, direction)]
+    const current = this.shownSessions.findIndex(session => session.id === this.sessionId)
+    return this.shownSessions[adjacentSessionIndex(current, this.shownSessions.length, direction)]
   }
 
   private pageIds(): string[] {
-    const adjacent = this.previewSession
-    return adjacent && adjacent !== this.sessionId ? [this.sessionId, adjacent] : [this.sessionId]
+    const adjacent = [this.adjacentSession(-1)?.id ?? '', this.adjacentSession(1)?.id ?? '', this.previewSession]
+    return [this.sessionId, ...adjacent.filter((id, index) => id && id !== this.sessionId && adjacent.indexOf(id) === index)]
   }
 
   private isCurrent(id: string): boolean {
     return id === this.sessionId
   }
 
-  private refreshPreviewRows(id: string = this.previewSession): void {
-    if (!id) return
-    const blocks = this.adjacentViews.find(view => view.sessionId === id)?.blocks ?? []
-    this.previewRows = this.updateRows(blocks, new Map<string, boolean>(),
-      this.previewSession === id ? this.previewRows : [], id)
-    this.previewSession = id
-  }
-
   private clearPreview(): void {
     this.slideDirection = 0
     this.previewSession = ''
-    this.previewRows = []
+    this.refreshPresentation()
   }
 
   private pageOffset(id: string): number {
-    return this.sessionOffset + (this.isCurrent(id) ? 0 : this.slideDirection * this.sessionWidth)
+    if (this.isCurrent(id)) return this.sessionOffset
+    const direction = id === this.previewSession ? this.slideDirection : this.adjacentSession(1)?.id === id ? 1 : -1
+    return this.sessionOffset + direction * this.sessionWidth
   }
 
   private resetSessionOffset(): void {
@@ -420,13 +443,13 @@ export struct AgentViewerScreen {
   }
 
   private dragSession(event: GestureEvent): void {
-    if (this.preview || this.switchingTo || this.sessions.length < 2 || this.sessionWidth <= 0) return
+    if (this.preview || this.switchingTo || this.shownSessions.length < 2 || this.sessionWidth <= 0) return
     const direction = event.offsetX < 0 ? 1 : -1
     if (this.slideDirection !== direction) {
       const adjacent = this.adjacentSession(direction)
       if (!adjacent) return
       this.slideDirection = direction
-      this.refreshPreviewRows(adjacent.id)
+      this.previewSession = adjacent.id
     }
     this.sessionOffset = Math.min(this.sessionWidth, Math.max(-this.sessionWidth, event.offsetX))
   }
@@ -454,7 +477,7 @@ export struct AgentViewerScreen {
     const outgoing = -direction * this.sessionWidth
     this.switchingTo = target
     this.slideDirection = direction
-    this.refreshPreviewRows(target)
+    this.previewSession = target
     this.getUIContext().animateTo({
       duration: 205, curve: Curve.EaseOut, onFinish: () => {
         if (this.switchingTo !== target) return
@@ -469,13 +492,12 @@ export struct AgentViewerScreen {
   }
 
   private sessionChanged(): void {
-    // 交接时沿用已显示的消息行及其富文本组件。
-    this.rows = this.isCurrent(this.previewSession) ? this.previewRows : []
     this.switchingTo = ''
     this.sessionOffset = 0
     this.clearPreview()
+    const pages = this.pageIds()
     this.histories.forEach((_scroller, id) => {
-      if (!this.isCurrent(id)) this.histories.delete(id)
+      if (!pages.includes(id)) this.histories.delete(id)
     })
   }
 
@@ -553,14 +575,14 @@ export struct AgentViewerScreen {
 
   private agent(sessionId: string): ViewerAgent | undefined {
     const id = this.selected(sessionId)?.agentId
-    return this.agents.find(agent => agent.id === id)
+    return this.shownAgents.find(agent => agent.id === id)
   }
 
   @Builder
   private chat(id: string) {
     Stack() {
       List({ scroller: this.history(id), space: 8 }) {
-        ForEach(this.isCurrent(id) ? this.rows : this.previewRows, (row: MessageRow) => {
+        ForEach(this.rowsFor(id), (row: MessageRow) => {
           ListItem() {
             ConversationMessage({ row: row, agentName: this.agent(id)?.name ?? '',
               attachmentStatus: this.isCurrent(id) ? this.attachmentDownloads.get(row.content.id) : undefined,
@@ -584,9 +606,6 @@ export struct AgentViewerScreen {
         .onScrollStop(() => {
           if (this.isCurrent(id) && this.history(id).isAtEnd()) this.following = true
         })
-      if (!this.isCurrent(id) && !this.adjacentViews.some(view => view.sessionId === id)) {
-        LoadingProgress().width(20).height(20).color(SECONDARY)
-      }
     }.width('100%').layoutWeight(1)
   }
 
@@ -596,20 +615,12 @@ export struct AgentViewerScreen {
       this.chatHeader(id)
       Divider().color(BORDER).strokeWidth(0.5)
       this.chat(id)
-      if (this.isCurrent(id) && this.notice) {
-        Row({ space: 10 }) {
-          Text(this.notice).fontSize(13).fontColor(SECONDARY).layoutWeight(1)
-          if (this.sessionId && this.canRetry) {
-            Button('重试', { type: ButtonType.Normal }).fontSize(13).fontColor(ACCENT)
-              .height(44).backgroundColor(Color.Transparent).onClick(() => { this.onRetry() })
-          }
-        }.width('100%').padding({ top: 4, bottom: 4 })
-      } else if (!this.isCurrent(id) &&
-        this.adjacentViews.some(view => view.sessionId === id && view.blocks.length === 0)) {
-        Text('暂无会话内容').width('100%').fontSize(13).fontColor(SECONDARY)
+      if (this.noticeFor(id)) {
+        Text(this.noticeFor(id)).width('100%').fontSize(13).fontColor(SECONDARY)
           .padding({ top: 4, bottom: 4 })
       }
     }.width('100%').height('100%').backgroundColor(BACKGROUND)
+      .visibility(this.isCurrent(id) || this.sessionWidth > 0 ? Visibility.Visible : Visibility.Hidden)
       .hitTestBehavior(this.isCurrent(id) ? HitTestMode.Default : HitTestMode.None)
       .accessibilityLevel(this.isCurrent(id) ? 'auto' : 'no-hide-descendants')
       .translate({ x: this.pageOffset(id) })

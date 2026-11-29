@@ -160,9 +160,14 @@ export interface AgentShellBlock {
   parent_id: string | null
   collapsed: boolean | null
 }
-export interface AgentShellConversationView {
-  phase: 'loading' | 'ready' | 'reconnecting' | 'closed' | 'error'
+export interface AgentShellConversationSplice {
+  index: number
+  delete_count: number
   blocks: AgentShellBlock[]
+}
+export interface AgentShellConversationChange {
+  phase: 'loading' | 'ready' | 'reconnecting' | 'closed' | 'error'
+  splices: AgentShellConversationSplice[]
   message: string | null
 }
 
@@ -246,8 +251,7 @@ export class AgentShell {
   sessionMetadata(endpointId: string, sessionId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   setSessionModel(endpointId: string, sessionId: string, modelId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   watchStatus(changed: (sessions: AgentShellSession[] | null) => void): StatusSubscription
-  observeConversation(sessionId: string, changed: (view: AgentShellConversationView) => void): ConversationSubscription
-  previewConversation(sessionId: string): Promise<AgentShellBlock[]>
+  registerConversation(sessionId: string, changed: (change: AgentShellConversationChange) => void): ConversationSubscription
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>
   restartSession(sessionId: string): Promise<ResponsError | null>
   clearBuffer(sessionId: string): Promise<ResponsError | null>

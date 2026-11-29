@@ -159,8 +159,13 @@ export interface AgentShellBlock {
   parent_id: string | null
   collapsed: boolean | null
 }
-export interface AgentShellConversationView {
-  phase: 'loading' | 'ready' | 'reconnecting' | 'closed' | 'error'
+export interface AgentShellConversationSplice {
+  index: number
+  delete_count: number
   blocks: AgentShellBlock[]
+}
+export interface AgentShellConversationChange {
+  phase: 'loading' | 'ready' | 'reconnecting' | 'closed' | 'error'
+  splices: AgentShellConversationSplice[]
   message: string | null
 }

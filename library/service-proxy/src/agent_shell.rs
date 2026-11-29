@@ -95,7 +95,7 @@ pub struct AgentShellSessionMetadata {
     pub current_mode_id: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct AgentShellBlock {
     pub id: String,
     pub kind: String,

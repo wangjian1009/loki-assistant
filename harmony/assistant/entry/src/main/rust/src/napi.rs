@@ -571,8 +571,10 @@ impl AgentShell {
         })
     }
 
-    #[napi(ts_args_type = "sessionId: string, changed: (view: AgentShellConversationView) => void")]
-    pub fn observe_conversation(
+    #[napi(
+        ts_args_type = "sessionId: string, changed: (change: AgentShellConversationChange) => void"
+    )]
+    pub fn register_conversation(
         &self,
         env: Env,
         session_id: String,
@@ -589,16 +591,6 @@ impl AgentShell {
         Ok(ConversationSubscription {
             inner: typed_result(env, observer)?,
         })
-    }
-
-    #[napi(ts_return_type = "Promise<AgentShellBlock[]>")]
-    pub async fn preview_conversation(&self, session_id: String) -> Result<Value> {
-        let blocks = self
-            .conversations
-            .preview(session_id)
-            .await
-            .map_err(|_| Error::from_reason("无法读取相邻会话"))?;
-        js_value(blocks)
     }
 
     #[napi(ts_return_type = "Promise<ResponsError | null>")]

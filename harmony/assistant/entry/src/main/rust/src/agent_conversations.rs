@@ -21,7 +21,7 @@ use crate::{
     service_proxy::{ServiceProxy, StatusSubscription},
 };
 
-#[derive(Default, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConversationPhase {
     #[default]
@@ -55,6 +55,55 @@ impl ConversationState {
             message: self.message.as_deref(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct ConversationSplice<'a> {
+    index: usize,
+    delete_count: usize,
+    blocks: &'a [AgentShellBlock],
+}
+
+#[derive(Serialize)]
+pub(crate) struct ConversationChange<'a> {
+    phase: &'a ConversationPhase,
+    message: Option<&'a str>,
+    splices: Vec<ConversationSplice<'a>>,
+}
+
+fn conversation_splices<'a>(
+    previous: &[AgentShellBlock],
+    current: &'a [AgentShellBlock],
+) -> Vec<ConversationSplice<'a>> {
+    let mut changes = Vec::new();
+    let shared = previous
+        .iter()
+        .zip(current)
+        .take_while(|(before, after)| before.id == after.id)
+        .count();
+    for index in 0..shared {
+        if previous[index] != current[index] {
+            changes.push(ConversationSplice {
+                index,
+                delete_count: 1,
+                blocks: &current[index..index + 1],
+            });
+        }
+    }
+    if shared != previous.len() || shared != current.len() {
+        let suffix = previous[shared..]
+            .iter()
+            .rev()
+            .zip(current[shared..].iter().rev())
+            .take_while(|(before, after)| before == after)
+            .count();
+        changes.push(ConversationSplice {
+            index: shared,
+            delete_count: previous.len() - shared - suffix,
+            blocks: &current[shared..current.len() - suffix],
+        });
+    }
+    changes
 }
 
 pub(crate) struct ConversationObserver(JoinHandle<()>);
@@ -164,7 +213,7 @@ impl ConversationSubscriptions {
     pub(crate) fn observe(
         &self,
         session: String,
-        mut changed: impl FnMut(ConversationView<'_>) -> bool + Send + 'static,
+        mut changed: impl FnMut(ConversationChange<'_>) -> bool + Send + 'static,
     ) -> Result<ConversationObserver, ResponsError> {
         if session.is_empty() || session.chars().any(char::is_control) {
             return Err(InvalidRequestReason::InvalidPath.into());
@@ -199,70 +248,35 @@ impl ConversationSubscriptions {
         });
         let mut view = entry.view.clone();
         Ok(ConversationObserver(self.executor.spawn(async move {
+            let mut previous = Vec::new();
+            let mut phase = None;
+            let mut message = None;
             loop {
-                let listening = changed(view.borrow_and_update().view());
-                if !listening || view.changed().await.is_err() {
+                {
+                    let state = view.borrow_and_update();
+                    let current = state.view();
+                    let splices = conversation_splices(&previous, current.blocks);
+                    if phase.as_ref() != Some(current.phase)
+                        || message.as_deref() != current.message
+                        || !splices.is_empty()
+                    {
+                        if !changed(ConversationChange {
+                            phase: current.phase,
+                            message: current.message,
+                            splices,
+                        }) {
+                            break;
+                        }
+                        phase = Some(current.phase.clone());
+                        message = current.message.map(str::to_owned);
+                        previous = current.blocks.to_vec();
+                    }
+                }
+                if view.changed().await.is_err() {
                     break;
                 }
             }
         })))
-    }
-
-    #[cfg(target_env = "ohos")]
-    pub(crate) async fn preview(
-        &self,
-        session: String,
-    ) -> Result<Vec<AgentShellBlock>, ResponsError> {
-        let generation = self.proxy.snapshot().generation;
-        {
-            let scope = self.conversations.lock().unwrap();
-            let scope = scope.as_ref().ok_or(CancelledReason::UserRequested)?;
-            if scope.generation == generation
-                && let Some(entry) = scope.entries.get(&session)
-            {
-                let state = entry.view.borrow();
-                if state.phase == ConversationPhase::Ready || !state.blocks.is_empty() {
-                    return Ok(state.view().blocks.to_vec());
-                }
-            }
-        }
-        let shell = AgentShell::new(self.proxy.clone());
-        let (send, mut events) = mpsc::unbounded_channel();
-        let updates = send.clone();
-        let _request = StreamRequest(shell.watch_conversation_for(
-            generation,
-            session,
-            false,
-            move |event| {
-                let _ = updates.send(Ok(event));
-            },
-            move |result| {
-                if let Err(error) = result {
-                    let _ = send.send(Err(error));
-                }
-            },
-        )?);
-        tokio::time::timeout(Duration::from_secs(4), async {
-            let (publish, view) = watch::channel(ConversationState::default());
-            let mut history = ConversationHistory::default();
-            while let Some(event) = events.recv().await {
-                let event = event?;
-                if !matches!(
-                    event.update,
-                    AgentShellConversationUpdate::Snapshot { .. }
-                        | AgentShellConversationUpdate::Update { .. }
-                ) || !history.receive(event, &publish)
-                {
-                    return Err(crate::error::NetworkReason::InvalidResponse.into());
-                }
-                if history.initialized {
-                    return Ok(view.borrow().view().blocks.to_vec());
-                }
-            }
-            Err(crate::error::NetworkReason::InvalidResponse.into())
-        })
-        .await
-        .map_err(|_| ResponsError::from(crate::error::NetworkReason::RequestTimeout))?
     }
 
     pub(crate) fn close(&self) {
@@ -605,6 +619,35 @@ mod tests {
             snapshot_end_revision: end,
             update,
         }
+    }
+
+    #[test]
+    fn conversation_changes_keep_unchanged_blocks_in_place() {
+        let question = block("q", "user", "问题");
+        let answer = block("a", "assistant", "初稿");
+        let older = block("old", "assistant", "删去");
+        let last = block("last", "user", "后续问题");
+        let previous = [question.clone(), answer, older, last.clone()];
+        let current = [question, block("a", "assistant", "修改"), last];
+        let changes = conversation_splices(&previous, &current);
+
+        assert_eq!(changes.len(), 2);
+        assert_eq!((changes[0].index, changes[0].delete_count), (1, 1));
+        assert_eq!(changes[0].blocks[0].text, "修改");
+        assert_eq!((changes[1].index, changes[1].delete_count), (2, 1));
+        assert!(changes[1].blocks.is_empty());
+        assert!(conversation_splices(&current, &current).is_empty());
+
+        let appended = [
+            current[0].clone(),
+            current[1].clone(),
+            current[2].clone(),
+            block("new", "assistant", "回复"),
+        ];
+        let changes = conversation_splices(&current, &appended);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].index, changes[0].delete_count), (3, 0));
+        assert_eq!(changes[0].blocks[0].id, "new");
     }
 
     #[test]
