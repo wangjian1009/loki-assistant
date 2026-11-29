@@ -1,6 +1,6 @@
 import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, META_SIZE, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
   SECONDARY_TEXT, SECTION_SIZE, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
-import { SlackPreview, SlackStatus } from 'liblokiworkspace.so'
+import { SlackPreview } from 'liblokiworkspace.so'
 import { CurrentDeviceState } from '../../app/CurrentDeviceState'
 
 @Component
@@ -10,10 +10,6 @@ export struct SlackCard {
   private generation: number = -1
 
   aboutToAppear(): void { this.dashboardChanged() }
-
-  private get slack(): SlackStatus | null {
-    return this.device.slackStatus
-  }
 
   private dashboardChanged(): void {
     const generation = this.device.dashboard?.generation ?? -1
@@ -25,8 +21,8 @@ export struct SlackCard {
   build() {
     Column({ space: CONTENT_GAP }) {
       Text('Slack 新消息').fontSize(SECTION_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-      if (this.slack?.unread_previews?.length) {
-        ForEach(this.slack.unread_previews.slice(0, this.expanded ? 20 : 2), (item: SlackPreview, index: number) => {
+      if (this.device.slackPreviews.length > 0) {
+        ForEach(this.device.slackPreviews.slice(0, this.expanded ? 20 : 2), (item: SlackPreview, index: number) => {
           if (index > 0) { Divider().color(BORDER).strokeWidth(0.5) }
           Column({ space: 2 }) {
             Text(item.title).fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).fontWeight(FontWeight.Medium)
@@ -35,7 +31,7 @@ export struct SlackCard {
             Text(item.preview).fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
           }.width('100%').alignItems(HorizontalAlign.Start)
         }, (item: SlackPreview) => `${item.id}:${item.unread_count}:${item.preview}`)
-        if (this.slack.unread_previews.length > 2) {
+        if (this.device.slackPreviews.length > 2) {
           Button(this.expanded ? '收起' : '查看更多 Slack 消息', { type: ButtonType.Normal })
             .constraintSize({ minHeight: TOUCH_SIZE }).padding({ left: 0, right: PAGE_INSET }).backgroundColor(Color.Transparent)
             .fontSize(BODY_SIZE).fontColor(ACCENT).onClick(() => { this.expanded = !this.expanded })

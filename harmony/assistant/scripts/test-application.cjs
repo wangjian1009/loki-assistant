@@ -28,7 +28,7 @@ function fixture(initial = {}) {
       checked_at: status || failure ? 123 : 0, error: failure ?? null, status,
       service: status?.service ?? null,
       mail: status?.mail ?? null, mail_activity: handle.mailActivity ?? null,
-      slack: status?.slack ?? null, agent_shell_sessions: status?.emacs?.agent_shell ?? null,
+      slack: null, agent_shell_sessions: status?.emacs?.agent_shell ?? null,
       connection: control.connection ?? (status ? 'online' : failure ? 'computer_offline' : 'checking'),
       reconnecting: control.reconnecting ?? false };
     for (const watch of handle.watchers) {
@@ -369,9 +369,8 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   await settle();
   assert.equal(device.online, true);
   assert.equal(device.dashboard.mail.unread_count, 1);
-  assert.equal(device.dashboard.slack.unread_previews[0].title, '讨论');
   assert.equal(device.dashboard.agent_shell_sessions[0].id, 'session-1');
-  assert.equal(device.slackStatus.unread_previews[0].title, '讨论');
+  assert.equal(device.slackPreviews[0].title, '讨论');
   assert.equal(device.agentShellSessions[0].id, 'session-1');
   const cached = device.dashboard;
   device.detailsOpen = true;
@@ -383,7 +382,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
     assert.equal(device.current.status, connection);
     assert.equal(device.current.reconnecting, control.reconnecting);
     assert.equal(device.dashboard, cached);
-    assert.equal(device.slackStatus.unread_previews[0].title, '讨论');
+    assert.equal(device.slackPreviews[0].title, '讨论');
     assert.equal(device.agentShellSessions[0].id, 'session-1');
     assert.equal(device.detailsOpen, true);
   }
@@ -395,7 +394,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   delete control.statusSnapshot.slack;
   delete control.statusSnapshot.emacs;
   await refresh('online');
-  assert.equal(device.slackStatus.unread_previews[0].title, '讨论');
+  assert.equal(device.slackPreviews[0].title, '讨论');
   assert.equal(device.agentShellSessions[0].id, 'session-1');
   assert.equal(device.slackStale, true);
   assert.equal(device.agentShellStale, true);
@@ -403,7 +402,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   control.statusSnapshot.slack = { unread_previews: [] };
   control.statusSnapshot.emacs = { agent_shell: [] };
   await refresh('online');
-  assert.deepEqual(device.slackStatus.unread_previews, []);
+  assert.deepEqual(device.slackPreviews, []);
   assert.deepEqual(device.agentShellSessions, []);
   assert.equal(device.slackStale, false);
   assert.equal(device.agentShellStale, false);
@@ -416,7 +415,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   assert.equal(device.current.endpoint_id, id(2));
   assert.equal(device.online, false);
   assert.equal(device.dashboard, null);
-  assert.equal(device.slackStatus, null);
+  assert.deepEqual(device.slackPreviews, []);
   assert.deepEqual(device.agentShellSessions, []);
   assert.equal(device.detailsOpen, false);
 
