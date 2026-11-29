@@ -175,9 +175,6 @@ pub(super) enum Request {
     List {
         q: Option<String>,
     },
-    Get {
-        id: String,
-    },
     Create {
         info: Create,
     },
@@ -200,11 +197,6 @@ pub(super) struct List {
 pub(super) struct Saved {
     pub recipe: Recipe,
     indexed: bool,
-}
-
-#[derive(Serialize)]
-pub(super) struct Detail {
-    pub recipe: Recipe,
 }
 
 #[derive(Serialize)]

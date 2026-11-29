@@ -4,8 +4,8 @@ use loki_service_proxy::alert::{Alert as RustAlert, AlertStatusChanged};
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env, Error, Result, Status,
-    bindgen_prelude::{FnArgs, Function, Object, Promise, Uint8Array, spawn},
-    threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode::NonBlocking},
+    bindgen_prelude::{FnArgs, Function, Object, spawn},
+    threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -15,7 +15,6 @@ use crate::{
     agent_conversations::{ConversationObserver, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment},
-    coffee::{BrewMethod, Coffee as RustCoffee, CoffeeError, CoffeeSnapshot},
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
         InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -25,6 +24,7 @@ use crate::{
     service_proxy::StatusSubscription as RustStatusSubscription,
     slack::{Slack as RustSlack, SlackStatusChanged},
     workspace::ServiceConfiguration,
+    xbloom::{NewBrewLog, Xbloom as RustXbloom, XbloomError, XbloomResult},
 };
 
 fn js_value(value: impl Serialize) -> Result<Value> {
@@ -121,18 +121,18 @@ impl Workspace {
     }
 
     #[napi]
+    pub fn open_xbloom(&self, directory: String) -> Result<Xbloom> {
+        self.inner
+            .open_xbloom(directory.into())
+            .map(|inner| Xbloom { inner })
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
     pub fn open_mail(&self) -> Mail {
         Mail {
             inner: self.inner.open_mail(),
         }
-    }
-
-    #[napi]
-    pub fn open_coffee(&self, directory: String) -> Result<Coffee> {
-        self.inner
-            .open_coffee(directory.into())
-            .map(|inner| Coffee { inner })
-            .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -445,166 +445,67 @@ impl Slack {
 }
 
 #[napi]
-pub struct Coffee {
-    inner: Arc<RustCoffee>,
+pub struct Xbloom {
+    inner: Arc<RustXbloom>,
 }
 
-fn coffee_result(result: std::result::Result<CoffeeSnapshot, CoffeeError>) -> Result<Value> {
+fn xbloom_result<T: Serialize>(result: XbloomResult<T>) -> Result<Value> {
+    #[derive(Serialize)]
+    struct Success<T> {
+        kind: &'static str,
+        data: T,
+    }
+
     match result {
-        Ok(snapshot) => js_value(serde_json::json!({"snapshot": snapshot})),
-        Err(error) => js_value(serde_json::json!({"error": error})),
+        Ok(data) => js_value(Success { kind: "ok", data }),
+        Err(error) => js_value(error),
     }
 }
 
 #[napi]
-impl Coffee {
-    #[napi(ts_return_type = "Promise<CoffeeResult>")]
-    pub async fn snapshot(&self, endpoint: String) -> Result<Value> {
-        coffee_result(self.inner.snapshot(&endpoint))
+impl Xbloom {
+    #[napi(ts_return_type = "Promise<XbloomResult<RecipeSummary[] | null>>")]
+    pub async fn search(&self, query: String) -> Result<Value> {
+        xbloom_result(self.inner.search(&query).await)
     }
 
-    #[napi(ts_return_type = "Promise<CoffeeResult>")]
-    pub async fn sync(&self, endpoint: String) -> Result<Value> {
-        coffee_result(self.inner.sync(&endpoint).await)
+    #[napi(ts_return_type = "Promise<XbloomResult<XbloomRecipe | null>>")]
+    pub async fn recipe(&self, id: String) -> Result<Value> {
+        xbloom_result(self.inner.recipe(&id).await)
+    }
+
+    #[napi(ts_return_type = "Promise<XbloomResult<XbloomSyncSummary>>")]
+    pub async fn sync(&self) -> Result<Value> {
+        xbloom_result(self.inner.sync().await)
     }
 
     #[napi(
-        ts_args_type = "endpoint: string, id: string | null, recipe: CoffeeRecipeData",
-        ts_return_type = "Promise<CoffeeResult>"
+        ts_args_type = "input: NewBrewLog",
+        ts_return_type = "Promise<XbloomResult<BrewLog>>"
     )]
-    pub async fn save_recipe(
-        &self,
-        endpoint: String,
-        id: Option<String>,
-        recipe: Value,
-    ) -> Result<Value> {
-        coffee_result(self.inner.save_recipe(&endpoint, id, recipe).await)
-    }
-
-    #[napi(ts_return_type = "Promise<CoffeeResult>")]
-    pub async fn record_manual(
-        &self,
-        endpoint: String,
-        recipe_id: Option<String>,
-        title: String,
-        note: Option<String>,
-    ) -> Result<Value> {
-        coffee_result(
-            self.inner
-                .record_brew(&endpoint, recipe_id, title, BrewMethod::Manual, note),
-        )
-    }
-
-    #[napi(
-        ts_args_type = "endpoint: string, recipeId: string, write: (bytes: Uint8Array) => Promise<boolean>, read: (timeout: number) => Promise<Uint8Array | null>, ready: () => void, complete: (result: CoffeeResult) => void"
-    )]
-    pub fn brew(
-        &self,
-        endpoint: String,
-        recipe_id: String,
-        write: Function<'_, Uint8Array, Promise<bool>>,
-        read: Function<'_, u32, Promise<Option<Uint8Array>>>,
-        ready: Function<'_, (), ()>,
-        complete: Function<'_, Value, ()>,
-    ) -> Result<CoffeeBrew> {
-        let transport = CoffeeBle {
-            write: write
-                .build_threadsafe_function()
-                .callee_handled::<false>()
-                .build()?,
-            read: read
-                .build_threadsafe_function()
-                .callee_handled::<false>()
-                .build()?,
+    pub async fn add_brew_log(&self, input: Value) -> Result<Value> {
+        let input: NewBrewLog = match serde_json::from_value(input) {
+            Ok(input) => input,
+            Err(_) => return js_value(XbloomError::invalid_input("冲煮记录格式无效")),
         };
-        let ready = ready
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .build()?;
-        let complete = complete
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .build()?;
-        let inner = self.inner.clone();
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        let cancellation = async move {
-            let _ = cancelled.await;
-        };
-        spawn(async move {
-            let result = inner
-                .brew(
-                    &endpoint,
-                    recipe_id,
-                    transport,
-                    || {
-                        ready.call((), NonBlocking);
-                    },
-                    cancellation,
-                )
-                .await;
-            if let Ok(result) = coffee_result(result) {
-                complete.call(result, NonBlocking);
-            }
-        });
-        Ok(CoffeeBrew {
-            cancel: std::sync::Mutex::new(Some(cancel)),
-        })
+        xbloom_result(self.inner.add_brew_log(input).await)
     }
-}
 
-#[napi]
-pub struct CoffeeBrew {
-    cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-}
-
-#[napi]
-impl CoffeeBrew {
-    #[napi]
-    pub fn cancel(&self) {
-        if let Some(cancel) = self.cancel.lock().unwrap().take() {
-            let _ = cancel.send(());
+    #[napi(ts_return_type = "Promise<XbloomResult<BrewLog[]>>")]
+    pub async fn brew_logs(&self, limit: f64) -> Result<Value> {
+        if !limit.is_finite()
+            || limit.fract() != 0.0
+            || limit < 0.0
+            || limit > 9_007_199_254_740_991.0
+        {
+            return js_value(XbloomError::invalid_input("日志数量须为非负整数"));
         }
-    }
-}
-
-type BleCallback<T, R> = ThreadsafeFunction<T, R, T, Status, false>;
-
-struct CoffeeBle {
-    write: BleCallback<Uint8Array, Promise<bool>>,
-    read: BleCallback<u32, Promise<Option<Uint8Array>>>,
-}
-
-impl xbloom_device::BleTransport for CoffeeBle {
-    async fn write(&mut self, frame: &[u8]) -> std::result::Result<(), String> {
-        let promise = self
-            .write
-            .call_async(frame.to_vec().into())
-            .await
-            .map_err(|error| error.to_string())?;
-        if promise.await.map_err(|error| error.to_string())? {
-            Ok(())
-        } else {
-            Err("蓝牙写入失败".into())
-        }
+        xbloom_result(self.inner.brew_logs(limit as usize).await)
     }
 
-    async fn delay(&mut self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-
-    async fn notification(
-        &mut self,
-        timeout: Duration,
-    ) -> std::result::Result<Option<Vec<u8>>, String> {
-        let promise = self
-            .read
-            .call_async(timeout.as_millis() as u32)
-            .await
-            .map_err(|error| error.to_string())?;
-        promise
-            .await
-            .map(|value| value.map(|bytes| bytes.to_vec()))
-            .map_err(|error| error.to_string())
+    #[napi(ts_return_type = "Promise<XbloomResult<BrewLog>>")]
+    pub async fn add_brew_note(&self, log_id: String, text: String) -> Result<Value> {
+        xbloom_result(self.inner.add_brew_note(&log_id, &text).await)
     }
 }
 

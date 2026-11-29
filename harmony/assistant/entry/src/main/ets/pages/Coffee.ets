@@ -1,288 +1,309 @@
-import { common } from '@kit.AbilityKit'
-import { CoffeeCard, CoffeeHistory, CoffeeScreen } from 'coffee'
-import { Coffee as CoffeeModule, CoffeeBrew, CoffeeRecipe, CoffeeResult, CoffeeSnapshot } from 'liblokiworkspace.so'
+import { CoffeeCard, CoffeeListItem, CoffeeScreen } from 'coffee'
+import { RecipeSummary, Xbloom, XbloomRecipe } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
-import { CoffeeBluetooth, findStudio } from '../app/CoffeeBluetooth'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 
-function measure(value: number | null, unit: string): string {
+function quantity(value: number | null, unit: string): string {
   return value === null ? '—' : String(value) + unit
 }
 
-function recipeCard(recipe: CoffeeRecipe): CoffeeCard {
-  const data = recipe.data
-  const brew = data.brewing
-  const cup = brew.cup_type === 'xpod' ? 'xPod' : brew.cup_type === 'omni' ? 'Omni' : brew.cup_type === 'other' ? '其他' : '杯型未填写'
-  const pours = data.pours.map((pour, index) => {
-    const label = index === 0 ? '闷蒸' : '第 ' + (index + 1) + ' 段'
-    const pattern = pour.pattern === 'center' ? '中心' : pour.pattern === 'spiral' ? '螺旋' : pour.pattern === 'circle' ? '环绕' : '—'
-    return [label, measure(pour.volume_ml, ' mL'), measure(pour.temperature_c, ' °C'),
-      measure(pour.flow_ml_s, ' mL/s'), pattern, (pour.pause_s ?? 0) > 0 ? '等 ' + pour.pause_s + ' s' : ''].filter(item => !!item).join('  ·  ')
-  })
-  if (brew.bypass_enabled) pours.push('旁路  ·  ' + measure(brew.bypass_ml, ' mL') + '  ·  ' + measure(brew.bypass_temp_c, ' °C'))
+function cupName(cup: string | null): string {
+  return cup === 'xpod' ? 'xPod' : cup === 'omni' ? 'Omni' : cup === 'other' ? '其他杯型' : '杯型未填写'
+}
+
+function recipeItem(recipe: RecipeSummary): CoffeeListItem {
+  const cup = cupName(recipe.cup_type)
+  const model = recipe.model === 'studio' ? 'Studio' : recipe.model === 'original' ? 'Original' : ''
+  const water = quantity(recipe.water_ml, ' mL')
   return {
-    id: recipe.id, title: data.title,
-    subtitle: cup + ' · ' + data.pours.length + ' 段 · ' + measure(brew.water_ml, ' mL'),
-    summary: (brew.water_ratio === null ? '—' : '1 : ' + brew.water_ratio) + '  ·  ' + measure(brew.water_ml, ' mL') + '  ·  ' + cup,
-    metrics: [measure(brew.dose_g, ' g') + ' 粉量',
-      brew.grinder_enabled === false ? '预磨咖啡粉' : measure(brew.grind_size, '') + ' 档位',
-      measure(brew.rpm, ' RPM')],
-    pours, studio: data.model === 'studio', grind: brew.grinder_enabled !== false
+    id: recipe.id,
+    title: recipe.title,
+    subtitle: [model, cup, recipe.pour_count + ' 段', water].filter(value => value.length > 0).join(' · '),
+    overview: cup + ' · ' + recipe.pour_count + ' 段注水',
+    amounts: [quantity(recipe.dose_g, ' g'), water].filter(value => value !== '—').join(' · ')
+  }
+}
+
+function recipeCard(recipe: XbloomRecipe): CoffeeCard {
+  const data = recipe.data
+  const brew = data.parameters.brewing
+  const cup = cupName(brew.cup_type)
+  const pours = data.parameters.pours.map((pour, index) => {
+    const stage = index === 0 ? '闷蒸' : '第 ' + (index + 1) + ' 段'
+    const pattern = pour.pattern === 'center' ? '中心' : pour.pattern === 'spiral' ? '螺旋' :
+      pour.pattern === 'circle' ? '环绕' : ''
+    return [stage, quantity(pour.volume_ml, ' mL'), quantity(pour.temperature_c, ' °C'),
+      quantity(pour.flow_ml_s, ' mL/s'), pattern,
+      (pour.pause_s ?? 0) > 0 ? '等待 ' + pour.pause_s + ' s' : '',
+      pour.vibrate_before ? '段前振动' : '', pour.vibrate_after ? '段后振动' : '']
+      .filter(value => value.length > 0).join(' · ')
+  })
+  if (brew.bypass_enabled) {
+    pours.push('旁路 · ' + quantity(brew.bypass_ml, ' mL') + ' · ' + quantity(brew.bypass_temp_c, ' °C'))
+  }
+  return {
+    id: recipe.id,
+    title: data.title,
+    pourCount: data.parameters.pours.length,
+    ratio: brew.water_ratio === null ? '—' : '1∶' + brew.water_ratio,
+    water: quantity(brew.water_ml, ' mL'),
+    cup,
+    dose: quantity(brew.dose_g, ' g'),
+    grinder: brew.grinder_enabled === false ? '关闭' : quantity(brew.grind_size, ''),
+    rpm: brew.grinder_enabled === false ? '—' : quantity(brew.rpm, ' RPM'),
+    notes: [data.coffee, data.roaster, data.origin, data.process, data.flavor_notes].filter(value => !!value).join(' · '),
+    pours
   }
 }
 
 @Entry
 @Component
 struct Coffee {
-  @State private page: string = 'home'
-  @State private recipes: CoffeeCard[] = []
-  @State private recent: CoffeeCard[] = []
-  @State private history: CoffeeHistory[] = []
+  @State private recipes: CoffeeListItem[] = []
+  @State private homeRecipes: CoffeeListItem[] = []
+  @State private hasRecent: boolean = false
+  @State private showingAll: boolean = false
   @State private selected: CoffeeCard | undefined = undefined
-  @State private pending: number = 0
-  @State private canSync: boolean = false
-  @State private syncing: boolean = false
-  @State private recording: boolean = false
   @State private notice: string = ''
-  @State private brewState: string = ''
-  private returnPage: string = 'home'
-  private endpoint: string = ''
-  private visible: boolean = false
+  @State private syncing: boolean = false
+  @State private canSync: boolean = false
+  private computer: ComputerDevice | undefined = undefined
+  @State private query: string = ''
+  private searchRequest: number = 0
+  private detailRequest: number = 0
+  private homeRequest: number = 0
+  private observer?: StatusSubscription
+  private module?: Xbloom
   private lifetime: number = 0
-  private module?: CoffeeModule
-  private devices?: StatusSubscription
-  private bluetooth?: CoffeeBluetooth
-  private brewing?: CoffeeBrew
-  private refreshVersion: number = 0
-  private brewVersion: number = 0
+  private selection: number = 0
+  private loadingCache: boolean = false
 
   onPageShow(): void {
-    this.visible = true
     this.watch(++this.lifetime)
   }
 
   onPageHide(): void {
-    this.visible = false
-    this.canSync = false
     this.lifetime += 1
-    this.devices?.cancel()
-    this.devices = undefined
+    this.selection += 1
+    this.loadingCache = false
+    this.canSync = false
+    this.syncing = false
+    this.observer?.cancel()
+    this.observer = undefined
   }
 
   aboutToDisappear(): void {
     this.onPageHide()
-    this.brewVersion += 1
-    if (this.brewing) this.brewing.cancel()
-    else this.bluetooth?.close()
   }
 
   onBackPress(): boolean {
-    if (this.page === 'home') return false
-    this.navigate('back')
-    return true
+    if (this.selected) {
+      this.closeDetail()
+      return true
+    }
+    if (this.showingAll) {
+      this.closeList()
+      return true
+    }
+    return false
   }
 
   private async watch(lifetime: number): Promise<void> {
     const application = AppStorage.get<Application>('lokiApplication')
-    const directory = AppStorage.get<string>('lokiCoffeeDirectory')
-    if (!application || !directory) return
+    const directory = AppStorage.get<string>('lokiXbloomDirectory')
+    if (!application || !directory) {
+      this.notice = '无法打开本地配方'
+      return
+    }
     try {
       await application.prepare()
       const workspace = await application.workspace.open()
       if (lifetime !== this.lifetime) return
-      this.module = workspace.openCoffee(directory)
-      const subscription = await application.watchDevices((devices: ComputerDevice[]) => {
+      this.module = workspace.openXbloom(directory)
+      let initial = true
+      const observer = await application.watchDevices((devices: ComputerDevice[]) => {
         if (lifetime !== this.lifetime) return
-        const current = devices.find(device => device.active)
-        const endpoint = current?.endpoint_id ?? ''
-        const refresh = endpoint !== this.endpoint || this.refreshVersion === 0
-        const online = current?.status === 'online'
-        const cameOnline = online && (!this.canSync || refresh)
-        if (refresh) {
-          this.cancelBrew()
-          this.endpoint = endpoint
-          this.recipes = []
-          this.recent = []
-          this.history = []
-          this.pending = 0
-          this.notice = ''
-          this.page = 'home'
-          this.selected = undefined
-          this.refreshLocal()
-        }
-        this.canSync = online
-        if (cameOnline) this.sync()
+        this.updateComputer(devices.find(device => device.active), initial)
+        initial = false
       }, (message: string) => {
         if (lifetime === this.lifetime) this.notice = message
       })
-      if (lifetime === this.lifetime) this.devices = subscription
-      else subscription.cancel()
+      if (lifetime === this.lifetime) this.observer = observer
+      else observer.cancel()
     } catch (_) {
-      if (lifetime === this.lifetime) this.notice = '无法打开咖啡数据'
+      if (lifetime === this.lifetime) this.notice = '无法打开本地配方'
     }
   }
 
-  private async refreshLocal(): Promise<void> {
-    const version = ++this.refreshVersion
+  private updateComputer(computer: ComputerDevice | undefined, initial: boolean): void {
+    const changed = computer?.endpoint_id !== this.computer?.endpoint_id
+    this.computer = computer
+    const online = computer?.status === 'online'
+    const reconnect = online && (!this.canSync || changed)
+    this.canSync = online
+    if (changed) {
+      this.selection += 1
+      this.syncing = false
+      this.selected = undefined
+      this.recipes = []
+      this.homeRecipes = []
+      this.hasRecent = false
+      this.notice = ''
+    }
+    if (!computer) {
+      this.notice = '请先在设备管理中选择并绑定电脑'
+    } else if (changed || initial) {
+      this.loadingCache = true
+      this.loadRecipes()
+    } else if (reconnect) {
+      this.sync()
+    }
+  }
+
+  private async search(query: string): Promise<boolean> {
+    this.query = query
+    const request = ++this.searchRequest
+    const selection = this.selection
     try {
-      const result = await this.module?.snapshot(this.endpoint)
-      if (version === this.refreshVersion && result) this.applyResult(result)
-    } catch (_) {
-      if (version === this.refreshVersion) this.notice = '无法读取本地咖啡数据'
-    }
-  }
-
-  private apply(snapshot: CoffeeSnapshot): void {
-    this.recipes = snapshot.recipes.map(recipeCard)
-    const recentIds: Set<string> = new Set()
-    const recent: CoffeeCard[] = []
-    this.history = snapshot.entries.map((entry): CoffeeHistory => {
-      const recipe = this.recipes.find(item => item.id === entry.recipe_id)
-      if (recipe && !recentIds.has(recipe.id)) {
-        recent.push(recipe)
-        recentIds.add(recipe.id)
+      const result = await this.module?.search(query)
+      if (selection !== this.selection || request !== this.searchRequest || !result) return false
+      if (result.kind !== 'ok') {
+        this.notice = result.kind === 'remote' ? result.error.message : result.message
+        return false
       }
-      const date = new Date(entry.brewed_at)
-      return {
-        id: entry.id, title: entry.title,
-        date: date.toLocaleString(), method: entry.method === 'studio' ? 'Studio' : '手冲',
-        note: entry.note ?? ''
-      }
-    })
-    this.recent = recent
-    this.pending = snapshot.pending
-    if (this.selected) this.selected = this.recipes.find(recipe => recipe.id === this.selected?.id) ?? this.selected
-  }
-
-  private applyResult(result: CoffeeResult): boolean {
-    if (result.snapshot) {
-      this.apply(result.snapshot)
+      this.recipes = (result.data ?? []).map(recipeItem)
+      this.notice = result.data === null && !this.canSync ? '电脑在线后可下载配方' : ''
       return true
+    } catch (_) {
+      if (selection === this.selection && request === this.searchRequest) this.notice = '无法读取本地配方，请重新同步'
+      return false
     }
-    const error = result.error
-    this.notice = error?.kind === 'remote' ? error.error.message : error?.message ?? '咖啡操作失败'
-    return false
+  }
+
+  private async loadHome(): Promise<void> {
+    const module = this.module
+    if (!module) return
+    const request = ++this.homeRequest
+    const selection = this.selection
+    try {
+      const catalog = await module.search('')
+      if (request !== this.homeRequest || selection !== this.selection) return
+      if (catalog.kind !== 'ok') {
+        this.notice = catalog.kind === 'remote' ? catalog.error.message : catalog.message
+        return
+      }
+      const recipes = catalog.data ?? []
+      this.homeRecipes = recipes.slice(0, 5).map(recipeItem)
+      this.hasRecent = false
+      this.notice = catalog.data === null && !this.canSync ? '电脑在线后可下载配方' : ''
+      if (!recipes.length) return
+
+      const logs = await module.brewLogs(50)
+      if (request !== this.homeRequest || selection !== this.selection || logs.kind !== 'ok') return
+      const catalogById = new Map<string, RecipeSummary>()
+      recipes.forEach(recipe => catalogById.set(recipe.id, recipe))
+      const recent: CoffeeListItem[] = []
+      for (const log of logs.data) {
+        const id = log.recipe_snapshot?.id
+        const recipe = id ? catalogById.get(id) : undefined
+        if (recipe) {
+          recent.push(recipeItem(recipe))
+          catalogById.delete(recipe.id)
+          if (recent.length === 5) break
+        }
+      }
+      if (recent.length > 0) {
+        this.hasRecent = true
+        this.homeRecipes = recent
+      }
+    } catch (_) {
+      if (request === this.homeRequest && selection === this.selection && !this.homeRecipes.length) {
+        this.notice = '无法读取本地配方，请重新同步'
+      }
+    }
+  }
+
+  private openList(): void {
+    this.showingAll = true
+    this.search(this.query)
+  }
+
+  private closeList(): void {
+    this.showingAll = false
+    this.searchRequest += 1
+    this.detailRequest += 1
+  }
+
+  private async select(id: string): Promise<void> {
+    const request = ++this.detailRequest
+    const selection = this.selection
+    try {
+      const result = await this.module?.recipe(id)
+      if (request !== this.detailRequest || selection !== this.selection || !result) return
+      if (result.kind === 'ok') {
+        this.selected = result.data ? recipeCard(result.data) : undefined
+        if (!result.data) this.notice = '该配方已不可用'
+      } else {
+        this.notice = result.kind === 'remote' ? result.error.message : result.message
+      }
+    } catch (_) {
+      if (request === this.detailRequest && selection === this.selection) this.notice = '无法读取配方详情'
+    }
+  }
+
+  private closeDetail(): void {
+    this.detailRequest += 1
+    this.selected = undefined
+  }
+
+  private async loadRecipes(): Promise<void> {
+    const selection = this.selection
+    await this.loadHome()
+    if (this.showingAll && selection === this.selection) await this.search(this.query)
+    if (selection === this.selection) {
+      this.loadingCache = false
+      if (this.canSync) this.sync()
+    }
   }
 
   private async sync(): Promise<void> {
     const module = this.module
-    if (!module || !this.canSync || this.syncing) return
-    const endpoint = this.endpoint
+    if (!module || !this.canSync || this.syncing || this.loadingCache) return
+    const selection = this.selection
     this.syncing = true
     this.notice = ''
     try {
-      const result = await module.sync(endpoint)
-      if (endpoint === this.endpoint) {
-        this.refreshVersion += 1
-        if (!this.applyResult(result)) {
-          const local = await module.snapshot(endpoint)
-          if (endpoint === this.endpoint && local.snapshot) this.apply(local.snapshot)
+      const result = await module.sync()
+      if (selection !== this.selection) return
+      if (result.kind === 'ok') {
+        const selectedId = this.selected?.id
+        const detailRequest = this.detailRequest
+        await this.loadHome()
+        if (this.showingAll && selection === this.selection) await this.search(this.query)
+        if (selectedId && selection === this.selection && detailRequest === this.detailRequest) {
+          await this.select(selectedId)
         }
+      } else {
+        this.notice = result.kind === 'remote' ? result.error.message : result.message
       }
     } catch (_) {
-      if (endpoint === this.endpoint) this.notice = '无法同步咖啡数据'
+      if (selection === this.selection) this.notice = '无法下载配方，请重试'
     } finally {
-      this.syncing = false
-      if (endpoint !== this.endpoint && this.canSync) this.sync()
-    }
-  }
-
-  private navigate(page: string): void {
-    if (page === 'back') {
-      this.page = this.page === 'detail' ? this.returnPage : this.page === 'manual' ? 'journal' : 'home'
-    } else {
-      this.page = page
-    }
-    this.notice = ''
-  }
-
-  private select(id: string): void {
-    const recipe = this.recipes.find(item => item.id === id)
-    if (!recipe) return
-    this.returnPage = this.page
-    this.selected = recipe
-    this.navigate('detail')
-  }
-
-  private async record(title: string, note: string, recipe: string): Promise<void> {
-    const module = this.module
-    if (!module || this.recording) return
-    const endpoint = this.endpoint
-    this.recording = true
-    try {
-      const result = await module.recordManual(endpoint, recipe || null, title, note || null)
-      if (endpoint === this.endpoint && this.applyResult(result)) {
-        this.navigate('journal')
-        this.sync()
-      }
-    } catch (_) {
-      this.notice = '无法保存咖啡日志'
-    } finally {
-      this.recording = false
-    }
-  }
-
-  private cancelBrew(): void {
-    if (this.brewing) {
-      this.brewState = 'cancelling'
-      this.brewing.cancel()
-      return
-    }
-    this.brewVersion += 1
-    this.bluetooth?.close()
-    this.bluetooth = undefined
-    this.brewState = ''
-  }
-
-  private async brew(): Promise<void> {
-    const module = this.module
-    const selected = this.selected
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-    if (!module || !selected || this.brewState || !context) return
-    const endpoint = this.endpoint
-    const version = ++this.brewVersion
-    this.brewState = 'connecting'
-    this.notice = ''
-    let bluetooth: CoffeeBluetooth | undefined
-    try {
-      const device = await findStudio(context)
-      if (version !== this.brewVersion) return
-      const transport = new CoffeeBluetooth(device)
-      bluetooth = transport
-      this.bluetooth = transport
-      await transport.connect()
-      if (version !== this.brewVersion) return
-      const result = await new Promise<CoffeeResult>((resolve) => {
-        this.brewing = module.brew(endpoint, selected.id,
-          (bytes: Uint8Array) => transport.write(bytes), (timeout: number) => transport.read(timeout), () => {
-            if (version === this.brewVersion && this.brewState !== 'cancelling') this.brewState = 'ready'
-          }, resolve)
-      })
-      if (version === this.brewVersion && endpoint === this.endpoint && this.applyResult(result)) {
-        this.notice = this.brewState === 'cancelling' ? '已结束冲煮准备' : '已开始冲煮并记录日志'
-        if (this.visible) this.sync()
-      }
-    } catch (error) {
-      if (version === this.brewVersion) this.notice = (error as Error).message || '无法连接咖啡机'
-    } finally {
-      bluetooth?.close()
-      if (version === this.brewVersion) {
-        this.bluetooth = undefined
-        this.brewing = undefined
-        this.brewState = ''
-      }
+      if (selection === this.selection) this.syncing = false
     }
   }
 
   build() {
     Column() {
-      CoffeeScreen({ title: $r('app.string.coffee_title'), page: this.page, recipes: this.recipes,
-        recent: this.recent, history: this.history, selected: this.selected, pending: this.pending,
-        syncing: this.syncing, canSync: this.canSync, notice: this.notice, brewState: this.brewState, recording: this.recording,
-        onSync: () => { this.sync() }, onNavigate: (page: string) => { this.navigate(page) },
-        onSelect: (id: string) => { this.select(id) }, onBrew: () => { this.brew() },
-        onCancelBrew: () => { this.cancelBrew() },
-        onRecord: (title: string, note: string, recipe: string) => { this.record(title, note, recipe) }
+      CoffeeScreen({
+        recipes: this.recipes, selected: this.selected, query: this.query,
+        homeRecipes: this.homeRecipes, hasRecent: this.hasRecent, showingAll: this.showingAll,
+        syncing: this.syncing, canSync: this.canSync, notice: this.notice,
+        onSync: () => { this.sync() },
+        onSelect: (id: string) => { this.select(id) },
+        onSearch: (query: string) => { this.search(query) },
+        onAll: () => { this.openList() },
+        onBack: () => { this.onBackPress() }
       })
     }.width('100%').height('100%')
   }

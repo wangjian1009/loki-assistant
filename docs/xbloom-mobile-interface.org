@@ -1,0 +1,224 @@
+#+TITLE: 手机端 xBloom 当前状态与接口
+
+* 当前状态
+
+** 已实现与验证
+
+- 手机端已实现单向下载、按电脑缓存、配方列表、本地搜索和只读详情。应用进入咖啡管理时先读取缓存，电脑在线时拉取配方，也可点击「同步配方」手动刷新。下载失败时仍可查看上次下载的配方。新版配方接口从 Workspace 获取当前电脑，兼容 ~filesDir/cofee/~ 中已有的配方缓存。
+- 本地咖啡日志已提供新增、读取最近记录和追加备注三个 Rust 方法，并通过 NAPI 暴露给 ArkTS。日志按冲煮日期存放在 ~filesDir/cofee/brew-logs/~ 。模块测试覆盖跨日期排序、并发写入、重开后读取，以及独立保存原配方快照和实际采用的冲煮参数。
+- 咖啡首页已按设计稿接入主卡、配方摘要和「全部配方」入口。模拟器使用已下载的配方验证了空日志时的首页、主卡到详情的跳转、全部配方搜索和列表到详情的跳转。 [[file:../design/harmony/coffee.fig][咖啡设计稿]]
+- 运行中的电脑服务已向绑定设备开放 ~GET /xbloom/recipes~ ，一次返回完整配方列表。手机使用列表下载的数据展示详情。当前运行版本的服务发现仅列出配方列表 GET 和两个本机配方写入接口。仓库服务源码仍保留此前的 ~POST /xbloom/sync~ 实现，真机联调用的是只开放列表查询的构建。 [[file:control-center-services.org::*xBloom 模块][xBloom 服务协议]]
+- 此前的只读版本已在真机验证从电脑下载 145 条配方、手动同步及列表和详情显示。抽查的计划水量、分段水量、水温和流速与电脑端数据一致。停服后重开应用验证了本地列表显示。
+
+** 待实现的界面
+
+- 咖啡日志录入、历史详情和备注界面待接入本地日志接口。
+
+* 范围
+
+模块提供配方查询、单向下载和本地咖啡日志。应用上层通过 ~Workspace::open_xbloom(directory)~ 传入应用私有文件目录下的 ~cofee/~ 子目录。模块从 Workspace 取得当前选中的电脑，并在内部管理对应的配方缓存。配方以 Org ID 标识，数据来源为已绑定电脑的 [[file:control-center-services.org::*xBloom 模块][GET /xbloom/recipes]]。
+
+* 调用接口
+
+#+begin_src rust
+use crate::error::ResponsError;
+
+// Xbloom 的 Rust 方法签名
+pub async fn search(&self, query: &str) -> XbloomResult<Option<Vec<RecipeSummary>>>;
+pub async fn recipe(&self, id: &str) -> XbloomResult<Option<XbloomRecipe>>;
+pub async fn sync(&self) -> XbloomResult<XbloomSyncSummary>;
+pub async fn add_brew_log(&self, input: NewBrewLog) -> XbloomResult<BrewLog>;
+pub async fn brew_logs(&self, limit: usize) -> XbloomResult<Vec<BrewLog>>;
+pub async fn add_brew_note(&self, log_id: &str, text: &str) -> XbloomResult<BrewLog>;
+
+pub struct XbloomSyncSummary {
+    pub recipe_count: usize,
+    pub changed: bool,
+}
+
+pub type XbloomResult<T> = Result<T, XbloomError>;
+
+pub enum XbloomError {
+    InvalidInput { message: String },
+    NotFound { message: String },
+    Storage { message: String },
+    Remote { error: ResponsError },
+}
+#+end_src
+
+- ~search()~ 在当前选中电脑已下载的配方库中按关键词查找，返回配方摘要。未选择电脑或尚未下载时返回 ~Ok(None)~ 。已下载但配方库为空或没有匹配结果时返回 ~Ok(Some(Vec::new()))~ 。
+- ~recipe(id)~ 按 Org ID 从当前配方库的缓存读取完整配方。缓存中没有该 ID 时返回 ~Ok(None)~ 。
+- ~sync()~ 是联网入口。它从当前选中的电脑拉取完整列表，校验成功并保存本地后才返回成功。~changed~ 表示这台电脑的本地快照首次建立或配方内容、顺序发生变化。失败保留上一份可读快照。同步期间切换电脑时，同步结果只归属原电脑。同步成功后页面重读当前视图的数据。
+
+Rust 的三个日志方法在 ArkTS 中对应 ~addBrewLog(input)~ 、 ~brewLogs(limit)~ 和 ~addBrewNote(logId, text)~ 。ArkTS 返回带 ~kind~ 标签的结果，成功值位于 ~data~ 。
+
+* 配方数据结构
+
+~XbloomRecipe~ 保存配方的身份、来源和内容。~id~ 是 Org ID，~saved_on~ 使用 ~YYYY-MM-DD~ ，~based_on_id~ 是来源配方的 Org ID。~data.parameters~ 使用 ~BrewParameters~ 表示整杯冲煮参数和分段注水。搜索结果中的杯型、粉量和计划水量来自 ~data.parameters.brewing~ ，~pour_count~ 取 ~data.parameters.pours.len()~ 。
+
+#+begin_src rust
+pub struct RecipeSummary {
+    pub id: String,
+    pub title: String,
+    pub model: Option<Model>,
+    pub cup_type: Option<CupType>,
+    pub dose_g: Option<f64>,
+    pub water_ml: Option<f64>,
+    pub pour_count: usize,
+}
+
+pub struct XbloomRecipe {
+    pub id: String,
+    pub storage: Storage,
+    pub region: Option<String>,
+    pub source: Option<String>,
+    pub saved_on: Option<String>,
+    pub based_on_id: Option<String>,
+    pub data: XbloomRecipeData,
+}
+
+pub struct XbloomRecipeData {
+    pub title: String,
+    pub url: Option<String>,
+    pub tags: Vec<String>,
+    pub model: Option<Model>,
+    pub coffee: Option<String>,
+    pub roaster: Option<String>,
+    pub origin: Option<String>,
+    pub process: Option<String>,
+    pub flavor_notes: Option<String>,
+    pub parameters: BrewParameters,
+}
+
+pub struct BrewParameters {
+    pub brewing: XbloomBrewing,
+    pub pours: Vec<XbloomPour>,
+}
+
+pub struct XbloomBrewing {
+    pub cup_type: Option<CupType>,
+    pub dose_g: Option<f64>,
+    /// 粉水比 1:n 中的 n。
+    pub water_ratio: Option<f64>,
+    /// 计划总水量，单位为 mL。
+    pub water_ml: Option<f64>,
+    pub grinder_enabled: Option<bool>,
+    pub grind_size: Option<f64>,
+    pub rpm: Option<f64>,
+    pub bypass_enabled: Option<bool>,
+    pub bypass_ml: Option<f64>,
+    pub bypass_temp_c: Option<f64>,
+}
+
+pub struct XbloomPour {
+    pub volume_ml: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub flow_ml_s: Option<f64>,
+    pub pattern: Option<Pattern>,
+    pub pause_s: Option<f64>,
+    pub vibrate_before: Option<bool>,
+    pub vibrate_after: Option<bool>,
+}
+
+pub enum Storage {
+    Library,
+    Daily,
+}
+
+pub enum Model {
+    Studio,
+    Original,
+}
+
+pub enum CupType {
+    XPod,
+    Omni,
+    Other,
+}
+
+pub enum Pattern {
+    Center,
+    Spiral,
+    Circle,
+}
+#+end_src
+
+同步时，手机把服务器配方的 ~data.brewing~ 和 ~data.pours~ 组装成 ~data.parameters~ 。~pours~ 按注水顺序排列。~Option::None~ 对应现有协议中的 ~null~ ，可据此区分缺失的数值和实际的零值。枚举按协议值解析，例如 ~xpod~ 对应 ~CupType::XPod~ 。 [[file:control-center-services.org::*xBloom 模块][配方协议]]
+
+* 配方搜索
+
+~query~ 用于按名称或咖啡豆描述找到一条配方。参与匹配的字段如下。
+
+| 字段 | 可输入的内容 |
+|------+--------------|
+| ~title~ | 配方名称，可输入全名或其中一部分 |
+| ~tags~ | 单个配方标签，如「浅烘」「15克」 |
+| ~coffee~ | 咖啡豆名称 |
+| ~roaster~ | 烘焙商名称 |
+| ~origin~ | 国家、产区或庄园，取配方实际填写的内容 |
+| ~process~ | 处理法，如「水洗」「日晒」 |
+| ~flavor_notes~ | 风味描述，如「烤苹果」「巧克力」 |
+
+去掉关键词首尾的空白。空关键词返回本地全部配方。非空关键词按完整字符串进行字面子串匹配，忽略大小写，保留词间空格。任一字段或任一单独标签包含完整关键词即命中。每条配方只返回一次，沿用下载时的列表顺序。
+
+例如，现有配方「Peet's Coffee 秘鲁 卡哈玛卡」可以用「peet's」匹配名称，用「卡哈玛卡」匹配名称或产地，用「水洗」匹配处理法，也可以用「烤苹果」匹配风味。「15克」按配方中已有的标签匹配。冲煮参数通过配方详情查看。
+
+* 咖啡日志
+
+手机端 ~xbloom~ 模块将日志保存为 ~cofee/brew-logs/YYYY-MM-DD.json~ 。文件名使用新增记录时，按手机本地时区换算的实际冲煮日期。同一天的记录保存在同一个 JSON 数组中。追加备注时更新原文件，写入完成后原子替换。日志属于当前手机，可离线操作，切换电脑或刷新配方库后仍可查询。日志标题以保存时的 ~title~ 为准。
+
+#+begin_src rust
+pub struct NewBrewLog {
+    pub title: String,
+    pub brewed_at: u64,
+    pub method: BrewMethod,
+    pub recipe_snapshot: Option<XbloomRecipe>,
+    pub used_parameters: Option<BrewParameters>,
+}
+
+pub struct BrewLog {
+    pub id: String,
+    pub title: String,
+    pub brewed_at: u64,
+    pub method: BrewMethod,
+    pub recipe_snapshot: Option<XbloomRecipe>,
+    pub used_parameters: Option<BrewParameters>,
+    pub notes: Vec<BrewNote>,
+}
+
+pub enum BrewMethod {
+    Studio,
+    Manual,
+}
+
+pub struct BrewNote {
+    pub text: String,
+    pub added_at: u64,
+}
+#+end_src
+
+- ~add_brew_log(input)~ 每次成功调用保存一条冲煮记录，由模块分配稳定的日志 ID，返回已落盘的记录。~brewed_at~ 表示实际冲煮时间，手冲可以补录过去的时间。机器流程在确认进入研磨或注水后，提交冲煮前选定的配方和最终采用的参数。名称为空或时间无效时返回 ~XbloomError::InvalidInput~ 。
+- ~brew_logs(limit)~ 按冲煮时间倒序返回本机最近的日志，最多返回 ~limit~ 条。同一时间按日志 ID 排序。~limit~ 为零或没有日志时返回空列表。
+- ~add_brew_note(log_id, text)~ 向指定日志追加一条备注，模块记录添加时间，返回更新后的日志。已有备注按追加顺序保留。去掉首尾空白后文本为空时返回 ~XbloomError::InvalidInput~ ，日志不存在时返回 ~XbloomError::NotFound~ 。
+
+时间字段使用 Unix 毫秒。新增日志和追加备注均在本地保存成功后返回 ~Ok~ ，存储失败返回 ~XbloomError::Storage~ 。~sync()~ 的同步对象为配方库。
+
+~recipe_snapshot~ 保存选定配方的完整副本，含 Org ID 和当时的配方数据。配方后来修改或从配方库移除时，历史日志仍读取保存时的副本。未使用配方的手冲可将其留空。
+
+~used_parameters~ 和 ~recipe_snapshot.data.parameters~ 共用 ~BrewParameters~ 。直接使用配方冲煮时，日志将配方参数的副本记为本次采用的参数。临时调整水温、研磨或注水时，日志在 ~recipe_snapshot~ 保存调整前的完整配方，在 ~used_parameters~ 保存调整后实际采用的整套参数。调整仅随本次日志保存。手冲补录时可留空，已知的参数可以录入。
+
+* 首页展示
+
+首页调用 ~brewLogs(50)~ 读取本机最近的冲煮日志，用 ~recipe_snapshot.id~ 匹配当前配方库，并按返回顺序取每个配方的第一条记录。历史冲煮详情待接入时使用该日志自己的 ~recipe_snapshot~ 和 ~used_parameters~ 。
+
+有匹配记录时，首页使用「常用配方」标题，第一条作为「最近冲煮」主卡，其余按最近冲煮时间展示。没有匹配记录时，首页标题用「配方」，按下载顺序取第一条作为主卡。首页主卡保留设计稿的咖啡豆摄影、摘要和「查看配方」入口，主卡下方最多展示四条。「全部配方」使用同一搜索接口。咖啡机状态需要实时设备数据，首版用「同步配方」操作占用页头右侧位置。
+
+* 验收条件
+
+- 全部配方可按名称片段、标签、产地、处理法和风味搜索，点开任一配方可以看到完整参数。
+- 离线重开仍可查看首页、列表和详情。尚未下载与已下载空列表有各自的状态。
+- 下载失败时仍可打开原有配方。切换电脑时读取新选中电脑的本地快照。
+- 请求记录中只有 ~sync()~ 调用电脑的 ~GET /xbloom/recipes~ 。首页、搜索及详情在本地完成。
+- 离线新增日志并追加多条备注后，重开应用仍能按冲煮时间倒序列出最近的日志。刷新配方后，已有日志及备注仍可读取。
+- 使用配方临时调整冲煮参数时，日志同时保留原配方和实际采用的参数。之后修改或移除配方，重开这条日志仍能看到两份历史数据。
+- 首页主卡和其他配方由配方缓存和本机日志组装。

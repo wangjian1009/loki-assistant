@@ -4,8 +4,8 @@ import { sharedApplication } from '../app/SharedApplication'
 
 export default class CoffeeAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    AppStorage.setOrCreate('lokiCoffeeDirectory', this.context.filesDir + '/cofee')
     AppStorage.setOrCreate('lokiApplication', sharedApplication(this.context.filesDir))
+    AppStorage.setOrCreate('lokiXbloomDirectory', this.context.filesDir + '/cofee')
     windowStage.loadContent('pages/Coffee').then(() => {
       windowStage.getMainWindowSync().setWindowSystemBarProperties({
         statusBarColor: '#F6F1E8', statusBarContentColor: '#2C241D',

@@ -171,8 +171,22 @@ export interface AgentShellConversationChange {
   message: string | null
 }
 
-export interface CoffeeBrewing {
-  cup_type: string | null
+export type XbloomModel = 'studio' | 'original'
+export type XbloomCupType = 'xpod' | 'omni' | 'other'
+export type XbloomPattern = 'center' | 'spiral' | 'circle'
+
+export interface RecipeSummary {
+  id: string
+  title: string
+  model: XbloomModel | null
+  cup_type: XbloomCupType | null
+  dose_g: number | null
+  water_ml: number | null
+  pour_count: number
+}
+
+export interface XbloomBrewing {
+  cup_type: XbloomCupType | null
   dose_g: number | null
   water_ratio: number | null
   water_ml: number | null
@@ -183,52 +197,91 @@ export interface CoffeeBrewing {
   bypass_ml: number | null
   bypass_temp_c: number | null
 }
-export interface CoffeePour {
+
+export interface XbloomPour {
   volume_ml: number | null
   temperature_c: number | null
   flow_ml_s: number | null
-  pattern: string | null
+  pattern: XbloomPattern | null
   pause_s: number | null
   vibrate_before: boolean | null
   vibrate_after: boolean | null
 }
-export interface CoffeeRecipeData {
+
+export interface BrewParameters {
+  brewing: XbloomBrewing
+  pours: XbloomPour[]
+}
+
+export interface XbloomRecipeData {
   title: string
-  model: string | null
-  brewing: CoffeeBrewing
-  pours: CoffeePour[]
+  url: string | null
+  tags: string[]
+  model: XbloomModel | null
+  coffee: string | null
+  roaster: string | null
+  origin: string | null
+  process: string | null
+  flavor_notes: string | null
+  parameters: BrewParameters
 }
-export interface CoffeeRecipe {
+
+export interface XbloomRecipe {
   id: string
-  storage: string
-  revision: string
-  data: CoffeeRecipeData
+  storage: 'library' | 'daily'
+  region: string | null
+  source: string | null
+  saved_on: string | null
+  based_on_id: string | null
+  data: XbloomRecipeData
 }
-export interface CoffeeBrewEntry {
-  id: string
+
+export type BrewMethod = 'studio' | 'manual'
+
+export interface NewBrewLog {
+  title: string
   brewed_at: number
-  method: 'studio' | 'manual'
-  recipe_id: string | null
+  method: BrewMethod
+  recipe_snapshot?: XbloomRecipe | null
+  used_parameters?: BrewParameters | null
+}
+
+export interface BrewNote {
+  text: string
+  added_at: number
+}
+
+export interface BrewLog {
+  id: string
   title: string
-  note: string | null
+  brewed_at: number
+  method: BrewMethod
+  recipe_snapshot: XbloomRecipe | null
+  used_parameters: BrewParameters | null
+  notes: BrewNote[]
 }
-export interface CoffeeSnapshot {
-  recipes: CoffeeRecipe[]
-  entries: CoffeeBrewEntry[]
-  pending: number
+
+export interface XbloomSyncSummary {
+  recipe_count: number
+  changed: boolean
 }
-export interface CoffeeLocalError {
-  kind: 'storage' | 'input'
-  message: string
+
+export interface XbloomSuccess<T> {
+  kind: 'ok'
+  data: T
 }
-export interface CoffeeRemoteError {
+
+export interface XbloomRemoteError {
   kind: 'remote'
   error: ResponsError
 }
-export interface CoffeeResult {
-  snapshot?: CoffeeSnapshot
-  error?: CoffeeLocalError | CoffeeRemoteError
+
+export interface XbloomLocalError {
+  kind: 'invalid_input' | 'not_found' | 'storage'
+  message: string
 }
+
+export type XbloomResult<T> = XbloomSuccess<T> | XbloomLocalError | XbloomRemoteError
 
 export interface CachedAttachment {
   path: string
@@ -246,8 +299,8 @@ export class Workspace {
   private constructor()
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
+  openXbloom(directory: string): Xbloom
   openMail(): Mail
-  openCoffee(directory: string): Coffee
   openAlert(): Alert
   openSlack(): Slack
   openAgentShell(): AgentShell
@@ -302,18 +355,14 @@ export class Slack {
   markRead(endpointId: string, conversationId: string, throughTs: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
 }
 
-export class Coffee {
+export class Xbloom {
   private constructor()
-  snapshot(endpoint: string): Promise<CoffeeResult>
-  sync(endpoint: string): Promise<CoffeeResult>
-  saveRecipe(endpoint: string, id: string | null, recipe: CoffeeRecipeData): Promise<CoffeeResult>
-  recordManual(endpoint: string, recipeId: string | undefined | null, title: string, note?: string | undefined | null): Promise<CoffeeResult>
-  brew(endpoint: string, recipeId: string, write: (bytes: Uint8Array) => Promise<boolean>, read: (timeout: number) => Promise<Uint8Array | null>, ready: () => void, complete: (result: CoffeeResult) => void): CoffeeBrew
-}
-
-export class CoffeeBrew {
-  private constructor()
-  cancel(): void
+  search(query: string): Promise<XbloomResult<RecipeSummary[] | null>>
+  recipe(id: string): Promise<XbloomResult<XbloomRecipe | null>>
+  sync(): Promise<XbloomResult<XbloomSyncSummary>>
+  addBrewLog(input: NewBrewLog): Promise<XbloomResult<BrewLog>>
+  brewLogs(limit: number): Promise<XbloomResult<BrewLog[]>>
+  addBrewNote(logId: string, text: string): Promise<XbloomResult<BrewLog>>
 }
 
 export class AgentShell {

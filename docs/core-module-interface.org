@@ -188,7 +188,9 @@ impl SseEvent for SyncEvent {
 }
 #+end_src
 
-** xBloom 同步
+** xBloom 配方查询与同步
+
+~GET /xbloom/recipes~ 声明 ~access = "paired"~ ，使用协议版本 1。已绑定设备通过 Network 查询包含完整配方数据的列表，再按 Org ID 选取单条配方。 [[file:control-center-services.org::*xBloom 模块][xBloom 配方协议]]
 
 ~POST /xbloom/sync~ 属于 ~xbloom~ 模块，声明 ~access = "paired"~ 。手机通过 Network 提交待同步配方和冲煮日志，再用服务返回的快照更新本地副本。Emacs 维护 Org 配方及版本校验，services 维护按 UUID 去重的冲煮日志。 [[file:control-center-services.org::*手机同步][xBloom 同步协议]]
 

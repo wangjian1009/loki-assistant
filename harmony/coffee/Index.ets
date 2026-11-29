@@ -1,1 +1,1 @@
-export { CoffeeCard, CoffeeHistory, CoffeeScreen } from './src/main/ets/CoffeeScreen'
+export { CoffeeCard, CoffeeListItem, CoffeeScreen } from './src/main/ets/CoffeeScreen'

@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -14,6 +14,10 @@ use crate::modules::{
     emacs::{
         config::EmacsConfig,
         service::{CommandOutput, CommandRunner, EmacsService, ServiceFuture},
+    },
+    network::remote::{
+        DispatchRequest, HttpDispatcher, QueryParameter, RequestContext, RequestDispatcher,
+        ResponseMode,
     },
     notification::NotificationService,
     status::StatusService,
@@ -56,10 +60,6 @@ impl CommandRunner for Runner {
                         false
                     );
                     json!({"recipe":recipe,"indexed":true})
-                }
-                "get" => {
-                    assert_eq!(request["id"], "日记配方");
-                    recipe
                 }
                 "update" => {
                     assert_eq!(request["id"], "日记配方");
@@ -123,7 +123,6 @@ async fn recipe_routes_forward_structured_data_to_emacs() {
             Value::Null,
             StatusCode::OK,
         ),
-        ("GET", &detail, Value::Null, StatusCode::OK),
         (
             "POST",
             "/xbloom/recipes",
@@ -160,7 +159,77 @@ async fn recipe_routes_forward_structured_data_to_emacs() {
         assert_eq!(recipe["id"], "日记配方");
         assert_eq!(recipe["data"]["brewing"]["dose_g"], 15.5);
         assert_eq!(recipe["data"]["brewing"]["grinder_enabled"], false);
+        assert_eq!(recipe["data"]["pours"][0]["volume_ml"], 51.0);
+        assert_eq!(recipe["data"]["pours"][0]["pause_s"], 0.0);
     }
+}
+
+#[tokio::test]
+async fn paired_device_can_read_complete_recipe_list_while_writes_are_local() {
+    let router = service(None).router();
+    let dispatcher = HttpDispatcher::new(move || Some(router.clone()));
+    let peer_id = iroh::SecretKey::generate().public();
+    let detail = "/xbloom/recipes/%E6%97%A5%E8%AE%B0%E9%85%8D%E6%96%B9";
+    for (method, path, query, status) in [
+        (
+            Method::GET,
+            "/xbloom/recipes",
+            vec![QueryParameter {
+                name: "q".into(),
+                value: "咖啡".into(),
+            }],
+            StatusCode::OK,
+        ),
+        (
+            Method::POST,
+            "/xbloom/recipes",
+            vec![],
+            StatusCode::FORBIDDEN,
+        ),
+        (Method::PUT, detail, vec![], StatusCode::FORBIDDEN),
+    ] {
+        let response = dispatcher
+            .dispatch(
+                RequestContext {
+                    request_id: uuid::Uuid::new_v4(),
+                    peer_id,
+                },
+                DispatchRequest {
+                    method,
+                    path: path.into(),
+                    query,
+                    body: None,
+                    response_mode: ResponseMode::Json,
+                },
+            )
+            .await;
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            let recipe = &payload["recipes"][0];
+            assert_eq!(recipe["id"], "日记配方");
+            assert_eq!(recipe["data"]["brewing"]["dose_g"], 15.5);
+            assert_eq!(recipe["data"]["pours"][0]["volume_ml"], 51.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn recipe_detail_get_is_unavailable_on_local_router() {
+    let response = service(None)
+        .router()
+        .oneshot(
+            Request::get("/xbloom/recipes/daily")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(payload["error"]["code"], "method-not-allowed");
 }
 
 #[tokio::test]

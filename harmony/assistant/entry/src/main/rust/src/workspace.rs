@@ -1,9 +1,9 @@
 #[cfg(target_env = "ohos")]
 use crate::agent_conversations::ConversationSubscriptions;
 use crate::{
-    coffee::Coffee,
     network::{AutoBinding, BindingState, InvalidRequestReason, Network, ResponsError, Service},
     storage,
+    xbloom::Xbloom,
 };
 use loki_service_proxy::{
     agent_shell::{AgentShell, AgentShellSession},
@@ -96,7 +96,7 @@ pub struct Workspace {
     network: Arc<Network>,
     proxy: Arc<ServiceProxy>,
     mail: Mail,
-    coffee: Mutex<Option<Arc<Coffee>>>,
+    xbloom: Mutex<Option<Arc<Xbloom>>>,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
     storage: Mutex<(PathBuf, storage::Store)>,
@@ -131,9 +131,9 @@ impl Workspace {
                 runtime.handle().clone(),
             )),
             network,
-            coffee: Mutex::new(None),
             proxy,
             mail,
+            xbloom: Mutex::new(None),
             storage: Mutex::new((path, store)),
             executor: runtime.handle().clone(),
             runtime: Mutex::new(Some(runtime)),
@@ -213,21 +213,21 @@ impl Workspace {
         self.proxy.set_local_network_available(available);
     }
 
-    pub fn open_mail(&self) -> Mail {
-        self.mail.clone()
+    pub fn open_xbloom(&self, directory: PathBuf) -> Result<Arc<Xbloom>, String> {
+        let mut module = self.xbloom.lock().unwrap();
+        if let Some(xbloom) = module.as_ref() {
+            if xbloom.directory() != directory {
+                return Err("xBloom 模块已使用另一个本地目录".into());
+            }
+            return Ok(xbloom.clone());
+        }
+        let xbloom = Arc::new(Xbloom::new(self.proxy.clone(), directory));
+        *module = Some(xbloom.clone());
+        Ok(xbloom)
     }
 
-    pub fn open_coffee(&self, directory: PathBuf) -> Result<Arc<Coffee>, String> {
-        let mut module = self.coffee.lock().unwrap();
-        if let Some(coffee) = module.as_ref() {
-            if coffee.directory() != directory {
-                return Err("咖啡模块已使用另一个本地目录".into());
-            }
-            return Ok(coffee.clone());
-        }
-        let coffee = Arc::new(Coffee::new(self.proxy.clone(), directory));
-        *module = Some(coffee.clone());
-        Ok(coffee)
+    pub fn open_mail(&self) -> Mail {
+        self.mail.clone()
     }
 
     pub fn open_alert(&self) -> Alert {

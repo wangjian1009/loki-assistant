@@ -437,7 +437,6 @@
                  (list (cons 'result
                              (pcase (plist-get request :operation)
                                ("list" (loki-assistant-xbloom-service--list request))
-                               ("get" (car (loki-assistant-xbloom-service--find (plist-get request :id))))
                                ("create" (loki-assistant-xbloom-service--create (plist-get request :info)))
                                ("update" (loki-assistant-xbloom-service--update
                                           (plist-get request :id) (plist-get request :recipe)))

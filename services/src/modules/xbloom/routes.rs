@@ -14,9 +14,7 @@ use uuid::Version;
 
 use super::{
     XbloomService,
-    protocol::{
-        self, Change, Create, Detail, Failure, List, Recipe, Request, Saved, Sync, Synced, Update,
-    },
+    protocol::{self, Change, Create, Failure, List, Recipe, Request, Saved, Sync, Synced, Update},
     service::Error,
 };
 use crate::{
@@ -62,7 +60,7 @@ impl XbloomService {
     id = "list-recipes",
     method = "GET",
     path = "/xbloom/recipes",
-    access = "local",
+    access = "paired",
     summary = "查询 xBloom 咖啡配方",
     description = "协议版本 1，一次返回 Org 配方库和日记中符合 q 的全部配方。"
 )]
@@ -83,26 +81,6 @@ async fn list(
         })
         .await?;
     Ok(reply(result))
-}
-
-#[loki_api(
-    module = "xbloom",
-    mount = "XbloomService",
-    id = "get-recipe",
-    method = "GET",
-    path = "/xbloom/recipes/{id}",
-    access = "local",
-    summary = "读取 xBloom 咖啡配方",
-    description = "协议版本 1，按 Org ID 读取库中或日记中的配方。"
-)]
-async fn get(
-    State(service): State<XbloomService>,
-    id: Result<Path<String>, PathRejection>,
-) -> Result<Json<protocol::Response<Detail>>, Response> {
-    let id = path_id(id)?;
-    let recipe: Recipe = service.reply(Request::Get { id: id.clone() }).await?;
-    verify_id(&recipe, &id)?;
-    Ok(reply(Detail { recipe }))
 }
 
 #[loki_api(

@@ -106,8 +106,7 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | GET | ~/doc/read-later/entries~ | 查询未读网页链接 |
 | POST | ~/doc/read-later/entries/{id}/read~ | 按稍后阅读标识标记已读 |
 | DELETE | ~/doc/read-later/entries/{id}~ | 删除整个稍后阅读条目 |
-| GET | ~/xbloom/recipes~ | 查询 Org 配方库和日记中的配方 |
-| GET | ~/xbloom/recipes/{id}~ | 按 Org ID 查询结构化配方 |
+| GET | ~/xbloom/recipes~ | 本机和已绑定设备可查询 Org 配方库和日记中的配方 |
 | POST | ~/xbloom/recipes~ | 在当天日记中新建配方 |
 | PUT | ~/xbloom/recipes/{id}~ | 修改日记配方 |
 | POST | ~/xbloom/sync~ | 与已绑定设备同步配方和冲煮日志 |
@@ -593,12 +592,11 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 
 * xBloom 模块
 
-~/xbloom/recipes~ 下的接口供本机调用。~POST /xbloom/sync~ 允许本机和已绑定设备调用。配方操作通过 Emacs gateway 交给 ~loki-assistant-xbloom-service~ 。Emacs 从 Org-roam 索引按文件级标签 ~xbloom-lib~ 找到配方库文件，并从 ~org-roam-dailies-directory~ 枚举日记文件。Emacs 读取磁盘上已保存的 Org 内容，解析带 ~ID~ 及“冲煮参数”和“分段注水”子标题的条目。配方库使用一级标题，带 ~noexport~ 标签的模板条目会被跳过。 [[file:xbloom-recipes.org][Org 配方格式]]
+本机和已绑定设备可调用 ~GET /xbloom/recipes~ 和 ~POST /xbloom/sync~ 。~POST /xbloom/recipes~ 和 ~PUT /xbloom/recipes/{id}~ 仅供本机调用。配方操作通过 Emacs gateway 交给 ~loki-assistant-xbloom-service~ 。Emacs 从 Org-roam 索引按文件级标签 ~xbloom-lib~ 找到配方库文件，并从 ~org-roam-dailies-directory~ 枚举日记文件。Emacs 读取磁盘上已保存的 Org 内容，解析带 ~ID~ 及“冲煮参数”和“分段注水”子标题的条目。配方库使用一级标题，带 ~noexport~ 标签的模板条目会被跳过。 [[file:xbloom-recipes.org][Org 配方格式]]
 
 ** 查询
 
-- ~GET /xbloom/recipes~ 在一次响应中返回 ~api_version~ 和包含全部匹配项的 ~recipes~ 数组。日记配方排在前面，随后为库配方。可用 ~q~ 在标题、标签、咖啡豆、烘焙商、产地、处理法和风味中查找子串。
-- ~GET /xbloom/recipes/{id}~ 返回 ~api_version~ 和 ~recipe~ 。~id~ 为 Org ID。
+~GET /xbloom/recipes~ 在一次响应中返回 ~api_version~ 和包含全部匹配项的 ~recipes~ 数组。数组中的每条配方均包含详细字段，可按 Org ID 从列表中选取单条配方。日记配方排在前面，随后为库配方。可用 ~q~ 在标题、标签、咖啡豆、烘焙商、产地、处理法和风味中查找子串。
 
 每条 ~recipe~ 含以下字段。
 
