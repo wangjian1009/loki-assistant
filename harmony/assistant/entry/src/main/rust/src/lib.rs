@@ -6,7 +6,7 @@ mod workspace;
 pub use workspace::{Workspace, WorkspaceOptions};
 
 #[cfg(target_env = "ohos")]
-mod agent_shell_images;
+mod agent_shell_attachments;
 #[cfg(target_env = "ohos")]
 mod napi;
 

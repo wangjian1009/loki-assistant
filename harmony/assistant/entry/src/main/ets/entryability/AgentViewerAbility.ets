@@ -16,7 +16,7 @@ export default class AgentViewerAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    AppStorage.setOrCreate('lokiAgentImageCache', this.context.cacheDir)
+    AppStorage.setOrCreate('lokiAgentAttachmentCache', this.context.cacheDir)
     AppStorage.setOrCreate('lokiApplication', sharedApplication(this.context.filesDir))
     windowStage.loadContent('pages/AgentViewer').then(() => {
       windowStage.getMainWindowSync().setWindowBackgroundColor(PAGE_BACKGROUND)

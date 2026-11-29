@@ -81,6 +81,30 @@ fn looks_like_org(fragment: &str) -> bool {
     org_marker || single_star_heading && org_list
 }
 
+fn local_file_link(value: &str) -> bool {
+    if value.starts_with("file:") {
+        return true;
+    }
+    if value.starts_with(['#', '?']) || value.starts_with("//") || value.contains(':') {
+        return false;
+    }
+    value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('/')
+        || value.rsplit('/').next().is_some_and(|name| {
+            name.rsplit_once('.')
+                .is_some_and(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
+        })
+}
+
+fn encode_target(value: &str) -> String {
+    value
+        .as_bytes()
+        .iter()
+        .map(|b| format!("%{b:02X}"))
+        .collect()
+}
+
 fn sanitize(html: &str) -> String {
     // 会话内容来自远端。保留结构与代码语言，禁止原始脚本、外部图片加载和危险链接。
     let clean = ammonia::Builder::default()
@@ -88,14 +112,13 @@ fn sanitize(html: &str) -> String {
         .add_url_schemes(["file"])
         .attribute_filter(|tag, attr, value| {
             let inline = tag == "img" && attr == "src";
-            let link = tag == "a"
-                && attr == "href"
-                && value.split(['?', '#']).next().is_some_and(|path| {
-                    let path = path.to_ascii_lowercase();
-                    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-                        .iter()
-                        .any(|ext| path.ends_with(ext))
-                });
+            let image_link = value.split(['?', '#']).next().is_some_and(|path| {
+                let path = path.to_ascii_lowercase();
+                [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                    .iter()
+                    .any(|ext| path.ends_with(ext))
+            });
+            let link = tag == "a" && attr == "href" && (local_file_link(value) || image_link);
             if inline || link {
                 if value.len() > 4096
                     || value.chars().any(char::is_control)
@@ -107,16 +130,9 @@ fn sanitize(html: &str) -> String {
                 {
                     return None;
                 }
-                let encoded = value
-                    .as_bytes()
-                    .iter()
-                    .map(|b| format!("%{b:02X}"))
-                    .collect::<String>();
+                let encoded = encode_target(value);
                 let mode = if inline { "inline" } else { "open" };
-                return Some(format!("https://loki-image.invalid/{mode}/{encoded}").into());
-            }
-            if attr == "href" && value.starts_with("file:") {
-                return None;
+                return Some(format!("https://loki-attachment.invalid/{mode}/{encoded}").into());
             }
             Some(value.into())
         })
@@ -133,10 +149,10 @@ fn sanitize(html: &str) -> String {
         let Some(end) = image.find('>') else { break };
         let tag = &image[..=end];
         if let Some(source) = tag
-            .split_once("src=\"https://loki-image.invalid/inline/")
+            .split_once("src=\"https://loki-attachment.invalid/inline/")
             .and_then(|(_, src)| src.split('"').next())
         {
-            output.push_str("<a href=\"https://loki-image.invalid/open/");
+            output.push_str("<a href=\"https://loki-attachment.invalid/open/");
             output.push_str(source);
             output.push_str("\">");
             output.push_str(tag);
@@ -187,14 +203,68 @@ mod tests {
         );
         assert!(
             markdown("![图](image.png) [大图](image.png)")
-                .contains("https://loki-image.invalid/inline/")
+                .contains("https://loki-attachment.invalid/inline/")
         );
-        assert!(markdown("[大图](image.png)").contains("https://loki-image.invalid/open/"));
+        assert!(markdown("[大图](image.png)").contains("https://loki-attachment.invalid/open/"));
         assert!(render("* 标题\n- 列表").contains("<h1>标题</h1>"));
         assert!(render("* 甲\n* 乙").contains("<li>甲</li>"));
         assert!(
             markdown("- 外层\n\n  ```org\n  * 标题\n  ```\n\n  后文")
                 .contains("</h1>\n<p>后文</p>\n</li>")
         );
+    }
+
+    #[test]
+    fn routes_local_attachment_links_without_changing_images_or_web_links() {
+        let html = markdown(
+            "[下载](./报告.org) [PDF](report.pdf) [网页](https://example.org/report.pdf) [节](#section) ![图](x.png)",
+        );
+        for file in ["./%E6%8A%A5%E5%91%8A.org", "report.pdf"] {
+            assert!(
+                html.contains(&format!(
+                    "https://loki-attachment.invalid/open/{}",
+                    encode_target(file)
+                )),
+                "{html}"
+            );
+        }
+        assert!(
+            html.contains("https://example.org/report.pdf") && html.contains("href=\"#section\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("https://loki-attachment.invalid/inline/"),
+            "{html}"
+        );
+        let html = org("[[file:notes/plan.org][计划]]");
+        assert!(
+            html.contains(&format!(
+                "https://loki-attachment.invalid/open/{}",
+                encode_target("notes/plan.org")
+            )),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn renders_distinct_targets_for_versions_with_the_same_filename() {
+        let old = format!("./.loki-attachments/{}/plan.org", "a".repeat(64));
+        let new = format!("./.loki-attachments/{}/plan.org", "b".repeat(64));
+        let markdown_html = markdown(&format!("[计划](file:{old})\n\n[计划](file:{new})"));
+        let org_html = org(&format!("[[file:{old}][计划]]\n\n[[file:{new}][计划]]"));
+        for path in [old, new] {
+            let prefix = "https://loki-attachment.invalid/open/";
+            assert!(
+                markdown_html.contains(&format!(
+                    "{prefix}{}",
+                    encode_target(&format!("file:{path}"))
+                )),
+                "{markdown_html}"
+            );
+            assert!(
+                org_html.contains(&format!("{prefix}{}", encode_target(&path))),
+                "{org_html}"
+            );
+        }
     }
 }

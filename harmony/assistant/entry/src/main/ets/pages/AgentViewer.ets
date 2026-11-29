@@ -1,6 +1,6 @@
 import { KeyboardAvoidMode } from '@kit.ArkUI'
 import { adjacentSessionIndex, AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
-  ViewerSessionPreview } from 'agent_viewer'
+  ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview } from 'agent_viewer'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationView,
   AgentShellSessionMetadata, AgentShellSessionOption, ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
@@ -39,7 +39,7 @@ struct AgentViewer {
   @State private conversationKey: number = 0
   @State private deviceStatus: string = 'inactive'
   @State private deviceReconnecting: boolean = false
-  @State private imagePreview: string = ''
+  @State private attachmentPreview: ViewerAttachmentPreview | null = null
   @State private pendingAction: SessionAction | '' = ''
   @State private sessionMetadata: AgentShellSessionMetadata | undefined = undefined
   @State private metadataLoading: boolean = false
@@ -125,8 +125,8 @@ struct AgentViewer {
       this.backInCreation()
       return true
     }
-    if (!this.imagePreview) return false
-    this.imagePreview = ''
+    if (!this.attachmentPreview) return false
+    this.attachmentPreview = null
     return true
   }
 
@@ -987,13 +987,13 @@ struct AgentViewer {
     }.accessibilityLevel('no')
   }
 
-  private readImage(source: string, session: string = this.selected): Promise<string> {
-    const directory = AppStorage.get<string>('lokiAgentImageCache')
+  private readAttachment(source: string, session: string = this.selected): Promise<ViewerAttachment> {
+    const directory = AppStorage.get<string>('lokiAgentAttachmentCache')
     const shell = this.shell
     if (!directory || !shell || !session || !this.deviceOnline()) {
       return Promise.reject(new Error('电脑未连接'))
     }
-    return shell.cacheImage(directory, session, source)
+    return shell.cacheAttachment(directory, session, source)
   }
 
   private openConversation(): void {
@@ -1031,9 +1031,9 @@ struct AgentViewer {
       case 'closed': {
         this.invalidateMetadata(session)
         this.resetModelPicker()
-        const directory = AppStorage.get<string>('lokiAgentImageCache')
+        const directory = AppStorage.get<string>('lokiAgentAttachmentCache')
         if (directory) {
-          this.shell?.clearSessionImages(directory, this.endpointId, session).catch(() => {})
+          this.shell?.clearSessionAttachments(directory, this.endpointId, session).catch(() => {})
         }
         this.conversationKey += 1
         this.notice = { text: '会话已关闭' }
@@ -1058,7 +1058,7 @@ struct AgentViewer {
         notice: this.notice.text,
         canRetry: this.notice.canRetry ?? false,
         connected: this.deviceOnline(),
-        preview: $imagePreview,
+        preview: $attachmentPreview,
         sessionActions: () => { this.sessionMenu() },
         connectionColor: deviceConnectionAppearance(this.deviceStatus).color,
         connectionLabel: deviceConnectionAppearance(this.deviceStatus).label,
@@ -1069,7 +1069,7 @@ struct AgentViewer {
         onSend: (value: string): Promise<string> => this.submit(value),
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
-        readImage: (source: string, session?: string): Promise<string> => this.readImage(source, session),
+        readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session),
         onRetry: (): void => { this.openConversation() } })
         .visibility(this.creationOpen || this.modelPickerOpen ? Visibility.None : Visibility.Visible)
       if (this.creationOpen) {

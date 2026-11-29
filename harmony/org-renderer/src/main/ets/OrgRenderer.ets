@@ -1,7 +1,7 @@
 import { webview } from '@kit.ArkWeb'
 import { fileIo } from '@kit.CoreFileKit'
 
-const IMAGE_PREFIX: string = 'https://loki-image.invalid/'
+const ATTACHMENT_PREFIX: string = 'https://loki-attachment.invalid/'
 
 const STYLES: string = `
   :root { color-scheme: dark; }
@@ -40,14 +40,14 @@ export struct OrgRenderer {
   @Prop @Watch('loadContent') subdued: boolean = false
   parse: (source: string, format: string) => string = () => ''
   readImage: (source: string) => Promise<string> = () => Promise.reject(new Error('图片不可用'))
-  onOpenImage: (source: string) => void = () => {}
+  onOpenAttachment: (source: string) => void = () => {}
   onContentReady: () => void = () => {}
   @State private failed: boolean = false
   private readonly controller: webview.WebviewController = new webview.WebviewController()
   private attached: boolean = false
 
   private interceptImage(url: string): WebResourceResponse | null {
-    const prefix = IMAGE_PREFIX + 'inline/'
+    const prefix = ATTACHMENT_PREFIX + 'inline/'
     if (!url.startsWith(prefix)) return null
     const response = new WebResourceResponse()
     response.setResponseIsReady(false)
@@ -108,11 +108,9 @@ export struct OrgRenderer {
         .onInterceptRequest(event => this.interceptImage(event?.request.getRequestUrl() ?? '') as WebResourceResponse)
         .onLoadIntercept(event => {
           const url = event?.data.getRequestUrl() ?? ''
-          if (url.startsWith(IMAGE_PREFIX)) {
-            const parts = url.substring(IMAGE_PREFIX.length).split('/')
-            if (parts.length === 2) {
-              try { this.onOpenImage(decodeURIComponent(parts[1])) } catch (_) {}
-            }
+          const prefix = ATTACHMENT_PREFIX + 'open/'
+          if (url.startsWith(prefix)) {
+            try { this.onOpenAttachment(decodeURIComponent(url.substring(prefix.length))) } catch (_) {}
             return true
           }
           return url !== 'about:blank' && url !== 'https://localhost/' && !url.startsWith('data:text/html')

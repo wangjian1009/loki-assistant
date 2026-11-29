@@ -555,7 +555,9 @@ Emacs 模块声明 ~paired~ JSON 接口 ~GET /agent-shell/projects~ 、 ~GET /ag
 
 ~PUT /agent-shell/sessions/{session_id}/model~ 是 Emacs 模块声明的 ~paired~ JSON 接口。请求以 ~model_id~ 指定模型，Agent 确认切换后返回完整会话元数据。结果未知时可重新查询元数据核对当前模型。 [[file:control-center-services.org::*Agent Shell 会话模型切换][Agent Shell 会话模型切换协议]]
 
-Emacs 模块通过 ~POST /agent-shell/sessions/{session_id}/messages~ 接收会话消息，通过 ~GET /agent-shell/sessions/{session_id}/image~ 读取会话引用的图片。两个接口的访问范围均为 ~paired~ ，会话标识与订阅接口一致。services 通过固定的 Emacs 入口处理这两种操作。消息接口的 HTTP 202 表示 Emacs 已接收消息，由 Agent Shell 按会话状态提交、引导或排队。 [[file:control-center-services.org::*Agent Shell 消息与图片][Agent Shell 消息与图片协议]]
+Emacs 模块通过 ~POST /agent-shell/sessions/{session_id}/messages~ 接收会话消息，通过 ~GET /agent-shell/sessions/{session_id}/attachment~ 下载会话引用的文件和图片。旧图片路径 ~GET /agent-shell/sessions/{session_id}/image~ 共用附件下载逻辑。三个接口的访问范围均为 ~paired~ ，会话标识与订阅接口一致。services 通过固定的 Emacs 入口处理。消息接口的 HTTP 202 表示 Emacs 已接收消息，由 Agent Shell 按会话状态提交、引导或排队。 [[file:control-center-services.org::*Agent Shell 消息与附件][Agent Shell 消息与附件协议]]
+
+会话流可为每条消息提供独立的本地附件版本。客户端打开时原样传递该消息链接中的 ~source~ ，由 Emacs 读取对应会话曾保存的文件内容。
 
 Emacs 模块声明 ~paired~ 会话操作 ~POST /agent-shell/sessions/{session_id}/restart~ 和 ~POST /agent-shell/sessions/{session_id}/clear-buffer~ 。路径使用相同的 buffer 名称，HTTP 202 表示 Emacs 已启动重启或完成缓冲区清空。现有订阅继续接收普通快照。 [[file:control-center-services.org::*Agent Shell 会话重启与缓冲区清空][Agent Shell 会话操作协议]]
 

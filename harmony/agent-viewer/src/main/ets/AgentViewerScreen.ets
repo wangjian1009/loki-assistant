@@ -1,8 +1,11 @@
 import { AnimatorResult } from '@kit.ArkUI'
+import { fileIo } from '@kit.CoreFileKit'
 import { OrgRenderer } from 'org_renderer'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentShellStatusIcon, agentShellAppearance } from './AgentShellStatusIcon'
 import { ComposerCommandRange, composerCommandAt, composerCommandReplacement } from './ComposerCommand'
+import { ConversationAttachmentPreview, ViewerAttachment, ViewerAttachmentPreview,
+  isPreviewImage } from './ConversationAttachmentPreview'
 import { ConversationImagePreview } from './ConversationImagePreview'
 import { ConversationRow, ViewerBlock, conversationRows } from './ConversationLayout'
 import { adjacentSessionIndex } from './SessionNavigation'
@@ -52,7 +55,8 @@ const COMPOSER_GAP: number = 16
 const HORIZONTAL_SWIPE_DISTANCE: number = 48
 
 @Component
-struct ImageDownloadProgress {
+struct AttachmentDownloadProgress {
+  @Prop label: string = '正在下载附件'
   @State private segmentOffset: number = 0
   private segmentAnimator?: AnimatorResult
 
@@ -73,7 +77,7 @@ struct ImageDownloadProgress {
 
   build() {
     Column({ space: 5 }) {
-      Text('正在下载图片').fontSize(12).fontColor(SECONDARY)
+      Text(this.label).fontSize(12).fontColor(SECONDARY)
       Stack({ alignContent: Alignment.Start }) {
         Row().width(32).height(3).borderRadius(2).backgroundColor(ACCENT)
           .translate({ x: this.segmentOffset })
@@ -122,11 +126,11 @@ class MessageRow {
 struct ConversationMessage {
   @ObjectLink row: MessageRow
   @Prop agentName: string = ''
-  @Prop imageStatus: boolean | undefined = undefined
-  readImage: (source: string) => Promise<string> = () => Promise.reject(new Error('图片不可用'))
+  @Prop attachmentStatus: boolean | undefined = undefined
+  readAttachment: (source: string) => Promise<ViewerAttachment> = () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   onToggle: (row: ConversationRow) => void = () => {}
-  onOpenImage: (rowId: string, source: string) => void = () => {}
+  onOpenAttachment: (rowId: string, source: string) => void = () => {}
   onContentReady: () => void = () => {}
   @State private inlineImageDownloads: number = 0
 
@@ -139,7 +143,9 @@ struct ConversationMessage {
   private async readInlineImage(source: string): Promise<string> {
     this.inlineImageDownloads += 1
     try {
-      return await this.readImage(source)
+      const attachment = await this.readAttachment(source)
+      if (!isPreviewImage(attachment.mime)) throw new Error('图片格式不受支持')
+      return attachment.path
     } finally {
       this.inlineImageDownloads -= 1
     }
@@ -169,16 +175,19 @@ struct ConversationMessage {
         if (this.row.content.text && !this.row.content.collapsed) {
           if (this.row.content.kind === 'assistant' || this.row.content.kind === 'thought' ||
             this.row.content.kind === 'tool' ||
-            (this.row.content.kind === 'user' && this.row.content.text.includes('![图片]('))) {
+            (this.row.content.kind === 'user' &&
+              (this.row.content.text.includes('![图片](') || this.row.content.text.includes('](file:')))) {
             OrgRenderer({ source: this.row.content.text, format: this.row.content.kind === 'user' ? 'markdown' : 'auto',
               subdued: this.row.content.foldable, parse: this.parseDocument,
               readImage: (source: string): Promise<string> => this.readInlineImage(source),
-              onOpenImage: (source: string): void => { this.onOpenImage(this.row.content.id, source) },
+              onOpenAttachment: (source: string): void => { this.onOpenAttachment(this.row.content.id, source) },
               onContentReady: (): void => { this.onContentReady() } })
-            if (this.inlineImageDownloads > 0 || this.imageStatus === true) {
-              ImageDownloadProgress()
-            } else if (this.imageStatus === false) {
-              Text('图片下载失败，重新点击可重试').fontSize(12).fontColor(RED)
+            if (this.attachmentStatus === true) {
+              AttachmentDownloadProgress()
+            } else if (this.inlineImageDownloads > 0) {
+              AttachmentDownloadProgress({ label: '正在下载图片' })
+            } else if (this.attachmentStatus === false) {
+              Text('附件下载或读取失败，重新点击可重试').fontSize(12).fontColor(RED)
             }
           } else {
             Text(this.row.content.text).width('100%').fontSize(15).fontColor(TEXT)
@@ -212,14 +221,15 @@ export struct AgentViewerScreen {
   @Prop connectionColor: string = SECONDARY
   @Prop connectionLabel: string = '离线'
   @Prop reconnecting: boolean = false
-  @Link preview: string
+  @Link preview: ViewerAttachmentPreview | null
   @BuilderParam sessionActions?: () => void
   onSelect: (id: string) => void = () => {}
   onRetry: () => void = () => {}
   onSend: (text: string) => Promise<string> = () => Promise.resolve('无法发送消息')
   onRequestCommands: () => void = () => {}
   onOpenModel: () => void = () => {}
-  readImage: (source: string, sessionId?: string) => Promise<string> = () => Promise.reject(new Error('图片不可用'))
+  readAttachment: (source: string, sessionId?: string) => Promise<ViewerAttachment> =
+    () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   @State private rows: MessageRow[] = []
   private readonly folds: Map<string, boolean> = new Map()
@@ -228,7 +238,7 @@ export struct AgentViewerScreen {
   @State private activeCommand: ComposerCommandRange | null = null
   @State private pendingMessages: string[] = []
   @State private sendError: string = ''
-  @State private imageDownloads: Map<string, boolean> = new Map()
+  @State private attachmentDownloads: Map<string, boolean> = new Map()
   @State private sessionOffset: number = 0
   @State private switchingTo: string = ''
   @State private slideDirection: number = 0
@@ -254,8 +264,8 @@ export struct AgentViewerScreen {
     this.activeCommand = null
     this.pendingMessages = []
     this.sendError = ''
-    this.imageDownloads = new Map()
-    this.preview = ''
+    this.attachmentDownloads = new Map()
+    this.preview = null
     this.refreshRows()
   }
 
@@ -314,18 +324,20 @@ export struct AgentViewerScreen {
     }
   }
 
-  private async openImage(rowId: string, source: string): Promise<void> {
-    if (this.imageDownloads.get(rowId) === true) return
+  private async openAttachment(rowId: string, source: string): Promise<void> {
+    if (this.attachmentDownloads.get(rowId) === true) return
     const key = this.conversationKey
-    this.imageDownloads.set(rowId, true)
+    this.attachmentDownloads.set(rowId, true)
     this.followLatest()
     try {
-      const path = await this.readImage(source)
+      const attachment = await this.readAttachment(source)
+      const orgSource = attachment.name.toLowerCase().endsWith('.org') ?
+        await fileIo.readText(attachment.path) : undefined
       if (key !== this.conversationKey) return
-      this.imageDownloads.delete(rowId)
-      this.preview = path
+      this.attachmentDownloads.delete(rowId)
+      if (!this.preview && !this.switchingTo) this.preview = { attachment, orgSource }
     } catch (_) {
-      if (key === this.conversationKey) this.imageDownloads.set(rowId, false)
+      if (key === this.conversationKey) this.attachmentDownloads.set(rowId, false)
     } finally {
       if (key === this.conversationKey) this.followLatest()
     }
@@ -508,7 +520,7 @@ export struct AgentViewerScreen {
             ListItem() {
               ConversationMessage({ row: row, agentName: this.agent(this.headerSession(false))?.name ?? '',
                 parseDocument: this.parseDocument,
-                readImage: (source: string): Promise<string> => this.readImage(source, row.previewSessionId) })
+                readAttachment: (source: string): Promise<ViewerAttachment> => this.readAttachment(source, row.previewSessionId) })
             }
           }, (row: MessageRow) => row.key)
         }.width('100%').layoutWeight(1)
@@ -533,10 +545,10 @@ export struct AgentViewerScreen {
       ForEach(this.rows, (row: MessageRow) => {
         ListItem() {
           ConversationMessage({ row: row, agentName: this.agent(this.sessionId)?.name ?? '',
-            imageStatus: this.imageDownloads.get(row.content.id),
-            readImage: this.readImage, parseDocument: this.parseDocument,
+            attachmentStatus: this.attachmentDownloads.get(row.content.id),
+            readAttachment: this.readAttachment, parseDocument: this.parseDocument,
             onToggle: (item: ConversationRow): void => { this.toggleFold(item) },
-            onOpenImage: (rowId: string, source: string): void => { this.openImage(rowId, source) },
+            onOpenAttachment: (rowId: string, source: string): void => { this.openAttachment(rowId, source) },
             onContentReady: (): void => { this.followLatest() } })
         }
       }, (row: MessageRow) => row.key)
@@ -695,7 +707,12 @@ export struct AgentViewerScreen {
         .accessibilityLevel(this.preview ? 'no-hide-descendants' : 'auto')
 
       if (this.preview) {
-        ConversationImagePreview({ source: this.preview, onClose: () => { this.preview = '' } })
+        if (isPreviewImage(this.preview.attachment.mime)) {
+          ConversationImagePreview({ source: this.preview.attachment.path, onClose: () => { this.preview = null } })
+        } else {
+          ConversationAttachmentPreview({ attachment: this.preview.attachment, orgSource: this.preview.orgSource,
+            parseDocument: this.parseDocument, onClose: () => { this.preview = null } })
+        }
       }
     }.width('100%').height('100%').backgroundColor(BACKGROUND)
   }

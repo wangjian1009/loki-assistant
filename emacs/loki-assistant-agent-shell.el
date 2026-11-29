@@ -40,7 +40,8 @@
 (autoload 'loki-assistant-agent-shell-restart-session "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-clear-buffer "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-close-session "loki-assistant-agent-shell-stream")
-(autoload 'loki-assistant-agent-shell-read-image "loki-assistant-agent-shell-stream")
+(autoload 'loki-assistant-agent-shell-read-attachment "loki-assistant-agent-shell-stream")
+(autoload 'loki-assistant-agent-shell-stream-capture-event "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-list-history "loki-assistant-agent-shell-history")
 (autoload 'loki-assistant-agent-shell-resume-session "loki-assistant-agent-shell-history")
 (require 'subr-x)
@@ -664,6 +665,8 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
   "记录 BUFFER 的 EVENT 结果并请求同步状态。"
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
+      (when (memq (map-elt event :event) '(input-submitted turn-complete session-restored))
+        (loki-assistant-agent-shell-stream-capture-event (map-elt event :event)))
       (pcase (map-elt event :event)
         ((or 'init-started 'session-selected 'input-submitted)
          (setq loki-assistant-agent-shell--outcome nil)
@@ -687,6 +690,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
 
 (defun loki-assistant-agent-shell--subscribe-status ()
   "订阅当前 Agent Shell buffer 的执行事件。"
+  (require 'loki-assistant-agent-shell-stream)
   (unless loki-assistant-agent-shell--status-subscription
     (let ((buffer (current-buffer)))
       (setq loki-assistant-agent-shell--status-subscription
@@ -711,6 +715,11 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
   (when (and (derived-mode-p 'agent-shell-mode) agent-shell--state)
     (loki-assistant-agent-shell--subscribe-status)
     (loki-assistant-status-trigger-sync)))
+
+(dolist (buffer (when (fboundp 'agent-shell-buffers) (agent-shell-buffers)))
+  (with-current-buffer buffer
+    (when agent-shell--state
+      (loki-assistant-agent-shell--subscribe-status))))
 
 (provide 'loki-assistant-agent-shell)
 

@@ -1038,10 +1038,11 @@ async fn agent_shell_images_forward_source_and_validate_bridge_data() {
 
     let png = STANDARD.encode(b"\x89PNG\r\n\x1a\n");
     let (emacs, runner, _) = service(vec![
-        conversation_reply(json!({"mime": "image/png", "data": png})),
+        conversation_reply(json!({"name": "图 片.png", "mime": "image/png", "data": png})),
         conversation_reply(Value::Null),
-        conversation_reply(json!({"mime": "image/jpeg", "data": png})),
-        conversation_reply(json!({"mime": "image/png", "data": "invalid"})),
+        conversation_reply(json!({"name": "图 片.png", "mime": "image/jpeg", "data": png})),
+        conversation_reply(json!({"name": "图 片.png", "mime": "image/png", "data": "invalid"})),
+        conversation_reply(json!({"name": "笔记.org", "mime": "text/org", "data": ""})),
         Ok(wire(json!({"result": "nil"}))),
     ]);
     let route = "/agent-shell/sessions/session/image";
@@ -1060,6 +1061,7 @@ async fn agent_shell_images_forward_source_and_validate_bridge_data() {
         (StatusCode::NOT_FOUND, Some("agent-shell-image-not-found")),
         (StatusCode::BAD_GATEWAY, Some("invalid-emacs-response")),
         (StatusCode::BAD_GATEWAY, Some("invalid-emacs-response")),
+        (StatusCode::NOT_FOUND, Some("agent-shell-image-not-found")),
         (StatusCode::SERVICE_UNAVAILABLE, Some("emacs-unavailable")),
     ] {
         let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
@@ -1075,9 +1077,51 @@ async fn agent_shell_images_forward_source_and_validate_bridge_data() {
     }
     for (_, args) in runner.calls.lock().unwrap().iter() {
         assert_conversation_lisp(args);
-        assert!(args[3].contains("loki-assistant-agent-shell-read-image name argument"));
+        assert!(args[3].contains("loki-assistant-agent-shell-read-attachment name argument"));
         assert!(args[3].contains(&STANDARD.encode(source)));
         assert!(!args[3].contains("example.invalid"));
+    }
+}
+
+#[tokio::test]
+async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let source = "file:本周 记录.org";
+    let data = STANDARD.encode("* 本周记录");
+    let (emacs, runner, _) = service(vec![
+        conversation_reply(json!({"name": "本周 记录.org", "mime": "text/org", "data": data})),
+        conversation_reply(Value::Null),
+        conversation_reply(json!({"name": "../secret.org", "mime": "text/org", "data": data})),
+    ]);
+    let route = "/agent-shell/sessions/session/attachment";
+    let (status, reply) = request(emacs.clone(), "GET", route, Value::Null).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"]["code"], "invalid-request");
+    assert!(runner.calls.lock().unwrap().is_empty());
+
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("source", source)
+        .finish();
+    let route = format!("{route}?{query}");
+    let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        reply,
+        json!({"api_version": "1", "name": "本周 记录.org", "mime": "text/org", "data": data})
+    );
+    for (expected, code) in [
+        (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
+        (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
+    ] {
+        let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
+        assert_eq!(status, expected);
+        assert_eq!(reply["error"]["code"], code);
+    }
+    for (_, args) in runner.calls.lock().unwrap().iter() {
+        assert_conversation_lisp(args);
+        assert!(args[3].contains("loki-assistant-agent-shell-read-attachment name argument"));
+        assert!(args[3].contains(&STANDARD.encode(source)));
     }
 }
 
@@ -1483,7 +1527,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 23);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 24);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1541,6 +1585,11 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "agent-shell-read-image",
                     "GET",
                     "/agent-shell/sessions/{session_id}/image",
+                ),
+                (
+                    "agent-shell-read-attachment",
+                    "GET",
+                    "/agent-shell/sessions/{session_id}/attachment",
                 ),
             ] {
                 let api = body["apis"]

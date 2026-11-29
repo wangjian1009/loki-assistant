@@ -23,6 +23,7 @@
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell--current-shell "agent-shell")
 (declare-function agent-shell--display-buffer "agent-shell")
+(declare-function agent-shell--parse-file-mentions "agent-shell")
 (declare-function agent-shell--prompt-input-start "agent-shell-prompt")
 (declare-function agent-shell--prompt-queue-enqueue "agent-shell-prompt-queue")
 (declare-function agent-shell--prompt-queue-process-next "agent-shell-prompt-queue")
@@ -38,7 +39,7 @@
 (defconst loki-assistant-agent-shell-stream--batch-size 20)
 (defconst loki-assistant-agent-shell-stream--journal-limit 128)
 (defconst loki-assistant-agent-shell-stream--revision-bits 17)
-(defconst loki-assistant-agent-shell-stream--image-limit (* 1024 1024))
+(defconst loki-assistant-agent-shell-stream--attachment-limit (* 1024 1024))
 
 (cl-defstruct loki-assistant-agent-shell-stream--state
   tick blocks (revision 0) snapshot-index (batches (make-hash-table :test #'eql)) epoch-end)
@@ -49,6 +50,85 @@
 (defvar-local loki-assistant-agent-shell-stream--clients nil)
 (defvar-local loki-assistant-agent-shell-stream--flush-timer nil)
 (defvar loki-assistant-agent-shell-stream--epoch-sequence nil)
+
+(defconst loki-assistant-agent-shell-stream--attachment-prefix "file:./.loki-attachments/")
+(defvar-local loki-assistant-agent-shell-stream--attachment-directory nil)
+(defvar-local loki-assistant-agent-shell-stream--attachment-versions nil)
+(defvar-local loki-assistant-agent-shell-stream--attachment-files nil)
+(defvar-local loki-assistant-agent-shell-stream--attachment-tick nil)
+(defvar-local loki-assistant-agent-shell-stream--attachment-timer nil)
+
+(defun loki-assistant-agent-shell-stream--clear-attachments (&rest _)
+  "释放当前会话保存的附件版本。"
+  (when loki-assistant-agent-shell-stream--attachment-timer
+    (cancel-timer loki-assistant-agent-shell-stream--attachment-timer))
+  (when loki-assistant-agent-shell-stream--attachment-directory
+    (ignore-errors (delete-directory loki-assistant-agent-shell-stream--attachment-directory t)))
+  (setq loki-assistant-agent-shell-stream--attachment-directory nil
+        loki-assistant-agent-shell-stream--attachment-versions nil
+        loki-assistant-agent-shell-stream--attachment-files nil
+        loki-assistant-agent-shell-stream--attachment-tick nil
+        loki-assistant-agent-shell-stream--attachment-timer nil))
+
+(defun loki-assistant-agent-shell-stream--local-reference-p (source)
+  "判断 SOURCE 是否可能是会话中的普通本地附件引用。"
+  (and (not (string-prefix-p loki-assistant-agent-shell-stream--attachment-prefix source))
+       (not (string-match-p "\\`\\(?:[#?]\\|//\\)" source))
+       (or (string-prefix-p "file:" source)
+           (not (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]*:" source)))))
+
+(defun loki-assistant-agent-shell-stream--version-attachment (key source)
+  "为消息 KEY 中的本地链接 SOURCE 保存首次导出的文件内容。"
+  (when (loki-assistant-agent-shell-stream--local-reference-p source)
+    (let ((reference (cons key source)))
+      (or (and loki-assistant-agent-shell-stream--attachment-versions
+               (gethash reference loki-assistant-agent-shell-stream--attachment-versions))
+          (ignore-errors
+            (when-let* ((file (loki-assistant-agent-shell-stream--local-attachment-path source))
+                        (data (loki-assistant-agent-shell-stream--local-attachment-bytes file))
+                        (name (file-name-nondirectory file)))
+              (unless loki-assistant-agent-shell-stream--attachment-directory
+                (setq loki-assistant-agent-shell-stream--attachment-directory
+                      (make-temp-file "loki-agent-attachments-" t)
+                      loki-assistant-agent-shell-stream--attachment-versions (make-hash-table :test #'equal)
+                      loki-assistant-agent-shell-stream--attachment-files (make-hash-table :test #'equal))
+                (add-hook 'kill-buffer-hook #'loki-assistant-agent-shell-stream--clear-attachments nil t)
+                (add-hook 'change-major-mode-hook #'loki-assistant-agent-shell-stream--clear-attachments nil t))
+              (let* ((directory loki-assistant-agent-shell-stream--attachment-directory)
+                     (token (secure-hash 'sha256 (format "%s\n%S" directory reference)))
+                     (version (concat loki-assistant-agent-shell-stream--attachment-prefix
+                                      token "/" (url-hexify-string name)))
+                     (snapshot (expand-file-name token directory))
+                     (coding-system-for-write 'no-conversion))
+                (write-region data nil snapshot nil 'silent nil 'excl)
+                (set-file-modes snapshot #o600)
+                (puthash version (cons name snapshot) loki-assistant-agent-shell-stream--attachment-files)
+                (puthash reference version loki-assistant-agent-shell-stream--attachment-versions))))))))
+
+(defconst loki-assistant-agent-shell-stream--local-link
+  (rx (or (seq "](" (or (seq "<" (group (+ (not (any ">\n")))) ">")
+                      (group (+ (or (not (any "()<> \t\n"))
+                                    (seq "(" (* (not (any "()\n"))) ")")))))
+               (or ")" (seq (+ (any " \t")) (any "\"'"))))
+          (seq "[[" (group (+ (not (any "]\n")))) "]" (any "[]")))))
+
+(defun loki-assistant-agent-shell-stream--version-links (key text)
+  "为消息 KEY 的 TEXT 改写本地附件链接，保留原有显示文字。"
+  (let ((position 0) (search-position 0) parts)
+    (while (string-match loki-assistant-agent-shell-stream--local-link text search-position)
+      (let* ((group (cond ((match-beginning 1) 1) ((match-beginning 2) 2) (t 3)))
+             (start (match-beginning group))
+             (end (match-end group))
+             (source (substring text start end)))
+        (setq search-position (match-end 0))
+        (when-let* ((version (save-match-data
+                              (loki-assistant-agent-shell-stream--version-attachment key source))))
+          (push (substring text position start) parts)
+          (push version parts)
+          (setq position end))))
+    (if parts
+        (apply #'concat (nreverse (cons (substring text position) parts)))
+      text)))
 
 (defun loki-assistant-agent-shell-stream--reset-revision (state)
   "为 STATE 启用新版本范围，避免重启后误用旧游标。"
@@ -79,6 +159,37 @@
         ((string-match-p "activity\\|tool\\|exec" id) "tool")
         (t "system")))
 
+(defun loki-assistant-agent-shell-stream--link-file-mentions (text)
+  "在已提交的用户正文 TEXT 中把可读取的文件引用导出为 Markdown 链接。"
+  (if (not (fboundp 'agent-shell--parse-file-mentions))
+      text
+    (let ((position 0) parts)
+      (dolist (mention (agent-shell--parse-file-mentions text))
+        (let* ((start (alist-get :start mention))
+               (end (alist-get :end mention))
+               (path (alist-get :path mention))
+               (source (and path (concat "file:" (url-hexify-string path))))
+               (known (and source loki-assistant-agent-shell-stream--attachment-versions
+                           (catch 'known
+                             (maphash (lambda (reference _version)
+                                        (when (equal (cdr reference) source)
+                                          (throw 'known t)))
+                                      loki-assistant-agent-shell-stream--attachment-versions))))
+               (file (and source (not known) (ignore-errors
+                                              (loki-assistant-agent-shell-stream--local-attachment-path source)))))
+          (when (or known file)
+            ;; Agent Shell 的起始位置有时包含 @ 前的一个字符。
+            (unless (eq (aref text start) ?@)
+              (setq start (1+ start)))
+            (push (substring text position start) parts)
+            (push (format "[%s](%s)"
+                          (replace-regexp-in-string "[][\\\\]" (lambda (match) (concat "\\" match))
+                                                    (file-name-nondirectory (or file path)) nil t)
+                          source)
+                  parts)
+            (setq position end))))
+      (apply #'concat (nreverse (cons (substring text position) parts))))))
+
 (defun loki-assistant-agent-shell-stream--user-text (start end &optional reconstruct)
   "导出 START 到 END 的用户文本及附件。RECONSTRUCT 恢复正文的 Markdown。"
   (let (parts)
@@ -99,7 +210,7 @@
                (t (buffer-substring-no-properties start next)))
               parts)
         (setq start next)))
-    (apply #'concat (nreverse parts))))
+    (loki-assistant-agent-shell-stream--link-file-mentions (apply #'concat (nreverse parts)))))
 
 (defun loki-assistant-agent-shell-stream--submitted-user-text (start end)
   "提取 START 到 END 中已冻结的提示正文，跳过提示符和 steer 标签。"
@@ -146,14 +257,15 @@
                 (when (or group (and indicator (not (string-empty-p title)) body))
                   (if (alist-get :collapsed state) t :json-false))))))))
 
-(defun loki-assistant-agent-shell-stream--blocks ()
-  "读取当前 Shell 已提交区域，保留会话的可读片段。"
+(defun loki-assistant-agent-shell-stream--blocks (&optional original-links)
+  "读取当前 Shell 已提交区域。ORIGINAL-LINKS 保留原始附件链接。"
   (save-restriction
     (widen)
     (let ((position (point-min))
           ;; 持久提示符与进程标记之后属于输入区。
           (end (or (ignore-errors (agent-shell--live-prompt-start))
-                   (when-let* ((process (get-buffer-process (current-buffer))))
+                   (when-let* ((process (get-buffer-process (current-buffer)))
+                               ((processp process)))
                      (marker-position (process-mark process)))
                    (point-min)))
           (counts (make-hash-table :test #'equal))
@@ -179,6 +291,8 @@
               (let* ((count (1+ (gethash id counts 0)))
                      (key (format "%s:%d" id count))
                      (parent (and group-id (gethash group-id groups)))
+                     (body (if original-links body
+                             (loki-assistant-agent-shell-stream--version-links key body)))
                      (offset 0)
                      (length (length body)))
                 (puthash id count counts)
@@ -198,6 +312,36 @@
                   (cl-incf offset loki-assistant-agent-shell-stream--block-size)))))
           (setq position next)))
       (nreverse rows))))
+
+(defun loki-assistant-agent-shell-stream--capture-attachments (buffer)
+  "保存 BUFFER 已提交消息引用的本地附件。"
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (unless (eql (buffer-modified-tick) loki-assistant-agent-shell-stream--attachment-tick)
+        (loki-assistant-agent-shell-stream--blocks)
+        (setq loki-assistant-agent-shell-stream--attachment-tick (buffer-modified-tick))))))
+
+(defun loki-assistant-agent-shell-stream--capture-attachments-later (buffer)
+  "在提交命令完成后保存 BUFFER 中刚提交的附件。"
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq loki-assistant-agent-shell-stream--attachment-timer nil)
+      (loki-assistant-agent-shell-stream--capture-attachments buffer))))
+
+(defun loki-assistant-agent-shell-stream-capture-event (event)
+  "处理当前会话中需要保存附件的 EVENT。"
+  (loki-assistant-agent-shell-stream--capture-attachments (current-buffer))
+  (when (and (eq event 'input-submitted)
+             (not loki-assistant-agent-shell-stream--attachment-timer))
+    (setq loki-assistant-agent-shell-stream--attachment-timer
+          (run-at-time 0 nil #'loki-assistant-agent-shell-stream--capture-attachments-later (current-buffer)))))
+
+(defun loki-assistant-agent-shell-stream--capture-rendered-attachments (state chunk)
+  "在 Agent Shell 绘制流式回复后保存已显示的附件。"
+  (when-let* ((body (map-elt chunk :body))
+              ((string-match-p (rx (any ")]")) body))
+              (buffer (map-elt state :buffer)))
+    (loki-assistant-agent-shell-stream--capture-attachments buffer)))
 
 (defun loki-assistant-agent-shell-stream--chunks (blocks)
   "将 BLOCKS 分成可发送的批次，空会话也生成一个批次。"
@@ -467,7 +611,10 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
         t))))
 
 (with-eval-after-load 'agent-shell
-  (advice-add 'agent-shell-restart :around #'loki-assistant-agent-shell-stream--follow-restart))
+  (advice-add 'agent-shell-restart :around #'loki-assistant-agent-shell-stream--follow-restart)
+  (advice-add 'agent-shell-clear-buffer :after #'loki-assistant-agent-shell-stream--clear-attachments)
+  (advice-add 'agent-shell--render-streamed-chunk :after
+              #'loki-assistant-agent-shell-stream--capture-rendered-attachments))
 
 (defun loki-assistant-agent-shell-stream--submit-with-draft (submit)
   "执行 SUBMIT 并将桌面草稿恢复到提交后的输入区。"
@@ -626,18 +773,33 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
               (error "unavailable")))))
     (json-encode (list (cons 'kind kind)))))
 
-(defun loki-assistant-agent-shell-stream--image-reference-p (source)
+(defun loki-assistant-agent-shell-stream--attachment-reference-p (source)
   "判断 SOURCE 是否是已提交会话中存在的链接目标。"
-  (let ((pattern (concat "\\(?:](<?\\|\\[\\[\\)"
-                         (regexp-opt (list source (concat "file:" source)))
-                         "\\(?:[>) \t]\\|\\]\\)"))
-        (tail ""))
+  (let* ((local (not (string-match-p "\\`https?://" source)))
+         ;; Markdown 渲染会对含有非 ASCII 字符的本地链接做 URL 编码。
+         (decoded (and local (loki-assistant-agent-shell-stream--decode-attachment-source source)))
+         (targets (list source))
+         (target (progn
+                   (when (and decoded (not (equal decoded source)))
+                     (push decoded targets))
+                   (when (and local (not (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]*:" source)))
+                     (setq targets (append targets (mapcar (lambda (path) (concat "file:" path)) targets))))
+                   (regexp-opt targets)))
+         (pattern (concat "\\(?:](" target "\\(?:)\\|[ \t]+[\"']\\)"
+                          "\\|](<" target ">\\(?:)\\|[ \t]+[\"']\\)"
+                          "\\|\\[\\[" target "\\]\\(?:\\[\\|\\]\\)\\)"))
+         (case-fold-search nil)
+         (tail ""))
     (cl-some (lambda (block)
                (let* ((chunk (alist-get 'text block))
                       (text (if (equal (alist-get 'kind block) "continuation") (concat tail chunk) chunk)))
                  (setq tail (substring text (max 0 (- (length text) (+ 16 (length source))))))
                  (string-match-p pattern text)))
-             (loki-assistant-agent-shell-stream--blocks))))
+             (loki-assistant-agent-shell-stream--blocks t))))
+
+(defun loki-assistant-agent-shell-stream--decode-attachment-source (source)
+  "按 UTF-8 解码附件 SOURCE 中的百分号转义。"
+  (decode-coding-string (url-unhex-string source) 'utf-8))
 
 (defun loki-assistant-agent-shell-stream--public-ipv4-p (address)
   "判断 ADDRESS 是否为公网 IPv4 地址。"
@@ -673,18 +835,23 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                                     "--resolve" (format "%s:%d:%s" host port address) "--" source))
             (buffer-string)))))))
 
-(defun loki-assistant-agent-shell-stream--local-image-bytes (file)
+(defun loki-assistant-agent-shell-stream--bounded-file-bytes (file)
+  "读取本机 FILE 的字节，超过附件传输上限时返回 nil。"
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file nil 0 (1+ loki-assistant-agent-shell-stream--attachment-limit))
+    (when (<= (buffer-size) loki-assistant-agent-shell-stream--attachment-limit)
+      (buffer-string))))
+
+(defun loki-assistant-agent-shell-stream--local-attachment-bytes (file)
   "读取本机 FILE，超限的 PNG 和 JPEG 使用符合传输上限的预览。"
-  (let ((size (file-attribute-size (file-attributes file)))
-        (format (pcase (downcase (or (file-name-extension file) ""))
-                  ((or "jpg" "jpeg") "jpeg")
-                  ("png" "png"))))
+  (let* ((size (file-attribute-size (file-attributes file)))
+         (format (pcase (downcase (or (file-name-extension file) ""))
+                   ((or "jpg" "jpeg") "jpeg")
+                   ("png" "png"))))
     (cond
-     ((<= size loki-assistant-agent-shell-stream--image-limit)
-      (with-temp-buffer
-        (set-buffer-multibyte nil)
-        (insert-file-contents-literally file nil 0 loki-assistant-agent-shell-stream--image-limit)
-        (buffer-string)))
+     ((<= size loki-assistant-agent-shell-stream--attachment-limit)
+      (loki-assistant-agent-shell-stream--bounded-file-bytes file))
      ((and format (eq system-type 'darwin) (file-executable-p "/usr/bin/sips"))
       (let ((preview (make-temp-file "loki-agent-image-")))
         (unwind-protect
@@ -695,48 +862,99 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                                        (append (when (equal format "jpeg") '("-s" "formatOptions" "75"))
                                                (list file "--out" preview))))
                           (<= 12 (file-attribute-size (file-attributes preview))
-                              loki-assistant-agent-shell-stream--image-limit)))
+                              loki-assistant-agent-shell-stream--attachment-limit)))
                    '("1600" "1024" "640" "384"))
-              (with-temp-buffer
-                (set-buffer-multibyte nil)
-                (insert-file-contents-literally preview nil 0 loki-assistant-agent-shell-stream--image-limit)
-                (buffer-string)))
+              (loki-assistant-agent-shell-stream--bounded-file-bytes preview))
           (delete-file preview)))))))
 
-(defun loki-assistant-agent-shell-stream--image-bytes (source)
-  "读取 SOURCE 对应的图像字节。"
-  (cond
-   ((string-match-p "^https?://" source)
-    (loki-assistant-agent-shell-stream--fetch-image source))
-   ((not (file-remote-p default-directory))
+(defun loki-assistant-agent-shell-stream--local-attachment-path (source)
+  "解析 SOURCE，返回可读取的本机常规文件路径。"
+  (unless (file-remote-p default-directory)
     (let* ((encoded (cond
                      ((string-prefix-p "file://" source)
                       (let ((url (url-generic-parse-url source)))
-                        (when (member (url-host url) '(nil "" "localhost"))
+                        (when (and (member (url-host url) '(nil "" "localhost"))
+                                   (null (url-user url)) (null (url-password url)))
                           (url-filename url))))
                      ((string-prefix-p "file:" source) (substring source 5))
                      (t source)))
-           (path (and encoded (decode-coding-string (url-unhex-string encoded) 'utf-8))))
-      (when (and path (not (file-remote-p path))
-                 (not (string-match-p "^[a-zA-Z][a-zA-Z0-9+.-]*:" path)))
+           (path (and encoded (loki-assistant-agent-shell-stream--decode-attachment-source encoded))))
+      (when (and path (not (string-empty-p path)) (not (file-remote-p path))
+                 (not (string-match-p "[[:cntrl:]]\\|\\`[[:alpha:]][[:alnum:]+.-]*:" path)))
         (let ((file (expand-file-name path)))
-          (when (and (file-regular-p file) (file-readable-p file))
-            (loki-assistant-agent-shell-stream--local-image-bytes file))))))))
+          (when (and (not (file-remote-p file)) (file-regular-p file) (file-readable-p file))
+            file))))))
 
-(defun loki-assistant-agent-shell-read-image (session-id source)
-  "读取 SESSION-ID 的已提交内容中 SOURCE 指向的图片。"
+(defun loki-assistant-agent-shell-stream--image-mime (data)
+  "按 DATA 的图片签名判断 MIME 类型。"
+  (when (>= (length data) 12)
+    (cond ((string-prefix-p (unibyte-string 137 80 78 71 13 10 26 10) data) "image/png")
+          ((string-prefix-p (unibyte-string 255 216 255) data) "image/jpeg")
+          ((or (string-prefix-p "GIF87a" data) (string-prefix-p "GIF89a" data)) "image/gif")
+          ((and (string-prefix-p "RIFF" data) (string= (substring data 8 12) "WEBP")) "image/webp"))))
+
+(defun loki-assistant-agent-shell-stream--attachment-mime (name)
+  "按文件名 NAME 返回供下载预览使用的 MIME 类型。"
+  (pcase (downcase (or (file-name-extension name) ""))
+    ("org" "text/org")
+    ((or "md" "markdown") "text/markdown")
+    ((or "txt" "log") "text/plain")
+    ("csv" "text/csv")
+    ("tsv" "text/tab-separated-values")
+    ("json" "application/json")
+    ("pdf" "application/pdf")
+    (_ "application/octet-stream")))
+
+(defun loki-assistant-agent-shell-stream--remote-image-name (source mime)
+  "从 SOURCE 取文件名，缺少可用名称时按 MIME 为图片命名。"
+  (let* ((url (url-generic-parse-url source))
+         (path (car (split-string (or (url-filename url) "") "[?]")))
+         (name (loki-assistant-agent-shell-stream--decode-attachment-source (file-name-nondirectory path))))
+    (if (or (string-blank-p name) (member name '("." ".."))
+            (string-match-p "[/\\\\[:cntrl:]]" name))
+        (concat "图片." (string-remove-prefix "image/" mime))
+      name)))
+
+(defun loki-assistant-agent-shell-stream--attachment-json (name data)
+  "把 NAME 和 DATA 打包为附件响应。"
+  (when (and name data (<= (length data) loki-assistant-agent-shell-stream--attachment-limit)
+             (not (string-match-p "[/\\\\[:cntrl:]]" name)))
+    (json-encode
+     (list (cons 'name name)
+           (cons 'mime (or (loki-assistant-agent-shell-stream--image-mime data)
+                           (loki-assistant-agent-shell-stream--attachment-mime name)))
+           (cons 'data (base64-encode-string data t))))))
+
+(defun loki-assistant-agent-shell-stream--read-captured-attachment (source)
+  "从当前会话保存的附件版本中读取 SOURCE。"
+  (when-let* ((loki-assistant-agent-shell-stream--attachment-files)
+              (file (gethash source loki-assistant-agent-shell-stream--attachment-files))
+              (data (ignore-errors (loki-assistant-agent-shell-stream--bounded-file-bytes (cdr file)))))
+    (loki-assistant-agent-shell-stream--attachment-json (car file) data)))
+
+(defun loki-assistant-agent-shell-read-attachment (session-id source)
+  "读取 SESSION-ID 已提交内容中 SOURCE 指向的附件。"
   (when-let* ((buffer (get-buffer session-id))
               ((memq buffer (agent-shell-buffers))))
     (with-current-buffer buffer
-      (when-let* (((loki-assistant-agent-shell-stream--image-reference-p source))
-                  (data (ignore-errors (loki-assistant-agent-shell-stream--image-bytes source)))
-                  ((<= 12 (length data) loki-assistant-agent-shell-stream--image-limit))
-                  (mime (cond ((string-prefix-p (unibyte-string 137 80 78 71 13 10 26 10) data) "image/png")
-                              ((string-prefix-p (unibyte-string 255 216 255) data) "image/jpeg")
-                              ((or (string-prefix-p "GIF87a" data) (string-prefix-p "GIF89a" data)) "image/gif")
-                              ((and (string-prefix-p "RIFF" data)
-                                    (string= (substring data 8 12) "WEBP")) "image/webp"))))
-        (json-encode (list (cons 'mime mime) (cons 'data (base64-encode-string data t))))))))
+      (let* ((prefix loki-assistant-agent-shell-stream--attachment-prefix)
+             (bare-prefix (string-remove-prefix "file:" prefix)))
+        (cond
+         ((string-prefix-p prefix source)
+          (loki-assistant-agent-shell-stream--read-captured-attachment source))
+         ((string-prefix-p bare-prefix source)
+          (loki-assistant-agent-shell-stream--read-captured-attachment (concat "file:" source)))
+         ((loki-assistant-agent-shell-stream--attachment-reference-p source)
+          (ignore-errors
+            (if (string-match-p "\\`https?://" source)
+                (when-let* ((data (loki-assistant-agent-shell-stream--fetch-image source))
+                            (mime (loki-assistant-agent-shell-stream--image-mime data)))
+                  (loki-assistant-agent-shell-stream--attachment-json
+                   (loki-assistant-agent-shell-stream--remote-image-name source mime) data))
+              (when-let* ((file (loki-assistant-agent-shell-stream--local-attachment-path source)))
+                (loki-assistant-agent-shell-stream--attachment-json
+                 (file-name-nondirectory file)
+                 (loki-assistant-agent-shell-stream--local-attachment-bytes file)))))))))))
 
 (provide 'loki-assistant-agent-shell-stream)
 ;;; loki-assistant-agent-shell-stream.el ends here

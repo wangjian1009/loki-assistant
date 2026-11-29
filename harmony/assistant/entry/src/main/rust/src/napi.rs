@@ -13,7 +13,7 @@ use crate::{
     Workspace as RustWorkspace, WorkspaceOptions as RustWorkspaceOptions,
     agent_conversations::{ConversationObserver, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
-    agent_shell_images::ImageCache,
+    agent_shell_attachments::{AttachmentCache, CachedAttachment},
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
         InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -96,7 +96,7 @@ pub struct WorkspaceOptions {
 #[napi]
 pub struct Workspace {
     inner: Arc<RustWorkspace>,
-    agent_images: Arc<ImageCache>,
+    agent_attachments: Arc<AttachmentCache>,
 }
 
 #[napi]
@@ -107,7 +107,7 @@ impl Workspace {
             .await
             .map(|inner| Self {
                 inner: Arc::new(inner),
-                agent_images: Arc::new(ImageCache::default()),
+                agent_attachments: Arc::new(AttachmentCache::default()),
             })
     }
 
@@ -136,7 +136,7 @@ impl Workspace {
     pub fn open_agent_shell(&self) -> AgentShell {
         AgentShell {
             inner: Arc::new(self.inner.open_agent_shell()),
-            images: self.agent_images.clone(),
+            attachments: self.agent_attachments.clone(),
             conversations: self.inner.open_agent_conversations(),
         }
     }
@@ -394,7 +394,7 @@ impl Slack {
 #[napi]
 pub struct AgentShell {
     inner: Arc<RustAgentShell>,
-    images: Arc<ImageCache>,
+    attachments: Arc<AttachmentCache>,
     conversations: Arc<ConversationSubscriptions>,
 }
 
@@ -578,26 +578,26 @@ impl AgentShell {
     }
 
     #[napi]
-    pub async fn cache_image(
+    pub async fn cache_attachment(
         &self,
         cache_dir: String,
         session_id: String,
         source: String,
-    ) -> Result<String> {
-        self.images
+    ) -> Result<CachedAttachment> {
+        self.attachments
             .clone()
             .read(&self.inner, cache_dir.into(), session_id, source)
             .await
             .map_err(Error::from_reason)
     }
     #[napi]
-    pub async fn clear_session_images(
+    pub async fn clear_session_attachments(
         &self,
         cache_dir: String,
         endpoint_id: String,
         session_id: String,
     ) {
-        self.images
+        self.attachments
             .close(std::path::Path::new(&cache_dir), &endpoint_id, &session_id);
     }
 }

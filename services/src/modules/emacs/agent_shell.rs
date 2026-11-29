@@ -36,8 +36,8 @@ const PUSH_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const MODEL_CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const MODEL_CHANGE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-const MAX_IMAGE_SOURCE_BYTES: usize = 4096;
-const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+const MAX_ATTACHMENT_SOURCE_BYTES: usize = 4096;
+const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct SupportedAgent {
@@ -1251,21 +1251,64 @@ async fn close_session(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImageQuery {
+struct AttachmentQuery {
     source: String,
 }
 
 #[derive(Deserialize, Serialize)]
-struct ConversationImage {
+struct ConversationAttachment {
+    name: String,
     mime: String,
     data: String,
 }
 
 #[derive(Serialize)]
-struct ImageResponse {
+struct AttachmentResponse {
     api_version: &'static str,
     #[serde(flatten)]
-    image: ConversationImage,
+    attachment: ConversationAttachment,
+}
+
+#[derive(Serialize)]
+struct ImageResponse {
+    api_version: &'static str,
+    mime: String,
+    data: String,
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-read-attachment",
+    method = "GET",
+    path = "/agent-shell/sessions/{session_id}/attachment",
+    access = "paired",
+    summary = "下载 Agent Shell 会话附件",
+    description = "由 Emacs 读取已提交会话引用的附件，返回文件名、MIME 类型和 Base64 数据。"
+)]
+async fn read_attachment(
+    State(emacs): State<Arc<EmacsService>>,
+    session_id: Result<Path<String>, PathRejection>,
+    query: Result<Query<AttachmentQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    let attachment = conversation_attachment(&emacs, session_id, query, "附件来源无效。")
+        .await?
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::NOT_FOUND,
+                ErrorSource::Business,
+                "agent-shell-attachment-not-found",
+                "会话中找不到可下载的附件。",
+            )
+        })?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(AttachmentResponse {
+            api_version: API_VERSION,
+            attachment,
+        }),
+    )
+        .into_response())
 }
 
 #[loki_api(
@@ -1276,70 +1319,109 @@ struct ImageResponse {
     path = "/agent-shell/sessions/{session_id}/image",
     access = "paired",
     summary = "读取 Agent Shell 会话图片",
-    description = "由 Emacs 读取会话中的图片引用，返回 MIME 类型与 Base64 数据。"
+    description = "兼容旧客户端的图片接口，返回 MIME 类型与 Base64 数据。"
 )]
 async fn read_image(
     State(emacs): State<Arc<EmacsService>>,
     session_id: Result<Path<String>, PathRejection>,
-    query: Result<Query<ImageQuery>, QueryRejection>,
+    query: Result<Query<AttachmentQuery>, QueryRejection>,
 ) -> Result<Response, Response> {
+    let attachment = conversation_attachment(&emacs, session_id, query, "图片来源无效。")
+        .await?
+        .filter(|attachment| attachment.mime.starts_with("image/"))
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::NOT_FOUND,
+                ErrorSource::Business,
+                "agent-shell-image-not-found",
+                "会话中找不到可读取的图片。",
+            )
+        })?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(ImageResponse {
+            api_version: API_VERSION,
+            mime: attachment.mime,
+            data: attachment.data,
+        }),
+    )
+        .into_response())
+}
+
+async fn conversation_attachment(
+    emacs: &EmacsService,
+    session_id: Result<Path<String>, PathRejection>,
+    query: Result<Query<AttachmentQuery>, QueryRejection>,
+    invalid_source_message: &'static str,
+) -> Result<Option<ConversationAttachment>, Response> {
     let session_id = conversation_session_id(session_id)?;
     let Query(query) = query
         .ok()
         .filter(|Query(query)| {
             !query.source.trim().is_empty()
-                && query.source.len() <= MAX_IMAGE_SOURCE_BYTES
+                && query.source.len() <= MAX_ATTACHMENT_SOURCE_BYTES
                 && !query.source.chars().any(char::is_control)
         })
-        .ok_or_else(|| conversation_input_error("图片来源无效。"))?;
+        .ok_or_else(|| conversation_input_error(invalid_source_message))?;
     let reply = conversation_gateway(
-        &emacs,
+        emacs,
         &conversation_call(
-            "loki-assistant-agent-shell-read-image",
+            "loki-assistant-agent-shell-read-attachment",
             &[("name", &session_id), ("argument", &query.source)],
         ),
     )
     .await
     .and_then(|reply| reply.ok_or(ReadError::Unavailable))
     .and_then(|reply| {
-        serde_json::from_slice::<Option<ConversationImage>>(&reply)
+        serde_json::from_slice::<Option<ConversationAttachment>>(&reply)
             .map_err(|_| ReadError::InvalidResponse)
     })
     .map_err(ReadError::into_response)?;
-    let image = reply.ok_or_else(|| {
-        error_response(
-            StatusCode::NOT_FOUND,
-            ErrorSource::Business,
-            "agent-shell-image-not-found",
-            "会话中找不到可读取的图片。",
-        )
-    })?;
-    if !valid_image(&image) {
+    if reply
+        .as_ref()
+        .is_some_and(|attachment| !valid_attachment(attachment))
+    {
         return Err(ReadError::InvalidResponse.into_response());
     }
-    Ok((
-        [(CACHE_CONTROL, "no-store")],
-        Json(ImageResponse {
-            api_version: API_VERSION,
-            image,
-        }),
-    )
-        .into_response())
+    Ok(reply)
 }
 
-fn valid_image(image: &ConversationImage) -> bool {
-    let format = match image.mime.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        "image/gif" => image::ImageFormat::Gif,
-        "image/webp" => image::ImageFormat::WebP,
-        _ => return false,
+fn valid_attachment(attachment: &ConversationAttachment) -> bool {
+    if attachment.name.trim().is_empty()
+        || attachment.name.len() > MAX_ATTACHMENT_SOURCE_BYTES
+        || matches!(attachment.name.as_str(), "." | "..")
+        || attachment.name.contains(['/', '\\'])
+        || attachment.name.chars().any(char::is_control)
+        || attachment.data.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4
+    {
+        return false;
+    }
+    let Some((kind, subtype)) = attachment.mime.split_once('/') else {
+        return false;
     };
-    image.data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4
-        && STANDARD.decode(&image.data).is_ok_and(|bytes| {
-            bytes.len() <= MAX_IMAGE_BYTES
-                && image::guess_format(&bytes).is_ok_and(|actual| actual == format)
-        })
+    if [kind, subtype].into_iter().any(|part| {
+        part.is_empty()
+            || !part.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'+' | b'-')
+            })
+    }) {
+        return false;
+    }
+    STANDARD.decode(&attachment.data).is_ok_and(|bytes| {
+        bytes.len() <= MAX_ATTACHMENT_BYTES
+            && (kind != "image"
+                || image::guess_format(&bytes).is_ok_and(|format| {
+                    matches!(
+                        format,
+                        image::ImageFormat::Png
+                            | image::ImageFormat::Jpeg
+                            | image::ImageFormat::Gif
+                            | image::ImageFormat::WebP
+                    ) && format.to_mime_type() == attachment.mime
+                }))
+    })
 }
 
 fn conversation_input_error(message: &'static str) -> Response {

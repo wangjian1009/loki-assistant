@@ -116,7 +116,8 @@ pub struct AgentShellConversationEvent {
 }
 
 #[derive(Deserialize)]
-pub struct AgentShellImage {
+pub struct AgentShellAttachment {
+    pub name: String,
     pub mime: String,
     pub data: String,
 }
@@ -401,24 +402,25 @@ impl AgentShell {
             .map(|_| ())
     }
 
-    pub async fn read_image(
+    pub async fn read_attachment(
         &self,
         generation: u64,
         session_id: &str,
         source: String,
-    ) -> Result<AgentShellImage, ResponsError> {
-        let mut request = ServiceRequest::get(format!("{}/image", Self::session_path(session_id)?));
+    ) -> Result<AgentShellAttachment, ResponsError> {
+        let mut request =
+            ServiceRequest::get(format!("{}/attachment", Self::session_path(session_id)?));
         request.query.push(QueryParameter {
             name: "source".into(),
             value: source,
         });
         self.proxy
-            .request::<AgentShellImage>(generation, request)
+            .request::<AgentShellAttachment>(generation, request)
             .await
             .map(|response| response.data)
     }
 
-    pub fn image_target(&self) -> (Option<String>, u64) {
+    pub fn attachment_target(&self) -> (Option<String>, u64) {
         let snapshot = self.proxy.snapshot();
         (snapshot.endpoint_id, snapshot.generation)
     }
@@ -430,7 +432,7 @@ impl AgentShell {
                 .is_some_and(|sessions| sessions.iter().any(|session| session.id == session_id))
     }
 
-    pub fn watch_image_sessions(
+    pub fn watch_attachment_sessions(
         &self,
         changed: impl FnMut(Option<(String, Vec<String>)>) -> bool + Send + 'static,
     ) -> StatusSubscription {

@@ -153,6 +153,12 @@ export interface AgentShellConversationView {
   message: string | null
 }
 
+export interface CachedAttachment {
+  path: string
+  name: string
+  mime: string
+}
+
 function renderDocument(source: string, format: string): string
 
 export interface WorkspaceOptions {
@@ -226,8 +232,8 @@ export class AgentShell {
   restartSession(sessionId: string): Promise<ResponsError | null>
   clearBuffer(sessionId: string): Promise<ResponsError | null>
   closeSession(sessionId: string): Promise<ResponsError | null>
-  cacheImage(cacheDir: string, sessionId: string, source: string): Promise<string>
-  clearSessionImages(cacheDir: string, endpointId: string, sessionId: string): Promise<void>
+  cacheAttachment(cacheDir: string, sessionId: string, source: string): Promise<CachedAttachment>
+  clearSessionAttachments(cacheDir: string, endpointId: string, sessionId: string): Promise<void>
 }
 
 export class ConversationSubscription {
