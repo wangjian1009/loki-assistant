@@ -415,15 +415,19 @@ impl ConfigService {
                 if !member.delete {
                     let options = item_options(module, &member.item);
                     if let Some(instance) = member.instance.as_deref()
-                        && let Some(key) =
-                            options.structure.and_then(|structure| structure.id_field)
+                        && let Some(key) = options
+                            .structure
+                            .as_ref()
+                            .and_then(|structure| structure.id_field.as_deref())
                     {
                         let records = data.entry(member.item.clone()).or_insert_with(|| json!([]));
                         if let Some(records) = records.as_array_mut() {
                             if let Some(record) =
-                                records.iter_mut().find(|record| record[&key] == instance)
+                                records.iter_mut().find(|record| record[key] == instance)
                             {
-                                *record = member.value.clone();
+                                let mut candidate = member.value.clone();
+                                options.preserve_read_only_record_fields(record, &mut candidate);
+                                *record = candidate;
                             } else {
                                 records.push(member.value.clone());
                             }

@@ -4,7 +4,7 @@ use crate::modules::status::model::{
     StatusFieldMetadata, StatusItemMetadata, StatusModuleMetadata, StatusSchema,
 };
 
-use super::{CONNECTION, EXPORTS, MODULE_ID, NODE_ID};
+use super::{CONNECTION, MODULE_ID, NODE_ID};
 
 #[loki_status]
 fn webdav_status() -> StatusModuleMetadata {
@@ -41,30 +41,6 @@ fn webdav_status() -> StatusModuleMetadata {
                             StatusSchema::Integer,
                         ),
                     ],
-                },
-            )
-            .local_only(),
-            StatusItemMetadata::new(
-                EXPORTS,
-                "目录访问地址",
-                "在线节点已确认的目录及其回环访问地址。",
-                StatusSchema::Array {
-                    items: Box::new(StatusSchema::Object {
-                        fields: vec![
-                            StatusFieldMetadata::new(
-                                "name",
-                                "目录名称",
-                                "WebDAV 导出的目录名称。",
-                                StatusSchema::string(),
-                            ),
-                            StatusFieldMetadata::new(
-                                "url",
-                                "访问地址",
-                                "节点本机或使用相同端口转发时可使用的回环 URL。",
-                                StatusSchema::string(),
-                            ),
-                        ],
-                    }),
                 },
             )
             .local_only(),

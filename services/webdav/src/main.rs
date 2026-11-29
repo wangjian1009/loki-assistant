@@ -1,7 +1,7 @@
 mod storage;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -27,22 +27,21 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_std::fs::Dir;
 use dav_server::{DavHandler, memls::MemLs};
-use http_body_util::BodyExt;
-use iroh::{Endpoint, EndpointAddr, RelayUrl, SecretKey, endpoint::Connection};
+use iroh::{
+    Endpoint, EndpointAddr, RelayUrl, SecretKey,
+    endpoint::{Connection, SendStream},
+};
 use loki_webdav_protocol::{
-    ALPN, Announcement, ConnectionInfo, Directory, Node, Request, Response, SERVICE_TYPE,
-    controller_key, endpoint, inventory, open_dir, read_frame, revision, valid_name, valid_path,
-    write_frame,
+    ALPN, Announcement, ConnectionInfo, Directory, DirectoryChanged, Node, Request, Response,
+    SERVICE_TYPE, controller_key, endpoint, open_dir, read_frame, valid_name, write_frame,
 };
 use notify::{RecursiveMode, Watcher};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use storage::Storage;
 use tokio::{
     net::TcpListener,
     sync::{RwLock, Semaphore, watch},
-    time::{Instant, timeout},
+    time::timeout,
 };
-use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
 struct Collection {
@@ -50,16 +49,58 @@ struct Collection {
     hash: String,
     locks: Box<MemLs>,
     writes: Arc<tokio::sync::Mutex<()>>,
+    _watcher: Arc<Mutex<notify::RecommendedWatcher>>,
+}
+
+fn queue_change(changes: &watch::Sender<BTreeSet<String>>, name: &str) {
+    changes.send_if_modified(|pending| pending.insert(name.to_owned()));
+}
+
+fn watch_directory(
+    path: &Path,
+    name: &str,
+    changed: watch::Sender<BTreeSet<String>>,
+) -> Result<notify::RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher({
+        let name = name.to_owned();
+        move |event: notify::Result<notify::Event>| {
+            use notify::event::{AccessKind, AccessMode, EventKind, MetadataKind, ModifyKind};
+            let relevant = match event {
+                Ok(event) => {
+                    event.need_rescan()
+                        || (match event.kind {
+                            EventKind::Access(kind) => kind == AccessKind::Close(AccessMode::Write),
+                            EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)) => {
+                                false
+                            }
+                            _ => true,
+                        } && (event.paths.is_empty()
+                            || event.paths.iter().any(|path| {
+                                path.file_name().is_none_or(|name| {
+                                    !name.to_string_lossy().starts_with(".loki-webdav-")
+                                })
+                            })))
+                }
+                Err(_) => true,
+            };
+            if relevant {
+                queue_change(&changed, &name);
+            }
+        }
+    })?;
+    watcher.watch(path, RecursiveMode::Recursive)?;
+    Ok(watcher)
 }
 
 type Collections = BTreeMap<String, Collection>;
 
 struct Server {
     root: Arc<Dir>,
+    files: PathBuf,
     collections: RwLock<Collections>,
-    changed: watch::Sender<()>,
     authentication: Semaphore,
     ready: AtomicBool,
+    changes: watch::Sender<BTreeSet<String>>,
 }
 
 fn password_hash(password: &str) -> Result<String> {
@@ -80,7 +121,13 @@ fn matches_password(hash: &str, password: &str) -> bool {
     })
 }
 
-fn collection(root: &Dir, name: &str, hash: String) -> Result<Collection> {
+fn collection(
+    root: &Dir,
+    files: &Path,
+    name: &str,
+    hash: String,
+    changes: watch::Sender<BTreeSet<String>>,
+) -> Result<Collection> {
     ensure!(valid_name(name), "目录名无效");
     match root.create_dir(name) {
         Ok(()) => {}
@@ -93,6 +140,11 @@ fn collection(root: &Dir, name: &str, hash: String) -> Result<Collection> {
         hash,
         locks: MemLs::new(),
         writes: Arc::new(tokio::sync::Mutex::new(())),
+        _watcher: Arc::new(Mutex::new(watch_directory(
+            &files.join(name),
+            name,
+            changes,
+        )?)),
     })
 }
 
@@ -114,6 +166,8 @@ impl Server {
         let previous = state.clone();
         let next = tokio::task::spawn_blocking({
             let root = self.root.clone();
+            let files = self.files.clone();
+            let changes = self.changes.clone();
             move || -> Result<_> {
                 let mut next = Collections::new();
                 for directory in directories {
@@ -126,7 +180,13 @@ impl Server {
                             }
                             item
                         }
-                        None => collection(&root, &name, password_hash(&directory.password)?)?,
+                        None => collection(
+                            &root,
+                            &files,
+                            &name,
+                            password_hash(&directory.password)?,
+                            changes.clone(),
+                        )?,
                     };
                     next.insert(name, item);
                 }
@@ -134,15 +194,8 @@ impl Server {
             }
         })
         .await??;
-        let changed = next.len() != state.len()
-            || next
-                .iter()
-                .any(|(name, item)| state.get(name).is_none_or(|prior| prior.hash != item.hash));
         *state = next;
         self.ready.store(true, Ordering::Release);
-        if changed {
-            self.changed.send_replace(());
-        }
         Ok(())
     }
 
@@ -159,6 +212,8 @@ impl Server {
             ensure!(existing.is_some(), "目录不存在");
         }
         let root = self.root.clone();
+        let files = self.files.clone();
+        let changes = self.changes.clone();
         let name = directory.name.clone();
         let item = tokio::task::spawn_blocking(move || {
             if let Some(mut item) = existing {
@@ -167,18 +222,23 @@ impl Server {
                         matches_password(&item.hash, &directory.password),
                         "目录已存在"
                     );
-                } else {
+                } else if !matches_password(&item.hash, &directory.password) {
                     item.hash = password_hash(&directory.password)?;
                 }
                 Ok(item)
             } else {
-                collection(&root, &name, password_hash(&directory.password)?)
+                collection(
+                    &root,
+                    &files,
+                    &name,
+                    password_hash(&directory.password)?,
+                    changes,
+                )
             }
         })
         .await??;
         state.insert(directory.name, item);
         self.ready.store(true, Ordering::Release);
-        self.changed.send_replace(());
         Ok(Response::Configured)
     }
 
@@ -207,35 +267,6 @@ impl Server {
             .is_some_and(|current| {
                 Arc::ptr_eq(&current.root, &item.root) && current.hash == item.hash
             })
-    }
-
-    async fn watch(&self, name: &str, password: &str, since: Option<&str>) -> Result<Response> {
-        let item = self
-            .authenticate(name, password)
-            .await
-            .context("目录不存在或密码错误")?;
-        let mut changes = self.changed.subscribe();
-        let deadline = Instant::now() + Duration::from_secs(25);
-        loop {
-            changes.borrow_and_update();
-            ensure!(self.current(name, &item).await, "目录访问权限已变更");
-            let root = item.root.clone();
-            let entries = tokio::task::spawn_blocking(move || inventory(&root)).await??;
-            let revision = revision(&entries)?;
-            if Some(revision.as_str()) != since {
-                ensure!(self.current(name, &item).await, "目录访问权限已变更");
-                return Ok(Response::Snapshot { revision, entries });
-            }
-            if timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                changes.changed(),
-            )
-            .await
-            .is_err()
-            {
-                return Ok(Response::Unchanged);
-            }
-        }
     }
 }
 
@@ -284,9 +315,6 @@ async fn http_dav(State(server): State<Arc<Server>>, request: HttpRequest) -> Ht
     serve_dav(&server, &name, &item, request).await
 }
 
-#[derive(Clone)]
-struct EmptyDirectory;
-
 async fn serve_dav(
     server: &Server,
     name: &str,
@@ -310,6 +338,11 @@ async fn serve_dav(
     ) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
+    let empty_delete = match request.headers().get("x-loki-only-empty-directory") {
+        Some(value) if method == "DELETE" && value == "1" => true,
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+        None => false,
+    };
     if matches!(method, "DELETE" | "MOVE" | "COPY")
         && matches!(
             request.uri().path().strip_prefix(&format!("/dav/{name}")),
@@ -319,6 +352,7 @@ async fn serve_dav(
         return StatusCode::FORBIDDEN.into_response();
     }
     let write = !matches!(method, "OPTIONS" | "PROPFIND" | "GET" | "HEAD");
+    let changes_files = matches!(method, "PUT" | "MKCOL" | "DELETE" | "COPY" | "MOVE");
     let _guard = if write {
         Some(item.writes.lock().await)
     } else {
@@ -334,7 +368,7 @@ async fn serve_dav(
         .filesystem(Box::new(Storage {
             root: item.root.clone(),
             atomic_put: request.method() == Method::PUT,
-            empty_delete: request.extensions().get::<EmptyDirectory>().is_some(),
+            empty_delete,
             staged: staged.clone(),
         }))
         .locksystem(item.locks.clone())
@@ -363,9 +397,9 @@ async fn serve_dav(
             Ok(Ok(None)) => {}
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
-    }
-    if write {
-        server.changed.send_replace(());
+        if changes_files {
+            queue_change(&server.changes, name);
+        }
     }
     response.map(Body::new)
 }
@@ -383,66 +417,6 @@ async fn stream(
             .map(|()| Response::Configured),
         Request::CreateDirectory(directory) => server.update_directory(directory, true).await,
         Request::SetPassword(directory) => server.update_directory(directory, false).await,
-        Request::Watch {
-            name,
-            password,
-            since,
-        } => tokio::select! {
-            result = server.watch(&name, &password, since.as_deref()) => result,
-            _ = send.stopped() => return Ok(()),
-        },
-        Request::Dav {
-            name,
-            password,
-            method,
-            path,
-            if_match,
-            if_none_match,
-            only_empty_directory,
-        } => {
-            let item = server.authenticate(&name, &password).await;
-            if let Some(item) = item.filter(|_| {
-                valid_path(&path) && matches!(method.as_str(), "GET" | "PUT" | "MKCOL" | "DELETE")
-            }) {
-                let empty_directory = only_empty_directory && method == "DELETE";
-                let path = path
-                    .split('/')
-                    .map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let mut builder = HttpRequest::builder()
-                    .method(method.as_str())
-                    .uri(format!("/dav/{name}/{path}"));
-                if let Some(value) = if_match {
-                    builder = builder.header(header::IF_MATCH, value);
-                }
-                if let Some(value) = if_none_match {
-                    builder = builder.header(header::IF_NONE_MATCH, value);
-                }
-                if empty_directory {
-                    builder = builder.extension(EmptyDirectory);
-                }
-                let request = builder.body(Body::from_stream(ReaderStream::new(recv)))?;
-                let response = serve_dav(&server, &name, &item, request).await;
-                write_frame(
-                    &mut send,
-                    &Response::Dav {
-                        status: response.status().as_u16(),
-                    },
-                )
-                .await?;
-                let mut body = response.into_body();
-                while let Some(frame) = body.frame().await {
-                    if let Ok(data) = frame?.into_data() {
-                        send.write_all(&data).await?;
-                    }
-                }
-                send.finish()?;
-                return Ok(());
-            }
-            bail_frame(&mut send, "目录、密码或文件请求无效").await?;
-            return Ok(());
-        }
     };
     let response = result.unwrap_or_else(|error| Response::Rejected {
         reason: error.to_string(),
@@ -452,22 +426,40 @@ async fn stream(
     Ok(())
 }
 
-async fn bail_frame(send: &mut iroh::endpoint::SendStream, message: &str) -> Result<()> {
-    write_frame(
-        send,
-        &Response::Rejected {
-            reason: message.into(),
-        },
-    )
-    .await?;
-    send.finish()?;
-    Ok(())
+async fn report_changes(server: &Server, mut send: SendStream) -> Result<()> {
+    let mut changes = server.changes.subscribe();
+    loop {
+        let mut pending = BTreeSet::new();
+        server.changes.send_if_modified(|names| {
+            pending = std::mem::take(names);
+            false
+        });
+        for name in pending {
+            if server.collections.read().await.contains_key(&name) {
+                let report = DirectoryChanged { name };
+                timeout(Duration::from_secs(10), write_frame(&mut send, &report)).await??;
+            }
+        }
+        tokio::select! {
+            closed = send.stopped() => {
+                closed?;
+                bail!("WebDAV 节点上报流已结束");
+            }
+            changed = changes.changed() => changed?,
+        }
+    }
 }
 
-async fn connection(server: Arc<Server>, remote: Connection) {
+async fn connection(server: Arc<Server>, remote: Connection, announcements: SendStream) {
     let mut tasks = tokio::task::JoinSet::new();
+    let reports = report_changes(&server, announcements);
+    tokio::pin!(reports);
     loop {
         tokio::select! {
+            _ = &mut reports => {
+                remote.close(0_u32.into(), b"announcement stream ended");
+                break;
+            }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             streams = remote.accept_bi(), if tasks.len() < 32 => {
                 let Ok((send, recv)) = streams else { break; };
@@ -503,7 +495,7 @@ async fn announce(
     controller: &EndpointAddr,
     token: &str,
     info: ConnectionInfo,
-) -> Result<Connection> {
+) -> Result<(Connection, SendStream)> {
     let remote = endpoint.connect(controller.clone(), ALPN).await?;
     let (mut send, mut recv) = remote.open_bi().await?;
     let announcement = Announcement::new(
@@ -516,12 +508,11 @@ async fn announce(
         },
     )?;
     write_frame(&mut send, &announcement).await?;
-    send.finish()?;
     ensure!(
         matches!(read_frame(&mut recv).await?, Response::Announced),
         "services 拒绝 WebDAV 上线声明"
     );
-    Ok(remote)
+    Ok((remote, send))
 }
 
 async fn report_online(
@@ -532,14 +523,14 @@ async fn report_online(
     info: ConnectionInfo,
 ) {
     loop {
-        if let Ok(Ok(remote)) = timeout(
+        if let Ok(Ok((remote, announcements))) = timeout(
             Duration::from_secs(15),
             announce(&endpoint, &controller, &token, info.clone()),
         )
         .await
         {
             eprintln!("已向 services 声明 WebDAV 节点上线");
-            connection(server.clone(), remote).await;
+            connection(server.clone(), remote, announcements).await;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -606,30 +597,6 @@ fn read_relay(path: &Path) -> Result<(RelayUrl, String)> {
     Ok((relay, token.to_owned()))
 }
 
-fn watch_files(files: &Path, changed: watch::Sender<()>) -> Result<notify::RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher({
-        move |event: notify::Result<notify::Event>| {
-            use notify::event::{AccessKind, AccessMode, EventKind};
-            let relevant = match event {
-                Ok(event) => {
-                    event.need_rescan()
-                        || match event.kind {
-                            EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
-                            EventKind::Access(_) => false,
-                            _ => true,
-                        }
-                }
-                Err(_) => true,
-            };
-            if relevant {
-                changed.send_replace(());
-            }
-        }
-    })?;
-    watcher.watch(files, RecursiveMode::Recursive)?;
-    Ok(watcher)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -655,14 +622,13 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&files)?;
     let secret = node_identity(&store)?;
     let root = open_dir(&files)?;
-    let changed = watch::channel(()).0;
-    let _watcher = watch_files(&files, changed.clone())?;
     let server = Arc::new(Server {
         root: Arc::new(root),
+        files,
         collections: RwLock::new(BTreeMap::new()),
-        changed,
         authentication: Semaphore::new(4),
         ready: AtomicBool::new(false),
+        changes: watch::channel(BTreeSet::new()).0,
     });
     let endpoint = endpoint(secret, relay, &token, false).await?;
     let listener = TcpListener::bind(address).await?;

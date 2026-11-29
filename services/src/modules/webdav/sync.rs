@@ -2,18 +2,135 @@ use std::{collections::BTreeSet, fs, io, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::fs::{Dir, OpenOptions};
-use loki_webdav_protocol::{
-    Client, Entry, Inventory, Request, digest, inventory, open_dir, valid_path,
-};
+use loki_webdav_protocol::{Entry, Inventory, digest, inventory, open_dir, valid_path};
 use notify::{RecursiveMode, Watcher};
-use tokio::{io::AsyncWriteExt, sync::watch, time::timeout};
+use percent_encoding::percent_decode_str;
+use reqwest::{Client, Method, Response, StatusCode, Url, header};
+use serde::Deserialize;
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{broadcast, watch},
+    time::timeout,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct Sync<'a> {
     client: &'a Client,
+    url: &'a Url,
     name: &'a str,
     password: &'a str,
     root: Arc<Dir>,
     on_file_synced: &'a (dyn Fn(&str, &str) + Send + std::marker::Sync),
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "multistatus")]
+struct Multistatus {
+    #[serde(rename = "response", default)]
+    entries: Vec<DavEntry>,
+}
+
+#[derive(Deserialize)]
+struct DavEntry {
+    href: String,
+    status: Option<String>,
+    #[serde(default)]
+    propstat: Vec<DavProperties>,
+}
+
+#[derive(Deserialize)]
+struct DavProperties {
+    status: String,
+    prop: DavPropertyValues,
+}
+
+#[derive(Deserialize)]
+struct DavPropertyValues {
+    resourcetype: Option<DavResourceType>,
+    getetag: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DavResourceType {
+    collection: Option<serde::de::IgnoredAny>,
+}
+
+fn successful_status(status: &str) -> bool {
+    status
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code))
+}
+
+async fn listing(mut response: Response, base: &Url, directory: &str) -> Result<Inventory> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= 16 * 1024 * 1024,
+            "WebDAV 目录列表过大"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let result: Multistatus = quick_xml::de::from_reader(body.as_slice())?;
+    let mut root_seen = false;
+    let mut entries = Inventory::new();
+    for entry in result.entries {
+        ensure!(
+            entry.status.as_deref().is_none_or(successful_status),
+            "WebDAV 返回失败的目录项"
+        );
+        let href = base.join(&entry.href)?;
+        ensure!(
+            href.origin() == base.origin() && href.query().is_none() && href.fragment().is_none(),
+            "WebDAV 返回目录之外的地址"
+        );
+        let path = href
+            .path()
+            .strip_prefix(base.path())
+            .context("WebDAV 返回目录之外的路径")?;
+        let path = percent_decode_str(path).decode_utf8()?;
+        let path = path.strip_suffix('/').unwrap_or(&path);
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let successful = || {
+            entry
+                .propstat
+                .iter()
+                .filter(|entry| successful_status(&entry.status))
+        };
+        let kind = successful()
+            .find_map(|entry| entry.prop.resourcetype.as_ref())
+            .context("WebDAV 目录项缺少资源类型")?;
+        if path == directory {
+            ensure!(
+                kind.collection.is_some() && !root_seen,
+                "WebDAV 返回无效的查询目录"
+            );
+            root_seen = true;
+            continue;
+        }
+        ensure!(
+            valid_path(path) && parent == directory,
+            "WebDAV 返回超出查询深度的路径"
+        );
+        let value = if kind.collection.is_some() {
+            Entry::Directory
+        } else {
+            let tag = successful()
+                .find_map(|entry| entry.prop.getetag.as_deref())
+                .and_then(|tag| tag.trim().strip_prefix('"')?.strip_suffix('"'))
+                .filter(|tag| tag.len() == 64 && tag.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .context("WebDAV 文件缺少 SHA-256 ETag")?;
+            Entry::File(tag.to_ascii_lowercase())
+        };
+        ensure!(
+            entries.insert(path.to_owned(), value).is_none(),
+            "WebDAV 返回重复路径"
+        );
+    }
+    ensure!(root_seen, "WebDAV 返回不完整的目录列表");
+    Ok(entries)
 }
 
 fn file_tag(entry: Option<&Entry>) -> Option<String> {
@@ -67,16 +184,53 @@ impl Drop for Temp<'_> {
 }
 
 impl Sync<'_> {
-    fn request(&self, method: &str, path: &str, before: Option<&Entry>) -> Request {
-        Request::Dav {
-            name: self.name.into(),
-            password: self.password.into(),
-            method: method.into(),
-            path: path.into(),
-            if_match: file_tag(before),
-            if_none_match: (method == "PUT" && before.is_none()).then(|| "*".into()),
-            only_empty_directory: method == "DELETE" && before == Some(&Entry::Directory),
+    fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
+        let mut url = self.url.clone();
+        if !path.is_empty() {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("WebDAV URL 无效"))?;
+            segments.pop_if_empty().extend(path.split('/'));
         }
+        Ok(self
+            .client
+            .request(method, url)
+            .basic_auth(self.name, Some(self.password)))
+    }
+
+    async fn remote_inventory(&self) -> Result<Inventory> {
+        let mut inventory = Inventory::new();
+        let mut directories = vec![String::new()];
+        let method = Method::from_bytes(b"PROPFIND")?;
+        while let Some(directory) = directories.pop() {
+            let path = if directory.is_empty() {
+                String::new()
+            } else {
+                format!("{directory}/")
+            };
+            let response = self.request(method.clone(), &path)?
+                .timeout(REQUEST_TIMEOUT)
+                .header("Depth", "1")
+                .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+                .body(r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/></D:prop></D:propfind>"#)
+                .send().await?;
+            ensure!(
+                response.status() == StatusCode::MULTI_STATUS,
+                "WebDAV PROPFIND 返回 {}",
+                response.status()
+            );
+            let entries = listing(response, self.url, &directory).await?;
+            for (path, entry) in entries {
+                if entry == Entry::Directory {
+                    directories.push(path.clone());
+                }
+                ensure!(
+                    inventory.insert(path, entry).is_none(),
+                    "WebDAV 返回重复路径"
+                );
+            }
+        }
+        Ok(inventory)
     }
 
     async fn to_remote(
@@ -105,12 +259,23 @@ impl Sync<'_> {
             }
             None => ("DELETE", None),
         };
-        let (status, _) = self
-            .client
-            .dav(self.request(method, path, before), content)
-            .await?;
+        let mut request = self
+            .request(Method::from_bytes(method.as_bytes())?, path)?
+            .timeout(REQUEST_TIMEOUT);
+        if let Some(tag) = file_tag(before) {
+            request = request.header(header::IF_MATCH, tag);
+        } else if method == "PUT" {
+            request = request.header(header::IF_NONE_MATCH, "*");
+        } else if method == "DELETE" && before == Some(&Entry::Directory) {
+            request = request.header("X-Loki-Only-Empty-Directory", "1");
+        }
+        if let Some(file) = content {
+            let length = file.metadata().await?.len();
+            request = request.header(header::CONTENT_LENGTH, length).body(file);
+        }
+        let status = request.send().await?.status();
         ensure!(
-            (200..300).contains(&status),
+            status.is_success() && status != StatusCode::MULTI_STATUS,
             "WebDAV {method} {path} 返回 {status}"
         );
         match (before, after) {
@@ -128,11 +293,14 @@ impl Sync<'_> {
         after: Option<&Entry>,
     ) -> Result<()> {
         if let Some(Entry::File(expected)) = after {
-            let (status, mut body) = self
-                .client
-                .dav(self.request("GET", path, after), None)
+            let mut response = self
+                .request(Method::GET, path)?
+                .timeout(REQUEST_TIMEOUT)
+                .header(header::IF_MATCH, format!("\"{expected}\""))
+                .send()
                 .await?;
-            ensure!(status == 200, "WebDAV GET {path} 返回 {status}");
+            let status = response.status();
+            ensure!(status == StatusCode::OK, "WebDAV GET {path} 返回 {status}");
             let id = uuid::Uuid::new_v4();
             let temporary = Temp {
                 root: &self.root,
@@ -146,10 +314,12 @@ impl Sync<'_> {
                 OpenOptions::new().write(true).create_new(true),
             )?;
             let mut file = tokio::fs::File::from_std(created.into_std());
-            timeout(
-                Duration::from_secs(300),
-                tokio::io::copy(&mut body, &mut file),
-            )
+            timeout(Duration::from_secs(300), async {
+                while let Some(chunk) = response.chunk().await? {
+                    file.write_all(&chunk).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
             .await??;
             file.flush().await?;
             file.sync_all().await?;
@@ -265,17 +435,35 @@ impl Sync<'_> {
     }
 }
 
+async fn wait_for_remote_change(
+    name: &str,
+    events: &mut broadcast::Receiver<Arc<str>>,
+) -> Result<()> {
+    loop {
+        match events.recv().await {
+            Ok(directory) if directory.as_ref() == name => return Ok(()),
+            Ok(_) => {}
+            // 通知积压时重新比对目录，补齐接收端未读到的变化。
+            Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
+            Err(broadcast::error::RecvError::Closed) => bail!("WebDAV 节点通知通道已关闭"),
+        }
+    }
+}
+
 pub async fn run(
     client: &Client,
+    url: &Url,
     name: &str,
     password: &str,
     local: &Path,
     state: &Path,
+    mut remote_events: broadcast::Receiver<Arc<str>>,
     on_file_synced: impl Fn(&str, &str) + Send + std::marker::Sync,
     ready: impl std::future::Future<Output = ()> + Send,
 ) -> Result<()> {
     let sync = Sync {
         client,
+        url,
         name,
         password,
         root: Arc::new(open_dir(local)?),
@@ -300,28 +488,17 @@ pub async fn run(
         }
     })?;
     watcher.watch(local, RecursiveMode::Recursive)?;
-    let mut remote = None;
     let mut ready = Some(ready);
     loop {
-        let since = remote
-            .as_ref()
-            .map(|(revision, _): &(String, Inventory)| revision.clone());
-        let trigger = if since.is_none() {
-            client.watch(name, password, None).await?
-        } else {
-            tokio::select! {
-                result = client.watch(name, password, since) => result?,
-                _ = events.changed() => client.watch(name, password, None).await?,
-            }
-        };
-        if let Some(snapshot) = trigger {
-            remote = Some(snapshot);
-        }
-        let (_, entries) = remote.as_ref().context("服务器未返回初始目录")?;
-        sync.sync(entries, &read_state(state)?, state).await?;
+        let remote = sync.remote_inventory().await?;
+        sync.sync(&remote, &read_state(state)?, state).await?;
         if let Some(ready) = ready.take() {
             ready.await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::select! {
+            result = wait_for_remote_change(name, &mut remote_events) => result?,
+            result = events.changed() => result?,
+        }
     }
 }

@@ -1,14 +1,15 @@
 use super::*;
 use axum::body::to_bytes;
-use loki_webdav_protocol::{Client, Entry};
+use loki_webdav_protocol::Client;
 
 fn fixture(directory: &Path) -> Arc<Server> {
     Arc::new(Server {
         root: Arc::new(open_dir(directory).unwrap()),
+        files: directory.to_path_buf(),
         collections: RwLock::new(BTreeMap::new()),
-        changed: watch::channel(()).0,
         authentication: Semaphore::new(4),
         ready: AtomicBool::new(false),
+        changes: watch::channel(BTreeSet::new()).0,
     })
 }
 
@@ -65,6 +66,10 @@ async fn runtime_directories_password_rotation_and_conditional_upload() {
     let body = request(&server, "GET", target, "notes", "one", "").await;
     assert_eq!(body.status(), 200);
     let tag = body.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert_eq!(
+        tag,
+        "\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\""
+    );
     assert_eq!(to_bytes(body.into_body(), 1024).await.unwrap(), "hello");
 
     let propfind = request(&server, "PROPFIND", "/dav/notes/", "notes", "one", "").await;
@@ -94,6 +99,38 @@ async fn runtime_directories_password_rotation_and_conditional_upload() {
         .body(Body::from("short"))
         .unwrap();
     assert_eq!(http_dav(State(server.clone()), short).await.status(), 400);
+    assert_eq!(
+        fs::read_to_string(temp.path().join("notes/笔记.txt")).unwrap(),
+        "hello"
+    );
+    let credentials = format!("Basic {}", STANDARD.encode("notes:one"));
+    let conflicting_upload = HttpRequest::builder()
+        .method(Method::PUT)
+        .uri(target)
+        .header(header::AUTHORIZATION, &credentials)
+        .header(header::IF_NONE_MATCH, "*")
+        .header(header::CONTENT_LENGTH, "5")
+        .body(Body::from("other"))
+        .unwrap();
+    assert_eq!(
+        http_dav(State(server.clone()), conflicting_upload)
+            .await
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    let conflicting_delete = HttpRequest::builder()
+        .method(Method::DELETE)
+        .uri(target)
+        .header(header::AUTHORIZATION, &credentials)
+        .header(header::IF_MATCH, "\"outdated-tag\"")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        http_dav(State(server.clone()), conflicting_delete)
+            .await
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
     assert_eq!(
         fs::read_to_string(temp.path().join("notes/笔记.txt")).unwrap(),
         "hello"
@@ -134,7 +171,69 @@ async fn runtime_directories_password_rotation_and_conditional_upload() {
 }
 
 #[tokio::test]
-async fn iroh_controls_node_and_reports_external_changes() {
+async fn webdav_lists_each_level_and_deletes_only_empty_directories_on_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = fixture(temp.path());
+    server
+        .configure(vec![Directory {
+            name: "notes".into(),
+            password: "test".into(),
+        }])
+        .await
+        .unwrap();
+    let folder = temp.path().join("notes/folder");
+    fs::create_dir(&folder).unwrap();
+    let child = folder.join("child.txt");
+    fs::write(&child, "hello").unwrap();
+    let list = async |path: &str| {
+        let response = request(&server, "PROPFIND", path, "notes", "test", "").await;
+        assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        String::from_utf8(
+            to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let root = list("/dav/notes/").await;
+    assert!(root.contains("/dav/notes/folder/"));
+    assert!(!root.contains("child.txt"));
+    let nested = list("/dav/notes/folder/").await;
+    assert!(nested.contains("/dav/notes/folder/child.txt"));
+    assert!(nested.contains("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"));
+
+    let delete = async |uri: &str, empty_only: &str| {
+        let request = HttpRequest::builder()
+            .method(Method::DELETE)
+            .uri(uri)
+            .header(
+                header::AUTHORIZATION,
+                format!("Basic {}", STANDARD.encode("notes:test")),
+            )
+            .header("x-loki-only-empty-directory", empty_only)
+            .body(Body::empty())
+            .unwrap();
+        http_dav(State(server.clone()), request).await.status()
+    };
+    assert!(!delete("/dav/notes/folder/", "1").await.is_success());
+    assert_eq!(
+        delete("/dav/notes/folder/", "0").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        !delete("/dav/notes/folder/child.txt", "1")
+            .await
+            .is_success()
+    );
+    assert_eq!(fs::read_to_string(&child).unwrap(), "hello");
+    fs::remove_file(child).unwrap();
+    assert!(delete("/dav/notes/folder/", "1").await.is_success());
+    assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn iroh_configures_node_and_reports_http_and_disk_changes() {
     let temp = tempfile::tempdir().unwrap();
     let server = fixture(temp.path());
     let controller = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -188,8 +287,8 @@ async fn iroh_controls_node_and_reports_external_changes() {
     assert_eq!(declaration.node_id, remote.remote_id());
     write_frame(&mut send, &Response::Announced).await.unwrap();
     send.finish().unwrap();
-    let outbound = outbound.await.unwrap();
-    let listener = tokio::spawn(connection(server.clone(), outbound));
+    let (outbound, announcements) = outbound.await.unwrap();
+    let listener = tokio::spawn(connection(server.clone(), outbound, announcements));
     let client = Client::new(remote);
     let directory = |password: &str| Directory {
         name: "notes".into(),
@@ -197,40 +296,91 @@ async fn iroh_controls_node_and_reports_external_changes() {
     };
     client.create_directory(directory("initial")).await.unwrap();
     client.set_password(directory("test")).await.unwrap();
-    assert!(client.watch("notes", "initial", None).await.is_err());
-    client.configure(vec![directory("test")]).await.unwrap();
-
-    let (revision, entries) = client.watch("notes", "test", None).await.unwrap().unwrap();
-    assert!(entries.is_empty());
-    let _watcher = watch_files(temp.path(), server.changed.clone()).unwrap();
-    let (updated, ()) = tokio::join!(client.watch("notes", "test", Some(revision)), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        fs::write(temp.path().join("notes/external.txt"), "external").unwrap();
-    },);
-    let (_, entries) = updated.unwrap().unwrap();
-    let Some(Entry::File(digest)) = entries.get("external.txt") else {
-        panic!("缺少外部文件");
-    };
-    let (status, mut body) = client
-        .dav(
-            Request::Dav {
-                name: "notes".into(),
-                password: "test".into(),
-                method: "GET".into(),
-                path: "external.txt".into(),
-                if_match: Some(format!("\"{digest}\"")),
-                if_none_match: None,
-                only_empty_directory: false,
+    client
+        .configure(vec![
+            directory("test"),
+            Directory {
+                name: "other".into(),
+                password: "other".into(),
             },
-            None,
-        )
+        ])
         .await
         .unwrap();
-    assert_eq!(status, 200);
-    let data = body.read_to_end(1024).await.unwrap();
-    assert_eq!(data, b"external");
+
+    let notes = temp.path().join("notes");
+    fs::create_dir(notes.join("folder")).unwrap();
+    fs::write(notes.join("folder/external.txt"), "external").unwrap();
+    let from_disk: DirectoryChanged = timeout(Duration::from_secs(5), read_frame(&mut recv))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from_disk.name, "notes");
+    assert_eq!(
+        request(
+            &server,
+            "GET",
+            "/dav/notes/folder/external.txt",
+            "notes",
+            "initial",
+            ""
+        )
+        .await
+        .status(),
+        401
+    );
+    let response = request(
+        &server,
+        "GET",
+        "/dav/notes/folder/external.txt",
+        "notes",
+        "test",
+        "",
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap(),
+        "external"
+    );
+    assert!(
+        request(
+            &server,
+            "PUT",
+            "/dav/other/file.txt",
+            "other",
+            "other",
+            "webdav"
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let report: DirectoryChanged = read_frame(&mut recv).await.unwrap();
+            if report.name == "other" {
+                break;
+            }
+            assert_eq!(report.name, "notes");
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !request(
+            &server,
+            "GET",
+            "/dav/other/.loki-webdav-events",
+            "other",
+            "other",
+            ""
+        )
+        .await
+        .status()
+        .is_success()
+    );
     controller.close().await;
-    listener.abort();
+    listener.await.unwrap();
 }
 
 fn announcement_mac_rejects_wrong_token(

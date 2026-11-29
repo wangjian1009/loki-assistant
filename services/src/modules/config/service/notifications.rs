@@ -1393,13 +1393,10 @@ impl ConfigService {
         if result == Outcome::Processing {
             return Ok(result);
         }
-        if let Some(fields) = response
+        let confirmed_fields = response
             .as_ref()
-            .filter(|_| result == Outcome::Confirmed)
             .and_then(|response| response.extensions().get::<NotificationConfirmedFields>())
-        {
-            self.apply_confirmed_fields(entry, &fields.0).await?;
-        }
+            .cloned();
         let service = self.clone();
         let pending = entry.clone();
         let settlement = response
@@ -1421,6 +1418,15 @@ impl ConfigService {
                             .is_some_and(|entries| entries.contains_key(&id))
                         {
                             return Err(ConfigServiceError::PendingNotFound);
+                        }
+                        if result == Outcome::Confirmed {
+                            preserve_current_read_only_fields(&values, entry)?;
+                            for member in &mut entry.related {
+                                preserve_current_read_only_fields(&values, member)?;
+                            }
+                            if let Some(fields) = confirmed_fields {
+                                service.apply_confirmed_fields(entry, &fields.0).await?;
+                            }
                         }
                         let staged = entry.value.clone();
                         let password_changes = if result == Outcome::Confirmed && !entry.delete {
@@ -1727,6 +1733,26 @@ impl ConfigService {
             .await?;
         delivery.await.ok()?
     }
+}
+
+fn preserve_current_read_only_fields(
+    values: &StoredValues,
+    entry: &mut Pending,
+) -> Result<(), ConfigServiceError> {
+    let Some(instance) = entry.instance.as_deref().filter(|_| !entry.delete) else {
+        return Ok(());
+    };
+    let options = item_options(&entry.module, &entry.item);
+    let id_field = options.notification_key_field()?;
+    if let Some(current) = values
+        .get(&entry.module)
+        .and_then(|items| items.get(&entry.item))
+        .and_then(Value::as_array)
+        .and_then(|records| records.iter().find(|record| record[id_field] == instance))
+    {
+        options.preserve_read_only_record_fields(current, &mut entry.value);
+    }
+    Ok(())
 }
 
 pub(super) fn pending(values: &StoredValues) -> Vec<Pending> {

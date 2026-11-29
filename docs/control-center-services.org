@@ -354,7 +354,7 @@ SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现�
 | 查看已登记的节点 | ~GET /data/webdav/WebDAVServer~ |
 | 查询已登记的公钥 | ~GET /status/webdav/node_id~ |
 | 查询已登记节点最近一次连接上报 | ~GET /status/webdav/connection~ ，读取 ~public_ip~ 和 ~port~ |
-| 查询在线节点已确认的目录访问地址 | ~GET /status/webdav/exports~ ，每项包含 ~name~ 和 ~url~ |
+| 查询各目录配置和独立节点公网 HTTPS 入口 | ~GET /data/webdav/directories~ ，各目录可含只读字段 ~url~ |
 | 新增或修改目录映射 | ~PUT /editing/webdav/directories/{name}~ 或 ~PATCH /editing/webdav/directories/{name}~ |
 | 撤销目录配置 | ~DELETE /editing/webdav/directories/{name}~ |
 
@@ -364,7 +364,9 @@ SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现�
 
 新建同步目录时填写 ~name~ 和 ~local_path~ ，可以同时提供 ~password~ 。 ~name~ 为主键， ~local_path~ 指向本机已有目录。省略 ~password~ 时，配置中心为该目录生成随机访问密码。密码加密保存在 ~loki-assistant/webdav/directories/<name>.gpg~ ，可通过记录接口轮换。节点通过认证的 iroh 控制流报告 ~public_ip~ 和 ~port~ 。状态接口中未知的 ~public_ip~ 显示为 ~null~ 。移除目录配置会撤销访问权限，服务端文件目录保留。网络暂时不可用时，后台保留已保存的配置并重试，可通过告警中心查看 ~webdav.sync~ 。
 
-同步任务接收服务端变化通知，再通过 WebDAV 操作分发文件。每组本机路径与远端目录映射持有独立状态文件，放在 =~/.assistant/webdav-sync/<node_id>/= 。同一台电脑的同步目录不能重叠。单个目录发生冲突或暂时不可用时独立重试，并通过 ~webdav.directory.{name}~ 报告问题。该目录恢复后清除告警。
+目录的只读 ~url~ 使用节点最近一次确认目录配置时上报的公网 IP，指向该 IP 的 HTTPS 443 端口。 ~port~ 是节点内部 HTTP 监听端口。 [[file:webdav-server.org::*身份与访问控制][WebDAV 公网入口]]
+
+同步任务在本机目录变化、节点确认目录配置或收到 iroh 目录变更通知时，通过 WebDAV 枚举远端目录。同步文件统一使用独立节点的 WebDAV 入口。每组本机路径与远端目录映射持有独立状态文件，放在 =~/.assistant/webdav-sync/<node_id>/= 。同一台电脑的同步目录不能重叠。单个目录发生冲突或暂时不可用时独立重试，并通过 ~webdav.directory.{name}~ 报告问题。该目录恢复后清除告警。 [[file:webdav-server.org::*远端目录变更通知][目录变更通知]]
 
 * 文档模块
 

@@ -1705,16 +1705,11 @@ dependencies = [
  "dav-server",
  "futures-util",
  "getrandom 0.4.3",
- "http-body-util",
  "iroh",
  "loki-webdav-protocol",
  "notify",
- "percent-encoding",
- "serde",
- "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

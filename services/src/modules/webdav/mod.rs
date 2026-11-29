@@ -8,7 +8,8 @@ mod tests;
 pub(crate) use config::{migrate_credentials, migrate_node_registration};
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -16,12 +17,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::Router;
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use loki_webdav_protocol::{Client, Directory};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{Notify, watch},
+    sync::{Notify, broadcast, mpsc, oneshot, watch},
+    task::JoinSet,
     time,
 };
 
@@ -40,7 +41,6 @@ const MODULE_ID: &str = "webdav";
 const ALERT_ID: &str = "webdav.sync";
 const NODE_ID: &str = "node_id";
 const CONNECTION: &str = "connection";
-const EXPORTS: &str = "exports";
 const RETRY_DELAY: Duration = Duration::from_secs(8);
 
 #[linkme::distributed_slice(MODULE_DESCRIPTORS)]
@@ -91,9 +91,11 @@ impl ServiceExtension for WebDav {
 
     fn run(self: Arc<Self>, _port: u16) -> ExtensionFuture<'static> {
         Box::pin(async move {
+            if let Err(error) = self.clear_loopback_directory_urls().await {
+                log::warn!("无法清除旧版 WebDAV 回环访问地址：{error}");
+            }
             let mut active = BTreeSet::new();
             self.check_local_directories(&mut active).await;
-            let _ = self.status.publish(MODULE_ID, EXPORTS, json!([])).await;
             tokio::select! {
                 _ = self.stopping.notified() => {},
                 _ = self.manage_nodes() => {},
@@ -225,10 +227,11 @@ impl WebDav {
     }
 
     async fn sync_directories(
-        &self,
-        client: &Client,
+        self: &Arc<Self>,
+        origin: url::Url,
         node: iroh::EndpointId,
-        mappings: &[Mapping],
+        mappings: Vec<Mapping>,
+        changes: &broadcast::Sender<Arc<str>>,
     ) -> Result<()> {
         let state_root = config::private_root()
             .await?
@@ -244,16 +247,50 @@ impl WebDav {
             "WebDAV 同步状态目录必须位于 services 私有配置目录内"
         );
         let _ = self.alert.clear(ALERT_ID).await;
-        let mut tasks = FuturesUnordered::new();
-        for (index, mapping) in mappings.iter().enumerate() {
-            tasks.push(self.sync_directory(client, mapping, index, mappings, &state_root));
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+        let mappings = Arc::new(mappings);
+        let mut tasks = JoinSet::new();
+        for index in 0..mappings.len() {
+            let service = self.clone();
+            let client = client.clone();
+            let origin = origin.clone();
+            let mappings = mappings.clone();
+            let state_root = state_root.clone();
+            let changes = changes.clone();
+            tasks.spawn(async move {
+                service
+                    .sync_directory(
+                        &client,
+                        &origin,
+                        &mappings[index],
+                        index,
+                        &mappings,
+                        &state_root,
+                        &changes,
+                    )
+                    .await;
+            });
         }
-        tasks.next().await;
+        if let Some(task) = tasks.join_next().await {
+            task?;
+            anyhow::bail!("WebDAV 目录同步任务提前结束");
+        }
         std::future::pending().await
     }
 
-    async fn maintain_directories(&self, connection: iroh::endpoint::Connection, http_port: u16) {
+    async fn maintain_directories(
+        self: &Arc<Self>,
+        connection: iroh::endpoint::Connection,
+        events: mpsc::Sender<registration::SessionEvent>,
+        changes: broadcast::Sender<Arc<str>>,
+    ) {
         let node = connection.remote_id();
+        let session = connection.stable_id();
         let client = Client::new(connection);
         let mut config = self.config.subscribe_module(MODULE_ID);
         let mut blocked = self.blocked_directories.subscribe();
@@ -272,25 +309,24 @@ impl WebDav {
                     )
                     .await
                     .context("无法向 WebDAV 节点下发目录配置")?;
-                Ok::<_, anyhow::Error>(mappings)
+                let (reply, confirmed) = oneshot::channel();
+                events
+                    .send(registration::SessionEvent::DirectoriesConfigured {
+                        session,
+                        exported: mappings
+                            .iter()
+                            .map(|mapping| mapping.directory.name.clone())
+                            .collect(),
+                        unavailable,
+                        reply,
+                    })
+                    .await?;
+                let public_ip = confirmed.await??;
+                Ok::<_, anyhow::Error>((mappings, public_ip))
             }
             .await;
             let result = match configured {
-                Ok(mappings) => {
-                    let exports: Vec<_> = mappings
-                        .iter()
-                        .map(|mapping| {
-                            let name = &mapping.directory.name;
-                            json!({
-                                "name": name,
-                                "url": format!("http://localhost:{http_port}/dav/{name}/"),
-                            })
-                        })
-                        .collect();
-                    let _ = self
-                        .status
-                        .publish(MODULE_ID, EXPORTS, json!(exports))
-                        .await;
+                Ok((mappings, public_ip)) => {
                     let next = mappings
                         .iter()
                         .map(|mapping| mapping.directory.name.clone())
@@ -299,9 +335,21 @@ impl WebDav {
                         let _ = self.alert.clear(&directory_alert(name)).await;
                     }
                     alerts = next;
-                    tokio::select! {
-                        change = directory_change(&mut config, &mut blocked) => if change { continue; } else { break; },
-                        result = self.sync_directories(&client, node, &mappings) => result,
+                    match public_ip {
+                        Some(ip) => match public_origin(ip) {
+                            Ok(origin) => tokio::select! {
+                                change = directory_change(&mut config, &mut blocked) => if change { continue; } else { break; },
+                                result = self.sync_directories(origin, node, mappings, &changes) => result,
+                            },
+                            Err(error) => Err(error.into()),
+                        },
+                        None if mappings.is_empty() => {
+                            if directory_change(&mut config, &mut blocked).await {
+                                continue;
+                            }
+                            break;
+                        }
+                        None => Err(anyhow::anyhow!("WebDAV 节点尚未上报公网 IP")),
                     }
                 }
                 Err(error) => Err(error),
@@ -316,13 +364,68 @@ impl WebDav {
         }
     }
 
+    async fn update_directory_urls(
+        &self,
+        public_ip: Option<IpAddr>,
+        exported: Vec<String>,
+        unavailable: BTreeSet<String>,
+    ) -> Result<(), crate::modules::config::service::ConfigServiceError> {
+        let mut updates: BTreeMap<_, _> =
+            unavailable.into_iter().map(|name| (name, None)).collect();
+        let origin = public_ip.map(public_origin).transpose().map_err(|error| {
+            crate::modules::config::service::ConfigServiceError::Storage(error.to_string())
+        })?;
+        updates.extend(exported.into_iter().map(|name| {
+            let url = origin
+                .as_ref()
+                .map(|origin| json!(directory_url(origin, &name).as_str()));
+            (name, url)
+        }));
+        self.config
+            .update_read_only_record_field(
+                MODULE_ID,
+                config::DIRECTORIES,
+                config::DIRECTORY_URL,
+                updates,
+            )
+            .await
+    }
+
+    async fn clear_loopback_directory_urls(
+        &self,
+    ) -> Result<(), crate::modules::config::service::ConfigServiceError> {
+        let directories = self.config.value(MODULE_ID, config::DIRECTORIES).await?;
+        let loopback_directories = directories
+            .value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|directory| {
+                let name = directory["name"].as_str()?;
+                let url = url::Url::parse(directory[config::DIRECTORY_URL].as_str()?).ok()?;
+                match url.host() {
+                    Some(url::Host::Domain("localhost")) => Some(name.to_owned()),
+                    Some(url::Host::Ipv4(ip)) if ip.is_loopback() => Some(name.to_owned()),
+                    Some(url::Host::Ipv6(ip)) if IpAddr::V6(ip).to_canonical().is_loopback() => {
+                        Some(name.to_owned())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        self.update_directory_urls(None, Vec::new(), loopback_directories)
+            .await
+    }
+
     async fn sync_directory(
         &self,
-        client: &Client,
+        client: &reqwest::Client,
+        origin: &url::Url,
         mapping: &Mapping,
         index: usize,
         mappings: &[Mapping],
         state_root: &Path,
+        changes: &broadcast::Sender<Arc<str>>,
     ) {
         let directory = &mapping.directory;
         let alert = directory_alert(&directory.name);
@@ -337,10 +440,12 @@ impl WebDav {
                 ));
                 sync::run(
                     client,
+                    &directory_url(origin, &directory.name),
                     &directory.name,
                     &directory.password,
                     &path,
                     &state,
+                    changes.subscribe(),
                     |action, path| {
                         let message = format!("{} / {path}", directory.name);
                         log::info!(target: "loki_services::webdav_sync", "{action}成功 {message}");
@@ -421,6 +526,20 @@ impl WebDav {
             )
             .await;
     }
+}
+
+fn public_origin(ip: IpAddr) -> Result<url::Url, url::ParseError> {
+    let socket = std::net::SocketAddr::new(ip, 443);
+    url::Url::parse(&format!("https://{socket}/"))
+}
+
+fn directory_url(origin: &url::Url, name: &str) -> url::Url {
+    let mut url = origin.clone();
+    url.path_segments_mut()
+        .expect("WebDAV 地址包含主机")
+        .pop_if_empty()
+        .extend(["dav", name, ""]);
+    url
 }
 
 async fn directory_change(

@@ -33,6 +33,12 @@ pub struct Announcement {
     pub proof: [u8; 32],
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryChanged {
+    pub name: String,
+}
+
 type Authentication = Hmac<Sha256>;
 
 fn keyed(token: &str) -> Authentication {
@@ -108,37 +114,13 @@ pub enum Request {
     Configure(Vec<Directory>),
     CreateDirectory(Directory),
     SetPassword(Directory),
-    Watch {
-        name: String,
-        password: String,
-        since: Option<String>,
-    },
-    Dav {
-        name: String,
-        password: String,
-        method: String,
-        path: String,
-        if_match: Option<String>,
-        if_none_match: Option<String>,
-        only_empty_directory: bool,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Response {
     Announced,
     Configured,
-    Snapshot {
-        revision: String,
-        entries: Inventory,
-    },
-    Unchanged,
-    Dav {
-        status: u16,
-    },
-    Rejected {
-        reason: String,
-    },
+    Rejected { reason: String },
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -195,10 +177,6 @@ pub fn inventory(root: &Dir) -> Result<Inventory> {
     let mut result = Inventory::new();
     scan(root, "", &mut result)?;
     Ok(result)
-}
-
-pub fn revision(entries: &Inventory) -> Result<String> {
-    Ok(digest(serde_json::to_vec(entries)?.as_slice())?)
 }
 
 pub async fn endpoint(
@@ -276,46 +254,6 @@ impl Client {
             Response::Configured => Ok(()),
             Response::Rejected { reason } => bail!("{reason}"),
             _ => bail!("配置响应无效"),
-        }
-    }
-
-    pub async fn watch(
-        &self,
-        name: &str,
-        password: &str,
-        since: Option<String>,
-    ) -> Result<Option<(String, Inventory)>> {
-        let (mut send, mut recv) = self
-            .start(Request::Watch {
-                name: name.into(),
-                password: password.into(),
-                since,
-            })
-            .await?;
-        send.finish()?;
-        match timeout(Duration::from_secs(40), read_frame(&mut recv)).await?? {
-            Response::Snapshot { revision, entries } => Ok(Some((revision, entries))),
-            Response::Unchanged => Ok(None),
-            Response::Rejected { reason } => bail!("{reason}"),
-            _ => bail!("文件变化响应无效"),
-        }
-    }
-
-    pub async fn dav(
-        &self,
-        request: Request,
-        upload: Option<tokio::fs::File>,
-    ) -> Result<(u16, RecvStream)> {
-        ensure!(matches!(request, Request::Dav { .. }), "无效的 WebDAV 请求");
-        let (mut send, mut recv) = self.start(request).await?;
-        if let Some(mut file) = upload {
-            tokio::io::copy(&mut file, &mut send).await?;
-        }
-        send.finish()?;
-        match timeout(Duration::from_secs(60), read_frame(&mut recv)).await?? {
-            Response::Dav { status } => Ok((status, recv)),
-            Response::Rejected { reason } => bail!("{reason}"),
-            _ => bail!("WebDAV 响应无效"),
         }
     }
 }

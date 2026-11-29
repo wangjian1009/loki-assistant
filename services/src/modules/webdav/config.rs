@@ -42,6 +42,7 @@ use super::MODULE_ID;
 type ConfigContext = (Arc<ConfigService>, Arc<Notify>);
 
 pub(super) const DIRECTORIES: &str = "directories";
+pub(super) const DIRECTORY_URL: &str = "url";
 pub(super) const PASSWORD: &str = "password";
 const OLD_WEBDAV_PASSWORD_PREFIX: &str = "loki-assistant/network/webdav/";
 pub(super) const WEB_DAV_SERVER: &str = "WebDAVServer";
@@ -332,6 +333,12 @@ static DIRECTORY_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
                         "请输入绝对路径或 ~/ 开头的目录。",
                     )),
                 ),
+                StructureField {
+                    read_only: true,
+                    required: false,
+                    monitor: None,
+                    ..field(DIRECTORY_URL, "访问 URL", ConfigDataType::String, None)
+                },
                 StructureField {
                     required: false,
                     ..field(

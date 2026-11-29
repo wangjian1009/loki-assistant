@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     sync::Arc,
     time::Duration,
 };
@@ -10,11 +11,12 @@ use iroh::{
     endpoint::{Connection, Incoming},
 };
 use loki_webdav_protocol::{
-    Announcement, Node, Response, controller_key, endpoint, read_frame, write_frame,
+    Announcement, DirectoryChanged, Node, Response, controller_key, endpoint, read_frame,
+    valid_name, write_frame,
 };
 use serde_json::json;
 use tokio::{
-    sync::mpsc,
+    sync::{broadcast, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
     time,
 };
@@ -27,16 +29,25 @@ use crate::modules::{
 
 use super::config::RegisteredNode;
 use super::{
-    ALERT_ID, CONNECTION, EXPORTS, MODULE_ID, RETRY_DELAY, WebDav, config::WEB_DAV_SERVER,
-    publish_node,
+    ALERT_ID, CONNECTION, MODULE_ID, RETRY_DELAY, WebDav, config::WEB_DAV_SERVER, publish_node,
 };
 
 const MAX_CONNECTIONS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-enum SessionEvent {
+pub(super) enum SessionEvent {
     Online(Node, Connection),
     Offline(EndpointId, usize),
+    DirectoryChanged {
+        session: usize,
+        name: String,
+    },
+    DirectoriesConfigured {
+        session: usize,
+        exported: Vec<String>,
+        unavailable: BTreeSet<String>,
+        reply: oneshot::Sender<Result<Option<IpAddr>, ConfigServiceError>>,
+    },
 }
 
 struct Peer {
@@ -118,7 +129,6 @@ impl WebDav {
         let mut network = self.config.subscribe_module("network");
         loop {
             let mut conflicts = BTreeSet::new();
-            let mut sync = ActiveSync::default();
             let online = async {
                 let relay = self.config.value("network", "relay_url").await?;
                 let relay = relay.value.as_str().unwrap_or_default().trim();
@@ -129,8 +139,7 @@ impl WebDav {
                 let token = network::relay_token(&self.config).await?;
                 let endpoint =
                     endpoint(controller_key(&relay, &token), relay, &token, true).await?;
-                self.receive_nodes(endpoint, token, &mut conflicts, &mut sync)
-                    .await
+                self.receive_nodes(endpoint, token, &mut conflicts).await
             };
             let keep_running = tokio::select! {
                 change = network.recv() => change.is_some(),
@@ -144,7 +153,6 @@ impl WebDav {
                     }
                 },
             };
-            sync.update(self, None).await;
             for id in conflicts {
                 let _ = self.alert.clear(&conflict_alert(id)).await;
             }
@@ -159,7 +167,6 @@ impl WebDav {
         endpoint: Endpoint,
         token: String,
         alerts: &mut BTreeSet<EndpointId>,
-        sync: &mut ActiveSync,
     ) -> Result<()> {
         let mut configuration = self.config.subscribe_module(MODULE_ID);
         let mut presence = Presence::new(self.registered_id().await?);
@@ -168,6 +175,7 @@ impl WebDav {
         }
         let (events, mut receiver) = mpsc::channel(MAX_CONNECTIONS);
         let mut sessions = JoinSet::new();
+        let mut sync = ActiveSync::default();
         let mut retry = time::interval(RETRY_DELAY);
         loop {
             let (changed, is_network_event) = tokio::select! {
@@ -183,6 +191,25 @@ impl WebDav {
                     match next {
                         Some(SessionEvent::Online(node, connection)) => presence.online(node, connection),
                         Some(SessionEvent::Offline(id, generation)) => presence.offline(id, generation),
+                        Some(SessionEvent::DirectoryChanged { session, name }) => {
+                            if sync.id == Some(session)
+                                && presence.active().is_some_and(|peer| peer.connection.stable_id() == session)
+                                && let Some(changes) = &sync.changes
+                            {
+                                let _ = changes.send(name.into());
+                            }
+                            continue;
+                        }
+                        Some(SessionEvent::DirectoriesConfigured { session, exported, unavailable, reply }) => {
+                            if let Some(active) = presence.active().filter(|active| {
+                                active.connection.stable_id() == session
+                            }) && self.registered_id().await? == Some(active.node.node_id) {
+                                let public_ip = active.node.connection.public_ip;
+                                let _ = reply.send(self.update_directory_urls(public_ip, exported, unavailable)
+                                    .await.map(|()| public_ip));
+                            }
+                            continue;
+                        }
                         None => break,
                     }
                     (true, true)
@@ -208,7 +235,7 @@ impl WebDav {
             {
                 let _ = self.status.publish(MODULE_ID, CONNECTION, json!({ "public_ip": active.node.connection.public_ip, "port": active.node.connection.port })).await;
             }
-            sync.update(self, active).await;
+            sync.update(self, active.map(|peer| &peer.connection), &events);
             let conflicts: BTreeSet<_> = presence
                 .peers
                 .values()
@@ -238,7 +265,6 @@ impl WebDav {
             }
             *alerts = conflicts;
         }
-        sync.update(self, None).await;
         Ok(())
     }
 
@@ -291,31 +317,38 @@ impl WebDav {
 }
 
 #[derive(Default)]
-pub(super) struct ActiveSync {
+struct ActiveSync {
     id: Option<usize>,
     task: Option<JoinHandle<()>>,
+    changes: Option<broadcast::Sender<Arc<str>>>,
 }
 
 impl ActiveSync {
-    async fn update(&mut self, service: &Arc<WebDav>, active: Option<&Peer>) {
-        let id = active.map(|peer| peer.connection.stable_id());
+    fn update(
+        &mut self,
+        service: &Arc<WebDav>,
+        active: Option<&Connection>,
+        events: &mpsc::Sender<SessionEvent>,
+    ) {
+        let id = active.map(Connection::stable_id);
         if self.id == id {
             return;
         }
-        if let Some(task) = &mut self.task {
+        if let Some(task) = self.task.take() {
             task.abort();
-            let _ = task.await;
-            self.task = None;
-        }
-        if self.id.is_some() {
-            let _ = service.status.publish(MODULE_ID, EXPORTS, json!([])).await;
         }
         self.id = id;
-        self.task = active.map(|peer| {
-            let connection = peer.connection.clone();
-            let http_port = peer.node.connection.port;
+        self.changes = active.map(|_| broadcast::Sender::new(256));
+        self.task = active.map(|connection| {
+            let connection = connection.clone();
             let service = service.clone();
-            tokio::spawn(async move { service.maintain_directories(connection, http_port).await })
+            let events = events.clone();
+            let changes = self.changes.as_ref().expect("在线节点已有通知通道").clone();
+            tokio::spawn(async move {
+                service
+                    .maintain_directories(connection, events, changes)
+                    .await
+            })
         });
     }
 }
@@ -337,14 +370,14 @@ async fn observe_session(
     token: &str,
     events: mpsc::Sender<SessionEvent>,
 ) -> Result<()> {
-    let (node, connection) = time::timeout(HANDSHAKE_TIMEOUT, async {
+    let (node, connection, mut recv) = time::timeout(HANDSHAKE_TIMEOUT, async {
         let connection = incoming.await?;
         let (mut send, mut recv) = connection.accept_bi().await?;
         let announcement: Announcement = read_frame(&mut recv).await?;
         let node = announcement.verify(&connection, token)?;
         write_frame(&mut send, &Response::Announced).await?;
         send.finish()?;
-        Ok::<_, anyhow::Error>((node, connection))
+        Ok::<_, anyhow::Error>((node, connection, recv))
     })
     .await??;
     let id = node.node_id;
@@ -352,7 +385,26 @@ async fn observe_session(
     events
         .send(SessionEvent::Online(node, connection.clone()))
         .await?;
-    connection.closed().await;
+    loop {
+        let notification = tokio::select! {
+            _ = connection.closed() => break,
+            next = read_frame::<DirectoryChanged>(&mut recv) => next,
+        };
+        let Ok(notification) = notification else {
+            connection.close(0u32.into(), b"directory notification stream ended");
+            break;
+        };
+        if !valid_name(&notification.name) {
+            connection.close(0u32.into(), b"invalid directory notification");
+            break;
+        }
+        events
+            .send(SessionEvent::DirectoryChanged {
+                session: generation,
+                name: notification.name,
+            })
+            .await?;
+    }
     events.send(SessionEvent::Offline(id, generation)).await?;
     Ok(())
 }

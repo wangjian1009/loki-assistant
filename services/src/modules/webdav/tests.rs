@@ -323,93 +323,98 @@ async fn missing_local_directory_alerts_cover_failed_edits_and_saved_paths() {
 }
 
 #[tokio::test]
-async fn local_file_changes_upload_while_the_remote_is_idle() {
-    use iroh::{
-        Endpoint, EndpointAddr,
-        endpoint::{Connection, presets::Minimal},
+async fn remote_events_trigger_download_and_local_changes_upload() {
+    use axum::{
+        extract::State,
+        http::header,
+        response::{IntoResponse, Response},
+        routing::any,
     };
-    use loki_webdav_protocol::{
-        ALPN, Client, Entry, Inventory, Request, Response, digest, read_frame, write_frame,
-    };
+    use loki_webdav_protocol::digest;
+    use tokio::sync::{Mutex, broadcast, mpsc};
 
-    async fn next_upload(peer: &Connection, entries: &mut Inventory) -> (Option<String>, Vec<u8>) {
-        tokio::time::timeout(Duration::from_secs(6), async {
-            loop {
-                let (mut send, mut recv) = peer.accept_bi().await.unwrap();
-                let response = match read_frame(&mut recv).await.unwrap() {
-                    Request::Watch { since: None, .. } => Response::Snapshot {
-                        revision: entries.len().to_string(),
-                        entries: entries.clone(),
-                    },
-                    Request::Watch { since: Some(_), .. } => {
-                        tokio::spawn(async move {
-                            let _ = send.stopped().await;
-                        });
-                        continue;
-                    }
-                    Request::Dav {
-                        method,
-                        path,
-                        if_match,
-                        if_none_match,
-                        ..
-                    } => {
-                        assert_eq!(method, "PUT");
-                        assert_eq!(path, "notes.txt");
-                        if if_match.is_none() {
-                            assert_eq!(if_none_match.as_deref(), Some("*"));
-                        }
-                        let body = recv.read_to_end(1024).await.unwrap();
-                        entries.insert(path, Entry::File(digest(body.as_slice()).unwrap()));
-                        write_frame(&mut send, &Response::Dav { status: 201 })
-                            .await
-                            .unwrap();
-                        send.finish().unwrap();
-                        return (if_match, body);
-                    }
-                    _ => panic!("收到非预期的同步请求"),
-                };
-                write_frame(&mut send, &response).await.unwrap();
-                send.finish().unwrap();
-            }
-        })
-        .await
-        .expect("本地改动未触发上传")
+    type Upload = (Option<String>, Vec<u8>);
+    struct Fixture {
+        content: Mutex<Option<Vec<u8>>>,
+        uploads: mpsc::UnboundedSender<Upload>,
     }
 
-    let fixture = tempfile::tempdir().unwrap();
-    let local = fixture.path().join("local");
+    async fn webdav(State(fixture): State<Arc<Fixture>>, request: Request<Body>) -> Response {
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            "Basic bm90ZXM6dGVzdA=="
+        );
+        match request.method().as_str() {
+            "PROPFIND" => {
+                assert_eq!(request.headers()["Depth"], "1");
+                let file = fixture.content.lock().await.as_deref().map_or(String::new(), |file| {
+                    let tag = digest(file).unwrap();
+                    format!(r#"<D:response><D:href>/dav/notes/notes.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getetag>&quot;{tag}&quot;</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#)
+                });
+                let xml = format!(
+                    r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/notes/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>{file}</D:multistatus>"#
+                );
+                (StatusCode::MULTI_STATUS, xml).into_response()
+            }
+            "GET" => {
+                assert_eq!(request.uri().path(), "/dav/notes/notes.txt");
+                let content = fixture.content.lock().await.clone().unwrap();
+                let tag = digest(content.as_slice()).unwrap();
+                assert_eq!(request.headers()[header::IF_MATCH], format!("\"{tag}\""));
+                (StatusCode::OK, content).into_response()
+            }
+            "PUT" => {
+                assert_eq!(request.uri().path(), "/dav/notes/notes.txt");
+                let tag = request
+                    .headers()
+                    .get(header::IF_MATCH)
+                    .map(|value| value.to_str().unwrap().to_owned());
+                if tag.is_none() {
+                    assert_eq!(request.headers()[header::IF_NONE_MATCH], "*");
+                }
+                let body = to_bytes(request.into_body(), 1024).await.unwrap().to_vec();
+                *fixture.content.lock().await = Some(body.clone());
+                fixture.uploads.send((tag, body)).unwrap();
+                StatusCode::CREATED.into_response()
+            }
+            method => panic!("收到非预期的 WebDAV 方法 {method}"),
+        }
+    }
+
+    let files = tempfile::tempdir().unwrap();
+    let local = files.path().join("local");
     fs::create_dir(&local).unwrap();
-    let state = fixture.path().join("state.json");
-    let remote = Endpoint::builder(Minimal)
-        .alpns(vec![ALPN.to_vec()])
-        .bind_addr("127.0.0.1:0")
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let endpoint = Endpoint::builder(Minimal).bind().await.unwrap();
-    let socket = remote
-        .bound_sockets()
-        .into_iter()
-        .find(|addr| addr.ip().is_loopback())
-        .unwrap();
-    let address = EndpointAddr::new(remote.id()).with_ip_addr(socket);
-    let (outbound, peer) = tokio::join!(endpoint.connect(address, ALPN), async {
-        remote.accept().await.unwrap().await.unwrap()
+    let state = files.path().join("state.json");
+    let (uploads, mut received) = mpsc::unbounded_channel();
+    let fixture = Arc::new(Fixture {
+        content: Mutex::new(None),
+        uploads,
     });
+    let server = Router::new()
+        .fallback(any(webdav))
+        .with_state(fixture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = url::Url::parse(&format!(
+        "http://{}/dav/notes/",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let http = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
     let path = local.join("notes.txt");
-    let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let (reported, mut reports) = mpsc::unbounded_channel();
+    let (remote_changes, changes) = broadcast::channel(8);
     let sync = tokio::spawn({
         let path = path.clone();
         async move {
-            let client = Client::new(outbound.unwrap());
+            let _ = rustls::crypto::ring::default_provider().install_default();
             super::sync::run(
-                &client,
+                &reqwest::Client::new(),
+                &remote,
                 "notes",
                 "test",
                 &local,
                 &state,
+                changes,
                 |action, file| reported.send((action.to_owned(), file.to_owned())).unwrap(),
                 async move {
                     fs::write(path, "first").unwrap();
@@ -420,15 +425,17 @@ async fn local_file_changes_upload_while_the_remote_is_idle() {
             .await
         }
     });
-    let mut entries = Inventory::new();
-    assert_eq!(
-        next_upload(&peer, &mut entries).await,
-        (None, b"first".to_vec())
-    );
-    fs::write(path, "second").unwrap();
+    let next_upload = async |received: &mut mpsc::UnboundedReceiver<Upload>| {
+        tokio::time::timeout(Duration::from_secs(6), received.recv())
+            .await
+            .expect("本地改动未触发 WebDAV 上传")
+            .unwrap()
+    };
+    assert_eq!(next_upload(&mut received).await, (None, b"first".to_vec()));
+    fs::write(&path, "second").unwrap();
     let previous = digest(b"first".as_slice()).unwrap();
     assert_eq!(
-        next_upload(&peer, &mut entries).await,
+        next_upload(&mut received).await,
         (Some(format!("\"{previous}\"")), b"second".to_vec())
     );
     for _ in 0..2 {
@@ -439,12 +446,31 @@ async fn local_file_changes_upload_while_the_remote_is_idle() {
             Some(("上传".into(), "notes.txt".into())),
         );
     }
+    *fixture.content.lock().await = Some(b"remote edit".to_vec());
+    remote_changes.send("other-directory".into()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), reports.recv())
+            .await
+            .is_err()
+    );
+    remote_changes.send("notes".into()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(6), reports.recv())
+            .await
+            .expect("远端通知未触发下载"),
+        Some(("下载".into(), "notes.txt".into()))
+    );
+    assert_eq!(fs::read(path).unwrap(), b"remote edit");
     sync.abort();
+    http.abort();
 }
 
 #[tokio::test]
 async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
-    use iroh::{EndpointAddr, RelayUrl, SecretKey, endpoint::Connection};
+    use iroh::{
+        EndpointAddr, RelayUrl, SecretKey,
+        endpoint::{Connection, SendStream},
+    };
     use iroh_relay::server::{RelayConfig, Server, ServerConfig};
     use loki_webdav_protocol::{
         ALPN, Announcement, ConnectionInfo, Directory, Node, Request, Response, SERVICE_TYPE,
@@ -466,7 +492,8 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
         controller: &EndpointAddr,
         token: &str,
         public_ip: Option<std::net::IpAddr>,
-    ) -> anyhow::Result<Connection> {
+        port: u16,
+    ) -> anyhow::Result<(Connection, SendStream)> {
         let connection = node.connect(controller.clone(), ALPN).await?;
         let (mut send, mut recv) = connection.open_bi().await?;
         let announcement = Announcement::new(
@@ -475,16 +502,12 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
             Node {
                 service_type: SERVICE_TYPE.into(),
                 node_id: node.id(),
-                connection: ConnectionInfo {
-                    public_ip,
-                    port: 47322,
-                },
+                connection: ConnectionInfo { public_ip, port },
             },
         )?;
         write_frame(&mut send, &announcement).await?;
-        send.finish()?;
         anyhow::ensure!(matches!(read_frame(&mut recv).await?, Response::Announced));
-        Ok(connection)
+        Ok((connection, send))
     }
 
     async fn configure(connection: &Connection) -> Vec<Directory> {
@@ -533,6 +556,42 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
         directory_rejected,
         blocked_directories: tokio::sync::watch::Sender::new(Default::default()),
     });
+    let offline_url = async |candidate: &str| {
+        config
+            .service()
+            .update_read_only_record_field(
+                "webdav",
+                "directories",
+                "url",
+                [("notes".to_owned(), Some(json!(candidate)))].into(),
+            )
+            .await
+            .unwrap();
+        service.clear_loopback_directory_urls().await.unwrap();
+        config
+            .service()
+            .value("webdav", "directories")
+            .await
+            .unwrap()
+            .value[0]["url"]
+            .clone()
+    };
+    assert_eq!(
+        offline_url("http://localhost:47322/dav/notes/").await,
+        json!(null)
+    );
+    assert_eq!(
+        offline_url("http://127.0.0.1:47322/dav/notes/").await,
+        json!(null)
+    );
+    assert_eq!(
+        offline_url("http://[::1]:47322/dav/notes/").await,
+        json!(null)
+    );
+    assert_eq!(
+        offline_url("https://192.0.2.9/dav/notes/").await,
+        "https://192.0.2.9/dav/notes/"
+    );
     let monitor = tokio::spawn({
         let service = service.clone();
         async move { service.monitor_local_directories(Default::default()).await }
@@ -559,37 +618,53 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
         let service = service.clone();
         async move {
             service
-                .receive_nodes(
-                    controller,
-                    token.to_owned(),
-                    &mut Default::default(),
-                    &mut Default::default(),
-                )
+                .receive_nodes(controller, token.to_owned(), &mut Default::default())
                 .await
         }
     });
     assert!(
         tokio::time::timeout(
             Duration::from_secs(8),
-            announce(&first, &address, "wrong-token", None)
+            announce(&first, &address, "wrong-token", None, 47322)
         )
         .await
         .unwrap()
         .is_err()
     );
 
-    let primary = announce(&first, &address, token, None).await.unwrap();
+    let public_ip = "192.0.2.1".parse().unwrap();
+    let (primary, _primary_notifications) =
+        announce(&first, &address, token, Some(public_ip), 47322)
+            .await
+            .unwrap();
     let directories = configure(&primary).await;
     assert_eq!(directories.len(), 1);
     assert_eq!(directories[0].name, "notes");
-    let has_exports = async |expected| {
-        status
-            .value("webdav", "exports")
+    let has_url = async |expected: Option<&str>| {
+        config
+            .service()
+            .value("webdav", "directories")
             .await
-            .is_ok_and(|status| status.value == expected)
+            .is_ok_and(|directories| directories.value[0]["url"].as_str() == expected)
     };
-    let notes_export = json!([{"name": "notes", "url": "http://localhost:47322/dav/notes/"}]);
-    wait_for(async || has_exports(notes_export.clone()).await).await;
+    let notes_url = "https://192.0.2.1/dav/notes/";
+    wait_for(async || has_url(Some(notes_url)).await).await;
+    let router = config.router();
+    let (code, body) = request(&router, "GET", "/data/webdav/directories", Body::empty()).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["value"][0]["url"],
+        notes_url
+    );
+    let persisted = ConfigService::load(fixture.path().join("config.yml")).unwrap();
+    assert_eq!(
+        persisted
+            .value("webdav", "directories")
+            .await
+            .unwrap()
+            .value[0]["url"],
+        notes_url
+    );
     let (code, body) = request(
         &status.router(),
         "GET",
@@ -597,29 +672,40 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
         Body::empty(),
     )
     .await;
-    assert_eq!(code, StatusCode::OK, "{body}");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&body).unwrap()["value"],
-        notes_export
-    );
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
     let [password] = config
         .service()
         .read_record_passwords("webdav", "directories", "notes", ["password"])
         .await
         .unwrap();
     assert_eq!(password.as_deref(), Some(directories[0].password.as_str()));
-    let router = config.router();
     let route = "/editing/webdav/directories/notes";
     let (code, body) = request(
         &router,
         "PATCH",
         route,
-        Body::from(json!({"local_path": fixture.path().join("missing")}).to_string()),
+        Body::from(json!({"url": "http://example.invalid/"}).to_string()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(has_url(Some(notes_url)).await);
+    let missing = fixture.path().join("missing");
+    let pending_password = "updated-notes-password";
+    let (code, body) = request(
+        &router,
+        "PATCH",
+        route,
+        Body::from(json!({"local_path": missing, "password": pending_password}).to_string()),
     )
     .await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(configure(&primary).await.is_empty());
-    wait_for(async || has_exports(json!([])).await).await;
+    wait_for(async || has_url(None).await).await;
+    let candidate = config.service().editing_snapshot("webdav").await.unwrap();
+    let candidate = &candidate["data"]["directories"][0];
+    assert_eq!(candidate["local_path"], json!(missing));
+    assert_eq!(candidate["password"], json!({"configured": true}));
+    assert!(candidate.get("url").is_none());
     let directory_alert = async || {
         status
             .value("alert", "active")
@@ -648,7 +734,7 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
             let directories = configure(&primary).await;
             if let Some(directory) = directories.first() {
                 assert_eq!(directory.name, "notes");
-                assert_eq!(Some(directory.password.as_str()), password.as_deref());
+                assert_eq!(directory.password, pending_password);
                 break;
             }
         }
@@ -656,14 +742,17 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     .await
     .expect("修复路径后应恢复导出");
     assert!(!directory_alert().await);
-    wait_for(async || has_exports(notes_export.clone()).await).await;
+    wait_for(async || has_url(Some(notes_url)).await).await;
 
     let saved_node = config
         .service()
         .value("webdav", "WebDAVServer")
         .await
         .unwrap();
-    assert_eq!(saved_node.value, json!({ "node_id": first.id() }));
+    assert_eq!(
+        saved_node.value,
+        json!({ "node_id": first.id(), "public_ip": public_ip })
+    );
     let connection = status.value("webdav", "connection").await.unwrap();
     assert_eq!(connection.value["port"], 47322);
 
@@ -688,10 +777,10 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     };
     wait_for(async || has_node(first.id()).await).await;
     primary.close(0u32.into(), b"restart");
-    let public_ip = "192.0.2.1".parse().unwrap();
-    let reconnected = announce(&first, &address, token, Some(public_ip))
-        .await
-        .unwrap();
+    let (reconnected, _reconnected_notifications) =
+        announce(&first, &address, token, Some(public_ip), 47322)
+            .await
+            .unwrap();
     let has_registered_ip = async || {
         config
             .service()
@@ -703,15 +792,21 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     };
     wait_for(has_registered_ip).await;
 
-    let competing = announce(&second, &address, token, None).await.unwrap();
+    let (competing, _competing_notifications) = announce(&second, &address, token, None, 48123)
+        .await
+        .unwrap();
     wait_for(has_conflict).await;
     assert!(has_node(first.id()).await);
 
     reconnected.close(0u32.into(), b"registered node offline");
     wait_for(async || !has_conflict().await).await;
-    wait_for(async || has_exports(json!([])).await).await;
+    assert!(has_url(Some(notes_url)).await);
     assert!(has_node(first.id()).await);
-    let reconnected = announce(&first, &address, token, None).await.unwrap();
+    let (reconnected, _reconnected_notifications) = announce(&first, &address, token, None, 47322)
+        .await
+        .unwrap();
+    assert_eq!(configure(&reconnected).await[0].name, "notes");
+    wait_for(async || has_url(None).await).await;
     wait_for(has_conflict).await;
     assert!(has_registered_ip().await);
 
@@ -719,7 +814,11 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
     wait_for(async || !has_conflict().await).await;
     assert!(has_node(first.id()).await);
 
-    let replacement = announce(&second, &address, token, None).await.unwrap();
+    let replacement_ip = "2001:db8::32".parse().unwrap();
+    let (replacement, _replacement_notifications) =
+        announce(&second, &address, token, Some(replacement_ip), 48123)
+            .await
+            .unwrap();
     wait_for(has_conflict).await;
     config
         .service()
@@ -727,6 +826,8 @@ async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
         .await
         .unwrap();
     wait_for(async || has_node(second.id()).await && !has_conflict().await).await;
+    assert_eq!(configure(&replacement).await[0].name, "notes");
+    wait_for(async || has_url(Some("https://[2001:db8::32]/dav/notes/")).await).await;
 
     replacement.close(0u32.into(), b"test ended");
     reconnected.close(0u32.into(), b"test ended");

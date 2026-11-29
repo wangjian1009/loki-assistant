@@ -32,11 +32,13 @@ curl --fail http://127.0.0.1:47322/healthz
 
 * 通用客户端
 
-从开发机通过 SSH 转发远端 HTTP 服务后，可在 WebDAV 客户端打开 ~http://127.0.0.1:47322/dav/<name>/~ 。用户名填写目录名，密码可在本机密码库读取。
+部署 HTTPS 反向代理后，可在 WebDAV 客户端打开目录配置中的只读 ~url~ 。开发时也可通过 SSH 转发远端 HTTP 服务，并打开 ~http://127.0.0.1:47322/dav/<name>/~ 。用户名填写目录名，密码可在本机密码库读取。
 
 #+begin_src sh
 ssh -N -L 47322:127.0.0.1:47322 wangjian@loki-hub
 pass show 'loki-assistant/webdav/directories/<name>'
 #+end_src
 
-services 通过 iroh 下发目录配置、订阅变化并同步文件。 [[file:../../docs/webdav-server.org][节点与文件同步设计]]
+services 通过 iroh 接收节点上线声明并下发目录配置。目录枚举和文件读写通过独立节点的 WebDAV 入口完成。 [[file:../../docs/webdav-server.org][节点与文件同步设计]]
+
+独立节点沿用 iroh 上线声明流通知 services 远端目录变化。 [[file:../../docs/webdav-server.org::*远端目录变更通知][目录变更通知]]

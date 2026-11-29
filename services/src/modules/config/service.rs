@@ -374,6 +374,82 @@ impl ConfigService {
         self.module_values_for(module_id, false).await
     }
 
+    /// 按主键更新已有记录中由业务模块维护的只读字段。
+    pub(crate) async fn update_read_only_record_field(
+        &self,
+        module_id: &str,
+        key: &str,
+        field: &str,
+        updates: BTreeMap<String, Option<Value>>,
+    ) -> Result<(), ConfigServiceError> {
+        let metadata = self.module_metadata(module_id).await?;
+        let item = metadata
+            .item(key)
+            .filter(|item| item.data_type == ConfigDataType::List)
+            .ok_or(ConfigServiceError::ActionNotFound)?
+            .clone();
+        let options = item_options(module_id, key);
+        let structure = options
+            .structure
+            .as_ref()
+            .ok_or(ConfigServiceError::ActionNotFound)?;
+        let id_field = structure
+            .id_field
+            .as_ref()
+            .ok_or(ConfigServiceError::ActionNotFound)?
+            .clone();
+        if !structure.fields.iter().any(|descriptor| {
+            descriptor.key == field
+                && descriptor.read_only
+                && !descriptor.data_type.is_password()
+                && descriptor.key != id_field
+        }) {
+            return Err(ConfigServiceError::ActionNotFound);
+        }
+        let (module_id, key, field) = (module_id.to_owned(), key.to_owned(), field.to_owned());
+        let service = self.clone();
+        self.commits
+            .run(async move {
+                let mut values = service.stored_values().await;
+                let Some(collection) = values
+                    .get_mut(&module_id)
+                    .and_then(|items| items.get_mut(&key))
+                else {
+                    return Ok(());
+                };
+                let records = collection
+                    .as_array_mut()
+                    .ok_or(ConfigServiceError::ActionNotFound)?;
+                let mut changed = false;
+                for record in records {
+                    let record = record
+                        .as_object_mut()
+                        .ok_or(ConfigServiceError::ActionNotFound)?;
+                    let Some(update) = record
+                        .get(&id_field)
+                        .and_then(Value::as_str)
+                        .and_then(|id| updates.get(id))
+                    else {
+                        continue;
+                    };
+                    if record.get(&field) == update.as_ref() {
+                        continue;
+                    }
+                    match update {
+                        Some(value) => record.insert(field.clone(), value.clone()),
+                        None => record.remove(&field),
+                    };
+                    changed = true;
+                }
+                if changed {
+                    item.validate_with(&options, collection)?;
+                    service.persist_values(values).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// 在配置写入队列中读取并原子更新模块的普通配置项。
     pub(crate) async fn update_items<T: Send + 'static>(
         &self,
@@ -1651,6 +1727,24 @@ impl ModuleSubscription {
 }
 
 impl ConfigItemOptions {
+    fn preserve_read_only_record_fields(&self, current: &Value, candidate: &mut Value) {
+        let (Some(structure), Some(candidate)) = (&self.structure, candidate.as_object_mut())
+        else {
+            return;
+        };
+        for field in structure.fields.iter().filter(|field| {
+            field.read_only
+                && !field.data_type.is_password()
+                && structure.id_field.as_ref() != Some(&field.key)
+        }) {
+            if let Some(value) = current.get(&field.key) {
+                candidate.insert(field.key.clone(), value.clone());
+            } else {
+                candidate.remove(&field.key);
+            }
+        }
+    }
+
     fn password_entry_fields<'a>(
         &'a self,
         instance: &'a str,
