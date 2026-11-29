@@ -685,7 +685,8 @@ export struct AgentViewerScreen {
           .onSizeChange((_old: SizeOptions, current: SizeOptions) => {
             this.sessionWidth = Number(current.width)
           })
-          .gesture(PanGesture({ direction: PanDirection.Horizontal })
+          // 允许会话横滑与富文本 Web 组件的手势并行识别。
+          .parallelGesture(PanGesture({ direction: PanDirection.Horizontal })
             .onActionUpdate((event: GestureEvent) => { this.dragSession(event) })
             .onActionEnd((event: GestureEvent) => { this.swipeSession(event) })
             .onActionCancel(() => { this.resetSessionOffset() }))
