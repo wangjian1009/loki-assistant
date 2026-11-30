@@ -199,15 +199,30 @@
              (when (eq view loki-assistant-llm-usage--current)
                (loki-assistant-llm-usage--render)))))))))
 
+(defun loki-assistant-llm-usage--period-unit (data)
+  "返回 DATA 所选周期的中文单位。"
+  (pcase (alist-get 'bucket data)
+    ("month" "月")
+    ("hour" "小时")
+    (_ "日")))
+
+(defun loki-assistant-llm-usage--period-label (item data)
+  "按 ITEM 的实际汇总粒度显示 DATA 的周期起点。"
+  (let ((period (loki-assistant-llm-usage--cell 'period_start item)))
+    (pcase (alist-get 'bucket data)
+      ("month" (substring period 0 7))
+      ("hour" (if (equal (alist-get 'resolution item) "day")
+                  (substring period 0 10)
+                (replace-regexp-in-string "T" " " (substring period 0 16) t t)))
+      (_ period))))
+
 (defun loki-assistant-llm-usage--row (item data chart-maximum)
   (cl-labels ((cell (key &optional missing) (loki-assistant-llm-usage--cell key item missing)))
     (pcase loki-assistant-llm-usage--current
       ('overview
        (let ((group-by (alist-get 'group_by data)))
          (vconcat
-          (vector (if (equal (alist-get 'bucket data) "month")
-                      (substring (cell 'period_start) 0 7)
-                    (cell 'period_start)))
+          (vector (loki-assistant-llm-usage--period-label item data))
           (when-let* ((label (loki-assistant-llm-usage--group-label group-by)))
             (vector (loki-assistant-llm-usage--group-value item data label)))
           (if chart-maximum
@@ -249,7 +264,8 @@
   (or (alist-get 'id item)
       (mapcar (lambda (key) (alist-get key item))
               (if (eq loki-assistant-llm-usage--current 'overview)
-                  '(period_start group)
+                  (if (alist-get 'resolution item) '(period_start group resolution)
+                    '(period_start group))
                 '(client_id session_id upstream)))))
 
 (defun loki-assistant-llm-usage--insert-filters (filters data)
@@ -303,15 +319,14 @@
       (when (> (or (alist-get 'incomplete_requests totals) 0) 0)
         (insert (propertize "  汇总只计入已上报的 token。\n" 'face 'shadow))))
     (when (and has-rows chart-maximum)
-      (insert "\n" (propertize (if (equal (alist-get 'bucket data) "month")
-                                   "按月用量图" "按日用量图") 'face 'bold)
+      (insert "\n" (propertize (format "按%s用量图" (loki-assistant-llm-usage--period-unit data))
+                                 'face 'bold)
               "  ·  满格 " (loki-assistant-llm-usage--format-count chart-maximum) " token\n  ")
       (cl-loop for (_ label glyph face) in loki-assistant-llm-usage--chart-series
                do (insert (propertize (string glyph) 'face face) " " label "  "))
       (insert "\n"))
     (when (and has-rows (not chart-maximum))
-      (insert "\n" (propertize (if (equal (alist-get 'bucket data) "month")
-                                     "按月明细" "按日明细")
+      (insert "\n" (propertize (format "按%s明细" (loki-assistant-llm-usage--period-unit data))
                                  'face 'bold)
               "  ·  用量单位为 token\n"))))
 
@@ -332,8 +347,11 @@
           (pcase loki-assistant-llm-usage--current
             ('overview
              (vconcat
-              (vector (list (if (equal (alist-get 'bucket data) "month") "月份" "日期")
-                            (if chart-maximum 10 12) nil :pad-right (if chart-maximum 1 4)))
+              (vector (pcase (alist-get 'bucket data)
+                        ("hour" '("时间" 17 nil :pad-right 2))
+                        (bucket (list (if (equal bucket "month") "月份" "日期")
+                                      (if chart-maximum 10 12) nil
+                                      :pad-right (if chart-maximum 1 4)))))
               (when-let* ((label (loki-assistant-llm-usage--group-label (alist-get 'group_by data))))
                 (vector (list label (if chart-maximum 14 20) nil
                               :pad-right (if chart-maximum 1 4))))
@@ -429,7 +447,7 @@
 
 (defun loki-assistant-llm-usage--chart-svg (data items filters)
   (let* ((maximum (loki-assistant-llm-usage--chart-maximum items))
-         (monthly (equal (alist-get 'bucket data) "month"))
+         (hourly (equal (alist-get 'bucket data) "hour"))
          (group (loki-assistant-llm-usage--group-label (alist-get 'group_by data)))
          (filter-label (with-temp-buffer
                          (loki-assistant-llm-usage--insert-filters
@@ -441,7 +459,8 @@
          (legend-y (if (string-empty-p filter-label) 87 108))
          (first-row-y (+ legend-y 55))
          (height (+ first-row-y (* 28 (length items))))
-         (bar-start (if group 316 130))
+         (group-start (if hourly 180 130))
+         (bar-start (if group (+ group-start 186) group-start))
          (bar-width (- 782 bar-start))
          (svg (svg-create 1040 height)))
     (cl-labels ((label (value x y &optional size anchor)
@@ -449,7 +468,7 @@
                             :font-family "Noto Sans SC, sans-serif"
                             :font-size (or size 14) :text-anchor (or anchor "start"))))
       (svg-rectangle svg 0 0 1040 height :fill "#161b22")
-      (label (if monthly "LLM 每月用量" "LLM 每日用量") 24 34 22)
+      (label (format "LLM 按%s用量" (loki-assistant-llm-usage--period-unit data)) 24 34 22)
       (label (concat (loki-assistant-llm-usage--report-range data)
                      "  ·  " loki-assistant-llm-usage--zone) 24 60)
       (unless (string-empty-p filter-label)
@@ -461,18 +480,18 @@
       (label (format "满格 %s token" (loki-assistant-llm-usage--format-count maximum))
              1016 legend-y 14 "end")
       (let ((header-y (- first-row-y 28)))
-        (label (if monthly "月份" "日期") 24 header-y)
-        (when group (label group 130 header-y))
+        (label (pcase (alist-get 'bucket data) ("hour" "时间") ("month" "月份") (_ "日期"))
+               24 header-y)
+        (when group (label group group-start header-y))
         (label "合计 token" 912 header-y 14 "end")
         (label "用量不完整" 1016 header-y 14 "end"))
       (cl-loop for item in items
                for y from first-row-y by 28
-               for period = (loki-assistant-llm-usage--cell 'period_start item)
-               do (label (if monthly (substring period 0 7) period) 24 y)
+               do (label (loki-assistant-llm-usage--period-label item data) 24 y)
                do (when group
                     (label (truncate-string-to-width
                             (loki-assistant-llm-usage--group-value item data group) 23 nil nil "…")
-                           130 y))
+                           group-start y))
                do (let ((x bar-start))
                     (cl-loop for (_key _label _glyph _face color) in loki-assistant-llm-usage--chart-series
                              for width in (loki-assistant-llm-usage--chart-widths item maximum bar-width)
@@ -545,6 +564,27 @@
                             (nth 4 parts) (nth 5 parts) loki-assistant-llm-usage--zone)))
     (format-time-string "%Y-%m-%dT%H:%M:%SZ" time t)))
 
+(defun loki-assistant-llm-usage--period-range (row data)
+  "返回 ROW 与 DATA 查询范围重叠部分的 UTC 起止时间。"
+  (let* ((period (alist-get 'period_start row))
+         (bucket (alist-get 'bucket data))
+         (start (if (equal bucket "hour")
+                    (parse-iso8601-time-string period)
+                  (date-to-time (loki-assistant-llm-usage--date-time period))))
+         (end (pcase bucket
+                ("month"
+                 (let ((parts (parse-time-string (concat period "T00:00:00"))))
+                   (encode-time 0 0 0 1 (1+ (nth 4 parts)) (nth 5 parts)
+                                loki-assistant-llm-usage--zone)))
+                ("hour" (time-add start (if (equal (alist-get 'resolution row) "day") 86400 3600)))
+                (_ (time-add start 86400))))
+         (from (date-to-time (loki-assistant-llm-usage--date-time (alist-get 'from_date data))))
+         (to (date-to-time (loki-assistant-llm-usage--date-time (alist-get 'to_date data)))))
+    (list (cons 'from (format-time-string "%Y-%m-%dT%H:%M:%SZ"
+                                         (if (time-less-p start from) from start) t))
+          (cons 'to (format-time-string "%Y-%m-%dT%H:%M:%SZ"
+                                       (if (time-less-p to end) to end) t)))))
+
 (defun loki-assistant-llm-usage--valid-date-p (value)
   (and (string-match-p (rx string-start (= 4 digit) "-" (= 2 digit)
                           "-" (= 2 digit) string-end) value)
@@ -603,7 +643,7 @@
      ((memq key '(client_id upstream model))
       (loki-assistant-llm-usage--choose-candidate state key filters))
      (t
-      (let* ((values (alist-get key '((protocol "codex" "claude") (bucket "day" "month")
+      (let* ((values (alist-get key '((protocol "codex" "claude") (bucket "hour" "day" "month")
                                       (group_by "client_id" "upstream" "protocol" "model")
                                       (outcome "completed" "cancelled" "failed")
                                       (incomplete "true" "false"))))
@@ -842,16 +882,6 @@
     (pcase loki-assistant-llm-usage--current
       ('overview
        (let* ((data (loki-assistant-llm-usage--view-data state))
-              (period (alist-get 'period_start row))
-              (monthly (equal (alist-get 'bucket data) "month"))
-              (first (if (string< period (alist-get 'from_date data))
-                         (alist-get 'from_date data) period))
-              (last (format-time-string "%Y-%m-%d"
-                                        (if monthly
-                                            (let ((parts (parse-time-string (concat period "T00:00:00"))))
-                                              (encode-time 0 0 0 1 (1+ (nth 4 parts)) (nth 5 parts) t))
-                                          (time-add (date-to-time (concat period "T00:00:00Z"))
-                                                    (days-to-time 1))) t))
               (filters (loki-assistant-llm-usage--history-filters
                         (loki-assistant-llm-usage--view-filters state))))
          (setq filters (assq-delete-all 'from (assq-delete-all 'to filters)))
@@ -859,11 +889,7 @@
                     (value (loki-assistant-llm-usage--value 'group row)))
            (setf (alist-get (intern name) filters) value))
          (loki-assistant-llm-usage--drill
-          (append filters
-                  (list (cons 'from (loki-assistant-llm-usage--date-time first))
-                        (cons 'to (loki-assistant-llm-usage--date-time
-                                   (if (string< last (alist-get 'to_date data)) last
-                                     (alist-get 'to_date data)))))))))
+          (append filters (loki-assistant-llm-usage--period-range row data)))))
       ('sessions
        (loki-assistant-llm-usage--drill
         (mapcar (lambda (key) (assq key row)) '(client_id session_id upstream))))

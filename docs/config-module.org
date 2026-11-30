@@ -118,7 +118,7 @@ types:
     data_type: string
     reference:
       target: llm.clients
-      key_field: id
+      key_field: name
       label_field: name
   provider_id:
     data_type: string
@@ -150,23 +150,22 @@ types:
   data_type: {ref: llm.provider_id}
 #+end_src
 
-LLM 客户端的 ~id~ 使用现有令牌携带的 UUID，以可编辑的 ~name~ 为显示名称。重名候选附带对应的 UUID。客户端改名后，历史用量和监控过滤器继续按原 UUID 关联。现有客户端记录由令牌提取 ~id~ 。
+LLM 客户端以唯一的 ~name~ 作为主键和显示名称。监控条件保存名称。改名确认后，现有令牌继续使用，新请求按新名称归档。旧名称对应的历史用量仍可查询。
 
 供应商以 ~id~ 作为主键和显示值，创建时填写，创建后固定。客户端绑定和监控过滤器都保存供应商 ID。
 
 配置中心、快捷设置和 YAML 编辑器共用同一份模型。枚举补全取 ~enum~ 的值，记录引用补全按 ~label_field~ 搜索、插入 ~key_field~ 。~GET /config/options/{module_id}/{type_name}~ 返回已生效记录的 ~key~ 和 ~label~ 。配置中心显示引用对应的名称，点击字段值可重新选择。找不到对应记录时，以原键作为显示值。直接编辑 ~~/.assistant/config.yml~ 时，Emacs 自动启用 ~loki-assistant-config-yaml-completion-mode~ ，在 YAML 块字段及行内列表的命名类型值上按 ~TAB~ 补全。同文件的记录候选从当前缓冲区提取。
 
-客户端集合声明 ~generate_id~ 。~POST /editing/llm/clients~ 接受 ~name~ 和 ~upstream~ ，配置中心生成 UUID 后返回新记录。已有记录通过 ~PATCH /editing/llm/clients/{id}~ 更新。旧版 v2 配置可在 services 停止后用新版 ~loki-services migrate-llm-client-keys~ 一次性补齐 UUID，命令会在写入前备份原文件。
+客户端集合声明 ~mutable_key: true~ 。~POST /editing/llm/clients~ 接受 ~name~ 和 ~upstream~ 。已有记录通过 ~PATCH /editing/llm/clients/{name}~ 更新，修改名称时路径仍使用已生效的名称，新的名称放在请求体的 ~name~ 字段。
 
-例如在 ~modules.llm.monitoring_filter.upstreams~ 下输入供应商 ID 的一部分，补全后写入完整 ID。YAML 中实际保存的过滤条件形如
+在 ~llm.monitoring_filter.upstreams~ 下输入供应商 ID 的一部分可以补全完整 ID。YAML 中的过滤条件使用以下结构。
 
 #+begin_src yaml
-modules:
-  llm:
-    monitoring_filter:
-      protocols: [codex, claude]
-      clients: [1c30befd-aacd-419b-b0f3-8d72680d275b]
-      upstreams: [work]
+llm:
+  monitoring_filter:
+    protocols: [codex, claude]
+    clients: [editor]
+    upstreams: [work]
 #+end_src
 
 * 结构中的密码字段
@@ -251,6 +250,8 @@ slack:
 Rust 业务代码继续使用 ~ConfigService::value~ 、 ~module_values~ 、 ~read_record_with_passwords~ 和 ~read_record_passwords~ 。这些入口保留现有签名、返回结构、默认值解析和缺值行为。配置中心把持久化模型解析成原有 ~ConfigValue~ 和记录，普通业务调用读取已确认值和对应凭据。~subscribe_module~ 在生效值提交后发送原有结构的变更事件。监控处理函数通过该次请求的句柄获取候选快照。
 
 ~GET /editing/{module_id}~ 的 ~data~ 返回模块已保存的用户值，存在候选时显示对应的候选值。待删除记录保留在列表中，通过 ~monitor_states~ 标示。默认值及生效值由 ~GET /data/{module_id}~ 提供。 ~monitor_states~ 提供监控点、配置项及可选记录主键。 ~status~ 为 ~pending~ 或 ~failed~ ， ~error~ 提供业务错误。记录新增或删除通过 ~record_operation~ 标示，顶层删除通过 ~removed_items~ 标示。密码字段用 ~{configured: true}~ 表示存在，清空后省略。
+
+声明 ~mutable_key: true~ 的受监控记录可以用 ~PATCH~ 修改主键。确认前， ~monitor_states[].instance~ 仍为生效主键， ~candidate_instance~ 为配置编辑值中的候选主键。候选主键在同一集合中必须唯一。后续编辑、重试和删除均使用 ~instance~ 定位原记录。
 
 #+begin_src json
 {

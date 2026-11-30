@@ -15,7 +15,14 @@ use super::{
 };
 use crate::http::error::API_VERSION;
 
-const DIMENSIONS: &str = "report_day, client_id, upstream_id, protocol, model";
+const DIMENSIONS: &str = "client_id, session_id, upstream_id, protocol, model";
+const BUCKET_KEY: &str =
+    "resolution_ms, bucket_start_ms, client_id, session_id, upstream_id, protocol, model";
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = HOUR_MS * 24;
+const DETAIL_AGE_MS: i64 = 2 * DAY_MS;
+const HOUR_AGE_MS: i64 = 7 * DAY_MS;
+const COMPACT_BATCH_SIZE: usize = 10_000;
 const COUNTERS: &[&str] = &[
     "requests",
     "incomplete_requests",
@@ -53,7 +60,7 @@ impl From<rusqlite::Error> for Error {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Filters {
-    pub client_id: Option<Uuid>,
+    pub client_id: Option<String>,
     pub upstream: Option<String>,
     pub protocol: Option<Protocol>,
     pub model: Option<String>,
@@ -68,15 +75,15 @@ impl Filters {
         Ok(())
     }
 
-    pub fn matches_session(&self, client_id: Uuid, upstream: &str, session_id: &str) -> bool {
-        self.client_id.is_none_or(|id| id == client_id)
+    pub fn matches_session(&self, client_id: &str, upstream: &str, session_id: &str) -> bool {
+        self.client_id.as_deref().is_none_or(|id| id == client_id)
             && self.upstream.as_deref().is_none_or(|id| id == upstream)
             && self.session_id.as_deref().is_none_or(|id| id == session_id)
     }
 
     fn apply(&self, conditions: &mut Conditions) {
         for (column, value) in [
-            ("client_id", self.client_id.map(|id| id.to_string())),
+            ("client_id", self.client_id.clone()),
             ("upstream_id", self.upstream.clone()),
             (
                 "protocol",
@@ -279,9 +286,11 @@ impl History {
         .map_err(io::Error::other)?;
         db.busy_timeout(std::time::Duration::from_secs(2))
             .map_err(io::Error::other)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .and_then(|()| db.execute_batch(include_str!("schema.sql")))
-            .map_err(io::Error::other)?;
+        db.execute_batch(
+            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+        )
+        .and_then(|()| db.execute_batch(concat!("BEGIN;", include_str!("schema.sql"), "COMMIT;")))
+        .map_err(io::Error::other)?;
         db.execute(
             "INSERT OR IGNORE INTO usage_meta VALUES(1, ?, ?)",
             params![Utc::now().timestamp_millis(), legacy],
@@ -299,23 +308,22 @@ impl History {
 
     pub fn totals(
         &self,
-    ) -> rusqlite::Result<Vec<(Uuid, String, Option<String>, super::protocol::UsageTotal)>> {
-        let mut statement = self.db.prepare(
-            "SELECT client_id, upstream_id, session_id, coalesce(sum(input_reported_tokens),0),
-             coalesce(sum(output_tokens),0), count(*), sum(incomplete)
-             FROM usage_event GROUP BY client_id, upstream_id, session_id",
-        )?;
+    ) -> rusqlite::Result<Vec<(String, String, Option<String>, super::protocol::UsageTotal)>> {
+        let dimensions = "client_id, upstream_id, session_id";
+        let mut statement = self.db.prepare(&format!(
+            "WITH source AS (
+                SELECT {dimensions}, {SUM_EVENTS} FROM usage_event GROUP BY {dimensions}
+                UNION ALL
+                SELECT client_id, upstream_id, nullif(session_id,''), {}
+                FROM usage_rollup
+             ) SELECT {dimensions}, sum(input_reported_tokens), sum(output_tokens), sum(requests),
+                      sum(incomplete_requests) FROM source GROUP BY {dimensions}",
+            COUNTERS.join(","),
+        ))?;
         statement
             .query_map([], |row| {
-                let id: String = row.get(0)?;
                 Ok((
-                    Uuid::parse_str(&id).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?,
+                    row.get(0)?,
                     row.get(1)?,
                     row.get(2)?,
                     super::protocol::UsageTotal {
@@ -331,13 +339,18 @@ impl History {
 
     pub fn write(&mut self, events: &[Event]) -> rusqlite::Result<()> {
         let transaction = self.db.transaction()?;
+        let mut seq: i64 = transaction.query_row(
+            "SELECT last_seq FROM usage_sequence WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
         {
             let mut insert = transaction.prepare_cached(
-                "INSERT INTO usage_event (request_id, client_id, session_id, upstream_id, protocol,
+                "INSERT INTO usage_event (seq, request_id, client_id, session_id, upstream_id, protocol,
                  model, started_at_ms, finished_at_ms, report_day, outcome, upstream_status, first_byte_ms,
                  duration_ms, input_reported_tokens, input_uncached_tokens, cache_read_tokens,
                  cache_write_tokens, output_tokens, incomplete, raw_usage_json, normalization_version)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
                  ON CONFLICT(request_id) DO NOTHING",
             )?;
             for Event {
@@ -368,9 +381,11 @@ impl History {
                         raw["cache_creation_input_tokens"].as_u64(),
                     ),
                 };
+                seq += 1;
                 insert.execute(params![
+                    seq,
                     request.id.to_string(),
-                    request.client_id.to_string(),
+                    request.client_id,
                     request.session_id,
                     request.upstream,
                     protocol_name(request.protocol),
@@ -394,47 +409,85 @@ impl History {
                 ])?;
             }
         }
+        transaction.execute("UPDATE usage_sequence SET last_seq=? WHERE id=1", [seq])?;
         transaction.commit()
     }
 
-    pub fn merge(&mut self) -> rusqlite::Result<()> {
-        let transaction = self.db.transaction()?;
-        let through: i64 = transaction.query_row(
-            "SELECT through_seq FROM usage_checkpoint WHERE id=1",
-            [],
-            |r| r.get(0),
-        )?;
-        let upper: Option<i64> = transaction.query_row(
-            "SELECT max(seq) FROM (SELECT seq FROM usage_event WHERE seq>? ORDER BY seq LIMIT 10000)",
-            [through], |r| r.get(0))?;
-        if let Some(upper) = upper {
-            let assignments = COUNTERS
-                .iter()
-                .map(|name| format!("{name}={name}+excluded.{name}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            transaction.execute(
-                &format!(
-                    "INSERT INTO usage_daily SELECT {DIMENSIONS}, {SUM_EVENTS} FROM usage_event
-                 WHERE seq>? AND seq<=? GROUP BY {DIMENSIONS}
-                 ON CONFLICT({DIMENSIONS}) DO UPDATE SET {assignments}"
-                ),
-                params![through, upper],
-            )?;
-            transaction.execute(
-                "UPDATE usage_checkpoint SET through_seq=? WHERE id=1",
-                [upper],
-            )?;
+    pub fn compact(&mut self) -> rusqlite::Result<bool> {
+        let more = self.compact_at(Utc::now().timestamp_millis())?;
+        if !more {
+            self.reclaim_pages()?;
         }
-        transaction.commit()
+        Ok(more)
+    }
+
+    fn compact_at(&mut self, now: i64) -> rusqlite::Result<bool> {
+        const EXPIRED_EVENTS: &str = "SELECT seq FROM usage_event WHERE finished_at_ms < ?1
+            ORDER BY finished_at_ms, seq LIMIT ?2";
+        let transaction = self.db.transaction()?;
+        let hour_cutoff = now - HOUR_AGE_MS - HOUR_MS;
+        let expired = params![now - DETAIL_AGE_MS, COMPACT_BATCH_SIZE as i64, hour_cutoff];
+        let day_start = "unixepoch(report_day || 'T00:00:00+08:00') * 1000";
+        let bucket = format!(
+            "CASE WHEN hour_start <= ?3 THEN {DAY_MS} ELSE {HOUR_MS} END AS resolution_ms,
+             CASE WHEN hour_start <= ?3 THEN {day_start} ELSE hour_start END AS bucket_start_ms"
+        );
+        let hour = hour_start("finished_at_ms");
+        transaction.execute(
+            &rollup_upsert(&format!(
+                "SELECT resolution_ms, bucket_start_ms, report_day, {DIMENSIONS}, {SUM_EVENTS}
+                 FROM (SELECT {bucket}, report_day, client_id, coalesce(session_id,'') AS session_id,
+                              upstream_id, protocol, model, incomplete, input_reported_tokens,
+                              input_uncached_tokens, cache_read_tokens, cache_write_tokens, output_tokens
+                       FROM (SELECT *, {hour} AS hour_start FROM usage_event
+                             WHERE seq IN ({EXPIRED_EVENTS})))
+                 GROUP BY {BUCKET_KEY}, report_day"
+            )),
+            expired,
+        )?;
+        let moved = transaction.execute(
+            &format!("DELETE FROM usage_event WHERE seq IN ({EXPIRED_EVENTS})"),
+            params![now - DETAIL_AGE_MS, COMPACT_BATCH_SIZE as i64],
+        )?;
+        let expired_hours = format!("resolution_ms = {HOUR_MS} AND bucket_start_ms <= ?");
+        transaction.execute(
+            &rollup_upsert(&format!(
+                "SELECT {DAY_MS}, {day_start}, report_day, {DIMENSIONS}, {}
+                 FROM usage_rollup WHERE {expired_hours} GROUP BY report_day, {DIMENSIONS}",
+                sum_counters(),
+            )),
+            [hour_cutoff],
+        )?;
+        transaction.execute(
+            &format!("DELETE FROM usage_rollup WHERE {expired_hours}"),
+            [hour_cutoff],
+        )?;
+        transaction.commit()?;
+        Ok(moved == COMPACT_BATCH_SIZE)
+    }
+
+    fn reclaim_pages(&self) -> rusqlite::Result<()> {
+        let pages: i64 = self
+            .db
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+        if pages == 0 {
+            return Ok(());
+        }
+        {
+            let mut vacuum = self.db.prepare("PRAGMA incremental_vacuum(256)")?;
+            let mut pages = vacuum.query([])?;
+            while pages.next()?.is_some() {}
+        }
+        self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
     pub(super) fn recent(&self, limit: usize) -> Result<Vec<(i64, Value)>, Error> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {DETAIL} FROM usage_event ORDER BY finished_at_ms DESC, seq DESC LIMIT ?"
+            "SELECT {DETAIL} FROM usage_event WHERE finished_at_ms >= ?
+             ORDER BY finished_at_ms DESC, seq DESC LIMIT ?"
         ))?;
         let rows = stmt
-            .query_map([limit as i64], |row| {
+            .query_map(params![detail_cutoff(), limit as i64], |row| {
                 let mut item = detail(row)?;
                 let fields = item.as_object_mut().expect("请求详情应为对象");
                 fields.insert("phase".into(), row.get::<_, String>(8)?.into());
@@ -480,13 +533,14 @@ impl History {
             cursor.snapshot
         } else {
             self.db
-                .query_row("SELECT coalesce(max(seq),0) FROM usage_event", [], |r| {
+                .query_row("SELECT last_seq FROM usage_sequence WHERE id=1", [], |r| {
                     r.get(0)
                 })?
         };
         let mut conditions = Conditions::default();
         query.filters.apply(&mut conditions);
         apply_times(&mut conditions, query.from.as_deref(), query.to.as_deref())?;
+        conditions.bind("finished_at_ms >= ?", detail_cutoff());
         if let Some(outcome) = query.outcome {
             if !matches!(outcome.as_str(), "completed" | "failed" | "cancelled") {
                 return Err(Error::Invalid);
@@ -532,8 +586,8 @@ impl History {
     }
 
     pub fn request(&self, id: Uuid, storage_error: bool) -> Result<Value, Error> {
-        self.db.query_row(&format!("SELECT {DETAIL}, raw_usage_json FROM usage_event WHERE request_id=?"),
-            [id.to_string()], |row| {
+        self.db.query_row(&format!("SELECT {DETAIL}, raw_usage_json FROM usage_event
+            WHERE request_id=? AND finished_at_ms>=?"), params![id.to_string(), detail_cutoff()], |row| {
                 let raw = row.get::<_, Option<String>>(18)?.and_then(|value| serde_json::from_str::<Value>(&value).ok());
                 Ok(json!({"api_version":API_VERSION,"item":detail(row)?,"raw_usage":raw,"storage_error":storage_error}))
             }).optional()?.ok_or(Error::NotFound)
@@ -541,7 +595,8 @@ impl History {
 
     pub fn summary(&self, query: SummaryQuery, storage_error: bool) -> Result<Value, Error> {
         query.filters.validate()?;
-        let today = day(Utc::now().timestamp_millis()).ok_or(Error::Invalid)?;
+        let now = Utc::now().timestamp_millis();
+        let today = day(now).ok_or(Error::Invalid)?;
         let (from, to) = match (query.from_date, query.to_date) {
             (None, None) => (
                 today
@@ -553,9 +608,14 @@ impl History {
             _ => return Err(Error::Invalid),
         };
         let bucket = query.bucket.as_deref().unwrap_or("day");
-        let period = match bucket {
-            "day" => "report_day",
-            "month" => "substr(report_day,1,7)||'-01'",
+        let (period, resolution) = match bucket {
+            "hour" => (
+                "CASE WHEN resolution_ms = 86400000 THEN report_day || 'T00:00:00+08:00'
+                  ELSE strftime('%Y-%m-%dT%H:00:00+08:00', bucket_start_ms / 1000, 'unixepoch', '+8 hours') END",
+                "CASE WHEN resolution_ms = 86400000 THEN 'day' ELSE 'hour' END",
+            ),
+            "day" => ("report_day", "NULL"),
+            "month" => ("substr(report_day,1,7)||'-01'", "NULL"),
             _ => return Err(Error::Invalid),
         };
         let group = match query.group_by.as_deref() {
@@ -572,24 +632,39 @@ impl History {
         conditions.bind("report_day < ?", to.to_string());
         let conditions_sql = conditions.sql();
         let mut values = conditions.values.clone();
-        let branches = if query.filters.session_id.is_some() {
-            format!(
-                "SELECT {DIMENSIONS}, {SUM_EVENTS} FROM usage_event{conditions_sql} GROUP BY {DIMENSIONS}"
+        values.extend(conditions.values);
+        let hourly = bucket == "hour";
+        let cutoff = now - HOUR_AGE_MS - HOUR_MS;
+        let hour = hour_start("finished_at_ms");
+        let (event_bucket, saved_resolution) = if hourly {
+            (
+                format!(
+                    "{hour} AS bucket_start_ms,
+                    CASE WHEN {hour} <= {cutoff} THEN {DAY_MS} ELSE {HOUR_MS} END AS resolution_ms"
+                ),
+                format!(
+                    "CASE WHEN bucket_start_ms <= {cutoff} THEN {DAY_MS}
+                    ELSE resolution_ms END AS resolution_ms"
+                ),
             )
         } else {
-            values.extend(conditions.values);
-            format!("SELECT * FROM usage_daily{conditions_sql} UNION ALL
-              SELECT {DIMENSIONS}, {SUM_EVENTS} FROM usage_event{conditions_sql}
-              AND seq > (SELECT through_seq FROM usage_checkpoint WHERE id=1) GROUP BY {DIMENSIONS}")
+            (
+                "0 AS bucket_start_ms, 0 AS resolution_ms".into(),
+                "resolution_ms".into(),
+            )
         };
-        let sums = COUNTERS
-            .iter()
-            .map(|name| format!("sum({name})"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let counters = COUNTERS.join(",");
+        let sums = sum_counters();
         let sql = format!(
-            "WITH source AS ({branches}) SELECT {period} AS period, {group} AS dimension, {sums}
-                          FROM source GROUP BY period, dimension ORDER BY period, dimension"
+            "WITH source AS (
+                SELECT report_day, {event_bucket}, {DIMENSIONS}, {SUM_EVENTS}
+                FROM usage_event{conditions_sql}
+                GROUP BY report_day, bucket_start_ms, resolution_ms, {DIMENSIONS}
+                UNION ALL
+                SELECT report_day, bucket_start_ms, {saved_resolution}, {DIMENSIONS}, {counters}
+                FROM usage_rollup{conditions_sql}
+             ) SELECT {period} AS period, {group} AS dimension, {sums}, {resolution} AS resolution
+             FROM source GROUP BY period, dimension, resolution ORDER BY period, dimension, resolution"
         );
         let mut stmt = self.db.prepare(&sql)?;
         let mut totals = [0_u64; 7];
@@ -598,6 +673,9 @@ impl History {
                 let mut item = serde_json::Map::new();
                 item.insert("period_start".into(), json!(row.get::<_, String>(0)?));
                 item.insert("group".into(), json!(row.get::<_, Option<String>>(1)?));
+                if hourly {
+                    item.insert("resolution".into(), json!(row.get::<_, String>(9)?));
+                }
                 for (index, name) in COUNTERS.iter().enumerate() {
                     let value = row.get::<_, i64>(index + 2)? as u64;
                     totals[index] = totals[index].saturating_add(value);
@@ -631,13 +709,22 @@ impl History {
         let column = query.dimension.column();
         let mut conditions = Conditions::default();
         query.filters.apply(&mut conditions);
-        apply_times(&mut conditions, query.from.as_deref(), query.to.as_deref())?;
+        apply_time_bounds(
+            &mut conditions,
+            query.from.as_deref(),
+            query.to.as_deref(),
+            "end_ms > ?",
+        )?;
         conditions.parts.push(format!("{column} <> ''"));
         if let Some(prefix) = query.q {
             conditions.bind(&format!("instr({column}, ?) = 1"), prefix);
         }
         let sql = format!(
-            "SELECT DISTINCT {column} FROM usage_event{} ORDER BY {column} LIMIT ?",
+            "WITH source AS (
+                SELECT {DIMENSIONS}, finished_at_ms, finished_at_ms+1 AS end_ms FROM usage_event
+                UNION ALL
+                SELECT {DIMENSIONS}, bucket_start_ms, bucket_start_ms+resolution_ms FROM usage_rollup
+             ) SELECT DISTINCT {column} FROM source{} ORDER BY {column} LIMIT ?",
             conditions.sql()
         );
         conditions.values.push((page_size as i64 + 1).into());
@@ -666,6 +753,15 @@ fn apply_times(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(), Error> {
+    apply_time_bounds(conditions, from, to, "finished_at_ms >= ?")
+}
+
+fn apply_time_bounds(
+    conditions: &mut Conditions,
+    from: Option<&str>,
+    to: Option<&str>,
+    from_clause: &str,
+) -> Result<(), Error> {
     let parse = |value: &str| {
         DateTime::parse_from_rfc3339(value)
             .ok()
@@ -679,12 +775,39 @@ fn apply_times(
         return Err(Error::Invalid);
     }
     if let Some(from) = from {
-        conditions.bind("finished_at_ms >= ?", from);
+        conditions.bind(from_clause, from);
     }
     if let Some(to) = to {
         conditions.bind("finished_at_ms < ?", to);
     }
     Ok(())
+}
+
+pub(super) fn detail_cutoff() -> i64 {
+    Utc::now().timestamp_millis() - DETAIL_AGE_MS
+}
+
+fn hour_start(column: &str) -> String {
+    format!("({column} - (({column} % {HOUR_MS} + {HOUR_MS}) % {HOUR_MS}))")
+}
+
+fn sum_counters() -> String {
+    COUNTERS
+        .iter()
+        .map(|name| format!("sum({name})"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn rollup_upsert(select: &str) -> String {
+    let counters = COUNTERS.join(",");
+    let increments = COUNTERS
+        .iter()
+        .map(|name| format!("{name}={name}+excluded.{name}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("INSERT INTO usage_rollup (resolution_ms, bucket_start_ms, report_day, {DIMENSIONS}, {counters})
+        {select} ON CONFLICT({BUCKET_KEY}) DO UPDATE SET {increments}")
 }
 
 fn timestamp(ms: i64) -> Option<String> {
@@ -732,4 +855,143 @@ fn detail(row: &Row) -> rusqlite::Result<Value> {
             "cache_write_tokens":row.get::<_,Option<i64>>(15)?,"output_tokens":row.get::<_,Option<i64>>(16)?,
             "complete":!row.get::<_,bool>(17)?}
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(finished: i64, complete: bool) -> Event {
+        Event {
+            request: RequestStatus {
+                id: Uuid::new_v4(),
+                client_id: "editor".into(),
+                session_id: Some("thread-1".into()),
+                upstream: "upstream".into(),
+                protocol: Protocol::Codex,
+                model: Some("model".into()),
+                started_at: DateTime::<Utc>::from_timestamp_millis(finished - 100)
+                    .unwrap()
+                    .into(),
+                phase: Phase::Completed,
+                first_byte_ms: Some(20),
+                duration_ms: Some(100),
+                upstream_status: Some(200),
+            },
+            finished,
+            observed: ObservedUsage {
+                usage: Usage {
+                    input_tokens: Some(20),
+                    output_tokens: Some(3),
+                    complete,
+                },
+                model: None,
+                raw: json!({"input_tokens_details":{"cached_tokens":7}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                output: None,
+            },
+        }
+    }
+
+    #[test]
+    fn compacts_by_age_without_changing_totals_or_session_queries() {
+        let now = Utc::now().timestamp_millis();
+        let recent = event(now - DETAIL_AGE_MS + 60_000, true);
+        let expired_hour = (now / HOUR_MS) * HOUR_MS - 3 * DAY_MS;
+        let hourly_a = event(expired_hour + 1, true);
+        let hourly_b = event(expired_hour + 2, false);
+        let daily = event(now - 8 * DAY_MS, true);
+        let (recent_id, expired_id) = (recent.request.id, daily.request.id);
+        let (mut history, _) = History::open(None, "{}").unwrap();
+        history.write(&[recent, hourly_a, hourly_b, daily]).unwrap();
+        let summary = |history: &History, bucket| {
+            let query = serde_json::from_value(json!({"bucket":bucket,"client_id":"editor",
+                "session_id":"thread-1","upstream":"upstream","model":"model"}))
+            .unwrap();
+            history.summary(query, false).unwrap()
+        };
+        let before = summary(&history, "hour");
+        assert_eq!(before["totals"]["requests"], 4);
+        assert_eq!(before["totals"]["input_uncached_tokens"], 52);
+        assert_eq!(before["totals"]["cache_read_tokens"], 28);
+        assert_eq!(before["totals"]["incomplete_requests"], 1);
+        assert_eq!(before["items"][0]["resolution"], "day");
+        assert_eq!(before["items"][1]["resolution"], "hour");
+        assert_eq!(before["items"][1]["requests"], 2);
+        assert!(!history.compact_at(now).unwrap());
+        assert_eq!(summary(&history, "hour"), before);
+        assert_eq!(history.recent(100).unwrap().len(), 1);
+        assert!(history.request(recent_id, false).is_ok());
+        assert!(matches!(
+            history.request(expired_id, false),
+            Err(Error::NotFound)
+        ));
+        let history_options = serde_json::from_value(json!({"dimension":"client_id",
+            "from":timestamp(expired_hour),"to":timestamp(expired_hour + HOUR_MS)}))
+        .unwrap();
+        assert_eq!(
+            history.options(history_options).unwrap()["items"],
+            json!([{"value":"editor"}])
+        );
+        assert!(!history.compact_at(now + 5 * DAY_MS).unwrap());
+        assert!(!history.compact_at(now + 5 * DAY_MS).unwrap());
+        let totals = history.totals().unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].2.as_deref(), Some("thread-1"));
+        assert_eq!(totals[0].3.requests, 4);
+        assert_eq!(totals[0].3.output_tokens, 12);
+        assert_eq!(summary(&history, "day")["totals"], before["totals"]);
+        let rows = history
+            .db
+            .query_row(
+                "SELECT count(*) FROM usage_rollup WHERE resolution_ms = ?",
+                [HOUR_MS],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        history.write(&[event(now, true)]).unwrap();
+        let seq = history
+            .db
+            .query_row("SELECT seq FROM usage_event", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(seq, 5);
+    }
+
+    #[test]
+    fn compaction_reclaims_pages_and_preserves_totals_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("usage.sqlite3");
+        let now = Utc::now().timestamp_millis();
+        let (mut history, _) = History::open(Some(&path), "{}").unwrap();
+        let events = (0..64)
+            .map(|_| {
+                let mut row = event(now - 8 * DAY_MS, true);
+                row.observed
+                    .raw
+                    .insert("padding".into(), json!("a".repeat(16_384)));
+                row
+            })
+            .collect::<Vec<_>>();
+        history.write(&events).unwrap();
+        history
+            .db
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let before = path.metadata().unwrap().len();
+        assert!(!history.compact().unwrap());
+        let after = path.metadata().unwrap().len();
+        assert!(
+            after < before / 2,
+            "压缩前 {before} 字节，压缩后 {after} 字节"
+        );
+        drop(history);
+        let (mut history, _) = History::open(Some(&path), "{}").unwrap();
+        assert!(!history.compact().unwrap());
+        assert_eq!(history.totals().unwrap()[0].3.requests, events.len() as u64);
+    }
 }

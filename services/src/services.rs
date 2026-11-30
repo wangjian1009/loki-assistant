@@ -63,9 +63,7 @@ pub type CoreService = Services;
 fn prepare_config_migration(
     document: &mut serde_json::Value,
 ) -> Result<bool, config::service::ConfigServiceError> {
-    let llm_changed = llm::migrate_client_keys(document)?;
-    let webdav_changed = crate::modules::webdav::migrate_node_registration(document)?;
-    Ok(llm_changed || webdav_changed)
+    crate::modules::webdav::migrate_node_registration(document)
 }
 
 impl Services {
@@ -78,19 +76,6 @@ impl Services {
             None,
             None,
         )
-    }
-
-    pub fn migrate_llm_client_keys(
-        path: impl AsRef<std::path::Path>,
-    ) -> Result<bool, config::service::ConfigServiceError> {
-        config::service::ConfigService::update_storage(path, |document| {
-            if llm::migrate_client_keys(document)? {
-                crate::modules::webdav::migrate_node_registration(document)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })
     }
 
     pub fn migrate_config(

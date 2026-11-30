@@ -507,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn cleanup_orders_by_start_time_and_preserves_active_files() {
         let archive = Archive::new(None);
-        let client = Uuid::new_v4();
+        let client = "editor";
         let filter: Monitor = serde_json::from_value(json!({
             "protocols": ["codex"],
             "clients": [Uuid::new_v4(), client],
@@ -516,7 +516,7 @@ mod tests {
         .unwrap();
         let mut request = RequestStatus {
             id: Uuid::new_v4(),
-            client_id: client,
+            client_id: client.into(),
             session_id: None,
             upstream: "work".into(),
             protocol: Protocol::Claude,
@@ -542,9 +542,9 @@ mod tests {
                 .is_none()
         );
         request.protocol = Protocol::Codex;
-        request.client_id = Uuid::new_v4();
+        request.client_id = "other".into();
         assert!(!filter.matches(&request));
-        request.client_id = client;
+        request.client_id = client.into();
         request.upstream = "other".into();
         assert!(!filter.matches(&request));
         request.upstream = "work".into();

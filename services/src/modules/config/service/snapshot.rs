@@ -343,13 +343,6 @@ fn invalid_snapshot() -> ConfigServiceError {
 }
 
 impl ConfigService {
-    pub(crate) fn update_storage(
-        path: impl AsRef<std::path::Path>,
-        update: impl FnOnce(&mut Value) -> Result<bool, ConfigServiceError>,
-    ) -> Result<bool, ConfigServiceError> {
-        Self::rewrite_storage(path, update, true)
-    }
-
     pub(crate) fn rewrite_storage(
         path: impl AsRef<std::path::Path>,
         update: impl FnOnce(&mut Value) -> Result<bool, ConfigServiceError>,
@@ -451,7 +444,7 @@ impl ConfigService {
                     None
                 }
             });
-            states.push(json!({
+            let mut state = json!({
                 "monitor": monitor.id,
                 "item": edit.item,
                 "related_items": edit.related.iter().map(|member| &member.item).collect::<Vec<_>>(),
@@ -460,7 +453,18 @@ impl ConfigService {
                 "status": if edit.validation_error.is_some() { "failed" } else { "pending" },
                 "record_operation": record_operation,
                 "error": edit.validation_error,
-            }));
+            });
+            let options = item_options(module, &edit.item);
+            if options.mutable_key
+                && !edit.delete
+                && let Some(instance) = edit.instance.as_deref()
+                && let Ok(key) = options.notification_key_field()
+                && let Some(candidate) = edit.value[key].as_str()
+                && candidate != instance
+            {
+                state["candidate_instance"] = json!(candidate);
+            }
+            states.push(state);
         }
         for (key, value) in &mut data {
             let options = item_options(module, key);

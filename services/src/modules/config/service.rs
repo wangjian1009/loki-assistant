@@ -1789,7 +1789,7 @@ impl ConfigItemOptions {
         ))
     }
 
-    fn notification_key_field(&self) -> Result<&str, ConfigServiceError> {
+    pub(super) fn notification_key_field(&self) -> Result<&str, ConfigServiceError> {
         let structure = self
             .structure
             .as_ref()

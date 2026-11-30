@@ -63,6 +63,29 @@
         (call-interactively (key-binding (kbd "t")))
         (should (string-match-p "按月明细" (buffer-string)))))))
 
+(ert-deftest loki-assistant-llm-usage-test-hourly-overview-shows-actual-resolution ()
+  (with-temp-buffer
+    (loki-assistant-llm-usage-mode)
+    (let* ((state (loki-assistant-llm-usage--state))
+           (day '((period_start . "2026-11-24T00:00:00+08:00") (resolution . "day")))
+           (hour '((period_start . "2026-11-25T16:00:00+08:00") (resolution . "hour")))
+           (data '((bucket . "hour") (from_date . "2026-11-24") (to_date . "2026-11-26")))
+           request)
+      (setf (loki-assistant-llm-usage--view-data state) data
+            (loki-assistant-llm-usage--view-items state) (list day hour))
+      (loki-assistant-llm-usage--render)
+      (should (equal (aref (cadar tabulated-list-entries) 0) "2026-11-24"))
+      (should (equal (aref (cadadr tabulated-list-entries) 0) "2026-11-25 16:00"))
+      (goto-char (point-min))
+      (search-forward "2026-11-25 16:00")
+      (cl-letf (((symbol-function 'loki-assistant-request)
+                 (lambda (_method path &rest options)
+                   (setq request (cons path (plist-get options :params))))))
+        (loki-assistant-llm-usage-open))
+      (should (equal (car request) "/llm/usage/requests"))
+      (should (equal (cdr (assoc "from" (cdr request))) "2026-11-25T08:00:00Z"))
+      (should (equal (cdr (assoc "to" (cdr request))) "2026-11-25T09:00:00Z")))))
+
 (ert-deftest loki-assistant-llm-usage-test-discards-late-pages ()
   (with-temp-buffer
     (loki-assistant-llm-usage-mode)

@@ -97,7 +97,7 @@ async fn monitoring_filters_and_independent_settings_survive_restart() {
     assert_eq!(filter["structure"], history["structure"]);
     let settings = json_body(invoke(&app, Method::GET, "/llm/monitoring", None, None).await).await;
     assert_eq!(settings, json!({"filter":{},"history":[]}));
-    let client_id = Uuid::new_v4();
+    let client_id = "editor";
     for index in 0..12 {
         let filter = json!({
             "protocols":["codex"],
@@ -135,7 +135,7 @@ async fn monitoring_filters_and_independent_settings_survive_restart() {
         ),
         (
             "monitoring_history",
-            json!([{"clients":["invalid"]}]),
+            json!([{"clients":[123]}]),
             StatusCode::BAD_REQUEST,
         ),
         ("monitoring_retention", json!(8), StatusCode::OK),
@@ -237,7 +237,7 @@ async fn issue(app: &Router, upstream: &str) -> (String, String) {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let body = json_body(response).await;
     (
-        body["client"]["id"].as_str().unwrap().into(),
+        body["client"]["name"].as_str().unwrap().into(),
         body["client"]["token"].as_str().unwrap().into(),
     )
 }
@@ -661,7 +661,7 @@ async fn persists_bindings_and_partial_usage_without_leaking_credentials() {
     .await;
     let (id, token) = issue(&app, "shared").await;
     let listed = json_body(invoke(&app, Method::GET, "/llm/clients", None, None).await).await;
-    assert_eq!(listed["clients"], json!([{"id":id,"upstream":"shared"}]));
+    assert_eq!(listed["clients"], json!([{"name":id,"upstream":"shared"}]));
     let stored = fs::read_to_string(directory.0.join("config.yml")).unwrap();
     assert!(!stored.contains("shared-upstream-token"));
     let stored: Value = serde_yaml_ng::from_str(&stored).unwrap();
@@ -1087,7 +1087,7 @@ async fn queries_persisted_usage_by_model_session_and_stable_page() {
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
     let created = json_body(created).await;
-    let client = created["client"]["id"].as_str().unwrap();
+    let client = created["client"]["name"].as_str().unwrap();
     let token = created["client"]["token"].as_str().unwrap();
     for _ in 0..2 {
         let request = Request::post("/llm/codex/v1/responses")
@@ -1214,7 +1214,7 @@ async fn queries_persisted_usage_by_model_session_and_stable_page() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let history = json_body(invoke(&restarted, Method::GET, &path, None, None).await).await;
     assert_eq!(history["items"][0]["client_id"], client);
-    assert_eq!(history["items"][0]["client_name"], Value::Null);
+    assert_eq!(history["items"][0]["client_name"], "editor");
     server.abort();
 }
 
@@ -1246,8 +1246,8 @@ async fn configured_client_issues_read_only_token_and_refreshes_its_route_after_
     let created = json_body(response).await;
     assert_eq!(created["status"], "confirmed");
     assert_eq!(created["value"]["name"], "editor");
-    let id = created["value"]["id"].as_str().unwrap();
-    let path = &format!("/editing/llm/clients/{id}");
+    assert!(created["value"].get("id").is_none());
+    let path = "/editing/llm/clients/editor";
     let token = created["value"]["token"].as_str().unwrap();
     assert!(token.starts_with("loki-llm-"));
     let bearer = format!("Bearer {token}");
@@ -1271,6 +1271,25 @@ async fn configured_client_issues_read_only_token_and_refreshes_its_route_after_
 
     let response = invoke(
         &app,
+        Method::PUT,
+        "/editing/llm/clients/other",
+        Some(("if-none-match", "*")),
+        Some(json!({"upstream":"a"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = invoke(
+        &app,
+        Method::PATCH,
+        path,
+        None,
+        Some(json!({"name":"other"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+
+    let response = invoke(
+        &app,
         Method::PATCH,
         path,
         None,
@@ -1283,11 +1302,37 @@ async fn configured_client_issues_read_only_token_and_refreshes_its_route_after_
         Method::PATCH,
         path,
         None,
-        Some(json!({"upstream":"b","name":"renamed"})),
+        Some(json!({"upstream":"unknown","name":"renamed"})),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json_body(response).await["value"]["token"], token);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let editing = json_body(invoke(&app, Method::GET, "/editing/llm", None, None).await).await;
+    assert_eq!(editing["monitor_states"][0]["instance"], "editor");
+    assert_eq!(
+        editing["monitor_states"][0]["candidate_instance"],
+        "renamed"
+    );
+    assert_eq!(editing["monitor_states"][0]["status"], "failed");
+    assert_eq!(editing["data"]["clients"][0]["name"], "renamed");
+    assert_eq!(request(&app).await, "A");
+    let response = invoke(
+        &app,
+        Method::PATCH,
+        "/editing/llm",
+        None,
+        Some(json!({
+            "changes":[{"path":["clients","editor","upstream"],"operation":"set","value":"b"}],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    timeout(Duration::from_secs(5), async {
+        while request(&app).await != "B" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let candidates = json_body(
         invoke(
             &app,
@@ -1301,7 +1346,7 @@ async fn configured_client_issues_read_only_token_and_refreshes_its_route_after_
     .await;
     assert_eq!(
         candidates,
-        json!({"options":[{"key":id,"label":"renamed"}]})
+        json!({"options":[{"key":"renamed","label":"renamed"},{"key":"other","label":"other"}]})
     );
     let metadata = json_body(invoke(&app, Method::GET, "/meta/llm", None, None).await).await;
     assert_eq!(
@@ -1312,6 +1357,10 @@ async fn configured_client_issues_read_only_token_and_refreshes_its_route_after_
         metadata["types"]["provider_id"]["reference"]["label_field"],
         "id"
     );
+    let items = metadata["items"].as_array().unwrap();
+    let clients = items.iter().find(|item| item["key"] == "clients").unwrap();
+    assert_eq!(clients["mutable_key"], true);
+    assert_eq!(clients["structure"]["id_field"], "name");
     let filter = metadata["items"]
         .as_array()
         .unwrap()
@@ -1329,9 +1378,16 @@ async fn configured_client_issues_read_only_token_and_refreshes_its_route_after_
         json_body(invoke(&restarted, Method::GET, "/data/llm/clients", None, None).await).await;
     assert_eq!(records["value"][0]["token"], token);
     assert_eq!(records["value"][0]["name"], "renamed");
-    assert_eq!(records["value"][0]["id"], id);
+    assert!(records["value"][0].get("id").is_none());
 
-    let response = invoke(&restarted, Method::DELETE, path, None, None).await;
+    let response = invoke(
+        &restarted,
+        Method::DELETE,
+        "/editing/llm/clients/renamed",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     let response = invoke(
         &restarted,

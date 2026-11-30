@@ -11,7 +11,6 @@ use loki_services_macros::loki_config;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
-use uuid::Uuid;
 
 use crate::modules::config::{
     model::{
@@ -141,7 +140,7 @@ static CLIENT_ID_TYPE: ConfigTypeRegistration = ConfigTypeRegistration {
         values: Vec::new(),
         reference: Some(RecordReference {
             target: "llm.clients",
-            key_field: "id",
+            key_field: "name",
             label_field: "name",
         }),
     },
@@ -214,7 +213,7 @@ pub(super) struct Monitor {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     protocols: Vec<Protocol>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    clients: Vec<Uuid>,
+    clients: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     upstreams: Vec<String>,
 }
@@ -395,10 +394,10 @@ static CLIENT_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
             id: "client",
             endpoint: CLIENT_NOTIFICATION,
         }),
-        generate_id: true,
+        mutable_key: true,
         create_fields: vec!["name", "upstream"],
         structure: Some(StructureMetadata {
-            id_field: Some("id".into()),
+            id_field: Some("name".into()),
             label_field: Some("name".into()),
             add_label: Some("新增 LLM 客户端".into()),
             type_name: "LLMClient".into(),
@@ -406,12 +405,8 @@ static CLIENT_CONFIG: ConfigItemRegistration = ConfigItemRegistration {
             fields: vec![
                 StructureField {
                     required: true,
-                    ..field("id", "客户端 UUID", ConfigDataType::Key)
-                },
-                StructureField {
-                    required: true,
                     monitor: Some("client".into()),
-                    ..field("name", "客户端名称", ConfigDataType::String)
+                    ..field("name", "客户端名称", ConfigDataType::Key)
                 },
                 StructureField {
                     required: true,
@@ -559,14 +554,8 @@ async fn prepare_client(
     let Some(upstream) = record["upstream"].as_str() else {
         return invalid("llm-provider-not-found", "请选择供应商。".into());
     };
-    let Some(id) = record["id"]
-        .as_str()
-        .and_then(|value| Uuid::parse_str(value).ok())
-    else {
-        return invalid("llm-client-id", "客户端 UUID 无效。".into());
-    };
     let generated = match service
-        .prepare_client(upstream.to_owned(), change.created.then_some(id))
+        .prepare_client(upstream.to_owned(), change.created)
         .await
     {
         Ok(token) => token,
@@ -606,65 +595,4 @@ fn invalid(code: &str, message: String) -> Response {
             clear_password_fields: Vec::new(),
         });
     response
-}
-
-/// 仅在离线转换时为旧客户端记录补齐 UUID。
-pub(crate) fn migrate_client_keys(document: &mut Value) -> Result<bool, ConfigServiceError> {
-    let invalid = || ConfigServiceError::Storage("无法确认旧 LLM 客户端的 UUID。".into());
-    let mut instances = std::collections::BTreeMap::new();
-    let states = document["monitor_states"][MODULE]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let Some(records) = document
-        .get_mut("modules")
-        .and_then(|modules| modules.get_mut(MODULE))
-        .and_then(|module| module.get_mut(CLIENTS))
-        .and_then(Value::as_array_mut)
-    else {
-        return Ok(false);
-    };
-    for record in records {
-        if record.get("id").is_some() {
-            continue;
-        }
-        let name = record["name"].as_str().ok_or_else(invalid)?.to_owned();
-        let pending = states
-            .iter()
-            .find(|state| state["item"] == CLIENTS && state["instance"] == name);
-        let id = record["token"]
-            .as_str()
-            .and_then(super::service::token_id)
-            .or_else(|| {
-                pending
-                    .filter(|state| state["record_operation"] == "create")
-                    .and_then(|state| state["revision"].as_str())
-                    .and_then(|revision| Uuid::parse_str(revision).ok())
-            })
-            .ok_or_else(invalid)?;
-        let initial_name =
-            if let Some(state) = pending.filter(|state| state["record_operation"] == "create") {
-                json!({"accepted":null,"editing":{"revision":state["revision"],"value":name}})
-            } else {
-                json!({"accepted":{"revision":Uuid::nil(),"value":name},"editing":null})
-            };
-        instances.insert(name, id.to_string());
-        record["id"] = json!(id);
-        record["name"] = initial_name;
-    }
-    if let Some(states) = document
-        .get_mut("monitor_states")
-        .and_then(|states| states.get_mut(MODULE))
-        .and_then(Value::as_array_mut)
-    {
-        for state in states.iter_mut().filter(|state| state["item"] == CLIENTS) {
-            if let Some(id) = state["instance"]
-                .as_str()
-                .and_then(|name| instances.get(name))
-            {
-                state["instance"] = json!(id);
-            }
-        }
-    }
-    Ok(!instances.is_empty())
 }

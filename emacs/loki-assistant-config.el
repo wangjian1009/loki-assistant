@@ -25,6 +25,7 @@
 
 (defvar loki-assistant-config--selection-generation nil)
 (defvar-local loki-assistant-config--module-id nil)
+(defvar-local loki-assistant-config--model nil)
 (defvar-local loki-assistant-config--entries nil)
 (defvar-local loki-assistant-config--drafts nil)
 (defvar-local loki-assistant-config--poll-timer nil)
@@ -32,7 +33,10 @@
 (defvar-local loki-assistant-config--generation nil)
 (defvar-local loki-assistant-config--loading nil)
 (defvar-local loki-assistant-config--saving-all nil)
+(defvar-local loki-assistant-config--autosave-timer nil)
+(defvar-local loki-assistant-config--autosave-reconcile nil)
 (defvar-local loki-assistant-config--message nil)
+(defvar-local loki-assistant-config--save-feedback nil)
 (defvar-local loki-assistant-config--buttons nil)
 (defvar-local loki-assistant-config--wait-timer nil)
 (defvar-local loki-assistant-config--type-labels nil)
@@ -51,6 +55,8 @@
 
 (defvar loki-assistant-config--field-keymap
   (let ((map (copy-keymap widget-field-keymap)))
+    (define-key map (kbd "RET") #'loki-assistant-config--submit-at-point)
+    (define-key map (kbd "<return>") #'loki-assistant-config--submit-at-point)
     (define-key map (kbd "C-c C-c") #'loki-assistant-config-save)
     (define-key map (kbd "C-c C-q") #'quit-window)
     (define-key map (kbd "C-c ?") #'describe-mode)
@@ -60,13 +66,13 @@
 (defun loki-assistant-config--mode-line-keys ()
   (let ((editing (widget-field-find (point))))
     (loki-assistant--mode-line-keys
-     (concat "TAB/S-TAB 切换  C-c C-c 保存" (unless editing "  RET 操作  g 刷新"))
+     (concat "TAB/S-TAB 切换  " (if editing "RET 提交" "RET 操作  g 刷新"))
      (when editing "C-c ?"))))
 
 (define-derived-mode loki-assistant-config-mode special-mode "Loki 配置"
   "管理 services 配置。
 
-按 TAB 或 S-TAB 切换控件，RET 激活按钮，C-c C-c 保存修改。
+按 TAB 或 S-TAB 切换控件。在文本字段内按 RET 提交，浏览时按 RET 激活按钮。
 在文本字段外按 g 刷新。按 C-c C-q 退出窗口并保留编辑。
 按 ? 查看模式帮助。在文本字段内按 C-c ? 打开同一帮助。"
   (setq-local revert-buffer-function
@@ -76,6 +82,7 @@
   (setq buffer-read-only nil)
   (add-hook 'kill-buffer-hook #'loki-assistant-config--stop-wait-timer nil t)
   (add-hook 'kill-buffer-hook #'loki-assistant-config--stop-poll nil t)
+  (add-hook 'kill-buffer-hook #'loki-assistant-config--stop-autosave nil t)
   (add-hook 'kill-buffer-hook #'loki-assistant-config--record-stop nil t))
 
 (defun loki-assistant-config--json (value)
@@ -326,6 +333,58 @@
                                       (loki-assistant-config--entry-item entry))
   (loki-assistant-config--status entry))
 
+(defun loki-assistant-config--stop-autosave ()
+  "取消当前配置页的自动提交定时器。"
+  (when (timerp loki-assistant-config--autosave-timer)
+    (cancel-timer loki-assistant-config--autosave-timer))
+  (setq loki-assistant-config--autosave-timer nil))
+
+(defun loki-assistant-config--submit-at-point ()
+  "提交当前表单或当前模块的修改。"
+  (interactive)
+  (if-let* ((field (widget-field-find (point)))
+            (submit (widget-get field :loki-submit)))
+      (funcall submit)
+    (loki-assistant-config--queue-save 0)))
+
+(defun loki-assistant-config--queue-save (delay)
+  "在 DELAY 秒后提交当前模块已确认的修改。"
+  (when loki-assistant-config--module-id
+    (loki-assistant-config--stop-autosave)
+    (setq loki-assistant-config--autosave-timer
+          (run-at-time delay nil #'loki-assistant-config--autosave (current-buffer)))))
+
+(defun loki-assistant-config--autosave (buffer)
+  "提交 BUFFER 的修改，连接中断后先核对服务端快照。"
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq loki-assistant-config--autosave-timer nil)
+      (cond
+       ((or loki-assistant-config--loading loki-assistant-config--saving-all
+            (loki-assistant-config--busy-p)
+            (cl-some #'loki-assistant-config--record-section-saving
+                     loki-assistant-config--record-sections)
+            (active-minibuffer-window))
+        (loki-assistant-config--queue-save 0.5))
+       (t
+        (condition-case err
+            (if loki-assistant-config--autosave-reconcile
+                (loki-assistant-config--reload-model 'autosave)
+              (let ((password
+                     (seq-find (lambda (entry)
+                                 (and (loki-assistant-config--dirty-p entry)
+                                      (equal (loki-assistant-config--data-type
+                                              (loki-assistant-config--entry-item entry))
+                                             "password")))
+                               loki-assistant-config--entries)))
+                (if password
+                    (loki-assistant-config--submit
+                     password (lambda (ok) (when ok (loki-assistant-config--queue-save 0))))
+                  (loki-assistant-config-save t))))
+          (error
+           (loki-assistant-config--set-widget-text
+            loki-assistant-config--message (error-message-string err) 'error))))))))
+
 (defun loki-assistant-config--button (label action)
   "创建并返回 LABEL 按钮，激活时调用 ACTION。"
   (let ((button (widget-create 'push-button :notify (lambda (&rest _) (funcall action)) label)))
@@ -455,7 +514,9 @@
            :secret (when (equal type "password") ?*)
            :value-face (loki-assistant-config--input-face item initial)
            :format (if (equal type "boolean") "%[%v%]" "%v")
-           :notify (lambda (&rest _) (loki-assistant-config--edited entry))))
+           :notify (lambda (&rest _)
+                     (loki-assistant-config--edited entry)
+                     (when (equal type "boolean") (loki-assistant-config--queue-save 0)))))
     (setf (loki-assistant-config--entry-baseline entry) initial)
     (when (equal type "password")
       (widget-insert " ")
@@ -532,7 +593,8 @@
                      (read-file-name "选择文件（可进入 .app 包）：" start))))
     (widget-value-set (loki-assistant-config--entry-field entry)
                       (expand-file-name selected))
-    (loki-assistant-config--edited entry)))
+    (loki-assistant-config--edited entry)
+    (loki-assistant-config--queue-save 0)))
 
 (defun loki-assistant-config--clear ()
   "移除当前 buffer 的旧控件。"
@@ -553,6 +615,7 @@
 
 (defun loki-assistant-config--render (module values &optional error-text)
   "显示 MODULE 的配置 VALUES，或 ERROR-TEXT。"
+  (when module (setq loki-assistant-config--model module))
   (loki-assistant-config--clear)
   (setq loki-assistant-config--type-labels (make-hash-table :test #'equal))
   (widget-insert
@@ -567,6 +630,10 @@
       (push button loki-assistant-config--buttons)))
   (widget-insert "\n\n")
   (setq loki-assistant-config--message (widget-create 'item :format "%v\n\n" "就绪"))
+  (when (and loki-assistant-config--save-feedback (not error-text))
+    (loki-assistant-config--set-widget-text
+     loki-assistant-config--message loki-assistant-config--save-feedback 'success))
+  (setq loki-assistant-config--save-feedback nil)
   (if error-text
       (loki-assistant-config--set-widget-text loki-assistant-config--message error-text 'error)
     (let ((id (alist-get 'id module))
@@ -656,9 +723,10 @@
          (structure
           (dolist (state states)
             (let* ((id (alist-get 'instance state))
+                   (candidate (loki-assistant-config--record-field "candidate_instance" state))
                    (record (if id-key
                                (and (vectorp raw)
-                                    (seq-find (lambda (row) (equal (alist-get id-key row) id)) raw))
+                                    (seq-find (lambda (row) (equal (alist-get id-key row) (or candidate id))) raw))
                              (when (consp raw) raw)))
                    (accepted (if id-key
                                  (and (vectorp current)
@@ -712,7 +780,18 @@
 (defun loki-assistant-config--finish-load (module values &optional error-text quiet)
   "结束读取并更新 MODULE 的 VALUES。QUIET 表示定时查询。"
   (setq loki-assistant-config--loading nil)
-  (unless (and quiet (or error-text (equal values loki-assistant-config--last-snapshot)))
+  (when (eq quiet 'autosave)
+    (cond
+     (error-text
+      (setq loki-assistant-config--autosave-reconcile t)
+      (loki-assistant-config--set-widget-text
+       loki-assistant-config--message "等待服务恢复并核对配置…" 'warning)
+      (loki-assistant-config--queue-save 3))
+     (loki-assistant-config--autosave-reconcile
+      (setq loki-assistant-config--autosave-reconcile nil)
+      (loki-assistant-config--queue-save 0))))
+  (unless (and quiet (or error-text
+                        (and (eq quiet t) (equal values loki-assistant-config--last-snapshot))))
     (let ((position (point)))
       (loki-assistant-config--render module values error-text)
       (when quiet (goto-char (min position (point-max)))))
@@ -805,6 +884,21 @@
                      loki-assistant-config--record-sections))
     (user-error "请等待当前请求完成"))
   (loki-assistant-config--load))
+
+(defun loki-assistant-config--reload-model (reason)
+  "保留当前控件，按 REASON 重新读取配置。"
+  (setq loki-assistant-config--loading t)
+  (loki-assistant-config--load-data loki-assistant-config--model
+                                  (current-buffer) loki-assistant-config--generation reason))
+
+(defun loki-assistant-config--load-after-save (response &optional automatic)
+  "保留 RESPONSE 的提交结果，并读取配置与监控状态。"
+  (when (plist-get response :ok)
+    (setq loki-assistant-config--save-feedback
+          (if (eq (plist-get response :status) 202) "修改已提交" "保存成功")))
+  (if automatic
+      (loki-assistant-config--reload-model 'autosave)
+    (loki-assistant-config--load)))
 
 (defun loki-assistant-config--submit (entry &optional callback)
   "保存 ENTRY，完成后 CALLBACK 接收成功标志。"
@@ -917,8 +1011,9 @@
             (store value))
         (error (finish nil (error-message-string err)))))))
 
-(defun loki-assistant-config-save ()
-  "把当前模块的原地编辑合在一个请求中保存。"
+(defun loki-assistant-config-save (&optional automatic)
+  "把当前模块的原地编辑合在一个请求中保存。
+AUTOMATIC 表示定时提交，连接中断后先读取快照再恢复。"
   (interactive)
   (when (or loki-assistant-config--loading loki-assistant-config--saving-all
             (loki-assistant-config--busy-p)
@@ -968,35 +1063,49 @@
                                     (cons field (loki-assistant-config--row-input-value widget))))
                      rows))))
          (loki-assistant-config--record-section-row-inputs section))))
-    (unless changes (user-error "没有需要保存的修改"))
-    (let ((headers (when requires-auth
-                     (list (cons "Authorization" (concat "Bearer " (loki-assistant--module-api-token module)))))))
-      (setq loki-assistant-config--saving-all t)
-      (loki-assistant-config--set-widget-text loki-assistant-config--message "正在保存本模块修改…" 'warning)
-      (loki-assistant-config--sync-controls)
-      (loki-assistant-request
-       'patch (concat "/editing/" (url-hexify-string module))
-       :headers headers :body `((changes . ,(vconcat (nreverse changes))))
-       :timeout loki-assistant-config-save-timeout
-       :callback
-       (lambda (response)
-         (loki-assistant-config--with-current
-          buffer generation
-          (lambda ()
-            (setq loki-assistant-config--saving-all nil)
-            (loki-assistant-config--sync-controls)
-            (if (plist-get response :ok)
-                (progn
-                  (dolist (saved submitted)
-                    (setf (loki-assistant-config--entry-baseline (car saved)) (cdr saved)))
-                  (dolist (saved rows)
-                    (pcase-let ((`(,section ,id ,fields) saved))
+    (unless (or changes automatic) (user-error "没有需要保存的修改"))
+    (when changes
+      (let ((headers (when requires-auth
+                       (list (cons "Authorization" (concat "Bearer " (loki-assistant--module-api-token module)))))))
+        (setq loki-assistant-config--saving-all t)
+        (loki-assistant-config--set-widget-text loki-assistant-config--message "正在保存本模块修改…" 'warning)
+        (loki-assistant-config--sync-controls)
+        (loki-assistant-request
+         'patch (concat "/editing/" (url-hexify-string module))
+         :headers headers :body `((changes . ,(vconcat (nreverse changes))))
+         :timeout loki-assistant-config-save-timeout
+         :callback
+         (lambda (response)
+           (loki-assistant-config--with-current
+            buffer generation
+            (lambda ()
+              (setq loki-assistant-config--saving-all nil)
+              (loki-assistant-config--sync-controls)
+              (let* ((saved (plist-get response :ok))
+                     (recover (and automatic
+                                   (member (plist-get response :error-code)
+                                           '("service-discovery-failed" "transport-error" "timeout"
+                                             "invalid-response" "config-retry-in-progress")))))
+                (when (or saved recover)
+                  (pcase-dolist (`(,section ,id ,fields) rows)
+                    (loki-assistant-config--record-note-rename section id fields)
+                    (when saved
                       (dolist (input (gethash id (loki-assistant-config--record-section-row-inputs section)))
                         (when-let* ((value (assoc (car input) fields)))
-                          (setcar (cddr input) (cdr value))))))
-                  (loki-assistant-config--load))
-              (loki-assistant-config--set-widget-text
-               loki-assistant-config--message (loki-assistant-config--error response) 'error)))))))))
+                          (setcar (cddr input) (cdr value)))))))
+                (cond
+                 (saved
+                  (dolist (entry submitted)
+                    (setf (loki-assistant-config--entry-baseline (car entry)) (cdr entry)))
+                  (loki-assistant-config--load-after-save response automatic))
+                 (recover
+                  (setq loki-assistant-config--autosave-reconcile t)
+                  (loki-assistant-config--set-widget-text
+                   loki-assistant-config--message "等待服务恢复并核对配置…" 'warning)
+                  (loki-assistant-config--queue-save 3))
+                 (t
+                  (loki-assistant-config--set-widget-text
+                   loki-assistant-config--message (loki-assistant-config--error response) 'error))))))))))))
 
 (defun loki-assistant-config--open-module (module)
   "打开 MODULE 的独立配置缓冲区，空闲时读取最新配置。"
@@ -1134,6 +1243,7 @@
   form form-baseline form-id form-generation inputs saving notice)
 
 (defvar-local loki-assistant-config--record-sections nil)
+(defvar-local loki-assistant-config--record-renames nil)
 
 (defun loki-assistant-config--record-field (key object)
   "读取 OBJECT 中 Metadata 指定的 KEY。"
@@ -1167,6 +1277,15 @@
 (defun loki-assistant-config--record-record-meta (section)
   "获取 SECTION 的记录声明。"
   (alist-get 'record (loki-assistant-config--record-section-metadata section)))
+
+(defun loki-assistant-config--record-note-rename (section id submitted)
+  "记录 SECTION 中 ID 已提交的新主键，以便确认后迁移草稿。"
+  (when (alist-get 'mutable_key (loki-assistant-config--record-section-metadata section))
+    (let* ((key (alist-get 'id_field (loki-assistant-config--record-record-meta section)))
+           (candidate (cdr (assoc key submitted))))
+      (when (and candidate (not (equal id candidate)))
+        (setf (alist-get id (alist-get section loki-assistant-config--record-renames) nil nil #'equal)
+              candidate)))))
 
 (defun loki-assistant-config--record-default (template values)
   "用已录入的 VALUES 展开默认值 TEMPLATE。"
@@ -1313,11 +1432,13 @@
     (if reference
         (let ((update
                (lambda ()
-                 (overlay-put difference 'before-string
-                              (when (or changed (not (equal baseline (widget-value widget))))
-                                (propertize
-                                 (format "%s → " (loki-assistant-config--type-display field before))
-                                 'face 'shadow))))))
+                 (let ((draft (not (equal baseline (widget-value widget)))))
+                   (overlay-put difference 'before-string
+                                (when (or changed draft)
+                                  (propertize
+                                   (format "%s%s → " (if draft "未保存 · " "")
+                                           (loki-assistant-config--type-display field before))
+                                   'face 'shadow)))))))
           (widget-put widget :loki-edited update)
           (funcall update))
       (unless (or changed (equal baseline input))
@@ -1427,6 +1548,7 @@
     (loki-assistant-config--record-remember-rows section)
     (let ((submitted (copy-tree (gethash id (loki-assistant-config--record-section-drafts section)))))
       (setf (loki-assistant-config--record-section-saving section) t)
+      (loki-assistant-config--set-widget-text loki-assistant-config--message "正在保存记录修改…" 'warning)
       (loki-assistant-request
        "PATCH" path :body body :headers headers
        :timeout (loki-assistant-config--record-timeout section)
@@ -1437,15 +1559,19 @@
              (setf (loki-assistant-config--record-section-saving section) nil)
              (if (or (plist-get response :ok) (eq (plist-get response :status) 422))
                  (progn
+                   (when (plist-get response :ok)
+                     (loki-assistant-config--record-note-rename section id submitted))
                    (loki-assistant-config--record-remember-rows section)
                    (puthash id
                             (cl-remove-if (lambda (field) (member field submitted))
                                           (gethash id (loki-assistant-config--record-section-drafts section)))
                             (loki-assistant-config--record-section-drafts section))
                    (clrhash (loki-assistant-config--record-section-row-inputs section))
-                   (loki-assistant-config--load))
+                   (loki-assistant-config--load-after-save response))
                (setf (loki-assistant-config--record-section-notice section)
                      (loki-assistant-config--error response))
+               (loki-assistant-config--set-widget-text
+                loki-assistant-config--message (loki-assistant-config--error response) 'error)
                (loki-assistant-config--record-render section)))))))))
 
 (defun loki-assistant-config--record-rows (section)
@@ -1483,7 +1609,9 @@
                  (changed (memq (intern key) (alist-get 'changed record)))
                  (password (equal (loki-assistant-config--data-type field) "password")))
             (insert "  " (alist-get 'label field) "  ")
-            (if (and editable (not (equal key id-field)) (not (alist-get 'read_only field)))
+            (if (and editable
+                     (or (alist-get 'mutable_key metadata) (not (equal key id-field)))
+                     (not (alist-get 'read_only field)))
                 (progn
                   (when (and password value)
                     (insert (if changed "已更换  " "已设置  ")))
@@ -1556,6 +1684,7 @@
                                (loki-assistant-config--reference-widget section field value)
                              (widget-create 'editable-field :format "%v"
                                             :keymap loki-assistant-config--field-keymap
+                                            :loki-submit (lambda () (loki-assistant-config--record-save section))
                                             :size 45 :value value
                                             :value-face (loki-assistant-config--input-face field value)
                                             :notify (lambda (input &rest _)
@@ -1685,10 +1814,12 @@
                                              (concat label "：") choices nil t nil nil
                                              (car (rassoc (car selected) choices)))))
                                 (or (cdr (assoc choice choices)) "")))))
-               (loki-assistant-config--update-type-widget widget field result)
-               (widget-setup)
-               (when-let* ((update (widget-get widget :loki-edited)))
-                 (funcall update))))))))))
+               (when (and (eq (marker-buffer marker) buffer) (not (equal result input)))
+                 (loki-assistant-config--update-type-widget widget field result)
+                 (widget-setup)
+                 (when-let* ((update (widget-get widget :loki-edited)))
+                   (funcall update)
+                   (loki-assistant-config--queue-save 0)))))))))))
 
 
 (defun loki-assistant-config--record-choose (section key options &optional inline)
@@ -1712,7 +1843,8 @@
                    (let ((selected (completing-read "选择已有条目：" (append items nil) nil t)))
                      (when (and (not (string-empty-p selected))
                                 (marker-buffer marker))
-                       (widget-value-set widget selected))))
+                       (widget-value-set widget selected)
+                       (when inline (loki-assistant-config--queue-save 0)))))
                (message "%s" (loki-assistant-config--error response))))))))))
 
 (defun loki-assistant-config--record-records (value record single)
@@ -1814,6 +1946,9 @@
 
 (defun loki-assistant-config--record-save (section)
   "保存 SECTION 当前编辑的单条记录。"
+  (when (or loki-assistant-config--saving-all
+            (loki-assistant-config--record-section-saving section))
+    (user-error "请等待当前请求完成"))
   (loki-assistant-config--record-remember-form section)
   (let* ((meta (loki-assistant-config--record-section-metadata section))
          (record (loki-assistant-config--record-record-meta section))
@@ -1922,6 +2057,7 @@
             (save_timeout_seconds . ,(alist-get 'save_timeout_seconds item))
             (requires_local_auth . ,(alist-get 'requires_local_auth item))
             (read_only . ,(alist-get 'read_only item))
+            (mutable_key . ,(eq (alist-get 'mutable_key item) t))
             (create_fields . ,(alist-get 'create_fields item))
             (generate_id . ,(alist-get 'generate_id item)))
           (loki-assistant-config--record-section-start section) (copy-marker position)
@@ -1946,6 +2082,17 @@
                         (when (equal (alist-get 'operation pending) "delete")
                           (list '(delete_pending . t)))
                         (cons '(pending . t) value))))))
+    (when-let* ((renames (alist-get section loki-assistant-config--record-renames)))
+      (let ((drafts (loki-assistant-config--record-section-drafts section)))
+        (setf (alist-get section loki-assistant-config--record-renames nil t)
+              (cl-loop for (id . candidate) in renames
+                       for previous = (cdr (assoc id records))
+                       when (and (not previous) (assoc candidate records) (gethash id drafts))
+                       do (puthash candidate (gethash id drafts) drafts)
+                       and do (remhash id drafts)
+                       when (and (alist-get 'pending previous)
+                                 (not (alist-get 'validation_error previous)))
+                       collect (cons id candidate)))))
     (setf (loki-assistant-config--record-section-records section) records)))
 
 (defvar-local loki-assistant-config--yaml-models nil)

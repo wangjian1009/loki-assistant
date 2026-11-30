@@ -98,6 +98,8 @@ pub struct ConfigItemOptions {
     pub create_fields: Vec<&'static str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub generate_id: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mutable_key: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structure: Option<StructureMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]

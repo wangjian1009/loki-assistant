@@ -485,7 +485,7 @@ async fn put_value(
     path = "/editing/{module_id}/{key}",
     access = "paired",
     summary = "部分更新配置值",
-    description = "合并字典、追加列表项或为新记录生成 UUID。"
+    description = "合并字典或按元数据追加列表记录。"
 )]
 async fn post_value(
     Path((module_id, key)): Path<(String, String)>,
@@ -499,8 +499,21 @@ async fn post_value(
         .authorize_secret_request(&module_id, &key, bearer(&headers))
         .await
         .map_err(error_response)?;
-    if super::registry::item_options(&module_id, &key).generate_id {
-        let instance = uuid::Uuid::new_v4().to_string();
+    let options = super::registry::item_options(&module_id, &key);
+    if options.generate_id || options.mutable_key {
+        let instance = if options.generate_id {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            let field = options.notification_key_field().map_err(error_response)?;
+            value[field]
+                .as_str()
+                .ok_or_else(|| {
+                    error_response(ConfigServiceError::InvalidValue(
+                        "请提供配置记录主键。".into(),
+                    ))
+                })?
+                .to_owned()
+        };
         let (value, pending) = service
             .notify_write(
                 module_id.clone(),

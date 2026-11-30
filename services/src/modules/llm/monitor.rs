@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{http::error::API_VERSION, process::Process};
 
-type Totals = BTreeMap<Uuid, BTreeMap<String, UpstreamUsage>>;
+type Totals = BTreeMap<String, BTreeMap<String, UpstreamUsage>>;
 
 #[derive(Default, Deserialize, Serialize)]
 struct UpstreamUsage {
@@ -76,7 +76,7 @@ impl Monitor {
             None => "{}".into(),
         };
         let path = path.map(|path| path.with_file_name("llm-usage.sqlite3"));
-        let (mut history, legacy) = History::open(path.as_deref(), &legacy)?;
+        let (history, legacy) = History::open(path.as_deref(), &legacy)?;
         let mut totals: Totals = serde_json::from_str(&legacy)?;
         for (client, upstream, session, usage) in history.totals().map_err(io::Error::other)? {
             let entry = totals
@@ -89,7 +89,6 @@ impl Monitor {
                 entry.sessions.entry(session).or_default().add(&usage);
             }
         }
-        history.merge().map_err(io::Error::other)?;
         let task = Process::start(State {
             active: BTreeMap::new(),
             observers: BTreeMap::new(),
@@ -103,20 +102,28 @@ impl Monitor {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
-            let mut next_merge = Instant::now() + Duration::from_secs(60);
+            let mut next_compaction = Instant::now();
             loop {
                 tick.tick().await;
                 let Some(task) = weak.upgrade() else { break };
-                let merge = Instant::now() >= next_merge;
-                task.blocking(move |state| {
-                    state.flush();
-                    if merge && let Err(error) = state.history.merge() {
-                        log::warn!("合并 LLM 用量日报失败：{error}");
-                    }
-                })
-                .await;
-                if merge {
-                    next_merge = Instant::now() + Duration::from_secs(60);
+                let compact = Instant::now() >= next_compaction;
+                let backlog = task
+                    .blocking(move |state| {
+                        state.flush();
+                        if !compact {
+                            return false;
+                        }
+                        match state.history.compact() {
+                            Ok(backlog) => backlog,
+                            Err(error) => {
+                                log::warn!("压缩 LLM 用量历史失败：{error}");
+                                false
+                            }
+                        }
+                    })
+                    .await;
+                if compact && !backlog {
+                    next_compaction = Instant::now() + Duration::from_secs(60);
                 }
             }
         });
@@ -184,7 +191,7 @@ impl Monitor {
                 let column = query.session_column()?;
                 let limit = history::limit(query.limit.as_deref(), 30)?;
                 let mut values = BTreeSet::new();
-                for (&client, upstreams) in &state.totals {
+                for (client, upstreams) in &state.totals {
                     for (upstream, totals) in upstreams {
                         if totals
                             .sessions
@@ -192,7 +199,7 @@ impl Monitor {
                             .any(|session| query.filters.matches_session(client, upstream, session))
                         {
                             let value = match column {
-                                Dimension::ClientId => client.to_string(),
+                                Dimension::ClientId => client.clone(),
                                 _ => upstream.clone(),
                             };
                             if query
@@ -223,7 +230,7 @@ impl Monitor {
         let id = Uuid::new_v4();
         let request = RequestStatus {
             id,
-            client_id: client.id,
+            client_id: client.name,
             session_id: session_id(headers, protocol),
             upstream: client.binding.upstream,
             protocol,
@@ -272,9 +279,9 @@ impl Monitor {
                     usage: state
                         .totals
                         .iter()
-                        .flat_map(|(&client_id, upstreams)| {
+                        .flat_map(|(client_id, upstreams)| {
                             upstreams.iter().map(move |(upstream, total)| UsageRow {
-                                client_id,
+                                client_id: client_id.clone(),
                                 upstream: upstream.clone(),
                                 total: total.total.clone(),
                             })
@@ -308,7 +315,7 @@ impl Monitor {
             .blocking(move |state| {
                 state.flush();
                 let mut rows = Vec::new();
-                for (&client_id, upstreams) in &state.totals {
+                for (client_id, upstreams) in &state.totals {
                     for (upstream, totals) in upstreams {
                         for (session_id, total) in &totals.sessions {
                             if query
@@ -318,7 +325,7 @@ impl Monitor {
                                 rows.push(SessionUsageRow {
                                     session_id: session_id.clone(),
                                     usage: UsageRow {
-                                        client_id,
+                                        client_id: client_id.clone(),
                                         upstream: upstream.clone(),
                                         total: total.clone(),
                                     },
@@ -338,11 +345,11 @@ impl Monitor {
                     if let Some(cursor) = cursor {
                         rows.retain(|row| {
                             (
-                                row.usage.client_id,
+                                row.usage.client_id.as_str(),
                                 row.session_id.as_str(),
                                 row.usage.upstream.as_str(),
                             ) > (
-                                cursor.client,
+                                cursor.client.as_str(),
                                 cursor.session.as_str(),
                                 cursor.upstream.as_str(),
                             )
@@ -355,7 +362,7 @@ impl Monitor {
                     rows.last().map(|row| {
                         history::encode_cursor(&SessionCursor {
                             filter: filter_key,
-                            client: row.usage.client_id,
+                            client: row.usage.client_id.clone(),
                             session: row.session_id.clone(),
                             upstream: row.usage.upstream.clone(),
                         })
@@ -383,14 +390,21 @@ pub(super) struct SessionQuery {
 #[derive(Deserialize, Serialize)]
 struct SessionCursor {
     filter: String,
-    client: Uuid,
+    client: String,
     session: String,
     upstream: String,
 }
 
 impl State {
     fn recent_requests(&self) -> Result<Vec<Value>, Error> {
-        let mut recent: Vec<_> = self.pending.iter().rev().map(Event::snapshot).collect();
+        let cutoff = history::detail_cutoff();
+        let mut recent: Vec<_> = self
+            .pending
+            .iter()
+            .rev()
+            .map(Event::snapshot)
+            .filter(|(finished, _)| *finished >= cutoff)
+            .collect();
         recent.extend(self.history.recent(RECENT_REQUEST_LIMIT)?);
         recent.sort_by_key(|(finished, _)| std::cmp::Reverse(*finished));
         Ok(recent
@@ -573,7 +587,7 @@ async fn finish(
         let usage = observed.usage;
         let totals = state
             .totals
-            .entry(request.client_id)
+            .entry(request.client_id.clone())
             .or_default()
             .entry(request.upstream.clone())
             .or_default();

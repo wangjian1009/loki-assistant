@@ -314,6 +314,8 @@ async fn recv(&mut self) -> Option<ConfigChange>;
 
 带通知的配置记录可以注册 ~ConfigItemOptions::generate_password~ 。首次创建记录时，配置中心先校验调用方提交的字段，再调用生成函数填充缺省密码字段。生成值与显式提交的密码一样进入 GPG 暂存与提交事务。已有记录及待确认重试沿用原有凭据。 [[file:../services/src/modules/config/model.rs][配置项编译期选项]]
 
+带通知的配置记录可以声明 ~ConfigItemOptions::mutable_key~ ，允许以当前主键寻址并修改主键字段。已有记录在确认时原子切换到新主键，编辑快照用 ~candidate_instance~ 关联候选记录。 [[file:config-module.org::*字段级监控与完整编辑状态][字段级监控与完整编辑状态]]
+
 *** 配置声明示例
 #+begin_src rust
 // 元数据函数为无参数的同步函数，返回模块及其配置项声明。

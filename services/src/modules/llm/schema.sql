@@ -33,9 +33,12 @@ CREATE INDEX IF NOT EXISTS usage_event_client_session_time
     ON usage_event (client_id, session_id, finished_at_ms DESC, seq DESC)
     WHERE session_id IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS usage_daily (
+CREATE TABLE IF NOT EXISTS usage_rollup (
+    resolution_ms INTEGER NOT NULL,
+    bucket_start_ms INTEGER NOT NULL,
     report_day TEXT NOT NULL,
     client_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
     upstream_id TEXT NOT NULL,
     protocol TEXT NOT NULL,
     model TEXT NOT NULL,
@@ -46,15 +49,17 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     cache_read_tokens INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
-    PRIMARY KEY (report_day, client_id, upstream_id, protocol, model)
+    PRIMARY KEY (resolution_ms, bucket_start_ms, client_id, session_id, upstream_id, protocol, model)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS usage_checkpoint (
+CREATE INDEX IF NOT EXISTS usage_rollup_day ON usage_rollup (report_day);
+
+CREATE TABLE IF NOT EXISTS usage_sequence (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    through_seq INTEGER NOT NULL
+    last_seq INTEGER NOT NULL
 ) STRICT;
 
-INSERT OR IGNORE INTO usage_checkpoint (id, through_seq) VALUES (1, 0);
+INSERT OR IGNORE INTO usage_sequence SELECT 1, COALESCE(max(seq), 0) FROM usage_event;
 
 CREATE TABLE IF NOT EXISTS usage_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),

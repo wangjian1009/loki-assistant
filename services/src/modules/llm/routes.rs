@@ -62,7 +62,7 @@ async fn claude(
     method = "GET",
     path = "/llm/clients",
     summary = "查询客户端绑定",
-    description = "列出客户端 ID 和供应商。"
+    description = "列出客户端名称和供应商。"
 )]
 async fn clients(
     State(service): State<Arc<LlmService>>,
@@ -133,16 +133,16 @@ async fn issue_client(
     mount = "Arc<LlmService>",
     id = "switch-client",
     method = "PUT",
-    path = "/llm/clients/{id}",
+    path = "/llm/clients/{name}",
     summary = "切换客户端绑定",
     description = "替换客户端的供应商，成功后下一次请求使用新绑定。"
 )]
 async fn switch_client(
     State(service): State<Arc<LlmService>>,
-    Path(id): Path<String>,
+    Path(name): Path<String>,
     body: Result<Json<Binding>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let client = service.switch(client_id(&id)?, binding(body)?).await?;
+    let client = service.switch(name, binding(body)?).await?;
     Ok(Json(
         serde_json::json!({ "api_version": API_VERSION, "client": client }),
     ))
@@ -153,15 +153,15 @@ async fn switch_client(
     mount = "Arc<LlmService>",
     id = "revoke-client",
     method = "DELETE",
-    path = "/llm/clients/{id}",
+    path = "/llm/clients/{name}",
     summary = "撤销客户端令牌",
-    description = "注销指定客户端的令牌，保留按客户端 ID 归档的用量。"
+    description = "注销指定客户端的令牌，保留按名称归档的用量。"
 )]
 async fn revoke_client(
     State(service): State<Arc<LlmService>>,
-    Path(id): Path<String>,
+    Path(name): Path<String>,
 ) -> Result<StatusCode, Response> {
-    service.revoke(client_id(&id)?).await?;
+    service.revoke(name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -452,7 +452,9 @@ async fn named_usage<Report>(service: &LlmService, report: Report) -> Json<Named
 }
 
 fn add_client_name(item: &mut Value, names: &BTreeMap<String, String>) {
-    let name = item["client_id"].as_str().and_then(|id| names.get(id));
+    let name = item["client_id"]
+        .as_str()
+        .map(|id| names.get(id).map_or(id, String::as_str));
     item["client_name"] = serde_json::json!(name);
 }
 
@@ -488,16 +490,6 @@ fn binding(body: Result<Json<Binding>, JsonRejection>) -> Result<Binding, Respon
             rejection.status(),
             "llm-invalid-binding",
             "请提交包含 upstream 的 JSON 对象。",
-        )
-    })
-}
-
-fn client_id(id: &str) -> Result<Uuid, Response> {
-    Uuid::parse_str(id).map_err(|_| {
-        error(
-            StatusCode::BAD_REQUEST,
-            "llm-invalid-client-id",
-            "客户端 ID 必须为 UUID。",
         )
     })
 }

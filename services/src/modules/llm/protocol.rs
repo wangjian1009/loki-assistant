@@ -37,7 +37,7 @@ pub(super) struct Binding {
 
 #[derive(Serialize)]
 pub(super) struct Client {
-    pub id: Uuid,
+    pub name: String,
     #[serde(flatten)]
     pub binding: Binding,
 }
@@ -68,7 +68,7 @@ pub(super) struct Usage {
 #[derive(Clone)]
 pub(super) struct RequestStatus {
     pub id: Uuid,
-    pub client_id: Uuid,
+    pub client_id: String,
     pub session_id: Option<String>,
     pub upstream: String,
     pub protocol: Protocol,
@@ -114,7 +114,7 @@ impl UsageTotal {
 
 #[derive(Serialize)]
 pub(super) struct UsageRow {
-    pub client_id: Uuid,
+    pub client_id: String,
     pub upstream: String,
     #[serde(flatten)]
     pub total: UsageTotal,

@@ -107,9 +107,11 @@ emacs-load: emacs-deps
 	"$(EMACSCLIENT)" --eval "(progn \
 	  (let ((directory \"$(PROJECT_ROOT)/emacs\")) \
 	    (setq load-path (cons directory (delete directory load-path)))) \
-	  (dolist (feature '(loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-config loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
+	  (dolist (feature '(loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
 	    (when (featurep feature) (unload-feature feature t))) \
 	  (require 'loki-assistant) \
+	  (when (featurep 'loki-assistant-config) \
+	    (load \"$(PROJECT_ROOT)/emacs/loki-assistant-config.el\" nil t)) \
 	  (require 'loki-assistant-config) \
 	  (require 'loki-assistant-doc) \
 	  (require 'loki-assistant-read-later) \

@@ -11,7 +11,7 @@ use loki_services::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("--help") | Some("-h") => print_help(),
-        Some(command @ ("migrate-config" | "migrate-llm-client-keys")) => {
+        Some("migrate-config") => {
             let path = env::args_os().nth(2).map(std::path::PathBuf::from);
             let _lock = if path.is_none() {
                 Some(ServiceInstanceLock::acquire()?)
@@ -22,17 +22,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(path) => path,
                 None => loki_services::modules::config::service::ConfigService::storage_path()?,
             };
-            let migrated = if command == "migrate-llm-client-keys" {
-                Services::migrate_llm_client_keys(path)?
-            } else {
-                Services::migrate_config(path)?
-            };
-            if migrated {
-                if command == "migrate-llm-client-keys" {
-                    println!("已转换配置文件并备份旧文件。");
-                } else {
-                    println!("已转换配置文件。");
-                }
+            if Services::migrate_config(path)? {
+                println!("已转换配置文件。");
             } else {
                 println!("配置文件已使用当前格式或尚未创建。");
             }
@@ -136,7 +127,6 @@ async fn notify_port_conflict(address: SocketAddr) {
 
 fn print_help() {
     println!("loki-services migrate-config [路径]  一次性转换配置文件");
-    println!("loki-services migrate-llm-client-keys [路径]  为旧客户端补齐 UUID");
     println!("loki-services");
     println!("  无参数       启动本地 HTTP 服务");
     println!("  服务管理     使用 brew services 或根目录 Makefile");

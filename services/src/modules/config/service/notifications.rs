@@ -882,10 +882,18 @@ impl ConfigService {
                 if patch && previous.is_none() && existing.is_none() {
                     return Err(ConfigServiceError::ActionNotFound);
                 }
-                if patch && changes.contains_key(key_field) {
-                    return Err(ConfigServiceError::InvalidValue(
-                        "不能修改配置记录主键。".into(),
-                    ));
+                let rename = patch && options.mutable_key && changes.contains_key(key_field);
+                if let Some(key) = changes.get(key_field) {
+                    if patch && !rename {
+                        return Err(ConfigServiceError::InvalidValue(
+                            "不能修改配置记录主键。".into(),
+                        ));
+                    }
+                    if !patch && key.as_str() != Some(instance) {
+                        return Err(ConfigServiceError::InvalidValue(
+                            "配置记录标识不一致。".into(),
+                        ));
+                    }
                 }
                 if existing.is_none() && previous.is_none() {
                     if !options.create_fields.is_empty()
@@ -954,15 +962,24 @@ impl ConfigService {
                         record.insert(key.clone(), value.clone());
                     }
                 }
-                if record
-                    .get(key_field)
-                    .is_some_and(|key| key.as_str() != Some(instance))
-                {
-                    return Err(ConfigServiceError::InvalidValue(
-                        "配置记录标识不一致。".into(),
-                    ));
+                if !rename {
+                    record
+                        .entry(key_field.to_owned())
+                        .or_insert_with(|| Value::String(instance.clone()));
                 }
-                record.insert(key_field.to_owned(), Value::String(instance.clone()));
+                if let Some(next_key) = record.get(key_field).and_then(Value::as_str)
+                    && options.mutable_key
+                    && (records.iter().enumerate().any(|(position, other)| {
+                        Some(position) != index && other[key_field].as_str() == Some(next_key)
+                    }) || pending(values).into_iter().any(|other| {
+                        other.module == module
+                            && other.item == item
+                            && !other.delete
+                            && other.value[key_field].as_str() == Some(next_key)
+                    }))
+                {
+                    return Err(ConfigServiceError::RecordExists);
+                }
                 for (base, changes) in line_changes {
                     if let Some(first) = options
                         .password_entry_fields(instance, &base)

@@ -39,14 +39,13 @@ const API_KEY: &str = "x-api-key";
 
 #[derive(Clone, Deserialize)]
 struct StoredClient {
-    id: Uuid,
     name: String,
     token: String,
     #[serde(flatten)]
     binding: Binding,
 }
 
-type Clients = BTreeMap<Uuid, StoredClient>;
+type Clients = BTreeMap<String, StoredClient>;
 
 #[derive(Default)]
 struct Authorization {
@@ -65,19 +64,14 @@ struct Upstream {
     credential: Option<HeaderValue>,
 }
 
-pub(super) fn token_id(token: &str) -> Option<Uuid> {
-    let (id, secret) = token.strip_prefix(TOKEN_PREFIX)?.split_once('.')?;
-    (secret.len() == 43).then_some(())?;
-    Uuid::parse_str(id).ok()
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-pub(super) fn new_token(id: Uuid) -> Result<String, getrandom::Error> {
+fn new_token() -> Result<String, getrandom::Error> {
     let mut secret = [0; 32];
     getrandom::fill(&mut secret)?;
-    Ok(format!(
-        "{TOKEN_PREFIX}{id}.{}",
-        URL_SAFE_NO_PAD.encode(secret)
-    ))
+    Ok(format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(secret)))
 }
 
 #[derive(Debug)]
@@ -133,17 +127,19 @@ impl LlmService {
                             ConfigServiceError::InvalidValue("LLM 客户端配置格式无效。".into())
                         })?;
                     for record in records {
-                        let id = token_id(&record.token).ok_or_else(|| {
-                            ConfigServiceError::InvalidValue("LLM 客户端令牌格式无效。".into())
-                        })?;
-                        if id != record.id {
+                        if !valid_token(&record.token) {
                             return Err(ConfigServiceError::InvalidValue(
-                                "LLM 客户端 UUID 与令牌不一致。".into(),
+                                "LLM 客户端令牌格式无效。".into(),
                             ));
                         }
-                        if clients.insert(id, record).is_some() {
+                        if clients.values().any(|other| other.token == record.token) {
                             return Err(ConfigServiceError::InvalidValue(
                                 "LLM 客户端令牌重复。".into(),
+                            ));
+                        }
+                        if clients.insert(record.name.clone(), record).is_some() {
+                            return Err(ConfigServiceError::InvalidValue(
+                                "LLM 客户端名称重复。".into(),
                             ));
                         }
                     }
@@ -169,14 +165,15 @@ impl LlmService {
     pub(super) async fn prepare_client(
         &self,
         upstream: String,
-        id: Option<Uuid>,
+        created: bool,
     ) -> Result<Option<String>, String> {
         self.authorization
             .call(move |state| {
                 if !state.providers.contains_key(&upstream) {
                     return Err("供应商不存在。".into());
                 }
-                id.map(new_token)
+                created
+                    .then(new_token)
                     .transpose()
                     .map_err(|_| "无法生成客户端令牌。".into())
             })
@@ -194,9 +191,9 @@ impl LlmService {
             .call(|state| {
                 state
                     .clients
-                    .iter()
-                    .map(|(&id, record)| Client {
-                        id,
+                    .values()
+                    .map(|record| Client {
+                        name: record.name.clone(),
                         binding: record.binding.clone(),
                     })
                     .collect()
@@ -209,8 +206,8 @@ impl LlmService {
             .call(|state| {
                 state
                     .clients
-                    .iter()
-                    .map(|(id, client)| (id.to_string(), client.name.clone()))
+                    .keys()
+                    .map(|name| (name.clone(), name.clone()))
                     .collect()
             })
             .await
@@ -222,13 +219,12 @@ impl LlmService {
         binding: Binding,
     ) -> Result<IssuedClient, Response> {
         let name = name.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let id = Uuid::new_v4();
         let (value, _) = self
             .config
             .notify_write(
                 MODULE.into(),
                 CLIENTS.into(),
-                Some(id.to_string()),
+                Some(name.clone()),
                 Some(serde_json::json!({"name": name, "upstream": binding.upstream})),
                 true,
             )
@@ -237,44 +233,39 @@ impl LlmService {
             .ok_or_else(config_error)?;
         let token = value["token"].as_str().ok_or_else(config_error)?.to_owned();
         Ok(IssuedClient {
-            client: Client { id, binding },
+            client: Client { name, binding },
             token,
         })
     }
 
-    pub(super) async fn switch(&self, id: Uuid, binding: Binding) -> Result<Client, Response> {
-        self.require_client(id).await?;
+    pub(super) async fn switch(&self, name: String, binding: Binding) -> Result<Client, Response> {
+        self.require_client(&name).await?;
         self.config
             .notify_patch(
                 MODULE.into(),
                 CLIENTS.into(),
-                Some(id.to_string()),
+                Some(name.clone()),
                 serde_json::json!({"upstream": binding.upstream}),
             )
             .await
             .map_err(config_change_error)?;
-        Ok(Client { id, binding })
+        Ok(Client { name, binding })
     }
 
-    pub(super) async fn revoke(&self, id: Uuid) -> Result<(), Response> {
-        self.require_client(id).await?;
+    pub(super) async fn revoke(&self, name: String) -> Result<(), Response> {
+        self.require_client(&name).await?;
         self.config
-            .notify_write(
-                MODULE.into(),
-                CLIENTS.into(),
-                Some(id.to_string()),
-                None,
-                false,
-            )
+            .notify_write(MODULE.into(), CLIENTS.into(), Some(name), None, false)
             .await
             .map_err(config_change_error)?;
         Ok(())
     }
 
-    async fn require_client(&self, id: Uuid) -> Result<(), Response> {
+    async fn require_client(&self, name: &str) -> Result<(), Response> {
+        let name = name.to_owned();
         if self
             .authorization
-            .call(move |state| state.clients.contains_key(&id))
+            .call(move |state| state.clients.contains_key(&name))
             .await
         {
             Ok(())
@@ -308,11 +299,10 @@ impl LlmService {
             .to_owned();
         self.authorization
             .call(move |state| {
-                let id = token_id(&token).ok_or_else(invalid_token)?;
                 let record = state
                     .clients
-                    .get(&id)
-                    .filter(|record| bool::from(token.as_bytes().ct_eq(record.token.as_bytes())))
+                    .values()
+                    .find(|record| bool::from(token.as_bytes().ct_eq(record.token.as_bytes())))
                     .ok_or_else(invalid_token)?;
                 let provider = state
                     .providers
@@ -340,7 +330,7 @@ impl LlmService {
                 })?;
                 Ok((
                     Client {
-                        id,
+                        name: record.name.clone(),
                         binding: record.binding.clone(),
                     },
                     upstream,
