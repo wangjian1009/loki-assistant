@@ -126,7 +126,7 @@ struct Index {
 
   @Builder
   private homePage() {
-    AppPage({ title: $r('app.string.app_name'),
+    AppPage({ title: $r('app.string.app_name'), compactHeader: true,
       actions: () => { this.headerActions() }, content: () => { this.pageContent() } })
   }
 

@@ -120,7 +120,7 @@ export struct CoffeeScreen {
             this.recipeRow(recipe, index)
           }, (recipe: CoffeeListItem) => JSON.stringify(recipe))
         }
-      }.width('100%').padding({ left: 22, right: 22, top: 13, bottom: 24 })
+      }.width('100%').padding({ left: 22, right: 22, bottom: 16 })
     }.width('100%').layoutWeight(1).align(Alignment.TopStart)
   }
 
@@ -191,7 +191,7 @@ export struct CoffeeScreen {
             .enabled(this.canSync && !this.syncing)
             .onClick(() => { this.onSync() })
         }
-      }.width('100%').height(56).padding({ left: 22, right: 22 })
+      }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: 22, right: 22 })
       if (this.selected) {
         this.detail(this.selected)
       } else {
@@ -208,5 +208,6 @@ export struct CoffeeScreen {
         }
       }
     }.width('100%').height('100%').backgroundColor(this.selected ? DARK : PAPER)
+      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

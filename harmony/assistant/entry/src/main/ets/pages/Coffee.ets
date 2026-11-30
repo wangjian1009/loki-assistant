@@ -1,3 +1,5 @@
+import { common } from '@kit.AbilityKit'
+import { window } from '@kit.ArkUI'
 import { CoffeeCard, CoffeeListItem, CoffeeScreen } from 'coffee'
 import { RecipeSummary, Xbloom, XbloomRecipe } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
@@ -63,7 +65,7 @@ struct Coffee {
   @State private homeRecipes: CoffeeListItem[] = []
   @State private hasRecent: boolean = false
   @State private showingAll: boolean = false
-  @State private selected: CoffeeCard | undefined = undefined
+  @State @Watch('updateSystemBars') private selected: CoffeeCard | undefined = undefined
   @State private notice: string = ''
   @State private syncing: boolean = false
   @State private canSync: boolean = false
@@ -79,7 +81,19 @@ struct Coffee {
   private loadingCache: boolean = false
 
   onPageShow(): void {
+    this.updateSystemBars()
     this.watch(++this.lifetime)
+  }
+
+  private updateSystemBars(): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+    window.getLastWindow(context).then((mainWindow) => {
+      const color = this.selected ? '#F7F3EE' : '#2C241D'
+      return mainWindow.setWindowSystemBarProperties({
+        statusBarColor: '#00000000', statusBarContentColor: color,
+        navigationBarColor: '#00000000', navigationBarContentColor: color
+      })
+    }).catch(() => {})
   }
 
   onPageHide(): void {

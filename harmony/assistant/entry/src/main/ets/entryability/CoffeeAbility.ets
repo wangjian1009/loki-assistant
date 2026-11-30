@@ -6,12 +6,7 @@ export default class CoffeeAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     AppStorage.setOrCreate('lokiApplication', sharedApplication(this.context.filesDir))
     AppStorage.setOrCreate('lokiXbloomDirectory', this.context.filesDir + '/cofee')
-    windowStage.loadContent('pages/Coffee').then(() => {
-      windowStage.getMainWindowSync().setWindowSystemBarProperties({
-        statusBarColor: '#F6F1E8', statusBarContentColor: '#2C241D',
-        navigationBarColor: '#F6F1E8', navigationBarContentColor: '#2C241D'
-      }).catch(() => {})
-    }).catch((error: Error) => {
+    windowStage.loadContent('pages/Coffee').catch((error: Error) => {
       console.error('打开咖啡管理页面失败：' + error.message)
     })
   }

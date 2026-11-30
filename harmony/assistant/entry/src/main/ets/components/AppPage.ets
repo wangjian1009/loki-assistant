@@ -33,6 +33,7 @@ export function setSystemColors(context: common.UIAbilityContext): void {
 @Component
 export struct AppPage {
   @Prop title: ResourceStr
+  @Prop compactHeader: boolean = false
   onBack?: () => void
   @BuilderParam content: () => void
   @BuilderParam actions?: () => void
@@ -52,11 +53,12 @@ export struct AppPage {
         if (this.actions) {
           this.actions()
         }
-      }.width('100%').constraintSize({ minHeight: 52, maxWidth: PAGE_MAX_WIDTH })
-        .padding({ left: this.onBack ? 4 : PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 4 })
+      }.width('100%').constraintSize({ minHeight: this.compactHeader ? TOUCH_SIZE : 52, maxWidth: PAGE_MAX_WIDTH })
+        .padding({ left: this.onBack ? 4 : PAGE_INSET, right: PAGE_INSET,
+          top: this.compactHeader ? 0 : 4, bottom: this.compactHeader ? 0 : 4 })
       Divider().color(BORDER).strokeWidth(0.5).width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH })
       this.content()
     }.width('100%').height('100%').backgroundColor(PAGE_BACKGROUND)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], this.compactHeader ? [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM] : [SafeAreaEdge.BOTTOM])
   }
 }
