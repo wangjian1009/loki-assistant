@@ -885,17 +885,34 @@ Codex 入口依次读取原生请求头 ~thread-id~ 、 ~session-id~ 和 ~sessio
 
 ~mail/enabled~ 默认为 ~false~ 。开启后立即执行首次同步，每轮结束五分钟后再次执行。关闭后当前轮次结束即停止定时任务。~mail/mbsync_config~ 默认为 ~~/.mbsyncrc~ ，其中的 ~loki-auto~ 组决定要同步的邮箱和文件夹。
 
-services 每轮先运行 ~mbsync~ 。部分邮箱同步失败时，仍索引已下载的邮件。services 通过 ~emacsclient~ 连接 ~emacs/socket_name~ 指定的已有 Emacs server，调用一次 ~loki-assistant-mail-start-index~ 。Emacs 负责等待已有索引、发起本轮更新和处理完成、超时或进程退出。services 收到完成回执后，对同一数据库执行只读的 ~mu find~ 刷新未读数。
+services 每轮先运行 ~mbsync~ 。部分邮箱同步失败时，仍索引已下载的邮件。services 通过 ~emacsclient~ 连接 ~emacs/socket_name~ 指定的已有 Emacs server，调用一次 ~loki-assistant-mail-start-index~ 。Emacs 负责等待已有索引、发起本轮更新和处理完成、超时或进程退出。同步完成索引后，services 请求 Emacs 刷新未读列表。
 
 目标 Emacs server 不可连接或 ~mu4e~ 未运行时，services 直接运行 ~mu index~ 。自动同步只连接已有 Emacs server。Emacs 接受后通过本机 ~POST /mail/index/result/{id}~ 回报进度及终态。进度回报包含 ~status: running~ 和 ~index~ ，其中包含非负整数 ~checked~ 、 ~updated~ 及可选的 ~cleaned_up~ 。services 将变化的计数写入同步进度，连续相同的计数只写入一次。成功回报包含 ~status: completed~ 和 ~database~ ，其中包含 ~program~ 、 ~home~ 及可选的 ~index~ 统计。失败回报包含 ~status: failed~ 和 ~error~ 。services 按索引请求 ID 接收进度和一次终态，终态后或 ID 不匹配时返回 ~404 mail-index-request-not-found~ 。无法确认索引完成时，本轮保留最近一次的未读状态。命令行 ~mu~ 遇到数据库锁冲突时异步退避，最多重试四次。
 
 services 汇总同轮的同步、索引和未读查询错误，通过告警模块发布 ~mail.sync~ 供托盘菜单查看。命令失败时从 stderr 提取已知诊断，例如 IMAP 主机与端口、DNS、连接超时、TLS、认证、配置行号和本地索引错误。告警使用提取后的诊断，避免输出包含凭据的原始命令错误。整轮成功或关闭自动同步后清理告警。点击托盘告警可打开 ~mbsync~ 配置。
 
-手动或定时同步完成索引后，以及 Emacs 请求刷新时，services 都通过同一刷新操作查询全局收件箱中未读且未标记删除的邮件，按 Message-ID 去重。首次成功查询建立基线，随后每封新匹配的邮件发送一条包含主题的系统通知，同一进程对每个 Message-ID 只通知一次。点击通知后由 services 通过 Emacs gateway 打开对应邮件。新邮件通知使用应用标识 ~mail~ 。
+未读邮件来自托盘「打开收件箱」使用的同一 mu4e 书签。~loki-assistant-mail-inbox-bookmark-key~ 默认选择快捷键 ~i~ 。Emacs 通过 ~mu4e-bookmarks~ 读取书签并求值函数形式的查询。查询改写、搜索结果上限、线程和相关邮件、去重及隐藏邮件的规则均沿用 mu4e 邮件列表配置。Emacs 从可见结果中选出未读邮件，再按日期倒序排列。书签缺失或查询失败时保留最近一次成功结果，等待 Emacs 查询恢复。
 
-同一次查询通过共享状态模块发布 ~mail/unread_count~ 和 ~mail/unread_subjects~ 。后者包含最近 20 封未读邮件的主题，按日期倒序。本机和已绑定设备可从 ~GET /status~ 快照读取这两个字段。索引暂不可用时保留最近一次成功值，首次成功前两个字段缺省。
+services 启动时、手动或定时同步完成索引后，以及收到 Emacs 刷新请求时，使用同一查询读取未读列表。首次成功查询建立基线，随后每封新匹配的邮件发送一条包含主题的系统通知，同一进程对每个 Message-ID 只通知一次。点击通知后由 services 通过 Emacs gateway 打开对应邮件。新邮件通知使用应用标识 ~mail~ 。
 
-mu4e 在查看邮件、更新标记、移动或删除邮件完成后，异步调用本机 ~POST /mail/status/refresh~ 。索引有变更时也会调用该接口。连续回执合并发送，请求体为空。services 接受请求后返回 ~202~ 和 ~{"api_version":"1"}~ 。邮件处理循环串行执行同步和刷新，同步期间收到的请求可由同步结束后的查询处理。mu4e 正在索引、暂不可用或查询失败时，待处理的刷新请求合并为一次，每隔五秒重试，也可由下一轮同步后的成功查询处理。查询开始后到达的请求留待下一次查询。关闭自动同步时，此接口仍可刷新当前 mu4e 数据库。
+同一次查询通过共享状态模块批量发布 ~mail/unread_count~ 、 ~mail/unread_subjects~ 和 ~mail/unread_message_ids~ 。后两个字段都是字符串数组，按日期倒序包含最近 20 封未读邮件的主题和 Message-ID ，相同位置对应同一封邮件。本机和已绑定设备可从 ~GET /status~ 快照读取。索引暂不可用时保留最近一次成功值，首次成功前字段缺省。
+
+mu4e 在启动、查看邮件、更新标记、移动或删除邮件完成后，异步调用本机 ~POST /mail/status/refresh~ 。索引有变更时也会调用该接口。连续回执合并发送，请求体为空。services 接受请求后返回 ~202~ 和 ~{"api_version":"1"}~ 。邮件处理循环串行执行同步和刷新，同步期间收到的请求可由同步结束后的查询处理。mu4e 正在索引、暂不可用或查询失败时，待处理的刷新请求合并为一次，每隔五秒重试，也可由下一轮同步后的成功查询处理。查询开始后到达的请求留待下一次查询。关闭自动同步时，启动或收到刷新请求仍会查询 Emacs。
+
+** 查看与处理邮件
+
+本机和已绑定设备可以调用以下接口。响应包含 ~Cache-Control: no-store~ 。
+
+| 方法 | 路径 | 用途 |
+|------+------|------|
+| GET | ~/mail/message?message_id=...~ | 分段读取一封邮件的完整原始字节 |
+| POST | ~/mail/message/action~ | 将邮件标为已读、归档或移入废件箱 |
+
+读取接口返回 ~200~ 和 ~{"api_version":"1","message":{...}}~ 。~message~ 中的 ~message_id~ 回显所请求的 Message-ID ，~offset~ 表示本段起始字节偏移，~total_size~ 为原件字节数，~revision~ 为文件版本，~content_base64~ 为本段原始字节的 Base64 。首次请求的 ~offset~ 默认为 0 ，每段最多 512 KiB 。后续请求通过 ~offset~ 获取下一段，同时传入首段返回的 ~revision~ 。客户端按序恢复完整原件并解释 MIME ，可读取原始邮件头与附件。读取时保留邮件原有的已读状态。
+
+操作请求体包含 ~message_id~ 和 ~action~ 。~action~ 支持 ~read~ 、 ~archive~ 和 ~trash~ 。归档和删除使用 mu4e 中该邮件账户的归档与废件箱设置。mu4e 确认后返回 ~200~ 和 ~{"api_version":"1","applied":true}~ ，随后通过现有状态刷新流程更新收件箱。
+
+参数不合法返回 ~400 invalid-request~ ，找不到邮件返回 ~404 mail-message-not-found~ ，文件版本变化返回 ~409 mail-message-changed~ ，mu4e 执行失败返回 ~422 mail-action-failed~ 。无法读取回执返回 ~502 invalid-emacs-response~ ，Emacs 、mu4e 或邮件文件暂不可用返回 ~503 mail-unavailable~ ，等待操作超时返回 ~504 mail-timeout~ 。
 
 ** 手动同步与进度
 

@@ -151,7 +151,7 @@ async fn sync_progress(
     method = "POST",
     path = "/mail/status/refresh",
     summary = "请求刷新邮件状态",
-    description = "Emacs 邮件操作完成后，安排从当前 mu4e 数据库重查未读数。"
+    description = "Emacs 邮件操作完成后，安排刷新 mu4e 收件箱书签中的未读邮件。"
 )]
 async fn refresh_status(State(service): State<Arc<MailService>>) -> (StatusCode, Json<Value>) {
     service.refresh_requested.notify_one();

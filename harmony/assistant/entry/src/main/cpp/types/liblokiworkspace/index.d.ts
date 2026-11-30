@@ -105,9 +105,22 @@ export interface MailSyncSnapshot extends MailSyncProgress { messages: string[];
 export interface MailStatus {
   unread_count: number | null
   unread_subjects: string[]
+  unread_message_ids: string[]
   sync_runs: MailSyncProgress[]
 }
 export interface MailActivity { sync: MailSyncSnapshot | null; receiving: boolean; error: ResponsError | null }
+export interface MailContent {
+  subject: string
+  from: string
+  to: string
+  cc: string
+  date: string
+  body: string
+  html: string
+  attachments: MailAttachment[]
+}
+export interface MailAttachment { index: number; name: string }
+
 export interface MailStatusChanged {
   endpoint_id: string | null
   generation: number
@@ -289,6 +302,10 @@ export interface CachedAttachment {
   mime: string
 }
 
+function previewMail(source: Uint8Array): Promise<MailContent | null>
+
+function readMailAttachment(source: Uint8Array, index: number): Promise<Uint8Array>
+
 function renderDocument(source: string, format: string): string
 
 export interface WorkspaceOptions {
@@ -341,6 +358,10 @@ export class RequestHandle {
 export class Mail {
   private constructor()
   startSync(endpoint: string): void
+  message(endpointId: string, messageId: string, onSuccess: (message: Uint8Array) => void, onError: (error: ResponsError) => void): void
+  markRead(endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
+  archive(endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
+  trash(endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
   watchStatus(changed: (snapshot: MailStatusChanged) => void): StatusSubscription
 }
 

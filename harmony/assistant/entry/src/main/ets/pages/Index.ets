@@ -7,6 +7,26 @@ import { ACCENT, AppPage, BODY_SIZE, CONTENT_GAP, PANEL_RADIUS, TOUCH_SIZE,
   setSystemColors } from '../components/AppPage'
 import { CurrentDeviceWidgets } from '../components/CurrentDeviceWidgets'
 import { PopupMenu } from '../components/PopupMenu'
+import { MailPanelState } from '../app/MailPanelState'
+import { MailReader } from '../panels/mail/MailReader'
+
+@Component
+struct CurrentDevicePageContent {
+  @ObjectLink mail: MailPanelState
+  @BuilderParam home: () => void
+
+  build() {
+    Stack() {
+      Column() {
+        this.home()
+      }.width('100%').height('100%').accessibilityLevel(this.mail.readerOpen ? 'no-hide-descendants' : 'auto')
+      if (this.mail.readerOpen) {
+        MailReader({ data: this.mail.reader, onRetry: () => { this.mail.loadReader() },
+          readFile: (index: number) => this.mail.readFile(index), onClose: () => { this.mail.closeReader() } })
+      }
+    }.width('100%').height('100%')
+  }
+}
 
 @Entry
 @Component
@@ -35,6 +55,7 @@ struct Index {
     this.visible = false
     this.editing = false
     this.device.collapseDetails()
+    this.device.mailPanel.closeReader()
     this.device.deactivate()
   }
 
@@ -44,6 +65,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.device.mailPanel.readerOpen) {
+      this.device.mailPanel.closeReader()
+      return true
+    }
     if (this.editing) {
       this.editing = false
       return true
@@ -99,10 +124,15 @@ struct Index {
     }
   }
 
+  @Builder
+  private homePage() {
+    AppPage({ title: $r('app.string.app_name'),
+      actions: () => { this.headerActions() }, content: () => { this.pageContent() } })
+  }
+
   build() {
     Stack() {
-      AppPage({ title: $r('app.string.app_name'),
-        actions: () => { this.headerActions() }, content: () => { this.pageContent() } })
+      CurrentDevicePageContent({ mail: this.device.mailPanel, home: () => { this.homePage() } })
     }.width('100%').height('100%')
   }
 }

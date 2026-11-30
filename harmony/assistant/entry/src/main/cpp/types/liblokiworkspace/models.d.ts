@@ -104,9 +104,22 @@ export interface MailSyncSnapshot extends MailSyncProgress { messages: string[];
 export interface MailStatus {
   unread_count: number | null
   unread_subjects: string[]
+  unread_message_ids: string[]
   sync_runs: MailSyncProgress[]
 }
 export interface MailActivity { sync: MailSyncSnapshot | null; receiving: boolean; error: ResponsError | null }
+export interface MailContent {
+  subject: string
+  from: string
+  to: string
+  cc: string
+  date: string
+  body: string
+  html: string
+  attachments: MailAttachment[]
+}
+export interface MailAttachment { index: number; name: string }
+
 export interface MailStatusChanged {
   endpoint_id: string | null
   generation: number

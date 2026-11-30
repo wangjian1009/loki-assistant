@@ -939,14 +939,21 @@ async fn check_service_proxy(
         proxy.status_metadata(generation),
     )
     .unwrap();
-    assert_eq!(api.apis.len(), 1);
-    let sync = &api.apis[0];
-    assert_eq!(sync.id, "sync");
+    assert_eq!(api.apis.len(), 3);
+    let sync = api.apis.iter().find(|api| api.id == "sync").unwrap();
     assert_eq!(sync.method, "POST");
     assert_eq!(sync.path, "/mail/sync");
     assert!(sync.supports_sse);
     assert_eq!(sync.sse_events[0].event, "sync");
     assert_eq!(sync.sse_events[0].data_schema["type"], "object");
+    for (id, method, path) in [
+        ("message", "GET", "/mail/message"),
+        ("message-action", "POST", "/mail/message/action"),
+    ] {
+        let endpoint = api.apis.iter().find(|api| api.id == id).unwrap();
+        assert_eq!(endpoint.method, method);
+        assert_eq!(endpoint.path, path);
+    }
 
     let network_config = config
         .modules

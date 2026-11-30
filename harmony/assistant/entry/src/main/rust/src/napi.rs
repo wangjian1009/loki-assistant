@@ -4,7 +4,7 @@ use loki_service_proxy::alert::{Alert as RustAlert, AlertStatusChanged};
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env, Error, Result, Status,
-    bindgen_prelude::{FnArgs, Function, Object, spawn},
+    bindgen_prelude::{FnArgs, Function, Object, Uint8Array, spawn},
     threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
 };
 use serde::Serialize;
@@ -61,6 +61,22 @@ fn forward_request<T: Serialize + Send + 'static>(
         }
     });
     Ok(())
+}
+
+#[napi(ts_return_type = "Promise<MailContent | null>")]
+pub async fn preview_mail(source: Uint8Array) -> Result<Value> {
+    blocking(move || Ok(crate::mail_preview::preview(&source)))
+        .await
+        .and_then(js_value)
+}
+
+#[napi]
+pub async fn read_mail_attachment(source: Uint8Array, index: u32) -> Result<Uint8Array> {
+    blocking(move || {
+        crate::mail_preview::attachment(&source, index).ok_or_else(|| "无法读取邮件附件".into())
+    })
+    .await
+    .map(Uint8Array::new)
 }
 
 #[napi]
@@ -387,6 +403,96 @@ impl Mail {
     #[napi]
     pub fn start_sync(&self, env: Env, endpoint: String) -> Result<()> {
         typed_result(env, self.inner.start_sync(&endpoint))
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, messageId: string, onSuccess: (message: Uint8Array) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn message(
+        &self,
+        endpoint_id: String,
+        message_id: String,
+        on_success: Function<'_, Uint8Array, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let on_success = on_success
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let on_error = on_error
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let mail = self.inner.clone();
+        spawn(async move {
+            match mail.message(&endpoint_id, &message_id).await {
+                Ok(bytes) => {
+                    on_success.call(Uint8Array::new(bytes), NonBlocking);
+                }
+                Err(error) => {
+                    if let Ok(error) = js_value(error) {
+                        on_error.call(error, NonBlocking);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn mark_read(
+        &self,
+        endpoint_id: String,
+        message_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let mail = self.inner.clone();
+        forward_request(
+            async move { mail.mark_read(&endpoint_id, &message_id).await },
+            on_success,
+            on_error,
+        )
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn archive(
+        &self,
+        endpoint_id: String,
+        message_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let mail = self.inner.clone();
+        forward_request(
+            async move { mail.archive(&endpoint_id, &message_id).await },
+            on_success,
+            on_error,
+        )
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn trash(
+        &self,
+        endpoint_id: String,
+        message_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let mail = self.inner.clone();
+        forward_request(
+            async move { mail.trash(&endpoint_id, &message_id).await },
+            on_success,
+            on_error,
+        )
     }
 
     #[napi(ts_args_type = "changed: (snapshot: MailStatusChanged) => void")]

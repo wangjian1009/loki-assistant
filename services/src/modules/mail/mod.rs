@@ -1,4 +1,5 @@
 mod diagnostic;
+mod message;
 mod progress;
 mod routes;
 mod status;
@@ -10,6 +11,7 @@ pub(super) use sync::tests::relay_test_sync_router;
 use std::{path::PathBuf, sync::Arc};
 
 use axum::Router;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use loki_services_macros::loki_config;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -32,13 +34,27 @@ use crate::{
 const MODULE_ID: &str = "mail";
 const CONFIG_PATH: &str = "mbsync_config";
 const ENABLED: &str = "enabled";
-const UNREAD_QUERY: &str = "maildir:/inbox/ AND flag:unread AND NOT flag:trashed";
+
+fn encoded_emacs_payload(expression: &str) -> String {
+    format!(
+        r#"(let ((result {expression}))
+             (if (stringp result)
+                 (base64-encode-string (encode-coding-string result 'utf-8) t)
+               result))"#
+    )
+}
+
+fn decode_emacs_payload<T: serde::de::DeserializeOwned>(result: &str) -> Option<T> {
+    let encoded: String = serde_json::from_str(result).ok()?;
+    let json = STANDARD.decode(encoded).ok()?;
+    serde_json::from_slice(&json).ok()
+}
 
 #[linkme::distributed_slice(crate::modules::discover::registry::MODULE_DESCRIPTORS)]
 static MAIL_MODULE: ModuleRegistration = ModuleRegistration {
     id: MODULE_ID,
     name: "邮件",
-    description: "同步 Maildir、索引新邮件，并在 Emacs 中打开邮件或撰写草稿。",
+    description: "同步 Maildir、索引新邮件，并通过 mu4e 查看和处理邮件。",
     version: env!("CARGO_PKG_VERSION"),
 };
 

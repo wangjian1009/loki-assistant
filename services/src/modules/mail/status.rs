@@ -3,11 +3,9 @@ use std::{collections::HashSet, time::Duration};
 use loki_services_macros::loki_status;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::time::timeout;
 
-use super::{
-    MODULE_ID, MailService, UNREAD_QUERY,
-    sync::{self, MuDatabase},
-};
+use super::{MODULE_ID, MailService, decode_emacs_payload, encoded_emacs_payload};
 use crate::modules::{
     notification::protocol::NotificationRequest,
     status::model::{
@@ -17,11 +15,17 @@ use crate::modules::{
 
 const UNREAD_COUNT: &str = "unread_count";
 const UNREAD_SUBJECTS: &str = "unread_subjects";
+const UNREAD_MESSAGE_IDS: &str = "unread_message_ids";
+const UNREAD_PREVIEW_LIMIT: usize = 20;
 pub(super) const SYNC_RUNS: &str = "sync_runs";
-const QUERY_DEADLINE: Duration = Duration::from_secs(5);
+const QUERY_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+struct UnreadResult {
+    messages: Vec<IndexedMail>,
+}
+
+#[derive(Debug, Deserialize)]
 struct IndexedMail {
     message_id: String,
     subject: Option<String>,
@@ -45,19 +49,27 @@ fn mail_status() -> StatusModuleMetadata {
     StatusModuleMetadata {
         id: MODULE_ID.into(),
         name: "邮件".into(),
-        description: "收件箱的未读邮件状态。".into(),
+        description: "Emacs mu4e 收件箱书签中的未读邮件状态。".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         items: vec![
             StatusItemMetadata::new(
                 UNREAD_COUNT,
                 "未读邮件数",
-                "收件箱中未读且未标记删除的邮件数量。",
+                "符合 Emacs mu4e 收件箱书签查询的未读邮件数量。",
                 StatusSchema::Integer,
             ),
             StatusItemMetadata::new(
                 UNREAD_SUBJECTS,
                 "未读邮件主题",
-                "收件箱中最近 20 封未读邮件的主题，按时间倒序排列。",
+                "收件箱书签中最近 20 封未读邮件的主题，按时间倒序排列。",
+                StatusSchema::Array {
+                    items: Box::new(StatusSchema::string()),
+                },
+            ),
+            StatusItemMetadata::new(
+                UNREAD_MESSAGE_IDS,
+                "未读邮件 ID",
+                "与未读邮件主题逐项对应的 Message-ID。",
                 StatusSchema::Array {
                     items: Box::new(StatusSchema::string()),
                 },
@@ -83,14 +95,13 @@ impl MailService {
     pub(super) async fn refresh_unread(
         &self,
         seen: &mut Option<HashSet<String>>,
-        database: Option<&MuDatabase>,
     ) -> Result<(), String> {
-        let messages = unread_mail(database).await?;
-        let subjects: Vec<_> = messages
+        let messages = self.unread_mail().await?.messages;
+        let (message_ids, subjects): (Vec<_>, Vec<_>) = messages
             .iter()
-            .take(20)
-            .map(IndexedMail::display_subject)
-            .collect();
+            .take(UNREAD_PREVIEW_LIMIT)
+            .map(|mail| (&mail.message_id, mail.display_subject()))
+            .unzip();
         self.status
             .publish_many(
                 [(
@@ -98,6 +109,7 @@ impl MailService {
                     [
                         (UNREAD_COUNT.into(), json!(messages.len())),
                         (UNREAD_SUBJECTS.into(), json!(subjects)),
+                        (UNREAD_MESSAGE_IDS.into(), json!(message_ids)),
                     ]
                     .into(),
                 )]
@@ -124,31 +136,21 @@ impl MailService {
         }
         Ok(())
     }
-}
 
-async fn unread_mail(database: Option<&MuDatabase>) -> Result<Vec<IndexedMail>, String> {
-    let output = sync::run_mu(
-        "find",
-        [
-            "--nocolor",
-            "--format=json2",
-            "--skip-dups",
-            "--sortfield=date",
-            "--reverse",
-            UNREAD_QUERY,
-        ],
-        QUERY_DEADLINE,
-        database,
-        None,
-    )
-    .await?;
-    if output.status.code() == Some(2)
-        && String::from_utf8_lossy(&output.stderr).contains("no matches for search expression")
-    {
-        return Ok(Vec::new());
+    async fn unread_mail(&self) -> Result<UnreadResult, String> {
+        let script = encoded_emacs_payload(
+            r#"(when (require 'loki-assistant-mail nil t)
+                 (loki-assistant-mail-unread-for-refresh))"#,
+        );
+        let reply = timeout(QUERY_DEADLINE, self.emacs.eval_running(&script))
+            .await
+            .map_err(|_| "等待 Emacs 查询未读邮件超时。".to_owned())?
+            .map_err(|error| format!("Emacs 查询未读邮件失败：{error}"))?;
+        match reply.as_deref() {
+            None | Some("nil" | "unavailable") => Err("Emacs 或 mu4e 暂不可用。".into()),
+            Some("busy") => Err("mu4e 正在更新索引。".into()),
+            Some(result) => decode_emacs_payload(result)
+                .ok_or_else(|| "无法读取 Emacs 的未读邮件查询结果。".into()),
+        }
     }
-    if !output.status.success() {
-        return Err(sync::exit_message("mu find", &output));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|_| "无法读取 mu 的未读邮件查询结果。".into())
 }

@@ -29,8 +29,10 @@ const CONFIG_CALLBACK: &str = "/mail/config/open";
 
 #[derive(Deserialize)]
 pub(super) struct MuDatabase {
-    pub(super) program: PathBuf,
-    pub(super) home: PathBuf,
+    #[serde(rename = "program")]
+    _program: PathBuf,
+    #[serde(rename = "home")]
+    _home: PathBuf,
     index: Option<IndexCounts>,
 }
 
@@ -62,22 +64,12 @@ impl IndexCounts {
     }
 }
 
-impl MuDatabase {
-    pub(super) fn from_emacs(result: &str) -> Result<Self, String> {
-        decode_emacs_json(result).map_err(|_| "无法读取 mu4e 返回的索引位置。".into())
-    }
-}
-
-fn decode_emacs_json<T: serde::de::DeserializeOwned>(result: &str) -> serde_json::Result<T> {
-    serde_json::from_str::<String>(result).and_then(|json| serde_json::from_str(&json))
-}
-
 impl MailService {
     pub(super) async fn sync_loop(&self) {
         let mut changes = self.config.subscribe_module(MODULE_ID);
         let mut seen = None;
         let mut enabled = self.sync_enabled().await;
-        let mut retry_pending = false;
+        let mut retry_pending = true;
         let next_sync = time::sleep(Duration::ZERO);
         let next_retry = time::sleep(Duration::ZERO);
         tokio::pin!(next_sync, next_retry);
@@ -103,23 +95,21 @@ impl MailService {
                 _ = self.refresh_requested.notified(), if !retry_pending => false,
             };
 
-            let (sync_error, database) = if sync_due {
+            let (sync_error, indexed) = if sync_due {
                 self.sync_progress.begin().await;
                 self.sync_and_index().await
             } else {
-                (None, self.emacs_database_for_refresh().await.map(Some))
+                (None, Ok(()))
             };
             let mut requested = !sync_due || retry_pending;
-            let refresh_error = match database {
-                Ok(database) => {
+            let refresh_error = match indexed {
+                Ok(()) => {
                     if sync_due {
                         self.sync_progress.phase(Phase::Refreshing);
                     }
                     // 本次查询覆盖此前到达的请求。查询开始后到达的请求留给下一轮。
                     requested |= self.refresh_requested.notified().now_or_never().is_some();
-                    self.refresh_unread(&mut seen, database.as_ref())
-                        .await
-                        .err()
+                    self.refresh_unread(&mut seen).await.err()
                 }
                 Err(error) => Some(error),
             };
@@ -160,7 +150,7 @@ impl MailService {
             .is_ok_and(|value| value.value.as_bool() == Some(true))
     }
 
-    async fn sync_and_index(&self) -> (Option<String>, Result<Option<MuDatabase>, String>) {
+    async fn sync_and_index(&self) -> (Option<String>, Result<(), String>) {
         let path = match self.config_path().await {
             Ok(path) => path,
             Err(error) => return (None, Err(format!("无法读取 mbsync 配置路径。{error}"))),
@@ -186,48 +176,22 @@ impl MailService {
         (sync_error, self.update_index().await)
     }
 
-    async fn emacs_database_for_refresh(&self) -> Result<MuDatabase, String> {
-        let result = self
-            .emacs
-            .eval_running(
-                r#"(progn
-  (require 'loki-assistant-mail)
-  (loki-assistant-mail-database-for-refresh))"#,
-            )
-            .await
-            .map_err(|error| format!("读取 mu4e 索引位置失败：{error}"))?;
-        match result.as_deref() {
-            None | Some("unavailable") => Err("mu4e 尚未运行。".into()),
-            Some("busy") => Err("mu4e 正在更新索引。".into()),
-            Some(result) => MuDatabase::from_emacs(result),
+    async fn update_index(&self) -> Result<(), String> {
+        if self.index_in_emacs().await? {
+            return Ok(());
         }
-    }
-
-    async fn update_index(&self) -> Result<Option<MuDatabase>, String> {
-        if let Some(database) = self.index_in_emacs().await? {
-            return Ok(Some(database));
-        }
-        let output = run_mu(
-            "index",
-            ["--nocolor"],
-            INDEX_DEADLINE,
-            None,
-            Some(&self.sync_progress),
-        )
-        .await?;
+        let output = run_mu_index(&self.sync_progress).await?;
         if output.status.success() {
-            return Ok(None);
+            return Ok(());
         }
         // mu4e 可能在首次检查之后启动并取得数据库锁。
-        if database_locked(&output)
-            && let Some(database) = self.index_in_emacs().await?
-        {
-            return Ok(Some(database));
+        if database_locked(&output) && self.index_in_emacs().await? {
+            return Ok(());
         }
         Err(exit_message("mu index", &output))
     }
 
-    async fn index_in_emacs(&self) -> Result<Option<MuDatabase>, String> {
+    async fn index_in_emacs(&self) -> Result<bool, String> {
         let request = uuid::Uuid::new_v4();
         let receipt = self.sync_progress.expect_index_result(request).await;
         let script = format!(
@@ -241,7 +205,7 @@ impl MailService {
             .map_err(|_| "等待 Emacs 接收索引请求超时。")?
             .map_err(|error| format!("无法请求 Emacs 更新索引：{error}"))?;
         match accepted.as_deref() {
-            None | Some("unavailable") => return Ok(None),
+            None | Some("unavailable") => return Ok(false),
             Some("accepted") => {}
             _ => return Err("Emacs 返回的索引接收回执无效。".into()),
         }
@@ -252,7 +216,7 @@ impl MailService {
         if let Some(counts) = &database.index {
             self.sync_progress.message(counts.message());
         }
-        Ok(Some(database))
+        Ok(true)
     }
 
     async fn report_failure(&self, body: String) {
@@ -282,25 +246,16 @@ impl MailService {
     }
 }
 
-pub(super) async fn run_mu<const N: usize>(
-    subcommand: &str,
-    args: [&str; N],
-    deadline: Duration,
-    database: Option<&MuDatabase>,
-    progress: Option<&SyncProgress>,
-) -> Result<Output, String> {
-    let name = format!("mu {subcommand}");
+async fn run_mu_index(progress: &SyncProgress) -> Result<Output, String> {
     let mut backoff = MU_LOCK_BACKOFF.into_iter();
     loop {
-        let mut command = match database {
-            Some(database) => Command::new(&database.program),
-            None => Command::new("mu"),
-        };
-        command.arg(subcommand);
-        if let Some(database) = database {
-            command.arg("--muhome").arg(&database.home);
-        }
-        let output = run(command.args(args), &name, deadline, progress).await?;
+        let output = run(
+            Command::new("mu").args(["index", "--nocolor"]),
+            "mu index",
+            INDEX_DEADLINE,
+            Some(progress),
+        )
+        .await?;
         if !database_locked(&output) {
             return Ok(output);
         }
@@ -422,7 +377,7 @@ fn publish_output(progress: &SyncProgress, command: &str, bytes: &[u8]) {
     }
 }
 
-pub(super) fn exit_message(name: &str, output: &Output) -> String {
+fn exit_message(name: &str, output: &Output) -> String {
     if database_locked(output) {
         return format!("{name} 重试后仍无法打开已锁定的数据库。");
     }
@@ -442,6 +397,7 @@ pub(super) mod tests {
         body::{Body, BodyDataStream, to_bytes},
         http::{Request, StatusCode},
     };
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use futures_util::StreamExt;
     use serde_json::json;
     use tokio::{io::AsyncWriteExt, sync::Notify};
@@ -746,20 +702,31 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn refresh_coalesces_requests_while_indexing() {
-        let directory = std::env::temp_dir().join(format!("loki-mail-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&directory).unwrap();
-        let client = directory.join("emacsclient");
-        let mu = directory.join("mu");
-        let database = json!({"program": mu, "home": directory});
-        let result = serde_json::to_string(&database.to_string()).unwrap();
-        std::fs::write(
-            directory.join("ready"),
-            serde_json::to_string(&json!({"result": result}).to_string()).unwrap(),
-        )
-        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let client = directory.path().join("emacsclient");
+        let ready = directory.path().join("ready");
+        let write_reply = |result: &str| {
+            std::fs::write(
+                &ready,
+                serde_json::to_string(&json!({"result": result}).to_string()).unwrap(),
+            )
+            .unwrap();
+        };
+        let write_messages = |messages: serde_json::Value| {
+            let encoded = STANDARD.encode(json!({"messages": messages}).to_string());
+            write_reply(&serde_json::to_string(&encoded).unwrap());
+        };
+        write_messages(json!([
+            {"message_id": "latest@example.org", "subject": "带引号的“邮件”"},
+            {"message_id": "earlier@example.org", "subject": null}
+        ]));
         std::fs::write(
             &client,
             r##"#!/bin/sh
+case "$4" in
+    *loki-assistant-mail-unread-for-refresh*) ;;
+    *) exit 1 ;;
+esac
 if [ -f "$0.busy" ]; then
     printf '%s\n' '"{\"result\":\"busy\"}"'
 else
@@ -769,14 +736,7 @@ printf 'eval\n' >> "$0.calls"
 "##,
         )
         .unwrap();
-        std::fs::write(
-            &mu,
-            "#!/bin/sh\n[ \"$1\" = find ] || exit 1\nprintf '%s\\n' '[{\"message-id\":\"fixture@example.org\"}]'\n",
-        )
-        .unwrap();
-        for path in [&client, &mu] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).unwrap();
         let busy = client.with_extension("busy");
         let calls = client.with_extension("calls");
         std::fs::write(&busy, "").unwrap();
@@ -791,7 +751,7 @@ printf 'eval\n' >> "$0.calls"
             let service = Arc::clone(&service);
             async move { service.sync_loop().await }
         });
-        service.refresh_requested.notify_one();
+        // 自动同步关闭时，启动仍应自动向 Emacs 查询未读邮件。
         time::timeout(Duration::from_secs(2), async {
             while !calls.exists() {
                 time::sleep(Duration::from_millis(10)).await;
@@ -818,11 +778,28 @@ printf 'eval\n' >> "$0.calls"
         task.abort();
         let _ = task.await;
         let attempts = std::fs::read_to_string(calls).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(attempted_while_busy, "eval\n");
-        assert_eq!(refreshed.unwrap(), json!(1));
+        assert_eq!(refreshed.unwrap(), json!(2));
+        let read_status = async |key| service.status.value(MODULE_ID, key).await.unwrap().value;
+        assert_eq!(
+            read_status("unread_message_ids").await,
+            json!(["latest@example.org", "earlier@example.org"])
+        );
+        assert_eq!(
+            read_status("unread_subjects").await,
+            json!(["带引号的“邮件”", "无主题"])
+        );
         assert_eq!(attempts, "eval\neval\n");
+
+        write_reply("unavailable");
+        assert!(service.refresh_unread(&mut None).await.is_err());
+        write_reply("\"malformed\"");
+        assert!(service.refresh_unread(&mut None).await.is_err());
+        assert_eq!(read_status("unread_count").await, json!(2));
+        write_messages(json!([]));
+        service.refresh_unread(&mut None).await.unwrap();
+        assert_eq!(read_status("unread_count").await, json!(0));
     }
 
     #[tokio::test]

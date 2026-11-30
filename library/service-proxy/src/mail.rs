@@ -3,21 +3,50 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
     network::{
-        ApiVersion, CancelledReason, NetworkReason, Outcome, ResponsError, ServiceRequest,
-        SseEventType, SseUpdate,
+        ApiVersion, CancelledReason, NetworkReason, Outcome, QueryParameter, ResponsError,
+        ServiceRequest, SseEventType, SseUpdate,
     },
     service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription},
 };
 
 const MODULE: &str = "mail";
 const SYNC_PATH: &str = "/mail/sync";
+const MESSAGE_PATH: &str = "/mail/message";
 const ACTIVITY: &str = "sync_activity";
+
+#[derive(Deserialize)]
+struct MailMessageChunk {
+    message_id: String,
+    offset: usize,
+    total_size: usize,
+    revision: String,
+    content_base64: String,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MailMessageAction {
+    Read,
+    Archive,
+    Trash,
+}
+
+#[derive(Deserialize)]
+struct MailMessageResponse {
+    message: MailMessageChunk,
+}
+
+#[derive(Deserialize)]
+struct MailActionResponse {
+    applied: bool,
+}
 
 pub struct MailSyncRequest;
 
@@ -102,6 +131,8 @@ pub struct MailStatus {
     #[serde(default)]
     pub unread_subjects: Vec<String>,
     #[serde(default)]
+    pub unread_message_ids: Vec<String>,
+    #[serde(default)]
     pub sync_runs: Vec<MailSyncProgress>,
 }
 
@@ -158,6 +189,101 @@ impl Mail {
             proxy,
             active_generation: Default::default(),
         }
+    }
+
+    pub async fn message(&self, endpoint: &str, message_id: &str) -> Result<Vec<u8>, ResponsError> {
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let mut bytes = Vec::new();
+        let mut transfer: Option<(usize, String)> = None;
+        loop {
+            let mut query = vec![QueryParameter {
+                name: "message_id".into(),
+                value: message_id.into(),
+            }];
+            if let Some((_, revision)) = &transfer {
+                query.extend([
+                    QueryParameter {
+                        name: "offset".into(),
+                        value: bytes.len().to_string(),
+                    },
+                    QueryParameter {
+                        name: "revision".into(),
+                        value: revision.clone(),
+                    },
+                ]);
+            }
+            let mut request = ServiceRequest::get(MESSAGE_PATH);
+            request.query = query;
+            let chunk = self
+                .proxy
+                .request::<MailMessageResponse>(generation, request)
+                .await?
+                .data
+                .message;
+            if chunk.message_id != message_id
+                || chunk.offset != bytes.len()
+                || chunk.revision.is_empty()
+                || transfer.as_ref().is_some_and(|(size, revision)| {
+                    *size != chunk.total_size || *revision != chunk.revision
+                })
+            {
+                return Err(NetworkReason::InvalidResponse.into());
+            }
+            let payload = STANDARD
+                .decode(&chunk.content_base64)
+                .map_err(|_| NetworkReason::InvalidResponse)?;
+            if payload.len() > chunk.total_size.saturating_sub(bytes.len())
+                || (payload.is_empty() && bytes.len() != chunk.total_size)
+            {
+                return Err(NetworkReason::InvalidResponse.into());
+            }
+            bytes
+                .try_reserve(payload.len())
+                .map_err(|_| NetworkReason::ResponseTooLarge)?;
+            bytes.extend(payload);
+            if bytes.len() == chunk.total_size {
+                return Ok(bytes);
+            }
+            transfer = Some((chunk.total_size, chunk.revision));
+        }
+    }
+
+    async fn apply_message_action(
+        &self,
+        endpoint: &str,
+        message_id: &str,
+        action: MailMessageAction,
+    ) -> Result<(), ResponsError> {
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let request = ServiceRequest {
+            method: http::Method::POST,
+            path: format!("{MESSAGE_PATH}/action"),
+            query: vec![],
+            body: Some(serde_json::json!({ "message_id": message_id, "action": action })),
+        };
+        let response = self
+            .proxy
+            .request::<MailActionResponse>(generation, request)
+            .await?;
+        if !response.data.applied {
+            return Err(NetworkReason::InvalidResponse.into());
+        }
+        Ok(())
+    }
+
+    pub async fn mark_read(&self, endpoint: &str, message_id: &str) -> Result<(), ResponsError> {
+        self.apply_message_action(endpoint, message_id, MailMessageAction::Read)
+            .await
+    }
+
+    pub async fn archive(&self, endpoint: &str, message_id: &str) -> Result<(), ResponsError> {
+        self.apply_message_action(endpoint, message_id, MailMessageAction::Archive)
+            .await
+    }
+
+    pub async fn trash(&self, endpoint: &str, message_id: &str) -> Result<(), ResponsError> {
+        self.apply_message_action(endpoint, message_id, MailMessageAction::Trash)
+            .await
     }
 
     pub fn watch_status(

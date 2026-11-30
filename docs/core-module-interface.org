@@ -144,6 +144,8 @@ impl SseEvent for SyncEvent {
 
 本机 ~POST /mail/index/result/{id}~ 接收 Emacs 报告的 ~running~ 、 ~completed~ 或 ~failed~ 。运行中的计数更新可多次提交，终态仅接收一次。 [[file:control-center-services.org::*邮件模块][Emacs 索引回执]]
 
+邮件模块从托盘和 mu4e 共用的收件箱书签获取未读邮件，发布 ~mail/unread_count~ ，并按同一顺序发布主题 ~mail/unread_subjects~ 和 Message-ID ~mail/unread_message_ids~ 。本机与已绑定设备使用 ~GET /mail/message?message_id=...~ 读取邮件原文，并用偏移量和文件版本续读，使用 ~POST /mail/message/action~ 处理邮件。 [[file:control-center-services.org::*查看与处理邮件][查看与处理邮件]]
+
 [[file:../services/src/modules/mail/routes.rs::async fn start_sync][邮件同步路由源码]]
 
 ** 服务接口
