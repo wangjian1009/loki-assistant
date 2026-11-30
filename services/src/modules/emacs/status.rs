@@ -85,6 +85,30 @@ fn emacs_status_metadata() -> StatusModuleMetadata {
                                     StatusSchema::string(),
                                 )
                             },
+                            Field {
+                                required: false,
+                                ..Field::new(
+                                    "current_mode",
+                                    "当前模式",
+                                    "Agent Shell 会话当前使用的模式标识与名称。",
+                                    StatusSchema::Object {
+                                        fields: vec![
+                                            Field::new(
+                                                "id",
+                                                "模式标识",
+                                                "模式的唯一标识。",
+                                                StatusSchema::string(),
+                                            ),
+                                            Field::new(
+                                                "name",
+                                                "模式名称",
+                                                "模式的显示名称。",
+                                                StatusSchema::string(),
+                                            ),
+                                        ],
+                                    },
+                                )
+                            },
                             Field::new(
                                 "phase",
                                 "执行阶段",

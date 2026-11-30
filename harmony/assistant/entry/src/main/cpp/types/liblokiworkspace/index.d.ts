@@ -152,9 +152,11 @@ export interface AlertStatusChanged { generation: number; alerts: AlertSummary[]
 
 export type AgentShellPhase = 'idle' | 'starting' | 'running' | 'waiting_input' | 'completed' |
   'cancelled' | 'failed' | 'disconnected' | 'unknown'
+export interface AgentShellSessionMode { id: string; name: string }
 export interface AgentShellSession {
   id: string; agent_id: string | null; title: string | null; phase: AgentShellPhase; stop_reason: string | null
   current_model_id: string | null; current_model_name: string | null
+  current_mode: AgentShellSessionMode | null
 }
 export interface AgentShellAgent { id: string; name: string; icon: string | null }
 export interface AgentShellProject { id: string; name: string; path: string | null }
@@ -166,7 +168,7 @@ export interface AgentShellSessionMetadata {
   models: AgentShellSessionOption[]
   current_model_id: string | null
   modes: AgentShellSessionOption[]
-  current_mode_id: string | null
+  current_mode: AgentShellSessionMode | null
 }
 export interface AgentShellBlock {
   id: string
@@ -397,6 +399,7 @@ export class AgentShell {
   listHistory(endpointId: string, projectId: string, agentId: string, onSuccess: (sessions: AgentShellHistorySession[]) => void, onError: (error: ResponsError) => void): void
   sessionMetadata(endpointId: string, sessionId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   setSessionModel(endpointId: string, sessionId: string, modelId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
+  setSessionMode(endpointId: string, sessionId: string, modeId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   watchStatus(changed: (sessions: AgentShellSession[] | null) => void): StatusSubscription
   registerConversation(sessionId: string, changed: (change: AgentShellConversationChange) => void): ConversationSubscription
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>

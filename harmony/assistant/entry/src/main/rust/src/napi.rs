@@ -744,6 +744,29 @@ impl AgentShell {
         )
     }
 
+    #[napi(
+        ts_args_type = "endpointId: string, sessionId: string, modeId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn set_session_mode(
+        &self,
+        endpoint_id: String,
+        session_id: String,
+        mode_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let shell = self.inner.clone();
+        forward_request(
+            async move {
+                shell
+                    .set_session_mode(&endpoint_id, &session_id, &mode_id)
+                    .await
+            },
+            on_success,
+            on_error,
+        )
+    }
+
     #[napi(ts_args_type = "changed: (sessions: AgentShellSession[] | null) => void")]
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe::<Option<Vec<AgentShellSession>>>(changed, |changed| {

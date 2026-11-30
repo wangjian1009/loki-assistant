@@ -41,7 +41,12 @@ build: deps
 
 install: build
 	@test -f "$(HAP_FILE)" || { echo "未找到已签名 HAP，请检查 signing/config.json 和本地私钥" >&2; exit 1; }
-	$(HDC_DEVICE) install -r "$(HAP_FILE)"
+	@output=$$($(HDC_DEVICE) install -r "$(HAP_FILE)" 2>&1); \
+	  status=$$?; \
+	  printf '%s\n' "$$output"; \
+	  if [ "$$status" -ne 0 ] || printf '%s' "$$output" | tr -d '\r' | grep -Eq '^\[Fail\]|^\[F\]|^error|msg:install bundle failed'; then \
+	    echo '安装到设备失败。' >&2; exit 1; \
+	  fi
 
 run:
 	@set --; \
@@ -56,7 +61,12 @@ run:
 	    true|false) set -- "$$@" --pb httpApiEnabled "$$HTTP_API_ENABLED" ;; \
 	    *) echo 'HTTP_API_ENABLED 可指定 true 或 false' >&2; exit 1 ;; \
 	  esac; \
-	  bundle_name=$(BUNDLE_NAME) && $(HDC_DEVICE) shell aa start -a $(ABILITY_NAME) -b "$$bundle_name" "$$@"
+	  bundle_name=$(BUNDLE_NAME) && output=$$($(HDC_DEVICE) shell aa start -a $(ABILITY_NAME) -b "$$bundle_name" "$$@" 2>&1); \
+	  status=$$?; \
+	  printf '%s\n' "$$output"; \
+	  if [ "$$status" -ne 0 ] || printf '%s' "$$output" | tr -d '\r' | grep -Eq '^\[Fail\]|^error:|failed to start ability'; then \
+	    echo '启动手机应用失败，请确认设备已解锁并处于开发者模式。' >&2; exit 1; \
+	  fi
 
 test:
 	"$(NODE)" scripts/test-application.cjs "$(DEVECO_HOME)"

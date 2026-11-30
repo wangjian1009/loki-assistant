@@ -490,20 +490,38 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
       (agent-shell--get-available-models state)
     (map-nested-elt state '(:session :models))))
 
+(defun loki-assistant-agent-shell--current-mode-id (state)
+  "读取 STATE 中 Agent 确认的当前模式标识。"
+  (if (fboundp 'agent-shell--current-mode-id)
+      (agent-shell--current-mode-id state)
+    (map-nested-elt state '(:session :mode-id))))
+
+(defun loki-assistant-agent-shell--available-modes (state)
+  "读取 STATE 中 Agent 提供的模式选项。"
+  (if (fboundp 'agent-shell--get-available-modes)
+      (agent-shell--get-available-modes state)
+    (or (map-nested-elt state '(:session :modes))
+        (map-nested-elt state '(:available-modes :modes)))))
+
+(defun loki-assistant-agent-shell--current-mode (state)
+  "返回 STATE 中 Agent 确认的当前模式，名称缺失时回退到标识。"
+  (when-let* ((mode-id (loki-assistant-agent-shell--current-mode-id state))
+              ((stringp mode-id))
+              ((not (string-empty-p mode-id))))
+    (let ((name (map-elt (seq-find (lambda (option) (equal (map-elt option :id) mode-id))
+                                   (loki-assistant-agent-shell--available-modes state))
+                         :name)))
+      `((id . ,mode-id)
+        (name . ,(if (and (stringp name) (not (string-empty-p name))) name mode-id))))))
+
 (defun loki-assistant-agent-shell--metadata ()
   "读取当前已初始化会话的元数据。"
   (let* ((state agent-shell--state)
-         (session (map-elt state :session))
          (commands (map-elt state :available-commands))
          (models (loki-assistant-agent-shell--available-models state))
-         (modes (if (fboundp 'agent-shell--get-available-modes)
-                    (agent-shell--get-available-modes state)
-                  (or (map-elt session :modes)
-                      (map-nested-elt state '(:available-modes :modes)))))
+         (modes (loki-assistant-agent-shell--available-modes state))
          (model (loki-assistant-agent-shell--current-model-id state))
-         (mode (if (fboundp 'agent-shell--current-mode-id)
-                   (agent-shell--current-mode-id state)
-                 (map-elt session :mode-id))))
+         (mode (loki-assistant-agent-shell--current-mode state)))
     `((kind . "ready")
       (commands . ,(vconcat
                     (cl-loop for command in (append commands nil)
@@ -517,7 +535,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
       (models . ,(loki-assistant-agent-shell--metadata-options models :model-id))
       (modes . ,(loki-assistant-agent-shell--metadata-options modes :id))
       ,@(when (stringp model) `((current_model_id . ,model)))
-      ,@(when (stringp mode) `((current_mode_id . ,mode))))))
+      ,@(when mode `((current_mode . ,mode))))))
 
 (defun loki-assistant-agent-shell--session-buffer (session-id)
   "返回 SESSION-ID 对应且仍有效的 Agent Shell buffer。"
@@ -614,6 +632,78 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
              '((kind . "outcome_unknown"))))
      '((kind . "outcome_unknown")))))
 
+(defun loki-assistant-agent-shell--finish-mode-operation (buffer operation-id state mode-id applied)
+  "记录 BUFFER 中 OPERATION-ID 的模式设置结果。"
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (equal operation-id (car loki-assistant-agent-shell--pending-mode-operation))
+        (setq loki-assistant-agent-shell--pending-mode-operation nil))
+      (let* ((operations loki-assistant-agent-shell--model-operations)
+             (result
+              (cond
+               ((not (eq state agent-shell--state)) '((kind . "outcome_unknown")))
+               (applied
+                (loki-assistant-agent-shell--metadata))
+               (t '((kind . "failed"))))))
+        (when (and operations (gethash operation-id operations))
+          (puthash operation-id result operations)
+          (run-at-time 30 nil #'remhash operation-id operations))
+        result))))
+
+(defvar-local loki-assistant-agent-shell--pending-mode-operation nil)
+
+(defun loki-assistant-agent-shell-set-session-mode (session-id mode-id operation-id)
+  "通过 Agent Shell 设置 SESSION-ID 的 MODE-ID，登记 OPERATION-ID。"
+  (json-serialize
+   (if-let* ((buffer (loki-assistant-agent-shell--session-buffer session-id)))
+       (with-current-buffer buffer
+         (let ((state agent-shell--state))
+           (cond
+            ((not (loki-assistant-agent-shell--initialized-p)) '((kind . "initializing")))
+            ((and loki-assistant-agent-shell--model-operations
+                  (gethash operation-id loki-assistant-agent-shell--model-operations)))
+            ((eq state (cdr loki-assistant-agent-shell--pending-mode-operation))
+             '((kind . "busy")))
+            (t
+             (let ((metadata (loki-assistant-agent-shell--metadata)))
+               (cond
+                ((equal mode-id (alist-get 'id (alist-get 'current_mode metadata))) metadata)
+                ((not (seq-find (lambda (mode) (equal mode-id (alist-get 'id mode)))
+                                (alist-get 'modes metadata)))
+                 '((kind . "mode_not_found")))
+                ((not (eq (agent-shell-status) 'ready)) '((kind . "busy")))
+                ((not (fboundp 'agent-shell--config-option-set-mode-id))
+                 '((kind . "mode_not_found")))
+                (t
+                 (unless loki-assistant-agent-shell--model-operations
+                   (setq loki-assistant-agent-shell--model-operations (make-hash-table :test #'equal)))
+                 (let ((operations loki-assistant-agent-shell--model-operations))
+                   (setq loki-assistant-agent-shell--pending-mode-operation (cons operation-id state))
+                   (puthash operation-id '((kind . "pending")) operations)
+                   (condition-case nil
+                       (agent-shell--config-option-set-mode-id
+                        :mode-id mode-id
+                        :on-success (lambda ()
+                                      (loki-assistant-agent-shell--finish-mode-operation
+                                       buffer operation-id state mode-id t))
+                        :on-failure (lambda (&rest _)
+                                      (loki-assistant-agent-shell--finish-mode-operation
+                                       buffer operation-id state mode-id nil)))
+                     (error (loki-assistant-agent-shell--finish-mode-operation
+                             buffer operation-id state mode-id nil)))
+                   (gethash operation-id operations)))))))))
+     '((kind . "missing")))))
+
+(defun loki-assistant-agent-shell-session-mode-result (session-id operation-id)
+  "查询 SESSION-ID 中 OPERATION-ID 对应的模式设置结果。"
+  (json-serialize
+   (if-let* ((buffer (loki-assistant-agent-shell--session-buffer session-id)))
+       (with-current-buffer buffer
+         (or (and loki-assistant-agent-shell--model-operations
+                  (gethash operation-id loki-assistant-agent-shell--model-operations))
+             '((kind . "outcome_unknown"))))
+     '((kind . "outcome_unknown")))))
+
 (defvar-local loki-assistant-agent-shell--status-subscription nil)
 (defvar-local loki-assistant-agent-shell--outcome nil)
 
@@ -642,7 +732,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
       line)))
 
 (defun loki-assistant-agent-shell--status-entry ()
-  "读取当前会话的 Agent、标题、模型、执行阶段和回合结果。"
+  "读取当前会话的 Agent、标题、模型、模式、执行阶段和回合结果。"
   (let* ((client (map-elt agent-shell--state :client))
          (live (and (process-live-p (get-buffer-process (current-buffer)))
                     (or (not client) (process-live-p (map-elt client :process)))))
@@ -668,6 +758,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
                         (seq-find (lambda (option) (equal (map-elt option :model-id) model))
                                   (loki-assistant-agent-shell--available-models agent-shell--state))
                         :name)))
+         (mode (loki-assistant-agent-shell--current-mode agent-shell--state))
          (agent-id (loki-assistant-agent-shell--config-id (map-elt agent-shell--state :agent-config))))
     `((id . ,(buffer-name))
       (phase . ,phase)
@@ -676,6 +767,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
       ,@(when (and (stringp model) (not (string-empty-p model))) `((current_model_id . ,model)))
       ,@(when (and (stringp model-name) (not (string-empty-p model-name)))
           `((current_model_name . ,model-name)))
+      ,@(when mode `((current_mode . ,mode)))
       ,@(when reason `((stop_reason . ,reason))))))
 
 (defun loki-assistant-agent-shell--status-event (buffer event)
@@ -729,6 +821,17 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
 
 (advice-add 'agent-shell--config-option-set-model-id :around
             #'loki-assistant-agent-shell--sync-model-change)
+
+(cl-defun loki-assistant-agent-shell--sync-mode-change (set-mode &rest arguments &key on-success &allow-other-keys)
+  "在 SET-MODE 确认成功时同步状态，再调用 ON-SUCCESS。"
+  (apply set-mode
+         (plist-put arguments :on-success
+                    (lambda ()
+                      (loki-assistant-status-trigger-sync)
+                      (when on-success (funcall on-success))))))
+
+(advice-add 'agent-shell--config-option-set-mode-id :around
+            #'loki-assistant-agent-shell--sync-mode-change)
 
 ;;;###autoload
 (defun loki-assistant-agent-shell-setup ()

@@ -16,6 +16,7 @@ type CreationStep = 1 | 2 | 3
 
 interface RemoteViewerSession extends ViewerSession {
   modelId: string
+  modeId: string
 }
 
 const RECENT_PROJECT_COUNT: number = 5
@@ -50,10 +51,14 @@ struct AgentViewer {
   @State private modelPickerOpen: boolean = false
   @State private changingModel: string = ''
   @State private modelError: string = ''
+  @State private modePickerOpen: boolean = false
+  @State private changingMode: string = ''
+  @State private modeError: string = ''
   private readonly metadataCache: Map<string, AgentShellSessionMetadata> = new Map()
   private readonly metadataRequests: Map<string, number> = new Map()
   private metadataVersion: number = 0
   private modelChangeVersion: number = 0
+  private modeChangeVersion: number = 0
   @State private creationOpen: boolean = false
   @State private creationLoading: boolean = false
   @State private creating: boolean = false
@@ -122,6 +127,10 @@ struct AgentViewer {
       this.closeModelPicker()
       return true
     }
+    if (this.modePickerOpen) {
+      this.closeModePicker()
+      return true
+    }
     if (this.creationOpen) {
       this.backInCreation()
       return true
@@ -174,6 +183,7 @@ struct AgentViewer {
           this.metadataCache.clear()
           this.metadataRequests.clear()
           this.resetModelPicker()
+          this.resetModePicker()
           if (this.endpointId) this.pendingSessionId = ''
           this.endpointId = endpointId
           this.sessions = []
@@ -247,10 +257,13 @@ struct AgentViewer {
     this.sessions = sessions.map((session, index): RemoteViewerSession => ({
       id: session.id, agentId: session.agent_id ?? '', title: session.title || '会话 ' + (index + 1),
       phase: session.phase, modelId: session.current_model_id ?? '',
-      modelName: session.current_model_name || session.current_model_id || ''
+      modelName: session.current_model_name || session.current_model_id || '',
+      modeId: session.current_mode?.id ?? '',
+      modeName: session.current_mode?.name || session.current_mode?.id || ''
     }))
+    this.applyConfirmedModel()
+    this.applyConfirmedMode()
     this.conversations.forEach((subscription, id) => {
-    try {  } catch (_) {}
       if (!live.has(id)) {
         subscription.cancel()
         this.conversations.delete(id)
@@ -263,6 +276,7 @@ struct AgentViewer {
       if (this.selected) this.conversationKey += 1
       this.selected = ''
       this.resetModelPicker()
+      this.resetModePicker()
       this.restoreMetadata()
       this.notice = { text: '电脑上暂无打开的会话' }
     } else if (this.pendingSessionId && this.sessions.some(session => session.id === this.pendingSessionId)) {
@@ -287,6 +301,7 @@ struct AgentViewer {
     this.selected = sessionId
     this.notice = { text: '' }
     this.resetModelPicker()
+    this.resetModePicker()
     this.restoreMetadata()
     this.conversationKey += 1
     this.registerConversation(sessionId)
@@ -345,6 +360,10 @@ struct AgentViewer {
     return this.sessions.find(session => session.id === this.selected)?.modelId ?? ''
   }
 
+  private currentModeId(): string {
+    return this.sessions.find(session => session.id === this.selected)?.modeId ?? ''
+  }
+
   private openModelPicker(): void {
     if (!this.selected) return
     this.getUIContext().getFocusController().clearFocus()
@@ -364,6 +383,61 @@ struct AgentViewer {
     if (!this.changingModel) this.resetModelPicker()
   }
 
+  private applyConfirmedModel(): void {
+    const pending = this.changingModel
+    if (!pending || this.currentModelId() !== pending) return
+    this.resetModelPicker()
+  }
+
+  private openModePicker(): void {
+    if (!this.selected) return
+    this.getUIContext().getFocusController().clearFocus()
+    this.modeError = ''
+    this.modePickerOpen = true
+    this.loadSessionMetadata()
+  }
+
+  private resetModePicker(): void {
+    this.modeChangeVersion += 1
+    this.modePickerOpen = false
+    this.changingMode = ''
+    this.modeError = ''
+  }
+
+  private closeModePicker(): void {
+    if (!this.changingMode) this.resetModePicker()
+  }
+
+  private applyConfirmedMode(): void {
+    const pending = this.changingMode
+    if (!pending || this.currentModeId() !== pending) return
+    this.resetModePicker()
+  }
+
+  private changeMode(mode: AgentShellSessionOption): void {
+    const shell = this.shell
+    const session = this.selected
+    if (!shell || !session || !this.deviceOnline() || this.changingMode ||
+      mode.id === this.currentModeId()) return
+    const version = ++this.modeChangeVersion
+    this.changingMode = mode.id
+    this.modeError = ''
+    try {
+      shell.setSessionMode(this.endpointId, session, mode.id, () => {}, (error: ResponsError) => {
+        if (version !== this.modeChangeVersion) return
+        this.changingMode = ''
+        this.modeError = error.message
+        if (error.outcome === 'unknown' || (error.kind === 'services' &&
+          (error.code === 'agent-shell-mode-outcome-unknown' || error.code === 'agent-shell-mode-not-found'))) {
+          this.loadSessionMetadata(true)
+        }
+      })
+    } catch (_) {
+      this.changingMode = ''
+      this.modeError = '无法设置模式'
+    }
+  }
+
   private changeModel(model: AgentShellSessionOption): void {
     const shell = this.shell
     const session = this.selected
@@ -373,13 +447,7 @@ struct AgentViewer {
     this.changingModel = model.id
     this.modelError = ''
     try {
-      shell.setSessionModel(this.endpointId, session, model.id, (metadata: AgentShellSessionMetadata) => {
-        if (version !== this.modelChangeVersion) return
-        this.metadataRequests.delete(session)
-        this.metadataCache.set(session, metadata)
-        this.restoreMetadata()
-        this.resetModelPicker()
-      }, (error: ResponsError) => {
+      shell.setSessionModel(this.endpointId, session, model.id, () => {}, (error: ResponsError) => {
         if (version !== this.modelChangeVersion) return
         this.changingModel = ''
         this.modelError = error.message
@@ -908,6 +976,59 @@ struct AgentViewer {
     AppPage({ title: '模型', onBack: () => { this.closeModelPicker() }, content: () => { this.modelPickerContent() } })
   }
 
+  @Builder
+  private modePickerContent() {
+    Scroll() {
+      Column({ space: 8 }) {
+        if (this.modeError) {
+          Text(this.modeError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
+        }
+        if (this.metadataLoading) {
+          Text('正在读取模式…').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+        } else if (!this.sessionMetadata) {
+          if (this.metadataError) {
+            Text(this.metadataError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
+          }
+          Button(this.modeError ? '刷新模式列表' : '重试', { type: ButtonType.Normal }).height(TOUCH_SIZE)
+            .backgroundColor(SURFACE).fontColor(ACCENT).enabled(this.deviceOnline())
+            .onClick(() => { this.modeError = ''; this.loadSessionMetadata() })
+        } else if (!this.sessionMetadata.modes.length) {
+          Text('当前会话没有可选模式').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+        } else {
+          ForEach(this.sessionMetadata.modes, (mode: AgentShellSessionOption) => {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 10 }) {
+                Column({ space: 3 }) {
+                  Text(mode.name).fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
+                  if (mode.description) {
+                    Text(mode.description).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+                  }
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                if (this.changingMode === mode.id) {
+                  Text('正在设置…').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+                } else if (this.currentModeId() === mode.id) {
+                  this.choiceCheck()
+                }
+              }.width('100%')
+            }.width('100%').constraintSize({ minHeight: 52 }).padding({ top: 8, bottom: 8, left: 14, right: 14 })
+              .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS)
+              .accessibilitySelected(this.currentModeId() === mode.id)
+              .enabled(this.deviceOnline() && !this.changingMode)
+              .onClick(() => {
+                if (this.currentModeId() === mode.id) this.closeModePicker()
+                else this.changeMode(mode)
+              })
+          }, (mode: AgentShellSessionOption) => mode.id)
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+    }.width('100%').layoutWeight(1).constraintSize({ maxWidth: PAGE_MAX_WIDTH }).align(Alignment.Top)
+  }
+
+  @Builder
+  private modePickerPage() {
+    AppPage({ title: '模式', onBack: () => { this.closeModePicker() }, content: () => { this.modePickerContent() } })
+  }
+
 
   private openComposer(): void {
     if (!this.deviceOnline()) return
@@ -1022,7 +1143,10 @@ struct AgentViewer {
         break
       case 'closed': {
         this.invalidateMetadata(session)
-        if (this.selected === session) this.resetModelPicker()
+        if (this.selected === session) {
+          this.resetModelPicker()
+          this.resetModePicker()
+        }
         const directory = AppStorage.get<string>('lokiAgentAttachmentCache')
         if (directory) {
           this.shell?.clearSessionAttachments(directory, this.endpointId, session).catch(() => {})
@@ -1066,12 +1190,15 @@ struct AgentViewer {
         onSend: (value: string): Promise<string> => this.submit(value),
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
+        onOpenMode: (): void => { this.openModePicker() },
         readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session) })
-        .visibility(this.creationOpen || this.modelPickerOpen ? Visibility.None : Visibility.Visible)
+        .visibility(this.creationOpen || this.modelPickerOpen || this.modePickerOpen ? Visibility.None : Visibility.Visible)
       if (this.creationOpen) {
         this.creationPage()
       } else if (this.modelPickerOpen) {
         this.modelPickerPage()
+      } else if (this.modePickerOpen) {
+        this.modePickerPage()
       }
     }.width('100%').height('100%')
   }

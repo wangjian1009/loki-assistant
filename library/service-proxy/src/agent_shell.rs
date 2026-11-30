@@ -29,6 +29,7 @@ pub struct AgentShellSession {
     pub title: Option<String>,
     pub current_model_id: Option<String>,
     pub current_model_name: Option<String>,
+    pub current_mode: Option<AgentShellSessionMode>,
     pub phase: AgentShellPhase,
     pub stop_reason: Option<String>,
 }
@@ -88,13 +89,19 @@ pub struct AgentShellSessionOption {
     pub description: Option<String>,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct AgentShellSessionMode {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct AgentShellSessionMetadata {
     pub commands: Vec<AgentShellCommand>,
     pub models: Vec<AgentShellSessionOption>,
     pub current_model_id: Option<String>,
     pub modes: Vec<AgentShellSessionOption>,
-    pub current_mode_id: Option<String>,
+    pub current_mode: Option<AgentShellSessionMode>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -180,6 +187,25 @@ impl AgentShell {
             path: format!("{}/model", Self::session_path(session_id)?),
             query: vec![],
             body: Some(serde_json::json!({ "model_id": model_id })),
+        };
+        self.proxy
+            .request::<AgentShellSessionMetadata>(generation, request)
+            .await
+            .map(|response| response.data)
+    }
+
+    pub async fn set_session_mode(
+        &self,
+        endpoint: &str,
+        session_id: &str,
+        mode_id: &str,
+    ) -> Result<AgentShellSessionMetadata, ResponsError> {
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let request = ServiceRequest {
+            method: Method::PUT,
+            path: format!("{}/mode", Self::session_path(session_id)?),
+            query: vec![],
+            body: Some(serde_json::json!({ "mode_id": mode_id })),
         };
         self.proxy
             .request::<AgentShellSessionMetadata>(generation, request)

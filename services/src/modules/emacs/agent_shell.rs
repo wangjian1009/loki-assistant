@@ -377,6 +377,12 @@ struct SessionMetadataOption {
 }
 
 #[derive(Deserialize, Serialize)]
+struct SessionModeValue {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct SessionMetadata {
     commands: Vec<SessionCommand>,
     models: Vec<SessionMetadataOption>,
@@ -384,7 +390,7 @@ struct SessionMetadata {
     current_model_id: Option<String>,
     modes: Vec<SessionMetadataOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    current_mode_id: Option<String>,
+    current_mode: Option<SessionModeValue>,
 }
 
 #[derive(Deserialize)]
@@ -524,6 +530,123 @@ async fn set_session_model(
         | SessionModelOutcome::Ready(_)
         | SessionModelOutcome::OutcomeUnknown => Err(model_outcome_unknown_response()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSessionModeRequest {
+    mode_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SessionModeOutcome {
+    Ready(SessionMetadata),
+    Pending,
+    Missing,
+    Initializing,
+    ModeNotFound,
+    Busy,
+    Failed,
+    OutcomeUnknown,
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-set-session-mode",
+    method = "PUT",
+    path = "/agent-shell/sessions/{session_id}/mode",
+    access = "paired",
+    summary = "设置 Agent Shell 会话模式",
+    description = "按模式标识设置指定会话的模式，等待 Agent 确认后返回完整会话元数据。"
+)]
+async fn set_session_mode(
+    State(emacs): State<Arc<EmacsService>>,
+    session_id: Result<Path<String>, PathRejection>,
+    body: Result<Json<SetSessionModeRequest>, JsonRejection>,
+) -> Result<Response, Response> {
+    let session_id = conversation_session_id(session_id)?;
+    let Json(body) = body
+        .ok()
+        .filter(|Json(body)| valid_creation_id(&body.mode_id))
+        .ok_or_else(|| conversation_input_error("模式标识无效。"))?;
+    let outcome = tokio::time::timeout(
+        MODEL_CHANGE_TIMEOUT,
+        await_session_mode_change(&emacs, &session_id, &body.mode_id),
+    )
+    .await
+    .map_err(|_| mode_outcome_unknown_response())??;
+    match outcome {
+        SessionModeOutcome::Ready(metadata)
+            if metadata.current_mode.as_ref().is_some_and(|m| m.id == body.mode_id) =>
+        {
+            Ok(SessionMetadataResponse::response(metadata))
+        }
+        SessionModeOutcome::Missing => Err(ReadError::Missing.into_response()),
+        SessionModeOutcome::Initializing => Err(metadata_initializing_response()),
+        SessionModeOutcome::ModeNotFound => Err(error_response(
+            StatusCode::NOT_FOUND,
+            ErrorSource::Business,
+            "agent-shell-mode-not-found",
+            "当前 Agent Shell 会话没有此模式。",
+        )),
+        SessionModeOutcome::Busy => Err(session_busy_response()),
+        SessionModeOutcome::Failed => Err(error_response(
+            StatusCode::CONFLICT,
+            ErrorSource::Business,
+            "agent-shell-mode-change-failed",
+            "Agent 未能切换会话模式。",
+        )),
+        SessionModeOutcome::Pending
+        | SessionModeOutcome::Ready(_)
+        | SessionModeOutcome::OutcomeUnknown => Err(mode_outcome_unknown_response()),
+    }
+}
+
+async fn await_session_mode_change(
+    emacs: &EmacsService,
+    session_id: &str,
+    mode_id: &str,
+) -> Result<SessionModeOutcome, Response> {
+    let operation_id = Uuid::new_v4().to_string();
+    let change = conversation_call(
+        "loki-assistant-agent-shell-set-session-mode",
+        &[
+            ("name", session_id),
+            ("mode_id", mode_id),
+            ("operation_id", &operation_id),
+        ],
+    );
+    let mut outcome =
+        read_agent_shell_reply(emacs, &change)
+            .await
+            .map_err(|error| match error {
+                ReadError::Timeout | ReadError::InvalidResponse => mode_outcome_unknown_response(),
+                error => error.into_response(),
+            })?;
+    if matches!(outcome, SessionModeOutcome::Pending) {
+        let result = conversation_call(
+            "loki-assistant-agent-shell-session-mode-result",
+            &[("name", session_id), ("operation_id", &operation_id)],
+        );
+        while matches!(outcome, SessionModeOutcome::Pending) {
+            tokio::time::sleep(MODEL_CHANGE_POLL_INTERVAL).await;
+            outcome = read_agent_shell_reply(emacs, &result)
+                .await
+                .map_err(|_| mode_outcome_unknown_response())?;
+        }
+    }
+    Ok(outcome)
+}
+
+fn mode_outcome_unknown_response() -> Response {
+    error_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        ErrorSource::Emacs,
+        "agent-shell-mode-outcome-unknown",
+        "未能确认会话模式是否已切换，请重新读取会话元数据。",
+    )
 }
 
 async fn await_session_model_change(

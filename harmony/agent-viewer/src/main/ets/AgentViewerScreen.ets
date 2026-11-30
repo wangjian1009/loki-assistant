@@ -17,6 +17,7 @@ export interface ViewerSession {
   title: string
   phase: string
   modelName: string
+  modeName: string
 }
 
 export interface ViewerAgent {
@@ -226,6 +227,7 @@ export struct AgentViewerScreen {
   onSend: (text: string) => Promise<string> = () => Promise.resolve('无法发送消息')
   onRequestCommands: () => void = () => {}
   onOpenModel: () => void = () => {}
+  onOpenMode: () => void = () => {}
   readAttachment: (source: string, sessionId?: string) => Promise<ViewerAttachment> =
     () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
@@ -562,6 +564,7 @@ export struct AgentViewerScreen {
         }.layoutWeight(1)
         if (this.selected(id)) {
           this.modelButton(id)
+          this.modeButton(id)
         }
       }.width('100%')
     }.width('100%').padding({ top: 5, bottom: 6 })
@@ -579,6 +582,20 @@ export struct AgentViewerScreen {
       .backgroundColor(PANEL).borderRadius(6)
       .accessibilityText(this.selected(id)?.modelName ? `模型，${this.selected(id)?.modelName}` : '模型')
       .enabled(this.isCurrent(id) && this.connected).onClick(() => { this.onOpenModel() })
+  }
+
+  @Builder
+  private modeButton(id: string) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        Text(this.selected(id)?.modeName || '模式').fontSize(12).fontColor(ACCENT)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([ACCENT]).flexShrink(0)
+      }.constraintSize({ maxWidth: 86 })
+    }.height(20).constraintSize({ minWidth: 44 }).padding({ top: 0, bottom: 0, left: 8, right: 8 }).flexShrink(0)
+      .backgroundColor(PANEL).borderRadius(6)
+      .accessibilityText(this.selected(id)?.modeName ? `模式，${this.selected(id)?.modeName}` : '模式')
+      .enabled(this.isCurrent(id) && this.connected).onClick(() => { this.onOpenMode() })
   }
 
   private headerPhase(id: string): string {

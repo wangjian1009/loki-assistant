@@ -13,14 +13,16 @@
           (session (buffer-name))
           (read-json (lambda (text) (json-parse-string text :object-type 'alist)))
           (initialized nil)
-          captured-success captured-failure requests)
+          captured-success captured-failure requests
+          captured-mode-success captured-mode-failure mode-requests)
       (setq-local agent-shell--state
                   (copy-tree
                    '((:session . ((:model-id . "first")
                                   (:models . (((:model-id . "first") (:name . "First"))
                                               ((:model-id . "second") (:name . "Second"))))
                                   (:mode-id . "plan")
-                                  (:modes . (((:id . "plan") (:name . "Plan"))))))
+                                  (:modes . (((:id . "plan") (:name . "Plan"))
+                                             ((:id . "build") (:name . "Build"))))))
                      (:available-commands . [((name . "compact") (description . "压缩上下文")
                                               (input . ((hint . "主题"))))]))))
       (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
@@ -30,7 +32,12 @@
                  (lambda (&rest args)
                    (push (plist-get args :model-id) requests)
                    (setq captured-success (plist-get args :on-success)
-                         captured-failure (plist-get args :on-failure)))))
+                          captured-failure (plist-get args :on-failure))))
+                ((symbol-function 'agent-shell--config-option-set-mode-id)
+                 (lambda (&rest args)
+                   (push (plist-get args :mode-id) mode-requests)
+                   (setq captured-mode-success (plist-get args :on-success)
+                         captured-mode-failure (plist-get args :on-failure)))))
         (should (equal "initializing"
                        (alist-get 'kind (funcall read-json
                                                 (loki-assistant-agent-shell-session-metadata session)))))
@@ -38,7 +45,8 @@
         (let ((metadata (funcall read-json (loki-assistant-agent-shell-session-metadata session))))
           (should (equal "主题" (alist-get 'input_hint (aref (alist-get 'commands metadata) 0))))
           (should (equal "first" (alist-get 'current_model_id metadata)))
-          (should (equal "plan" (alist-get 'current_mode_id metadata))))
+          (should (equal "plan" (alist-get 'id (alist-get 'current_mode metadata))))
+          (should (equal "Plan" (alist-get 'name (alist-get 'current_mode metadata)))))
         (should (equal "model_not_found"
                        (alist-get 'kind (funcall read-json
                                                 (loki-assistant-agent-shell-set-session-model session "other" "0")))))
@@ -59,7 +67,30 @@
         (should (equal "failed"
                        (alist-get 'kind (funcall read-json
                                                 (loki-assistant-agent-shell-session-model-result session "3")))))
-        (should (equal "second" (alist-get :model-id (alist-get :session agent-shell--state))))))))
+        (should (equal "second" (alist-get :model-id (alist-get :session agent-shell--state))))
+        (should (equal "mode_not_found"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-mode session "other" "m0")))))
+        (should (equal "pending"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-mode session "build" "m1")))))
+        (should (equal "busy"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-mode session "plan" "m2")))))
+        (should (equal mode-requests '("build")))
+        (setf (alist-get :mode-id (alist-get :session agent-shell--state)) "build")
+        (funcall captured-mode-success)
+        (let ((mode-result (funcall read-json
+                                    (loki-assistant-agent-shell-session-mode-result session "m1"))))
+          (should (equal "ready" (alist-get 'kind mode-result)))
+          (should (equal "build" (alist-get 'id (alist-get 'current_mode mode-result))))
+          (should (equal "Build" (alist-get 'name (alist-get 'current_mode mode-result)))))
+        (loki-assistant-agent-shell-set-session-mode session "plan" "m3")
+        (funcall captured-mode-failure)
+        (should (equal "failed"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-session-mode-result session "m3")))))
+        (should (equal "build" (alist-get :mode-id (alist-get :session agent-shell--state))))))))
 
 (ert-deftest loki-assistant-agent-shell-dropped-screenshot-preview ()
   "验证截图拖放与图片粘贴的预览、重名避让及会话项目缓存。"
@@ -405,13 +436,17 @@
             (should (equal (alist-get 'title (aref published 0)) "会话主题")))
           (let ((agent-shell--state
                  (cons '(:session . ((:model-id . "remote-model")
-                                     (:models . (((:model-id . "remote-model") (:name . "远端模型"))))))
+                                     (:models . (((:model-id . "remote-model") (:name . "远端模型"))))
+                                     (:mode-id . "plan")
+                                     (:modes . (((:id . "plan") (:name . "Plan"))))))
                        agent-shell--state)))
             (funcall callback '((:event . config-option-update)))
             (should (= syncs 3))
             (funcall collect)
             (should (equal (alist-get 'current_model_id (aref published 0)) "remote-model"))
-            (should (equal (alist-get 'current_model_name (aref published 0)) "远端模型")))
+            (should (equal (alist-get 'current_model_name (aref published 0)) "远端模型"))
+            (should (equal (alist-get 'id (alist-get 'current_mode (aref published 0))) "plan"))
+            (should (equal (alist-get 'name (alist-get 'current_mode (aref published 0))) "Plan")))
           (setq status 'blocked)
           (funcall callback '((:event . elicitation-request)))
           (funcall collect)
@@ -437,6 +472,16 @@
       (loki-assistant-agent-shell--sync-model-change
        (lambda (&rest args) (setq ack (plist-get args :on-success)))
        :model-id "remote-model" :on-success (lambda () (push 'success events)))
+      (should-not events)
+      (funcall ack)
+      (should (equal (reverse events) '(sync success))))))
+
+(ert-deftest loki-assistant-agent-shell-mode-change-syncs-after-ack ()
+  (let (ack events)
+    (cl-letf (((symbol-function 'loki-assistant-status-trigger-sync) (lambda () (push 'sync events))))
+      (loki-assistant-agent-shell--sync-mode-change
+       (lambda (&rest args) (setq ack (plist-get args :on-success)))
+       :mode-id "plan" :on-success (lambda () (push 'success events)))
       (should-not events)
       (funcall ack)
       (should (equal (reverse events) '(sync success))))))
