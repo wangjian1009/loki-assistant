@@ -266,7 +266,8 @@ impl UsageReader {
         }
     }
 
-    pub(super) fn finish(mut self, body_complete: bool) -> (ObservedUsage, bool) {
+    /// 结束解析，返回观测用量、是否失败和是否收到协议终态事件。
+    pub(super) fn finish(mut self, body_complete: bool) -> (ObservedUsage, bool, bool) {
         if !self.stream
             && body_complete
             && !self.skipped
@@ -283,7 +284,8 @@ impl UsageReader {
             if self.skipped {
                 output.mark_truncated();
             }
-            output.finish(body_complete && self.terminal);
+            // 终态事件即代表输出完整；非流式只在正文读全后才置终态。
+            output.finish(self.terminal);
         }
         self.observed.usage.complete = self.terminal
             && (self.protocol != Protocol::Claude || !self.stream || self.final_output_reported)
@@ -292,6 +294,7 @@ impl UsageReader {
         (
             self.observed,
             self.failed || (self.stream && !self.terminal),
+            self.terminal,
         )
     }
 }

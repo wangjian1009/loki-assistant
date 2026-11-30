@@ -542,14 +542,22 @@ impl RequestGuard {
                 .map(|reader| reader.finish(body_complete && !observation_lost));
             let phase = if matches!(phase, Phase::Completed)
                 && !observation_lost
-                && reading.as_ref().is_some_and(|(_, failed)| *failed)
+                && reading.as_ref().is_some_and(|(_, failed, _)| *failed)
             {
                 Phase::Failed
+            } else if matches!(phase, Phase::Cancelled)
+                && !observation_lost
+                && reading
+                    .as_ref()
+                    .is_some_and(|(_, failed, terminal)| *terminal && !*failed)
+            {
+                // 客户端在收到终态事件后断开，上游正文未收尾也记为完成。
+                Phase::Completed
             } else {
                 phase
             };
             let observed = track_usage.then(|| {
-                let mut observed = reading.map(|(usage, _)| usage).unwrap_or_default();
+                let mut observed = reading.map(|(usage, _, _)| usage).unwrap_or_default();
                 if observation_lost {
                     observed.usage.complete = false;
                 }

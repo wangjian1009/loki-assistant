@@ -467,9 +467,12 @@ fn load_detail(path: &Path, live: bool) -> io::Result<Value> {
     item["instructions"] = captured.view();
     item["request_content"] = json!(content.as_ref().map(|body| Input::read(start.format, body)));
     if let Some(output) = output {
-        let (observed, failed) = output.finish(body_complete);
+        let (observed, failed, terminal) = output.finish(body_complete);
         if failed && item["phase"] == "completed" {
             item["phase"] = json!("failed");
+        } else if terminal && !failed && item["phase"] == "cancelled" {
+            // 已解析到终态事件的缓存与列表结果保持一致。
+            item["phase"] = json!("completed");
         }
         if let Some(model) = observed.model {
             item["model"] = json!(model);

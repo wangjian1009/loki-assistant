@@ -757,7 +757,7 @@ fn parses_split_frames_and_keeps_usage_in_an_interrupted_stream() {
     for byte in until_stop.as_bytes().chunks(1) {
         usage.push(byte);
     }
-    let (observed, failed) = usage.finish(false);
+    let (observed, failed, _) = usage.finish(false);
     let usage = observed.usage;
     assert_eq!(usage.input_tokens, Some(23));
     assert_eq!(usage.output_tokens, Some(5));
@@ -768,7 +768,7 @@ fn parses_split_frames_and_keeps_usage_in_an_interrupted_stream() {
     for chunk in CODEX_LAST.as_bytes().chunks(7) {
         usage.push(chunk);
     }
-    let (observed, _) = usage.finish(true);
+    let (observed, _, _) = usage.finish(true);
     let usage = observed.usage;
     assert!(usage.complete);
     assert_eq!(usage.input_tokens, Some(11));
@@ -841,6 +841,103 @@ async fn dropping_an_active_stream_preserves_partial_usage() {
             {"client_id":id,"upstream":"claude","input_tokens":23,"output_tokens":1,"requests":1,"incomplete_requests":1}
         ])
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn dropping_a_stream_after_the_terminal_event_records_completion() {
+    let (upstream, server) = serve(Router::new().route(
+        "/v1/messages",
+        post(move || async move {
+            // 上游发完终态事件后保持正文不结束。
+            let start = stream::once(async move {
+                Ok::<_, Infallible>(Bytes::from_static(CLAUDE_STREAM.as_bytes()))
+            });
+            sse(Body::from_stream(start.chain(stream::pending())))
+        }),
+    ))
+    .await;
+    let app = crate::http::router(Arc::new(RuntimeState::default()));
+    assert_eq!(
+        invoke(
+            &app,
+            Method::PATCH,
+            "/llm/monitoring",
+            None,
+            Some(json!({"filter":{"protocols":["claude"]}}))
+        )
+        .await
+        .status(),
+        StatusCode::OK,
+    );
+    provider(
+        &app,
+        "claude",
+        json!({"claude_uri": format!("{upstream}/v1")}),
+    )
+    .await;
+    let (id, token) = issue(&app, "claude").await;
+    let response = invoke(
+        &app,
+        Method::POST,
+        "/llm/claude/v1/messages",
+        Some(("x-api-key", &token)),
+        Some(json!({"model":"requested-model","stream":true})),
+    )
+    .await;
+    let mut body = response.into_body().into_data_stream();
+    let mut received = String::new();
+    while !received.contains("message_stop") {
+        let chunk = timeout(Duration::from_secs(3), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        received.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    drop(body);
+
+    let recent = timeout(Duration::from_secs(3), async {
+        loop {
+            let requests = json_body(
+                invoke(&app, Method::GET, "/llm/usage/requests?limit=1", None, None).await,
+            )
+            .await;
+            if !requests["items"][0]["outcome"].is_null() {
+                break requests;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recent["items"][0]["outcome"], "completed");
+    assert_eq!(recent["items"][0]["usage"]["input_reported_tokens"], 23);
+    assert_eq!(recent["items"][0]["usage"]["output_tokens"], 5);
+    assert_eq!(recent["items"][0]["usage"]["complete"], true);
+    let report = json_body(invoke(&app, Method::GET, "/llm/usage", None, None).await).await;
+    assert_eq!(
+        report["usage"],
+        json!([
+            {"client_id":id,"upstream":"claude","input_tokens":23,"output_tokens":5,"requests":1,"incomplete_requests":0}
+        ])
+    );
+    let detail = json_body(
+        invoke(
+            &app,
+            Method::GET,
+            &format!(
+                "/llm/requests/{}",
+                recent["items"][0]["id"].as_str().unwrap()
+            ),
+            None,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(detail["item"]["phase"], "completed");
+    assert_eq!(detail["item"]["response_content"]["complete"], true);
     server.abort();
 }
 
