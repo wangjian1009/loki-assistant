@@ -802,6 +802,21 @@ impl AgentShell {
     }
 
     #[napi(ts_return_type = "Promise<ResponsError | null>")]
+    pub async fn respond_permission(
+        &self,
+        session_id: String,
+        permission_id: String,
+        option_id: String,
+    ) -> Result<Value> {
+        js_value(
+            self.inner
+                .respond_permission(&session_id, &permission_id, &option_id)
+                .await
+                .err(),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<ResponsError | null>")]
     pub async fn restart_session(&self, session_id: String) -> Result<Value> {
         js_value(self.inner.restart_session(&session_id).await.err())
     }

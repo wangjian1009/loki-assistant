@@ -41,6 +41,7 @@
 (autoload 'loki-assistant-agent-shell-clear-buffer "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-close-session "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-read-attachment "loki-assistant-agent-shell-stream")
+(autoload 'loki-assistant-agent-shell-respond-permission "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-stream-capture-event "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-list-history "loki-assistant-agent-shell-history")
 (autoload 'loki-assistant-agent-shell-resume-session "loki-assistant-agent-shell-history")

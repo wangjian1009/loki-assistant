@@ -34,6 +34,7 @@ Loki Assistant 是个人使用的助理程序，为手机与电脑协同工作�
 - Makefile 编排 `apps/`、`harmony/` 和 `services/` 的构建、测试、运行与清理；Mac 源码列表与构建设置由各应用的 `CMakeLists.txt` 管理。
 - 新增常用操作时同步 Makefile 帮助和相关 `README.org`，不在文档中另行维护一套重复的操作流程。
 - `make test` 包含 Mac XCTest 与 services workspace 测试。
+- 重启服务使用 `make restart-service`
 
 ## 协作约定
 

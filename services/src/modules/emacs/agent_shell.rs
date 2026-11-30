@@ -579,7 +579,10 @@ async fn set_session_mode(
     .map_err(|_| mode_outcome_unknown_response())??;
     match outcome {
         SessionModeOutcome::Ready(metadata)
-            if metadata.current_mode.as_ref().is_some_and(|m| m.id == body.mode_id) =>
+            if metadata
+                .current_mode
+                .as_ref()
+                .is_some_and(|m| m.id == body.mode_id) =>
         {
             Ok(SessionMetadataResponse::response(metadata))
         }
@@ -695,6 +698,23 @@ fn model_outcome_unknown_response() -> Response {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+struct ConversationPermissionOption {
+    option_id: String,
+    kind: String,
+    label: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct ConversationPermission {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_kind: Option<String>,
+    options: Vec<ConversationPermissionOption>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct ConversationBlock {
     id: String,
     kind: String,
@@ -705,6 +725,8 @@ struct ConversationBlock {
     parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     collapsed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission: Option<ConversationPermission>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -813,15 +835,17 @@ impl ReadError {
 fn conversation_session_id(
     session_id: Result<Path<String>, PathRejection>,
 ) -> Result<String, Response> {
-    let Path(session_id) = session_id.map_err(|_| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            ErrorSource::Services,
-            "invalid-request",
-            "Agent Shell 会话的 buffer 名称编码无效。",
-        )
-    })?;
+    let Path(session_id) = session_id.map_err(|_| conversation_path_error())?;
     Ok(session_id)
+}
+
+fn conversation_path_error() -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        ErrorSource::Services,
+        "invalid-request",
+        "Agent Shell 会话的 buffer 名称编码无效。",
+    )
 }
 
 #[loki_api(
@@ -1231,6 +1255,75 @@ async fn submit_message(
         MessageOutcome::Accepted => Ok(accepted_response()),
         MessageOutcome::Missing => Err(ReadError::Missing.into_response()),
         MessageOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionResponseRequest {
+    option_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PermissionOutcome {
+    Accepted,
+    Missing,
+    NotFound,
+    OptionNotFound,
+    Unavailable,
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-respond-permission",
+    method = "POST",
+    path = "/agent-shell/sessions/{session_id}/permissions/{permission_id}/response",
+    access = "paired",
+    summary = "回应 Agent Shell 会话的权限请求",
+    description = "按会话内容块 permission 中的 id 与 option_id 提交所选选项，HTTP 202 表示 Emacs 已提交回应。拒绝选项由 Emacs 同时中断本轮。"
+)]
+async fn respond_permission(
+    State(emacs): State<Arc<EmacsService>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    body: Result<Json<PermissionResponseRequest>, JsonRejection>,
+) -> Result<Response, Response> {
+    let Path((session_id, permission_id)) = path.map_err(|_| conversation_path_error())?;
+    let Json(body) = body
+        .ok()
+        .filter(|Json(body)| {
+            valid_creation_id(&permission_id) && valid_creation_id(&body.option_id)
+        })
+        .ok_or_else(|| conversation_input_error("权限请求或选项标识无效。"))?;
+    let outcome: PermissionOutcome = agent_shell_reply(
+        &emacs,
+        &conversation_call(
+            "loki-assistant-agent-shell-respond-permission",
+            &[
+                ("name", &session_id),
+                ("permission_id", &permission_id),
+                ("option_id", &body.option_id),
+            ],
+        ),
+    )
+    .await?;
+    match outcome {
+        PermissionOutcome::Accepted => Ok(accepted_response()),
+        PermissionOutcome::Missing => Err(ReadError::Missing.into_response()),
+        PermissionOutcome::NotFound => Err(error_response(
+            StatusCode::NOT_FOUND,
+            ErrorSource::Business,
+            "agent-shell-permission-not-found",
+            "该权限请求已被回应或不存在。",
+        )),
+        PermissionOutcome::OptionNotFound => Err(error_response(
+            StatusCode::NOT_FOUND,
+            ErrorSource::Business,
+            "agent-shell-permission-option-not-found",
+            "当前权限请求没有此选项。",
+        )),
+        PermissionOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
     }
 }
 

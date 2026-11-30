@@ -10,6 +10,22 @@
 (require 'loki-assistant)
 (require 'loki-assistant-mail)
 
+;; 无初始值的 `defvar' 只声明本文件内的特殊变量，测试需自行声明，
+;; 否则 let 绑定会变成词法绑定，`loki-assistant-mail' 读取时报 void variable。
+(defvar mu4e--server-indexing)
+(defvar mu4e--server-process)
+(defvar mu4e-hide-index-messages)
+(defvar mu4e-query-rewrite-function)
+(defvar mu4e-search-full)
+(defvar mu4e-search-hide-enabled)
+(defvar mu4e-search-hide-predicate)
+(defvar mu4e-search-include-related)
+(defvar mu4e-search-results-limit)
+(defvar mu4e-search-skip-duplicates)
+(defvar mu4e-search-sort-direction)
+(defvar mu4e-search-sort-field)
+(defvar mu4e-search-threads)
+
 (ert-deftest loki-assistant-test-mail-inbox-opens-configured-bookmark ()
   (let ((loki-assistant-mail-inbox-bookmark-key ?g)
         opened)

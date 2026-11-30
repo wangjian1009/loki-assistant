@@ -297,7 +297,9 @@ Agent 的 ~permission-request~ 和 ~turn-complete~ 事件通过
 
 在已绑定手机的「AI 会话」页面打开「更多」，即可选择项目和 Agent 并新建会话。可选项目来自 Emacs ~project~ 的已知项目列表，项目根目录中须有 ~.agent-shell~ 目录。可选 Agent 来自 ~agent-shell-agent-configs~ 。 [[file:control-center-services.org::*Agent Shell 项目与会话创建][项目与会话创建协议]]
 
-远程输入接收尚未实现；后续交互命令暂定命名为
+已绑定手机的「AI 会话」页面除发送消息外，还可远程确认权限请求。仍待确认的权限请求随会话内容块下发结构化 ~permission~ 字段，包含用作 ~permission_id~ 的工具调用标识、可选的正文摘要与工具类别，以及至少一项候选选项，每项含 ~option_id~ 、 ~kind~ 和 ~label~ 。手机据此渲染确认卡片，选择后提交 ~option_id~ ，由 ~loki-assistant-agent-shell-respond-permission~ 核对权限请求仍待确认且选项在候选中，再调用 ~agent-shell--send-permission-response~ 完成回应；与本机按钮一致，选择拒绝类选项时同时中断本轮。权限请求已回应或不再待确认后，内容块不再携带 ~permission~ 。 [[file:control-center-services.org::*Agent Shell 权限确认][权限确认协议]]
+
+表单等其余远程交互尚未实现；后续交互命令暂定命名为
 ~loki-assistant-agent-shell-receive-input~ ，以便与通知和文件输入能力保持同一命名空间。
 
 * Org Edna 排程扩展

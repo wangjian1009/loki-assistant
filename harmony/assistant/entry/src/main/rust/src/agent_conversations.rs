@@ -605,6 +605,7 @@ mod tests {
             text: text.into(),
             parent_id: None,
             collapsed: None,
+            permission: None,
         }
     }
 
@@ -648,6 +649,37 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].index, changes[0].delete_count), (3, 0));
         assert_eq!(changes[0].blocks[0].id, "new");
+    }
+
+    #[test]
+    fn conversation_changes_report_permission_updates() {
+        use crate::agent_shell::{AgentShellPermission, AgentShellPermissionOption};
+        let resolved = block("p", "permission", "等待确认");
+        let mut pending = resolved.clone();
+        pending.permission = Some(AgentShellPermission {
+            id: "call_demo".into(),
+            title: Some("rm -rf /tmp/demo".into()),
+            tool_kind: Some("execute".into()),
+            options: vec![AgentShellPermissionOption {
+                option_id: "allow_once".into(),
+                kind: "allow_once".into(),
+                label: "Allow".into(),
+            }],
+        });
+        let asking = [pending];
+        let answered = [resolved];
+
+        let changes = conversation_splices(&answered, &asking);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].index, changes[0].delete_count), (0, 1));
+        assert_eq!(
+            changes[0].blocks[0].permission.as_ref().unwrap().id,
+            "call_demo"
+        );
+
+        let changes = conversation_splices(&asking, &answered);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].blocks[0].permission.is_none());
     }
 
     #[test]

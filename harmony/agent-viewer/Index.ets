@@ -1,6 +1,6 @@
 export { AgentViewerScreen, ViewerAgent, ViewerSession, ViewerSessionPreview } from './src/main/ets/AgentViewerScreen'
 export { ViewerCommand, ViewerCommandState } from './src/main/ets/AgentViewerScreen'
-export { ViewerBlock } from './src/main/ets/ConversationLayout'
+export { ViewerBlock, ViewerPermission, ViewerPermissionOption } from './src/main/ets/ConversationLayout'
 export { AgentShellStatusIcon, agentShellAppearance } from './src/main/ets/AgentShellStatusIcon'
 export { AgentAvatar } from './src/main/ets/AgentAvatar'
 export { adjacentSessionIndex } from './src/main/ets/SessionNavigation'

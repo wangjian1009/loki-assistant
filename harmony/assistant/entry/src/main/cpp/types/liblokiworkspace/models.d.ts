@@ -176,6 +176,14 @@ export interface AgentShellBlock {
   text: string
   parent_id: string | null
   collapsed: boolean | null
+  permission: AgentShellPermission | null
+}
+export interface AgentShellPermissionOption { option_id: string; kind: string; label: string }
+export interface AgentShellPermission {
+  id: string
+  title: string | null
+  tool_kind: string | null
+  options: AgentShellPermissionOption[]
 }
 export interface AgentShellConversationSplice {
   index: number

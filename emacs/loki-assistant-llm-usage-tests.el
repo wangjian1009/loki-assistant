@@ -177,7 +177,8 @@
     (loki-assistant-llm-usage-detail-mode)
     (let ((inhibit-read-only t)
           (kill-ring nil)
-          (interprogram-cut-function nil))
+          (interprogram-cut-function nil)
+          (interprogram-paste-function nil))
       (loki-assistant-llm-usage--insert-instructions
        '((status . "captured") (count . 3)
          (blocks . [((source . "instructions") (text . "顶层示例"))
@@ -398,6 +399,7 @@
     (let* ((inhibit-read-only t)
            (kill-ring nil)
            (interprogram-cut-function nil)
+           (interprogram-paste-function nil)
            (fence (make-string 3 #x60))
            (original (concat fence "org\n* 验证结果\n使用 ~make test~ 验证。\n" fence)))
       (loki-assistant-llm-usage--insert-transcript-block

@@ -112,6 +112,22 @@ pub struct AgentShellBlock {
     pub text: String,
     pub parent_id: Option<String>,
     pub collapsed: Option<bool>,
+    pub permission: Option<AgentShellPermission>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct AgentShellPermission {
+    pub id: String,
+    pub title: Option<String>,
+    pub tool_kind: Option<String>,
+    pub options: Vec<AgentShellPermissionOption>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct AgentShellPermissionOption {
+    pub option_id: String,
+    pub kind: String,
+    pub label: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -400,6 +416,28 @@ impl AgentShell {
         .await
     }
 
+    pub async fn respond_permission(
+        &self,
+        session_id: &str,
+        permission_id: &str,
+        option_id: &str,
+    ) -> Result<(), ResponsError> {
+        let request = ServiceRequest {
+            method: Method::POST,
+            path: format!(
+                "{}/permissions/{}/response",
+                Self::session_path(session_id)?,
+                Self::path_segment(permission_id)?
+            ),
+            query: vec![],
+            body: Some(serde_json::json!({ "option_id": option_id })),
+        };
+        self.proxy
+            .request::<serde_json::Value>(self.proxy.snapshot().generation, request)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn clear_buffer(&self, session_id: &str) -> Result<(), ResponsError> {
         self.request_session_action(
             Method::POST,
@@ -478,17 +516,24 @@ impl AgentShell {
     }
 
     fn session_path(session_id: &str) -> Result<String, ResponsError> {
-        if session_id.is_empty() || session_id.chars().any(char::is_control) {
+        Ok(format!(
+            "/agent-shell/sessions/{}",
+            Self::path_segment(session_id)?
+        ))
+    }
+
+    fn path_segment(value: &str) -> Result<String, ResponsError> {
+        if value.is_empty() || value.chars().any(char::is_control) {
             return Err(InvalidRequestReason::InvalidPath.into());
         }
-        let mut segment = String::with_capacity(session_id.len());
-        for byte in session_id.bytes() {
+        let mut segment = String::with_capacity(value.len());
+        for byte in value.bytes() {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
                 segment.push(char::from(byte));
             } else {
                 let _ = write!(segment, "%{byte:02X}");
             }
         }
-        Ok(format!("/agent-shell/sessions/{segment}"))
+        Ok(segment)
     }
 }

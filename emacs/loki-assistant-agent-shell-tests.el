@@ -1009,6 +1009,160 @@
                   (should-not (map-elt agent-shell--state :pending-prompts))))))
         (delete-process process)))))
 
+(ert-deftest loki-assistant-agent-shell-stream-exports-pending-permission-options ()
+  "待确认权限块随会话内容一起导出结构化选项。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (rename-buffer "权限会话" t)
+    (let* ((buffer (current-buffer))
+           (fragment '((:qualified-id . "1-permission-call_demo")))
+           (tool-call '((:title . "Bash")
+                        (:kind . "execute")
+                        (:raw-input . ((command . "rm -rf /tmp/demo")))
+                        (:permission-request-id . 7)
+                        (:permission-actions
+                         . (((:option . "Allow") (:kind . "allow_once") (:option-id . "allow_once"))
+                            ((:option . "Reject") (:kind . "reject_once") (:option-id . "reject_once"))))))
+           prompt-start)
+      (insert (propertize "╭─ 允许执行 ╰─"
+                          'agent-shell-ui-state fragment 'agent-shell-ui-section 'body))
+      (setq prompt-start (point-marker))
+      (setq-local agent-shell--state `((:tool-calls . (("call_demo" . ,tool-call)))))
+      (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
+                ((symbol-function 'agent-shell--live-prompt-start) (lambda () prompt-start)))
+        (let* ((snapshot (json-parse-string
+                          (loki-assistant-agent-shell-stream-read (buffer-name) nil)
+                          :object-type 'alist :array-type 'list))
+               (block (car (alist-get 'blocks snapshot)))
+               (permission (alist-get 'permission block))
+               (options (append (alist-get 'options permission) nil)))
+          (should (equal (alist-get 'kind block) "permission"))
+          (should (equal (alist-get 'id permission) "call_demo"))
+          (should (equal (alist-get 'tool_kind permission) "execute"))
+          (should (equal (alist-get 'title permission) "```console\nrm -rf /tmp/demo\n```"))
+          (should (equal (mapcar (lambda (option) (alist-get 'option_id option)) options)
+                         '("allow_once" "reject_once")))
+          (should (equal (mapcar (lambda (option) (alist-get 'label option)) options)
+                         '("Allow" "Reject"))))))))
+
+(ert-deftest loki-assistant-agent-shell-stream-exports-permission-only-on-dialog ()
+  "确认信息只挂在对话框片段上，工具调用记录片段不携带。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (rename-buffer "权限会话" t)
+    (let* ((buffer (current-buffer))
+           (tool-call '((:title . "Bash")
+                        (:kind . "execute")
+                        (:permission-request-id . 7)
+                        (:permission-actions
+                         . (((:option . "Allow") (:kind . "allow_once")
+                             (:option-id . "allow_once"))))))
+           prompt-start)
+      (insert (propertize "╭─ 允许执行 ╰─"
+                          'agent-shell-ui-state '((:qualified-id . "1-call_demo"))
+                          'agent-shell-ui-section 'body))
+      (insert (propertize "╭─ 允许执行 ╰─"
+                          'agent-shell-ui-state '((:qualified-id . "1-permission-call_demo"))
+                          'agent-shell-ui-section 'body))
+      (setq prompt-start (point-marker))
+      (setq-local agent-shell--state `((:tool-calls . (("call_demo" . ,tool-call)))))
+      (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
+                ((symbol-function 'agent-shell--live-prompt-start) (lambda () prompt-start)))
+        (let* ((snapshot (json-parse-string
+                          (loki-assistant-agent-shell-stream-read (buffer-name) nil)
+                          :object-type 'alist :array-type 'list))
+               (blocks (alist-get 'blocks snapshot)))
+          (should (= (length blocks) 2))
+          (should-not (alist-get 'permission (car blocks)))
+          (should (equal (alist-get 'id (car blocks)) "1-call_demo:1"))
+          (should (alist-get 'permission (cadr blocks)))
+          (should (equal (alist-get 'id (cadr blocks)) "1-permission-call_demo:1")))))))
+
+(ert-deftest loki-assistant-agent-shell-stream-omits-answered-permission-options ()
+  "已回应的权限块只保留渲染正文，不再导出选项。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (rename-buffer "权限会话" t)
+    (let* ((buffer (current-buffer))
+           (fragment '((:qualified-id . "3-permission-call_demo")))
+           prompt-start)
+      (insert (propertize "╭─ 允许执行 ╰─"
+                          'agent-shell-ui-state fragment 'agent-shell-ui-section 'body))
+      (setq prompt-start (point-marker))
+      (setq-local agent-shell--state
+                  '((:tool-calls . (("call_demo" . ((:title . "Bash") (:kind . "execute")))))))
+      (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
+                ((symbol-function 'agent-shell--live-prompt-start) (lambda () prompt-start)))
+        (let* ((snapshot (json-parse-string
+                          (loki-assistant-agent-shell-stream-read (buffer-name) nil)
+                          :object-type 'alist :array-type 'list))
+               (block (car (alist-get 'blocks snapshot))))
+          (should (equal (alist-get 'kind block) "permission"))
+          (should-not (alist-get 'permission block)))))))
+
+(ert-deftest loki-assistant-agent-shell-respond-permission-sends-selected-option ()
+  "远程确认按选项回应权限请求，拒绝时同步中断本轮。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (rename-buffer "权限会话" t)
+    (let* ((buffer (current-buffer))
+           (process (make-pipe-process :name "loki-permission-test" :noquery t))
+           sent interrupted)
+      (unwind-protect
+          (progn
+            (setq-local agent-shell--state
+                        `((:client (:process . ,process))
+                          (:tool-calls
+                           . (("call_demo"
+                               . ((:permission-request-id . 7)
+                                  (:permission-actions
+                                   . (((:option . "Allow") (:kind . "allow_once")
+                                       (:option-id . "allow_once"))
+                                      ((:option . "Reject") (:kind . "reject_once")
+                                       (:option-id . "reject_once"))))))))))
+            (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
+                      ((symbol-function 'agent-shell--send-permission-response)
+                       (cl-function
+                        (lambda (&key client request-id option-id state tool-call-id message-text)
+                          (should (and client (eq state agent-shell--state)))
+                          (setq sent (list request-id option-id tool-call-id message-text)))))
+                      ((symbol-function 'agent-shell-interrupt)
+                       (lambda (&optional force) (setq interrupted force))))
+              (should (equal (loki-assistant-agent-shell-respond-permission
+                              (buffer-name) "call_demo" "reject_once")
+                             "{\"kind\":\"accepted\"}"))
+              (should (equal sent '(7 "reject_once" "call_demo" "Reject")))
+              (should (eq interrupted t))
+              (setq sent nil interrupted nil)
+              (should (equal (loki-assistant-agent-shell-respond-permission
+                              (buffer-name) "call_demo" "allow_once")
+                             "{\"kind\":\"accepted\"}"))
+              (should (equal sent '(7 "allow_once" "call_demo" "Allow")))
+              (should-not interrupted)
+              (should (equal (loki-assistant-agent-shell-respond-permission
+                              (buffer-name) "call_demo" "allow_always")
+                             "{\"kind\":\"option_not_found\"}"))
+              (should (equal (loki-assistant-agent-shell-respond-permission
+                              (buffer-name) "call_other" "allow_once")
+                             "{\"kind\":\"not_found\"}"))
+              (should (equal (loki-assistant-agent-shell-respond-permission
+                              "不存在的会话" "call_demo" "allow_once")
+                             "{\"kind\":\"missing\"}"))))
+        (delete-process process)))))
+
+(ert-deftest loki-assistant-agent-shell-respond-permission-requires-live-client ()
+  "Agent 连接不可用时远程确认返回 unavailable。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (rename-buffer "权限会话" t)
+    (let ((buffer (current-buffer)))
+      (setq-local agent-shell--state
+                  '((:tool-calls . (("call_demo" . ((:permission-request-id . 7)))))))
+      (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer))))
+        (should (equal (loki-assistant-agent-shell-respond-permission
+                        (buffer-name) "call_demo" "allow_once")
+                       "{\"kind\":\"unavailable\"}"))))))
+
 (provide 'loki-assistant-agent-shell-tests)
 
 ;;; loki-assistant-agent-shell-tests.el ends here

@@ -412,6 +412,63 @@ async fn agent_shell_stream_sends_snapshot_increment_and_closure() {
 }
 
 #[tokio::test]
+async fn agent_shell_stream_forwards_pending_permission_blocks() {
+    let permission = json!({
+        "id": "call_demo",
+        "title": "```console\nrm -rf /tmp/demo\n```",
+        "tool_kind": "execute",
+        "options": [
+            {"option_id": "allow_once", "kind": "allow_once", "label": "Allow"},
+            {"option_id": "reject_once", "kind": "reject_once", "label": "Reject"}
+        ]
+    });
+    let minimal = json!({
+        "id": "call_min",
+        "options": [{"option_id": "allow_once", "kind": "allow_once", "label": "Allow"}]
+    });
+    let blocks = json!([
+        {"id": "3-permission-call_demo:1", "kind": "permission", "text": "╭─ 运行命令 ╰─",
+         "permission": permission},
+        {"id": "4-permission-call_min:1", "kind": "permission", "text": "╭─ 读取文件 ╰─",
+         "permission": minimal},
+        {"id": "message-1", "kind": "assistant", "text": "等待确认"}
+    ]);
+    let (emacs, runner, _) = service(vec![
+        conversation_reply(json!({"kind": "snapshot", "revision": 0, "blocks": blocks})),
+        conversation_reply(json!({"kind": "missing"})),
+    ]);
+    let response = routes::router(emacs)
+        .oneshot(
+            Request::builder()
+                .uri("/agent-shell/sessions/session/events")
+                .extension(crate::http::sse::RemoteSse)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let frames = to_bytes(response.into_body(), 65536).await.unwrap();
+    let mut remaining = &frames[..];
+    let mut messages = Vec::new();
+    while !remaining.is_empty() {
+        let length = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
+        let (json, tail) = remaining[4..].split_at(length);
+        messages.push(serde_json::from_slice::<Value>(json).unwrap());
+        remaining = tail;
+    }
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["data"]["blocks"], blocks);
+    let forwarded = &messages[0]["data"]["blocks"];
+    assert_eq!(forwarded[0]["permission"], permission);
+    assert_eq!(forwarded[1]["permission"], minimal);
+    assert_eq!(forwarded[1]["permission"].as_object().unwrap().len(), 2);
+    assert!(!forwarded[2].as_object().unwrap().contains_key("permission"));
+    assert_eq!(messages[1]["data"]["kind"], "closed");
+    assert_eq!(runner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn agent_shell_stream_forwards_pushed_history_boundary_updates_and_closure() {
     use futures_util::StreamExt;
     use tokio::{
@@ -679,6 +736,88 @@ async fn agent_shell_messages_forward_exact_text_and_distinguish_emacs_outcomes(
 }
 
 #[tokio::test]
+async fn agent_shell_permission_response_forwards_the_selected_option() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let cases = [
+        ("accepted", StatusCode::ACCEPTED, None),
+        (
+            "missing",
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-session-not-found"),
+        ),
+        (
+            "not_found",
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-permission-not-found"),
+        ),
+        (
+            "option_not_found",
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-permission-option-not-found"),
+        ),
+        (
+            "unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("emacs-unavailable"),
+        ),
+    ];
+    let (emacs, runner, _) = service(
+        cases
+            .iter()
+            .map(|(kind, _, _)| conversation_reply(json!({"kind": kind})))
+            .collect(),
+    );
+    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/permissions/call_demo/response";
+    for (path, body) in [
+        (route, json!({"option_id": "  "})),
+        (route, json!({"option_id": "allow\n"})),
+        (route, json!({"option_id": "allow_once", "extra": true})),
+        (route, json!({})),
+        (
+            "/agent-shell/sessions/%2A%2A/permissions/%20/response",
+            json!({"option_id": "allow_once"}),
+        ),
+        (
+            "/agent-shell/sessions/%FF/permissions/call_demo/response",
+            json!({"option_id": "allow_once"}),
+        ),
+    ] {
+        let (status, reply) = request(emacs.clone(), "POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid-request");
+    }
+    assert!(runner.calls.lock().unwrap().is_empty());
+
+    for (_, expected, code) in cases {
+        let (status, reply) = request(
+            emacs.clone(),
+            "POST",
+            route,
+            json!({"option_id": "allow_once"}),
+        )
+        .await;
+        assert_eq!(status, expected);
+        if let Some(code) = code {
+            assert_eq!(reply["error"]["code"], code);
+        } else {
+            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+        }
+    }
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), cases.len());
+    for (_, args) in calls.iter() {
+        assert_conversation_lisp(args);
+        assert!(args[3].contains(
+            "(loki-assistant-agent-shell-respond-permission name permission_id option_id)"
+        ));
+        assert!(args[3].contains(&STANDARD.encode("*中文/\"quoted\"*")));
+        assert!(args[3].contains(&STANDARD.encode("call_demo")));
+        assert!(args[3].contains(&STANDARD.encode("allow_once")));
+    }
+}
+
+#[tokio::test]
 async fn agent_shell_restart_forwards_only_the_session_and_preserves_business_errors() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -848,7 +987,7 @@ async fn agent_shell_metadata_returns_one_session_snapshot() {
                 "models": [{"id": "model-a", "name": "Model A", "description": "用于多步任务"}],
                 "current_model_id": "model-a",
                 "modes": [{"id": "plan", "name": "Plan"}],
-                "current_mode_id": "plan",
+                "current_mode": {"id": "plan", "name": "Plan"},
             }),
             StatusCode::OK,
             None,
@@ -1527,7 +1666,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 24);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 26);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1565,6 +1704,11 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "agent-shell-submit-message",
                     "POST",
                     "/agent-shell/sessions/{session_id}/messages",
+                ),
+                (
+                    "agent-shell-respond-permission",
+                    "POST",
+                    "/agent-shell/sessions/{session_id}/permissions/{permission_id}/response",
                 ),
                 (
                     "agent-shell-restart",

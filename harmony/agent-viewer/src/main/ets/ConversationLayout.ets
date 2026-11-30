@@ -5,6 +5,20 @@ export interface ViewerBlock {
   text: string
   parentId: string
   collapsed: boolean | null
+  permission: ViewerPermission | null
+}
+
+export interface ViewerPermissionOption {
+  optionId: string
+  kind: string
+  label: string
+}
+
+export interface ViewerPermission {
+  id: string
+  title: string
+  toolKind: string
+  options: ViewerPermissionOption[]
 }
 
 export interface ConversationRow {
@@ -15,6 +29,7 @@ export interface ConversationRow {
   depth: number
   foldable: boolean
   collapsed: boolean
+  permission: ViewerPermission | null
 }
 
 export function conversationRows(blocks: ViewerBlock[], folds: Map<string, boolean>): ConversationRow[] {
@@ -31,7 +46,8 @@ export function conversationRows(blocks: ViewerBlock[], folds: Map<string, boole
   for (const block of blocks) {
     if (block.kind === 'continuation' && byId.has(block.parentId)) continue
     const parent = byId.get(block.parentId)
-    if (parent?.kind === 'group' && (folds.get(parent.id) ?? parent.collapsed ?? true)) continue
+    // 待确认的权限请求必须始终可见，即使所在活动分组处于折叠状态。
+    if (!block.permission && parent?.kind === 'group' && (folds.get(parent.id) ?? parent.collapsed ?? true)) continue
     const kind = block.kind === 'continuation' ? 'system' : block.kind
     const body = block.text + (continuation.get(block.id) ?? '')
     const foldable = kind === 'group' || (body.length > 0 &&
@@ -40,7 +56,7 @@ export function conversationRows(blocks: ViewerBlock[], folds: Map<string, boole
       (kind === 'tool' || kind === 'thought' ? true : block.collapsed ?? true)
     rows.push({
       id: block.id, kind, title: block.title, text: body, depth: parent?.kind === 'group' ? 1 : 0,
-      foldable, collapsed: foldable && collapsed
+      foldable, collapsed: foldable && collapsed, permission: block.permission
     })
   }
   return rows

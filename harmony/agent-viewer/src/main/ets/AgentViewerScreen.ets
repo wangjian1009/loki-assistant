@@ -9,6 +9,7 @@ import { ConversationAttachmentPreview, ViewerAttachment, ViewerAttachmentPrevie
   isPreviewImage } from './ConversationAttachmentPreview'
 import { ConversationImagePreview } from './ConversationImagePreview'
 import { ConversationRow, ViewerBlock, conversationRows } from './ConversationLayout'
+import { PermissionPrompt } from './PermissionPrompt'
 import { adjacentSessionIndex } from './SessionNavigation'
 
 export interface ViewerSession {
@@ -104,6 +105,13 @@ function blockLabel(kind: string): string {
   }
 }
 
+function samePermission(current: ConversationRow, next: ConversationRow): boolean {
+  const left = current.permission
+  const right = next.permission
+  if (!left || !right) return !left && !right
+  return left.id === right.id && left.title === right.title && left.options.length === right.options.length
+}
+
 @Observed
 class MessageRow {
   readonly key: string
@@ -117,7 +125,8 @@ class MessageRow {
   update(next: ConversationRow): void {
     const current = this.content
     if (current.kind !== next.kind || current.title !== next.title || current.text !== next.text ||
-        current.depth !== next.depth || current.foldable !== next.foldable || current.collapsed !== next.collapsed) {
+        current.depth !== next.depth || current.foldable !== next.foldable || current.collapsed !== next.collapsed ||
+        !samePermission(current, next)) {
       this.content = next
     }
   }
@@ -127,11 +136,16 @@ class MessageRow {
 struct ConversationMessage {
   @ObjectLink row: MessageRow
   @Prop agentName: string = ''
+  @Prop respondingPermission: string = ''
+  @Prop respondingOption: string = ''
+  @Prop permissionErrorId: string = ''
+  @Prop permissionError: string = ''
   readAttachment: (source: string) => Promise<ViewerAttachment> = () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   onToggle: (row: ConversationRow) => void = () => {}
   onOpenAttachment: (source: string) => void = () => {}
   onContentReady: () => void = () => {}
+  onRespondPermission: (permissionId: string, optionId: string) => void = () => {}
   @State private inlineImageDownloads: number = 0
 
   private label(): string {
@@ -151,44 +165,59 @@ struct ConversationMessage {
     }
   }
 
+  @Builder
+  private messageBody() {
+    if (this.row.content.foldable) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          SymbolGlyph(this.row.content.collapsed ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down'))
+            .fontSize(10).fontColor([DETAIL])
+          Text(this.label()).layoutWeight(1)
+            .fontSize(12).fontColor(this.row.content.kind === 'permission' ? AMBER : DETAIL)
+            .maxLines(this.row.content.collapsed ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.width('100%')
+      }.width('100%').constraintSize({ minHeight: 32 }).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityGroup(true)
+        .accessibilityText(this.label() + (this.row.content.collapsed ? '，已折叠' : '，已展开'))
+        .onClick(() => { this.onToggle(this.row.content) })
+    } else if (this.label()) {
+      Text(this.label()).width('100%').fontSize(13)
+        .fontWeight(FontWeight.Medium).fontColor(this.row.content.kind === 'user' ? ACCENT :
+          this.row.content.kind === 'assistant' ? GREEN : this.row.content.kind === 'permission' ? AMBER : SECONDARY)
+    }
+    if (this.row.content.text && !this.row.content.collapsed) {
+      if (this.row.content.kind === 'assistant' || this.row.content.kind === 'thought' ||
+        this.row.content.kind === 'tool' ||
+        (this.row.content.kind === 'user' &&
+          (this.row.content.text.includes('![图片](') || this.row.content.text.includes('](file:')))) {
+        OrgRenderer({ source: this.row.content.text, format: this.row.content.kind === 'user' ? 'markdown' : 'auto',
+          subdued: this.row.content.foldable, parse: this.parseDocument,
+          readImage: (source: string): Promise<string> => this.readInlineImage(source),
+          onOpenAttachment: this.onOpenAttachment,
+          onContentReady: (): void => { this.onContentReady() } })
+        if (this.inlineImageDownloads > 0) {
+          AttachmentDownloadProgress({ label: '正在下载图片' })
+        }
+      } else {
+        Text(this.row.content.text).width('100%').fontSize(15).fontColor(TEXT)
+          .lineHeight(24).wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+      }
+    }
+  }
+
   build() {
     Row() {
       Column({ space: 6 }) {
-        if (this.row.content.foldable) {
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 8 }) {
-              SymbolGlyph(this.row.content.collapsed ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down'))
-                .fontSize(10).fontColor([DETAIL])
-              Text(this.label()).layoutWeight(1)
-                .fontSize(12).fontColor(this.row.content.kind === 'permission' ? AMBER : DETAIL)
-                .maxLines(this.row.content.collapsed ? 1 : 2).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }.width('100%')
-          }.width('100%').constraintSize({ minHeight: 32 }).padding(0).backgroundColor(Color.Transparent)
-            .accessibilityGroup(true)
-            .accessibilityText(this.label() + (this.row.content.collapsed ? '，已折叠' : '，已展开'))
-            .onClick(() => { this.onToggle(this.row.content) })
-        } else if (this.label()) {
-          Text(this.label()).width('100%').fontSize(13)
-            .fontWeight(FontWeight.Medium).fontColor(this.row.content.kind === 'user' ? ACCENT :
-              this.row.content.kind === 'assistant' ? GREEN : this.row.content.kind === 'permission' ? AMBER : SECONDARY)
-        }
-        if (this.row.content.text && !this.row.content.collapsed) {
-          if (this.row.content.kind === 'assistant' || this.row.content.kind === 'thought' ||
-            this.row.content.kind === 'tool' ||
-            (this.row.content.kind === 'user' &&
-              (this.row.content.text.includes('![图片](') || this.row.content.text.includes('](file:')))) {
-            OrgRenderer({ source: this.row.content.text, format: this.row.content.kind === 'user' ? 'markdown' : 'auto',
-              subdued: this.row.content.foldable, parse: this.parseDocument,
-              readImage: (source: string): Promise<string> => this.readInlineImage(source),
-              onOpenAttachment: this.onOpenAttachment,
-              onContentReady: (): void => { this.onContentReady() } })
-            if (this.inlineImageDownloads > 0) {
-              AttachmentDownloadProgress({ label: '正在下载图片' })
-            }
-          } else {
-            Text(this.row.content.text).width('100%').fontSize(15).fontColor(TEXT)
-              .lineHeight(24).wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
-          }
+        if (this.row.content.permission) {
+          PermissionPrompt({
+            permission: this.row.content.permission,
+            fallbackText: this.row.content.text,
+            busyOption: this.respondingPermission === this.row.content.permission.id ? this.respondingOption : '',
+            error: this.permissionErrorId === this.row.content.permission.id ? this.permissionError : '',
+            parseDocument: this.parseDocument,
+            onRespond: this.onRespondPermission })
+        } else {
+          this.messageBody()
         }
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding(this.row.content.foldable ? { bottom: this.row.content.collapsed || !this.row.content.text ? 0 : 8, left: 8, right: 8 } :
@@ -225,6 +254,8 @@ export struct AgentViewerScreen {
   @BuilderParam sessionActions?: () => void
   onSelect: (id: string) => void = () => {}
   onSend: (text: string) => Promise<string> = () => Promise.resolve('无法发送消息')
+  onRespondPermission: (permissionId: string, optionId: string) => Promise<string> =
+    () => Promise.resolve('无法提交回应')
   onRequestCommands: () => void = () => {}
   onOpenModel: () => void = () => {}
   onOpenMode: () => void = () => {}
@@ -241,6 +272,10 @@ export struct AgentViewerScreen {
   @State private activeCommand: ComposerCommandRange | null = null
   @State private pendingMessages: string[] = []
   @State private sendError: string = ''
+  @State private respondingPermission: string = ''
+  @State private respondingOption: string = ''
+  @State private permissionErrorId: string = ''
+  @State private permissionError: string = ''
   @State private attachmentLoading: boolean = false
   @State private failedAttachment: string = ''
   @State private sessionOffset: number = 0
@@ -266,6 +301,10 @@ export struct AgentViewerScreen {
     this.activeCommand = null
     this.pendingMessages = []
     this.sendError = ''
+    this.respondingPermission = ''
+    this.respondingOption = ''
+    this.permissionErrorId = ''
+    this.permissionError = ''
     this.attachmentLoading = false
     this.failedAttachment = ''
     this.preview = null
@@ -364,6 +403,32 @@ export struct AgentViewerScreen {
     } finally {
       if (this.conversationKey === key) {
         this.pendingMessages = this.pendingMessages.filter(message => message !== text)
+      }
+    }
+  }
+
+  private async respondPermission(permissionId: string, optionId: string): Promise<void> {
+    if (!this.sessionId || this.respondingPermission) return
+    const key = this.conversationKey
+    this.respondingPermission = permissionId
+    this.respondingOption = optionId
+    this.permissionError = ''
+    try {
+      const error = await this.onRespondPermission(permissionId, optionId)
+      if (this.conversationKey !== key) return
+      if (error) {
+        this.permissionErrorId = permissionId
+        this.permissionError = error
+      }
+    } catch (_) {
+      if (this.conversationKey === key) {
+        this.permissionErrorId = permissionId
+        this.permissionError = '无法提交回应'
+      }
+    } finally {
+      if (this.conversationKey === key) {
+        this.respondingPermission = ''
+        this.respondingOption = ''
       }
     }
   }
@@ -616,9 +681,16 @@ export struct AgentViewerScreen {
             ConversationMessage({ row: row, agentName: this.agent(id)?.name ?? '',
               readAttachment: (source: string): Promise<ViewerAttachment> => this.readAttachment(source, id),
               parseDocument: this.parseDocument,
+              respondingPermission: this.respondingPermission,
+              respondingOption: this.respondingOption,
+              permissionErrorId: this.permissionErrorId,
+              permissionError: this.permissionError,
               onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },
               onOpenAttachment: (source: string): void => { this.openAttachment(source, id) },
-              onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() } })
+              onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() },
+              onRespondPermission: (permissionId: string, optionId: string): void => {
+                if (this.isCurrent(id)) this.respondPermission(permissionId, optionId)
+              } })
           }
         }, (row: MessageRow) => row.key)
       }.width('100%').height('100%')

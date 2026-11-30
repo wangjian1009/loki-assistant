@@ -1070,7 +1070,23 @@ HTTP 201 响应包含 ~api_version: "1"~ 和 ~session_id~ 。响应中的会话�
 | ~closed~ | 无 | 会话已关闭，结束订阅。 |
 | ~error~ | ~message~ | 读取会话失败，显示错误并结束订阅。 |
 
-~blocks~ 为会话内容块数组。每个块包含字符串 ~id~ 、 ~kind~ 和 ~text~ ，可带字符串 ~title~ 和 ~parent_id~ ，以及布尔字段 ~collapsed~ 。 ~user~ 、 ~assistant~ 、 ~thought~ 、 ~tool~ 、 ~permission~ 和 ~system~ 分别表示用户消息、Agent 回复、思考片段、工具调用、权限请求和系统内容。 ~group~ 表示 Agent Shell 的活动分组标题。客户端按数组顺序显示同级块，并将带 ~parent_id~ 的普通子块归入对应分组。 ~collapsed~ 为 ~true~ 时初始折叠，为 ~false~ 时初始展开。缺少字段的块沿用客户端默认展示方式。
+~blocks~ 为会话内容块数组。每个块包含字符串 ~id~ 、 ~kind~ 和 ~text~ ，可带字符串 ~title~ 和 ~parent_id~ ，布尔字段 ~collapsed~ ，以及权限请求的结构化字段 ~permission~ 。 ~user~ 、 ~assistant~ 、 ~thought~ 、 ~tool~ 、 ~permission~ 和 ~system~ 分别表示用户消息、Agent 回复、思考片段、工具调用、权限请求和系统内容。 ~group~ 表示 Agent Shell 的活动分组标题。客户端按数组顺序显示同级块，并将带 ~parent_id~ 的普通子块归入对应分组。 ~collapsed~ 为 ~true~ 时初始折叠，为 ~false~ 时初始展开。缺少字段的块沿用客户端默认展示方式。
+
+仍待确认的权限请求块可携带 ~permission~ 对象，客户端据此渲染远程确认入口。 ~id~ 是 Agent 的工具调用标识，用作权限确认接口的 ~permission_id~ ； ~title~ 和 ~tool_kind~ 可选，分别是权限请求的正文摘要和工具类别； ~options~ 为候选选项数组，至少一项，每项包含 ~option_id~ 、 ~kind~ 和 ~label~ 。权限请求已回应或不再待确认时，块不含 ~permission~ 字段。 [[*Agent Shell 权限确认][权限确认接口]]
+
+| 字段         | 类型         | 含义                                             |
+|--------------+--------------+--------------------------------------------------|
+| ~id~         | string       | 权限请求对应的工具调用标识。                     |
+| ~title~      | string，可选 | 权限请求正文摘要。缺失时客户端使用块的 ~text~ 。 |
+| ~tool_kind~  | string，可选 | 工具类别，例如 ~execute~ 。                      |
+| ~options~    | 数组         | 候选选项，每项含 ~option_id~ 、 ~kind~ 和 ~label~ 。 |
+
+#+begin_src json
+{"id":"3-permission-call_demo:1","kind":"permission","text":"╭─ 运行命令 ╰─",
+ "permission":{"id":"call_demo","title":"```console\nrm -rf /tmp/demo\n```","tool_kind":"execute",
+               "options":[{"option_id":"allow_once","kind":"allow_once","label":"Allow"},
+                          {"option_id":"reject_once","kind":"reject_once","label":"Reject"}]}}
+#+end_src
 
 超长正文可分为首块和若干 ~continuation~ 续片。续片的 ~parent_id~ 指向首块的 ~id~ ，客户端按顺序拼接各个续片的 ~text~ ，与首块一起显示和折叠。续片可以在后续的 ~update~ 批次到达。
 
@@ -1163,6 +1179,22 @@ Emacs 在已提交消息可读时保存本地附件版本，并将会话流中�
 旧客户端仍可通过 ~GET /agent-shell/sessions/{session_id}/image?source=...~ 读取图片。该路径使用同一附件下载逻辑，成功响应沿用 ~api_version~ 、 ~mime~ 和 ~data~ ，没有可读取的图片时返回 404 ~agent-shell-image-not-found~ 。
 
 HarmonyOS 将图片和文件保存在应用私有的 ~agent-shell-v2~ 缓存目录，按设备和会话隔离。关闭会话时取消该会话尚未完成的下载，并清除会话目录。
+
+** Agent Shell 权限确认
+
+本机和已绑定设备可通过 ~POST /agent-shell/sessions/{session_id}/permissions/{permission_id}/response~ 回应会话中仍待确认的权限请求。 ~session_id~ 使用与会话订阅相同的 buffer 名称编码， ~permission_id~ 取内容块 ~permission~ 对象中的 ~id~ 。请求使用 ~application/json~ ，正文只包含字符串 ~option_id~ ，取自该权限请求 ~options~ 中的一项。两个标识均须包含非空白字符且不含控制字符。services 将标识作为数据交给 Emacs 的 ~loki-assistant-agent-shell-respond-permission~ ，由 Emacs 核对权限请求是否仍待确认以及选项是否在候选中。
+
+Emacs 提交回应后返回 HTTP 202，响应为 ~{"api_version":"1","accepted":true}~ ，并带 ~Cache-Control: no-store~ 。选择拒绝类选项（ ~reject_once~ ）时，Emacs 同时中断本轮，与本机按钮语义一致。确认结果通过会话订阅的后续 ~update~ 事件展示，客户端不需要单独查询。
+
+| HTTP 状态 | 错误码                                   | 含义                                 |
+|-----------+------------------------------------------+--------------------------------------|
+| 400       | ~invalid-request~                        | 路径编码、 ~permission_id~ 或 ~option_id~ 无效。 |
+| 404       | ~agent-shell-session-not-found~          | 会话不存在。                         |
+| 404       | ~agent-shell-permission-not-found~       | 该权限请求已被回应或不存在。         |
+| 404       | ~agent-shell-permission-option-not-found~ | 当前权限请求没有此选项。             |
+| 502       | ~invalid-emacs-response~                 | Emacs 返回的数据无效。               |
+| 503       | ~emacs-unavailable~                      | Emacs 或 Agent 进程暂不可用。        |
+| 504       | ~emacs-timeout~                          | Emacs 网关超时。                     |
 
 ** Agent Shell 会话重启与缓冲区清空
 

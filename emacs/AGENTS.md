@@ -39,3 +39,5 @@
 ## elisp 编码规范
 - 'if-let' =>  'if-let*'
 - 'when-let' => 'when-let*' or 'and-let*'
+- 无初始值的 `defvar` 自 Emacs 31 起只在当前文件内声明特殊变量；跨文件动态绑定外部包变量（如 mu4e）时，声明方和 `let` 绑定方都要各自书写该声明。
+- 断言 `kill-ring` 或 `current-kill` 的测试须同时绑定 `interprogram-cut-function` 和 `interprogram-paste-function` 为 nil，避免系统剪贴板内容干扰结果。

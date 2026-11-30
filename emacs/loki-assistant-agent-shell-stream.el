@@ -14,6 +14,7 @@
 (declare-function agent-shell-clear-buffer "agent-shell")
 (declare-function agent-shell-initialized-p "agent-shell")
 (declare-function agent-shell-insert "agent-shell")
+(declare-function agent-shell-interrupt "agent-shell")
 (declare-function agent-shell-restart "agent-shell")
 (declare-function agent-shell-session-id "agent-shell")
 (declare-function agent-shell-status "agent-shell")
@@ -24,9 +25,11 @@
 (declare-function agent-shell--current-shell "agent-shell")
 (declare-function agent-shell--display-buffer "agent-shell")
 (declare-function agent-shell--parse-file-mentions "agent-shell")
+(declare-function agent-shell--permission-title "agent-shell")
 (declare-function agent-shell--prompt-input-start "agent-shell-prompt")
 (declare-function agent-shell--prompt-queue-enqueue "agent-shell-prompt-queue")
 (declare-function agent-shell--prompt-queue-process-next "agent-shell-prompt-queue")
+(declare-function agent-shell--send-permission-response "agent-shell")
 (declare-function agent-shell-markdown-reconstruct "agent-shell-markdown")
 (declare-function agent-shell-viewport--buffer "agent-shell-viewport")
 (declare-function agent-shell-viewport--prompt "agent-shell-viewport")
@@ -41,6 +44,7 @@
 (defconst loki-assistant-agent-shell-stream--journal-limit 128)
 (defconst loki-assistant-agent-shell-stream--revision-bits 17)
 (defconst loki-assistant-agent-shell-stream--attachment-limit (* 1024 1024))
+(defconst loki-assistant-agent-shell-stream--permission-title-limit 2048)
 
 (cl-defstruct loki-assistant-agent-shell-stream--state
   tick blocks (revision 0) snapshot-index (batches (make-hash-table :test #'eql)) epoch-end)
@@ -227,6 +231,55 @@
         (setq start next)))
     (apply #'concat (nreverse parts))))
 
+(defun loki-assistant-agent-shell-stream--pending-tool-call (id)
+  "按对话框片段 ID 反查仍待确认的工具调用，返回 (标识 . 数据)。
+
+Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以工具调用标识
+结尾（如 `1-call_demo'），回应后保留；对话框片段的 block-id 为
+`permission-<工具调用标识>'（如 `1-permission-call_demo'），回应后删除。
+只有后者代表仍待确认的交互入口，调用方可能已追加 `:序号' 后缀。"
+  (when (and (stringp id) agent-shell--state)
+    (let ((base (replace-regexp-in-string ":[0-9]+\\'" "" id)))
+      (seq-find (lambda (entry)
+                  (let ((tool-call-id (car entry)))
+                    (and (stringp tool-call-id)
+                         (not (string-empty-p tool-call-id))
+                         (map-elt (cdr entry) :permission-request-id)
+                         (string-suffix-p (format "-permission-%s" tool-call-id) base))))
+                (append (map-elt agent-shell--state :tool-calls) nil)))))
+
+(defun loki-assistant-agent-shell-stream--permission-options (tool-call)
+  "返回 TOOL-CALL 中可用于远程确认的选项列表。"
+  (delq nil
+        (mapcar (lambda (action)
+                  (let ((option-id (map-elt action :option-id))
+                        (kind (map-elt action :kind))
+                        (label (or (map-elt action :option) (map-elt action :name))))
+                    (when (and (stringp option-id) (not (string-empty-p option-id))
+                               (stringp kind) (not (string-empty-p kind))
+                               (stringp label) (not (string-empty-p label)))
+                      `((option_id . ,option-id)
+                        (kind . ,kind)
+                        (label . ,(string-trim (loki-assistant-agent-shell-stream--plain label)))))))
+                (map-elt tool-call :permission-actions))))
+
+(defun loki-assistant-agent-shell-stream--permission (id)
+  "为片段 ID 生成待确认权限请求的结构化描述，不可用时返回 nil。"
+  (when-let* ((entry (loki-assistant-agent-shell-stream--pending-tool-call id))
+              (tool-call (cdr entry))
+              (options (loki-assistant-agent-shell-stream--permission-options tool-call)))
+    (let* ((title (ignore-errors (agent-shell--permission-title :tool-call tool-call)))
+           (title (and (stringp title)
+                       (string-trim (loki-assistant-agent-shell-stream--plain title))))
+           (tool-kind (map-elt tool-call :kind)))
+      `((id . ,(car entry))
+        ,@(when (and title (not (string-empty-p title)))
+            `((title . ,(substring title 0 (min (length title)
+                                                loki-assistant-agent-shell-stream--permission-title-limit)))))
+        ,@(when (and (stringp tool-kind) (not (string-empty-p tool-kind)))
+            `((tool_kind . ,tool-kind)))
+        (options . ,(vconcat options))))))
+
 (defun loki-assistant-agent-shell-stream--fragment (from to state)
   "提取 FROM 到 TO 的片段 STATE 及其折叠信息。"
   (let* ((id (alist-get :qualified-id state))
@@ -248,15 +301,19 @@
                    body))
             ('indicator (setq indicator t)))
           (setq from next)))
-      (let ((title (string-trim (loki-assistant-agent-shell-stream--plain
-                                 (string-join (nreverse labels) " "))))
-            (content (string-trim (loki-assistant-agent-shell-stream--plain
-                                   (apply #'concat (nreverse body))))))
-        (unless (and (string-empty-p title) (string-empty-p content))
+      (let* ((title (string-trim (loki-assistant-agent-shell-stream--plain
+                                  (string-join (nreverse labels) " "))))
+             (content (string-trim (loki-assistant-agent-shell-stream--plain
+                                    (apply #'concat (nreverse body)))))
+             (permission (loki-assistant-agent-shell-stream--permission id)))
+        ;; 片段 ID 由各 Agent 自行拼接，未必含 permission 字样，因此以是否存在
+        ;; 待确认请求为准判定类型；待确认时即使正文为空也要导出该块。
+        (unless (and (string-empty-p title) (string-empty-p content) (null permission))
           ;; 普通正文虽然也有 :collapsed，但没有实际折叠控件。
-          (list id kind title content (alist-get :group-id state)
+          (list id (if permission "permission" kind) title content (alist-get :group-id state)
                 (when (or group (and indicator (not (string-empty-p title)) body))
-                  (if (alist-get :collapsed state) t :json-false))))))))
+                  (if (alist-get :collapsed state) t :json-false))
+                permission))))))
 
 (defun loki-assistant-agent-shell-stream--blocks (&optional original-links)
   "读取当前 Shell 已提交区域。ORIGINAL-LINKS 保留原始附件链接。"
@@ -285,9 +342,9 @@
                                   (loki-assistant-agent-shell-stream--plain
                                    (loki-assistant-agent-shell-stream--submitted-user-text position next)))))
                     (unless (string-empty-p content)
-                      (list (or id "submitted-user") "user" "" content nil nil))))))
+                      (list (or id "submitted-user") "user" "" content nil nil nil))))))
           (when fragment
-            (pcase-let ((`(,id ,kind ,title ,body ,group-id ,collapsed) fragment))
+            (pcase-let ((`(,id ,kind ,title ,body ,group-id ,collapsed ,permission) fragment))
               ;; 位置会随前文更新而移动。使用片段标识与同名片段出现次序。
               (let* ((count (1+ (gethash id counts 0)))
                      (key (format "%s:%d" id count))
@@ -306,6 +363,7 @@
                             ,@(when (if first parent key)
                                 `((parent_id . ,(if first parent key))))
                             ,@(when (and first collapsed) `((collapsed . ,collapsed)))
+                            ,@(when (and first permission) `((permission . ,permission)))
                             ,@(when (and first (not (string-empty-p title)))
                                 `((title . ,(substring title 0 (min 256 (length title))))))
                             (text . ,(substring body offset (min length (+ offset loki-assistant-agent-shell-stream--block-size)))))
@@ -774,6 +832,41 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                                   ((symbol-function 'yes-or-no-p) decline))
                           (if (kill-buffer buffer) "accepted" "not_closable"))))))
               (error "unavailable")))))
+    (json-encode (list (cons 'kind kind)))))
+
+(defun loki-assistant-agent-shell-respond-permission (session-id permission-id option-id)
+  "以 OPTION-ID 回应 SESSION-ID 中 PERMISSION-ID 的待确认权限请求。"
+  (let* ((buffer (loki-assistant-agent-shell-stream--session-buffer session-id))
+         (kind
+          (if (not buffer)
+              "missing"
+            (with-current-buffer buffer
+              (let* ((state agent-shell--state)
+                     (calls (and state (map-elt state :tool-calls)))
+                     (tool-call (and calls (map-elt calls permission-id)))
+                     (request-id (map-elt tool-call :permission-request-id))
+                     (action (seq-find (lambda (item) (equal option-id (map-elt item :option-id)))
+                                       (map-elt tool-call :permission-actions))))
+                (cond
+                 ((not (and state (process-live-p (map-nested-elt state '(:client :process)))))
+                  "unavailable")
+                 ((not request-id) "not_found")
+                 ((not action) "option_not_found")
+                 (t
+                  (condition-case nil
+                      (progn
+                        (agent-shell--send-permission-response
+                         :client (map-elt state :client)
+                         :request-id request-id
+                         :option-id option-id
+                         :state state
+                         :tool-call-id permission-id
+                         :message-text (map-elt action :option))
+                        ;; 与本机按钮一致：拒绝后中断本轮，便于重新指挥 Agent。
+                        (when (equal (map-elt action :kind) "reject_once")
+                          (agent-shell-interrupt t))
+                        "accepted")
+                    (error "unavailable")))))))))
     (json-encode (list (cons 'kind kind)))))
 
 (defun loki-assistant-agent-shell-stream--attachment-reference-p (source)

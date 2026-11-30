@@ -1,9 +1,11 @@
 import { common } from "@kit.AbilityKit"
 import { KeyboardAvoidMode } from '@kit.ArkUI'
 import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
-  ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview } from 'agent_viewer'
+  ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview, ViewerPermission,
+  ViewerPermissionOption } from 'agent_viewer'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationChange,
-  AgentShellSessionMetadata, AgentShellSessionOption, ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
+  AgentShellSessionMetadata, AgentShellSessionOption, AgentShellPermission, AgentShellPermissionOption,
+  ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
   PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from '../components/AppPage'
@@ -25,9 +27,17 @@ interface ConversationNotice {
   text: string
 }
 
+function viewerPermission(permission: AgentShellPermission | null): ViewerPermission | null {
+  if (!permission) return null
+  return { id: permission.id, title: permission.title ?? '', toolKind: permission.tool_kind ?? '',
+    options: permission.options.map((option: AgentShellPermissionOption): ViewerPermissionOption => ({
+      optionId: option.option_id, kind: option.kind, label: option.label })) }
+}
+
 function viewerBlock(block: AgentShellBlock): ViewerBlock {
   return { id: block.id, kind: block.kind, title: block.title ?? '', text: block.text,
-    parentId: block.parent_id ?? '', collapsed: block.collapsed }
+    parentId: block.parent_id ?? '', collapsed: block.collapsed,
+    permission: viewerPermission(block.permission) }
 }
 
 @Entry
@@ -472,6 +482,19 @@ struct AgentViewer {
       return error?.message ?? ''
     } catch (_) {
       return '无法发送消息'
+    }
+  }
+
+  private async respondPermission(permissionId: string, optionId: string): Promise<string> {
+    const shell = this.shell
+    const sessionId = this.selected
+    if (!sessionId) return '请先选择会话'
+    if (!shell) return '无法连接电脑'
+    try {
+      const error = await shell.respondPermission(sessionId, permissionId, optionId)
+      return error?.message ?? ''
+    } catch (_) {
+      return '无法提交回应'
     }
   }
 
@@ -1188,6 +1211,8 @@ struct AgentViewer {
         conversationKey: this.conversationKey,
         onSelect: (id: string): void => { this.select(id) },
         onSend: (value: string): Promise<string> => this.submit(value),
+        onRespondPermission: (permissionId: string, optionId: string): Promise<string> =>
+          this.respondPermission(permissionId, optionId),
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
         onOpenMode: (): void => { this.openModePicker() },

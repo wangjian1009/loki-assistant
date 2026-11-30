@@ -177,6 +177,14 @@ export interface AgentShellBlock {
   text: string
   parent_id: string | null
   collapsed: boolean | null
+  permission: AgentShellPermission | null
+}
+export interface AgentShellPermissionOption { option_id: string; kind: string; label: string }
+export interface AgentShellPermission {
+  id: string
+  title: string | null
+  tool_kind: string | null
+  options: AgentShellPermissionOption[]
 }
 export interface AgentShellConversationSplice {
   index: number
@@ -403,6 +411,7 @@ export class AgentShell {
   watchStatus(changed: (sessions: AgentShellSession[] | null) => void): StatusSubscription
   registerConversation(sessionId: string, changed: (change: AgentShellConversationChange) => void): ConversationSubscription
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>
+  respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<ResponsError | null>
   restartSession(sessionId: string): Promise<ResponsError | null>
   clearBuffer(sessionId: string): Promise<ResponsError | null>
   closeSession(sessionId: string): Promise<ResponsError | null>
