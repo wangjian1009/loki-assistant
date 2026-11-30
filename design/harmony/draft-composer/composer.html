@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>草稿编辑器 — 设计稿</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0d1117; color: #c9d1d9;
+    font-family: 'Noto Sans SC', -apple-system, sans-serif;
+    display: flex; gap: 24px; padding: 24px;
+    flex-wrap: wrap; align-items: flex-start;
+  }
+  .phone {
+    width: 375px; height: 812px;
+    background: #111318; border-radius: 24px;
+    border: 1px solid #303744; overflow: hidden;
+    display: flex; flex-direction: column;
+    flex-shrink: 0;
+  }
+
+  /* Nav */
+  .nav {
+    display: flex; align-items: center; padding: 12px 12px 12px 8px;
+    gap: 8px; min-height: 52px;
+  }
+  .nav-close {
+    width: 36px; height: 36px; display: flex; align-items: center; justify-content: center;
+    border-radius: 8px; font-size: 18px; flex-shrink: 0;
+    color: #c2ccff; background: transparent;
+  }
+  .nav-title-group { flex: 1; min-width: 0; }
+  .nav-label { font-size: 11px; color: #a8b1c4; line-height: 1.2; }
+  .nav-session-row {
+    display: flex; align-items: center; gap: 4px;
+    font-size: 16px; font-weight: 500; color: #f1f3fa;
+  }
+  .nav-session-row .chevron { font-size: 12px; color: #a8b1c4; }
+
+  /* Divider */
+  .divider { height: 0.5px; background: #303744; flex-shrink: 0; }
+
+  /* Content */
+  .content {
+    flex: 1; display: flex; flex-direction: column;
+    padding: 16px; gap: 12px; overflow-y: auto;
+  }
+
+  /* Text area */
+  .text-area {
+    width: 100%; min-height: 88px;
+    background: #1b1f28; border: 0.5px solid #303744;
+    border-radius: 12px; padding: 12px;
+    font-size: 15px; line-height: 1.5; color: #f1f3fa;
+    resize: none; outline: none; font-family: inherit;
+  }
+  .text-area::placeholder { color: #6b7280; }
+  .text-area.large { min-height: 200px; }
+
+  /* Attachments */
+  .attachments {
+    display: flex; gap: 10px; flex-wrap: wrap;
+  }
+  .img-thumb {
+    width: 72px; height: 72px; border-radius: 10px;
+    background: #1b1f28; border: 0.5px solid #303744;
+    position: relative; overflow: hidden;
+  }
+  .img-thumb img {
+    width: 100%; height: 100%; object-fit: cover;
+  }
+  .img-thumb .remove-badge {
+    position: absolute; top: -4px; right: -4px;
+    width: 20px; height: 20px; border-radius: 10px;
+    background: #303744; color: #f1f3fa;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px;
+  }
+  .file-chip {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 12px; border-radius: 8px;
+    background: #1b1f28; border: 0.5px solid #303744;
+    font-size: 13px; color: #f1f3fa;
+  }
+  .file-chip .ext { color: #a8b1c4; font-size: 11px; }
+  .add-attach {
+    width: 72px; height: 72px; border-radius: 10px;
+    border: 1px dashed #303744; background: transparent;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 24px; color: #6b7280;
+  }
+
+  /* Bottom bar */
+  .bottom-bar {
+    padding: 12px 16px 20px;
+    flex-shrink: 0;
+  }
+  .btn-send {
+    width: 100%; height: 48px; border-radius: 12px;
+    background: #c2ccff; color: #182143;
+    font-size: 16px; font-weight: 600; border: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn-send.disabled {
+    background: #1b1f28; color: #6b7280;
+  }
+  .btn-row {
+    display: flex; gap: 10px;
+  }
+  .btn-secondary {
+    flex: 1; height: 44px; border-radius: 10px;
+    background: #1b1f28; border: 0.5px solid #303744;
+    color: #f1f3fa; font-size: 14px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn-primary-sm {
+    flex: 1; height: 44px; border-radius: 10px;
+    background: #c2ccff; color: #182143;
+    font-size: 14px; font-weight: 600; border: none;
+  }
+
+  /* Labels */
+  .screen-label {
+    color: #a8b1c4; font-size: 13px; text-align: center;
+    margin-bottom: 8px;
+  }
+
+  /* Session picker sheet */
+  .sheet-overlay {
+    position: absolute; inset: 0; background: rgba(0,0,0,0.5);
+    display: flex; align-items: flex-end;
+  }
+  .sheet {
+    width: 100%; background: #1b1f28;
+    border-radius: 16px 16px 0 0; padding: 8px 16px 24px;
+  }
+  .sheet-handle {
+    width: 36px; height: 4px; border-radius: 2px;
+    background: #303744; margin: 0 auto 16px;
+  }
+  .sheet-title { font-size: 15px; font-weight: 600; color: #f1f3fa; margin-bottom: 12px; }
+  .sheet-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 12px 8px; border-radius: 8px;
+    font-size: 14px; color: #f1f3fa;
+  }
+  .sheet-item.active { background: #282f42; }
+  .sheet-item .check { color: #c2ccff; font-size: 14px; margin-left: auto; }
+  .sheet-new {
+    display: flex; align-items: center; gap: 8px;
+    padding: 12px 8px; border-radius: 8px;
+    font-size: 14px; color: #c2ccff;
+  }
+</style>
+</head>
+<body>
+
+<!-- ====== Screen 1: 分享模式默认状态 ====== -->
+<div>
+  <div class="screen-label">A. 分享进入 — 默认状态</div>
+  <div class="phone" style="position: relative;">
+    <div class="nav">
+      <div class="nav-close">✕</div>
+      <div class="nav-title-group">
+        <div class="nav-label">草稿</div>
+        <div class="nav-session-row">
+          上周的代码审查 <span class="chevron">▾</span>
+        </div>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div class="content">
+      <textarea class="text-area" placeholder="输入任务规划..."></textarea>
+      <div class="attachments">
+        <div class="img-thumb">
+          <div style="width:100%;height:100%;background:linear-gradient(135deg,#2d3340,#4a5568);display:flex;align-items:center;justify-content:center;font-size:10px;color:#a8b1c4;">截图</div>
+          <div class="remove-badge">✕</div>
+        </div>
+        <div class="add-attach">+</div>
+      </div>
+    </div>
+    <div class="bottom-bar">
+      <button class="btn-send">发送</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Screen 2: 分享模式 — 选择会话 ====== -->
+<div>
+  <div class="screen-label">B. 分享进入 — 选择会话面板</div>
+  <div class="phone" style="position: relative;">
+    <div class="nav">
+      <div class="nav-close">✕</div>
+      <div class="nav-title-group">
+        <div class="nav-label">草稿</div>
+        <div class="nav-session-row">
+          上周的代码审查 <span class="chevron">▾</span>
+        </div>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div class="content">
+      <textarea class="text-area" placeholder="输入任务规划..."></textarea>
+      <div class="attachments">
+        <div class="img-thumb">
+          <div style="width:100%;height:100%;background:linear-gradient(135deg,#2d3340,#4a5568);display:flex;align-items:center;justify-content:center;font-size:10px;color:#a8b1c4;">截图</div>
+          <div class="remove-badge">✕</div>
+        </div>
+      </div>
+    </div>
+    <!-- Sheet -->
+    <div class="sheet-overlay">
+      <div class="sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-title">发送到</div>
+        <div class="sheet-new">＋ 新建会话</div>
+        <div class="sheet-item active">
+          上周的代码审查 <span class="check">✓</span>
+        </div>
+        <div class="sheet-item">身体健康分析</div>
+        <div class="sheet-item">项目架构讨论</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Screen 3: 会话内唤起（如此编辑） ====== -->
+<div>
+  <div class="screen-label">C. 会话内唤起 — 仅发送</div>
+  <div class="phone" style="position: relative;">
+    <div class="nav">
+      <div class="nav-close">✕</div>
+      <div class="nav-title-group">
+        <div class="nav-label">发送到</div>
+        <div class="nav-session-row" style="font-size:16px;">上周的代码审查</div>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div class="content">
+      <textarea class="text-area large" placeholder="输入任务规划..."></textarea>
+      <div class="attachments">
+        <div class="file-chip">
+          📄 design-spec.pdf <span class="ext">.pdf</span>
+        </div>
+        <div class="add-attach">+</div>
+      </div>
+    </div>
+    <div class="bottom-bar">
+      <button class="btn-send">发送</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Screen 4: 电脑离线 ====== -->
+<div>
+  <div class="screen-label">D. 电脑离线 — 发送置灰</div>
+  <div class="phone" style="position: relative;">
+    <div class="nav">
+      <div class="nav-close">✕</div>
+      <div class="nav-title-group">
+        <div class="nav-label">草稿</div>
+        <div class="nav-session-row">
+          上周的代码审查 <span class="chevron">▾</span>
+        </div>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div class="content">
+      <textarea class="text-area" placeholder="输入任务规划...">帮我分析这个截图里的报错信息</textarea>
+      <div class="attachments">
+        <div class="img-thumb">
+          <div style="width:100%;height:100%;background:linear-gradient(135deg,#2d3340,#4a5568);display:flex;align-items:center;justify-content:center;font-size:10px;color:#a8b1c4;">截图</div>
+          <div class="remove-badge">✕</div>
+        </div>
+      </div>
+    </div>
+    <div class="bottom-bar">
+      <button class="btn-send disabled">电脑未连接</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Screen 5: 草稿列表 ====== -->
+<div>
+  <div class="screen-label">E. 草稿列表</div>
+  <div class="phone" style="position: relative;">
+    <div class="nav">
+      <div style="width:36px;"></div>
+      <div class="nav-title-group">
+        <div class="nav-session-row" style="font-size:18px;">草稿箱</div>
+      </div>
+      <div class="nav-close">✕</div>
+    </div>
+    <div class="divider"></div>
+    <div class="content" style="gap:4px;">
+      <!-- Draft 1 -->
+      <div style="padding:14px 12px;border-radius:12px;background:transparent;">
+        <div style="font-size:15px;color:#f1f3fa;margin-bottom:4px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
+          帮我分析这个截图里的报错信息，看看是什么原因导致的
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#6b7280;">
+          <span>📎 1 个附件</span>
+          <span>·</span>
+          <span>今天 14:32</span>
+          <span>·</span>
+          <span style="color:#a8b1c4;">上周的代码审查</span>
+        </div>
+      </div>
+      <!-- Draft 2 -->
+      <div style="padding:14px 12px;border-radius:12px;background:transparent;">
+        <div style="font-size:15px;color:#f1f3fa;margin-bottom:4px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
+          设计一个用户权限系统的方案，需要考虑角色、资源、操作三个维度
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#6b7280;">
+          <span>📎 2 个附件</span>
+          <span>·</span>
+          <span>昨天 09:15</span>
+          <span>·</span>
+          <span style="color:#a8b1c4;">项目架构讨论</span>
+        </div>
+      </div>
+      <!-- Draft 3 (no session) -->
+      <div style="padding:14px 12px;border-radius:12px;background:transparent;">
+        <div style="font-size:15px;color:#f1f3fa;margin-bottom:4px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
+          下周需要完成的事项：1. 完成 API 文档 2. 修复登录 bug 3. 代码评审
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#6b7280;">
+          <span>无附件</span>
+          <span>·</span>
+          <span>3 天前</span>
+          <span>·</span>
+          <span style="color:#6b7280;">未指定会话</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Screen 6: AgentViewer 中的入口 ====== -->
+<div>
+  <div class="screen-label">F. 会话页入口 — 编辑图标</div>
+  <div class="phone" style="position: relative; background:#111318;">
+    <div style="display:flex;align-items:center;padding:12px 16px;gap:8px;">
+      <div style="width:36px;height:36px;display:flex;align-items:center;justify-content:center;font-size:18px;color:#c2ccff;">‹</div>
+      <div style="flex:1;font-size:18px;font-weight:500;color:#f1f3fa;">AI 远程对话</div>
+      <!-- The compose button -->
+      <div style="width:36px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:#1b1f28;border:0.5px solid #303744;">
+        <span style="font-size:18px;color:#c2ccff;">✎</span>
+      </div>
+      <div style="display:flex;gap:3px;">
+        <div style="width:3px;height:3px;border-radius:2px;background:#c2ccff;"></div>
+        <div style="width:3px;height:3px;border-radius:2px;background:#c2ccff;"></div>
+        <div style="width:3px;height:3px;border-radius:2px;background:#c2ccff;"></div>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div style="flex:1;display:flex;align-items:center;justify-content:center;color:#6b7280;font-size:13px;">
+      会话内容区域...
+    </div>
+    <!-- Bottom input bar with compose entry -->
+    <div style="padding:10px 16px 16px;display:flex;gap:8px;align-items:flex-end;">
+      <div style="flex:1;min-height:42px;background:#1b1f28;border:0.5px solid #303744;border-radius:21px;padding:10px 14px;font-size:14px;color:#6b7280;">输入消息...</div>
+      <div style="width:42px;height:42px;border-radius:21px;background:#1b1f28;border:0.5px solid #303744;display:flex;align-items:center;justify-content:center;">
+        <span style="font-size:16px;color:#c2ccff;">✎</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

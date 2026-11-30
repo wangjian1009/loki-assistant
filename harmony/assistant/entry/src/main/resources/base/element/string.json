@@ -23,6 +23,14 @@
     {
       "name": "agent_viewer_title",
       "value": "AI 远程对话"
+    },
+    {
+      "name": "draft_composer_title",
+      "value": "草稿"
+    },
+    {
+      "name": "draft_list_title",
+      "value": "草稿箱"
     }
   ]
 }

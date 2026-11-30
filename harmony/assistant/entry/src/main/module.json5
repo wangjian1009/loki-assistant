@@ -75,6 +75,38 @@
         "startWindowBackground": "$color:logical_app_start_background",
         "exported": true,
         "removeMissionAfterTerminate": true
+      },
+      {
+        "name": "DraftComposerAbility",
+        "srcEntry": "./ets/entryability/DraftComposerAbility.ets",
+        "launchType": "standard",
+        "label": "$string:draft_composer_title",
+        "icon": "$media:app_icon",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "removeMissionAfterTerminate": true,
+        "skills": [
+          {
+            "actions": ["ohos.want.action.sendData"],
+            "entities": ["entity.system.default"],
+            "uris": [
+              { "scheme": "file", "type": "image/*" },
+              { "scheme": "file", "type": "*/*" }
+            ]
+          }
+        ]
+      },
+      {
+        "name": "DraftListAbility",
+        "srcEntry": "./ets/entryability/DraftListAbility.ets",
+        "launchType": "standard",
+        "label": "$string:draft_list_title",
+        "icon": "$media:app_icon",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": false,
+        "removeMissionAfterTerminate": true
       }
     ]
   }

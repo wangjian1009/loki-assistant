@@ -5,6 +5,8 @@
     "pages/Settings",
     "pages/Health",
     "pages/Coffee",
-    "pages/AgentViewer"
+    "pages/AgentViewer",
+    "pages/DraftComposer",
+    "pages/DraftList"
   ]
 }

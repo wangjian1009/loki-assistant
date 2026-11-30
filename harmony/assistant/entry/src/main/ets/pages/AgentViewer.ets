@@ -1,3 +1,4 @@
+import { common } from "@kit.AbilityKit"
 import { KeyboardAvoidMode } from '@kit.ArkUI'
 import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
   ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview } from 'agent_viewer'
@@ -249,6 +250,7 @@ struct AgentViewer {
       modelName: session.current_model_name || session.current_model_id || ''
     }))
     this.conversations.forEach((subscription, id) => {
+    try {  } catch (_) {}
       if (!live.has(id)) {
         subscription.cancel()
         this.conversations.delete(id)
@@ -906,11 +908,52 @@ struct AgentViewer {
     AppPage({ title: '模型', onBack: () => { this.closeModelPicker() }, content: () => { this.modelPickerContent() } })
   }
 
+
+  private openComposer(): void {
+    if (!this.deviceOnline()) return
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const session: RemoteViewerSession | undefined = this.sessions.find((s: RemoteViewerSession): boolean => s.id === this.selected)
+      const params: Record<string, string> = {
+        "mode": "session",
+        "sessionId": this.selected,
+        "sessionTitle": session ? session.title : ""
+      }
+      context.startAbility({
+        bundleName: context.abilityInfo.bundleName,
+        moduleName: "entry",
+        abilityName: "DraftComposerAbility",
+        parameters: { "lokiDraftComposerParams": JSON.stringify(params) }
+      })
+    } catch (_) {
+      console.error("打开草稿编辑器失败")
+    }
+  }
+
+  private openDraftList(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      context.startAbility({
+        bundleName: context.abilityInfo.bundleName,
+        moduleName: "entry",
+        abilityName: "DraftListAbility"
+      })
+    } catch (_) {
+      console.error("打开草稿列表失败")
+    }
+  }
   @Builder
   private sessionMenu() {
     PopupMenu({
       accessibilityLabel: '更多',
       items: [{
+        id: 'compose', label: '草稿编辑', icon: $r('sys.symbol.pencil_line'),
+        enabled: this.deviceOnline() && !!this.selected,
+        action: () => { this.openComposer() }
+      }, {
+        id: 'drafts', label: '草稿箱', icon: $r('sys.symbol.archivebox'),
+        action: () => { this.openDraftList() }
+      }, {
         id: 'new-session', label: '新建', icon: $r('sys.symbol.plus'),
         enabled: this.deviceOnline() && !this.creating,
         action: () => { this.openSessionCreation() }
