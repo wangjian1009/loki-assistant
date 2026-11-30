@@ -403,6 +403,15 @@
             (funcall callback '((:event . session-title-changed)))
             (funcall collect)
             (should (equal (alist-get 'title (aref published 0)) "会话主题")))
+          (let ((agent-shell--state
+                 (cons '(:session . ((:model-id . "remote-model")
+                                     (:models . (((:model-id . "remote-model") (:name . "远端模型"))))))
+                       agent-shell--state)))
+            (funcall callback '((:event . config-option-update)))
+            (should (= syncs 3))
+            (funcall collect)
+            (should (equal (alist-get 'current_model_id (aref published 0)) "remote-model"))
+            (should (equal (alist-get 'current_model_name (aref published 0)) "远端模型")))
           (setq status 'blocked)
           (funcall callback '((:event . elicitation-request)))
           (funcall collect)
@@ -419,8 +428,18 @@
         (setq buffers nil)
         (funcall collect)
         (should (equal published []))
-        (should (= syncs 5))
+        (should (= syncs 6))
         (should (= subscriptions 1))))))
+
+(ert-deftest loki-assistant-agent-shell-model-change-syncs-after-ack ()
+  (let (ack events)
+    (cl-letf (((symbol-function 'loki-assistant-status-trigger-sync) (lambda () (push 'sync events))))
+      (loki-assistant-agent-shell--sync-model-change
+       (lambda (&rest args) (setq ack (plist-get args :on-success)))
+       :model-id "remote-model" :on-success (lambda () (push 'success events)))
+      (should-not events)
+      (funcall ack)
+      (should (equal (reverse events) '(sync success))))))
 
 (ert-deftest loki-assistant-agent-shell-stream-publishes-history-updates-and-excludes-draft ()
   (require 'loki-assistant-agent-shell-stream)
@@ -507,6 +526,45 @@
         (setq status 'ready)
         (should (equal (loki-assistant-agent-shell-restart-session (buffer-name)) "{\"kind\":\"accepted\"}"))
         (should (equal called '(:session-id "provider-id")))))))
+
+(ert-deftest loki-assistant-agent-shell-restart-publishes-agent-title-without-stream ()
+  (require 'loki-assistant-agent-shell-stream)
+  (let* ((original (generate-new-buffer " *loki-agent-shell-title-test*"))
+         (name (buffer-name original))
+         replacement
+         snapshots)
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell--current-shell) (lambda () original))
+                  ((symbol-function 'agent-shell-buffers) (lambda () (list (or replacement original))))
+                  ((symbol-function 'loki-assistant-status-trigger-sync)
+                   (lambda ()
+                     (loki-assistant-agent-shell--collect-status
+                      (lambda (_module _key value) (push value snapshots)))))
+                  ((symbol-function 'agent-shell-subscribe-to) (lambda (&rest _) t)))
+          (with-current-buffer original
+            (setq-local agent-shell--state '((:session . ((:title . "重启前的标题")))))
+            (should-error (loki-assistant-agent-shell-stream--follow-restart
+                           (lambda () (user-error "已取消"))))
+            (should (equal (alist-get 'title (loki-assistant-agent-shell--status-entry))
+                           "重启前的标题"))
+            (should-not snapshots))
+          (loki-assistant-agent-shell-stream--follow-restart
+           (lambda ()
+             (kill-buffer original)
+             (setq replacement (get-buffer-create name))
+             (with-current-buffer replacement
+               (setq-local agent-shell--state '((:session . ((:title . "远端初始标题"))))))))
+          (should (= (length snapshots) 1))
+          (should (equal (alist-get 'id (aref (car snapshots) 0)) name))
+          (should (equal (alist-get 'title (aref (car snapshots) 0)) "远端初始标题"))
+          (with-current-buffer replacement
+            (setq-local agent-shell--state '((:session . ((:title . "恢复后的标题")))))
+            (loki-assistant-agent-shell--status-event replacement '((:event . session-title-changed)))
+            (should (= (length snapshots) 2))
+            (should (equal (alist-get 'title (aref (car snapshots) 0))
+                           "恢复后的标题"))))
+      (when (buffer-live-p original) (kill-buffer original))
+      (when (buffer-live-p replacement) (kill-buffer replacement)))))
 
 (ert-deftest loki-assistant-agent-shell-close-session-protects-drafts-and-respects-query ()
   (require 'loki-assistant-agent-shell-stream)

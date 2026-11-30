@@ -478,21 +478,29 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
                       (name . ,(if (and (stringp name) (not (string-empty-p name))) name id))
                       ,@(when (stringp description) `((description . ,description)))))))
 
+(defun loki-assistant-agent-shell--current-model-id (state)
+  "读取 STATE 中 Agent 确认的当前模型标识。"
+  (if (fboundp 'agent-shell--current-model-id)
+      (agent-shell--current-model-id state)
+    (map-nested-elt state '(:session :model-id))))
+
+(defun loki-assistant-agent-shell--available-models (state)
+  "读取 STATE 中 Agent 提供的模型选项。"
+  (if (fboundp 'agent-shell--get-available-models)
+      (agent-shell--get-available-models state)
+    (map-nested-elt state '(:session :models))))
+
 (defun loki-assistant-agent-shell--metadata ()
   "读取当前已初始化会话的元数据。"
   (let* ((state agent-shell--state)
          (session (map-elt state :session))
          (commands (map-elt state :available-commands))
-         (models (if (fboundp 'agent-shell--get-available-models)
-                     (agent-shell--get-available-models state)
-                   (map-elt session :models)))
+         (models (loki-assistant-agent-shell--available-models state))
          (modes (if (fboundp 'agent-shell--get-available-modes)
                     (agent-shell--get-available-modes state)
                   (or (map-elt session :modes)
                       (map-nested-elt state '(:available-modes :modes)))))
-         (model (if (fboundp 'agent-shell--current-model-id)
-                    (agent-shell--current-model-id state)
-                  (map-elt session :model-id)))
+         (model (loki-assistant-agent-shell--current-model-id state))
          (mode (if (fboundp 'agent-shell--current-mode-id)
                    (agent-shell--current-mode-id state)
                  (map-elt session :mode-id))))
@@ -634,7 +642,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
       line)))
 
 (defun loki-assistant-agent-shell--status-entry ()
-  "读取当前会话的 Agent、标题、执行阶段和最近一次回合结果。"
+  "读取当前会话的 Agent、标题、模型、执行阶段和回合结果。"
   (let* ((client (map-elt agent-shell--state :client))
          (live (and (process-live-p (get-buffer-process (current-buffer)))
                     (or (not client) (process-live-p (map-elt client :process)))))
@@ -654,11 +662,20 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
          (reason (and (equal phase (car loki-assistant-agent-shell--outcome))
                       (cdr loki-assistant-agent-shell--outcome)))
          (title (loki-assistant-agent-shell--status-title))
+         (model (loki-assistant-agent-shell--current-model-id agent-shell--state))
+         (model-name (when (and (stringp model) (not (string-empty-p model)))
+                       (map-elt
+                        (seq-find (lambda (option) (equal (map-elt option :model-id) model))
+                                  (loki-assistant-agent-shell--available-models agent-shell--state))
+                        :name)))
          (agent-id (loki-assistant-agent-shell--config-id (map-elt agent-shell--state :agent-config))))
     `((id . ,(buffer-name))
       (phase . ,phase)
       ,@(when agent-id `((agent_id . ,agent-id)))
       ,@(when title `((title . ,title)))
+      ,@(when (and (stringp model) (not (string-empty-p model))) `((current_model_id . ,model)))
+      ,@(when (and (stringp model-name) (not (string-empty-p model-name)))
+          `((current_model_name . ,model-name)))
       ,@(when reason `((stop_reason . ,reason))))))
 
 (defun loki-assistant-agent-shell--status-event (buffer event)
@@ -684,7 +701,8 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
         ('error
          (setq loki-assistant-agent-shell--outcome '("failed" . "other"))
          (loki-assistant-status-trigger-sync))
-        ((or 'init-finished 'prompt-ready 'session-title-changed 'permission-request 'permission-response
+        ((or 'init-finished 'prompt-ready 'session-title-changed 'config-option-update
+             'permission-request 'permission-response
              'elicitation-request 'elicitation-response 'clean-up)
          (loki-assistant-status-trigger-sync))))))
 
@@ -700,6 +718,17 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
                          (loki-assistant-agent-shell--status-event buffer event)))))))
 
 ;;; Setup
+
+(cl-defun loki-assistant-agent-shell--sync-model-change (set-model &rest arguments &key on-success &allow-other-keys)
+  "在 SET-MODEL 确认成功时同步状态，再调用 ON-SUCCESS。"
+  (apply set-model
+         (plist-put arguments :on-success
+                    (lambda ()
+                      (loki-assistant-status-trigger-sync)
+                      (when on-success (funcall on-success))))))
+
+(advice-add 'agent-shell--config-option-set-model-id :around
+            #'loki-assistant-agent-shell--sync-model-change)
 
 ;;;###autoload
 (defun loki-assistant-agent-shell-setup ()

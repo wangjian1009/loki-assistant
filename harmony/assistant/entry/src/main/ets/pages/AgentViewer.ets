@@ -13,6 +13,10 @@ import { StatusSubscription as DeviceSubscription } from '../workspace/ServiceSt
 type SessionAction = 'restart' | 'clear-buffer' | 'close'
 type CreationStep = 1 | 2 | 3
 
+interface RemoteViewerSession extends ViewerSession {
+  modelId: string
+}
+
 const RECENT_PROJECT_COUNT: number = 5
 
 interface ConversationNotice {
@@ -29,7 +33,7 @@ function viewerBlock(block: AgentShellBlock): ViewerBlock {
 struct AgentViewer {
   @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @StorageLink('lokiAgentSessionRequest') @Watch('applySessionRequest') private sessionRequest: string = ''
-  @State private sessions: ViewerSession[] = []
+  @State private sessions: RemoteViewerSession[] = []
   @State private agents: ViewerAgent[] = []
   @State private conversationViews: ViewerSessionPreview[] = []
   @State private selected: string = ''
@@ -239,8 +243,10 @@ struct AgentViewer {
         this.invalidateMetadata(session.id)
       }
     }
-    this.sessions = sessions.map((session, index): ViewerSession => ({
-      id: session.id, agentId: session.agent_id ?? '', title: session.title || '会话 ' + (index + 1), phase: session.phase
+    this.sessions = sessions.map((session, index): RemoteViewerSession => ({
+      id: session.id, agentId: session.agent_id ?? '', title: session.title || '会话 ' + (index + 1),
+      phase: session.phase, modelId: session.current_model_id ?? '',
+      modelName: session.current_model_name || session.current_model_id || ''
     }))
     this.conversations.forEach((subscription, id) => {
       if (!live.has(id)) {
@@ -296,10 +302,10 @@ struct AgentViewer {
     if (session === this.selected) this.restoreMetadata()
   }
 
-  private loadSessionMetadata(): void {
+  private loadSessionMetadata(refresh: boolean = false): void {
     const shell = this.shell
     const session = this.selected
-    if (!session || this.metadataCache.has(session) || this.metadataRequests.has(session)) return
+    if (!session || (!refresh && (this.metadataCache.has(session) || this.metadataRequests.has(session)))) return
     if (!shell || !this.deviceOnline()) {
       this.metadataError = '电脑未连接'
       return
@@ -333,9 +339,8 @@ struct AgentViewer {
     return { commands: this.sessionMetadata?.commands, loading: this.metadataLoading, error: this.metadataError }
   }
 
-  private currentModelName(): string {
-    const id = this.sessionMetadata?.current_model_id
-    return id ? this.sessionMetadata?.models.find(model => model.id === id)?.name ?? id : ''
+  private currentModelId(): string {
+    return this.sessions.find(session => session.id === this.selected)?.modelId ?? ''
   }
 
   private openModelPicker(): void {
@@ -361,13 +366,14 @@ struct AgentViewer {
     const shell = this.shell
     const session = this.selected
     if (!shell || !session || !this.deviceOnline() || this.changingModel ||
-      model.id === this.sessionMetadata?.current_model_id) return
+      model.id === this.currentModelId()) return
     const version = ++this.modelChangeVersion
     this.changingModel = model.id
     this.modelError = ''
     try {
       shell.setSessionModel(this.endpointId, session, model.id, (metadata: AgentShellSessionMetadata) => {
         if (version !== this.modelChangeVersion) return
+        this.metadataRequests.delete(session)
         this.metadataCache.set(session, metadata)
         this.restoreMetadata()
         this.resetModelPicker()
@@ -377,7 +383,7 @@ struct AgentViewer {
         this.modelError = error.message
         if (error.outcome === 'unknown' || (error.kind === 'services' &&
           (error.code === 'agent-shell-model-outcome-unknown' || error.code === 'agent-shell-model-not-found'))) {
-          this.invalidateMetadata(session)
+          this.loadSessionMetadata(true)
         }
       })
     } catch (_) {
@@ -410,7 +416,6 @@ struct AgentViewer {
       switch (action) {
         case 'restart':
           const error = await shell.restartSession(session)
-          if (!error && endpoint === this.endpointId) this.invalidateMetadata(session)
           message = error?.message ?? '已请求重启会话'
           break
         case 'clear-buffer':
@@ -878,16 +883,16 @@ struct AgentViewer {
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 if (this.changingModel === model.id) {
                   Text('正在设置…').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-                } else if (this.sessionMetadata?.current_model_id === model.id) {
+                } else if (this.currentModelId() === model.id) {
                   this.choiceCheck()
                 }
               }.width('100%')
             }.width('100%').constraintSize({ minHeight: 52 }).padding({ top: 8, bottom: 8, left: 14, right: 14 })
               .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS)
-              .accessibilitySelected(this.sessionMetadata?.current_model_id === model.id)
+              .accessibilitySelected(this.currentModelId() === model.id)
               .enabled(this.deviceOnline() && !this.changingModel)
               .onClick(() => {
-                if (this.sessionMetadata?.current_model_id === model.id) this.closeModelPicker()
+                if (this.currentModelId() === model.id) this.closeModelPicker()
                 else this.changeModel(model)
               })
           }, (model: AgentShellSessionOption) => model.id)
@@ -1005,7 +1010,6 @@ struct AgentViewer {
       AgentViewerScreen({ title: $r('app.string.agent_viewer_title'), sessionId: this.selected,
         sessions: this.sessions, agents: this.agents, conversations: this.conversationViews,
         commandState: this.commandState(),
-        modelName: this.currentModelName(),
         notice: this.notice.text,
         connected: this.deviceOnline(),
         preview: $attachmentPreview,

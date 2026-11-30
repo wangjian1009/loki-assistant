@@ -39,7 +39,7 @@ fn emacs_status_metadata() -> StatusModuleMetadata {
             StatusItemMetadata::new(
                 "agent_shell",
                 "Agent Shell 执行状态",
-                "Emacs 当前打开的 Agent Shell 会话、所属 Agent、标题及执行阶段。",
+                "Emacs 当前打开的 Agent Shell 会话、所属 Agent、标题、模型及执行阶段。",
                 StatusSchema::Array {
                     items: Box::new(StatusSchema::Object {
                         fields: vec![
@@ -64,6 +64,24 @@ fn emacs_status_metadata() -> StatusModuleMetadata {
                                     "title",
                                     "会话标题",
                                     "Emacs 中可用的 Agent Shell 会话标题。",
+                                    StatusSchema::string(),
+                                )
+                            },
+                            Field {
+                                required: false,
+                                ..Field::new(
+                                    "current_model_id",
+                                    "当前模型标识",
+                                    "Agent Shell 会话当前使用的模型标识。",
+                                    StatusSchema::string(),
+                                )
+                            },
+                            Field {
+                                required: false,
+                                ..Field::new(
+                                    "current_model_name",
+                                    "当前模型名称",
+                                    "Agent 提供的当前模型显示名称。",
                                     StatusSchema::string(),
                                 )
                             },

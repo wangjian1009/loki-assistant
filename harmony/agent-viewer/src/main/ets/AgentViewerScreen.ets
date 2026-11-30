@@ -16,6 +16,7 @@ export interface ViewerSession {
   agentId: string
   title: string
   phase: string
+  modelName: string
 }
 
 export interface ViewerAgent {
@@ -214,7 +215,6 @@ export struct AgentViewerScreen {
   @Prop @Watch('refreshPresentation') agents: ViewerAgent[] = []
   @Prop @Watch('refreshPresentation') conversations: ViewerSessionPreview[] = []
   @Prop commandState: ViewerCommandState = {}
-  @Prop modelName: string = ''
   @Prop notice: string = ''
   @Prop connected: boolean = false
   @Prop connectionColor: string = SECONDARY
@@ -571,13 +571,13 @@ export struct AgentViewerScreen {
   private modelButton(id: string) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 4 }) {
-        Text((this.isCurrent(id) && this.modelName) || '模型').fontSize(12).fontColor(ACCENT)
+        Text(this.selected(id)?.modelName || '模型').fontSize(12).fontColor(ACCENT)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
         SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(11).fontColor([ACCENT]).flexShrink(0)
       }.constraintSize({ maxWidth: 86 })
     }.height(20).constraintSize({ minWidth: 44 }).padding({ top: 0, bottom: 0, left: 8, right: 8 }).flexShrink(0)
       .backgroundColor(PANEL).borderRadius(6)
-      .accessibilityText(this.isCurrent(id) && this.modelName ? `模型，${this.modelName}` : '模型')
+      .accessibilityText(this.selected(id)?.modelName ? `模型，${this.selected(id)?.modelName}` : '模型')
       .enabled(this.isCurrent(id) && this.connected).onClick(() => { this.onOpenModel() })
   }
 

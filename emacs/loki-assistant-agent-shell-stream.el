@@ -30,6 +30,7 @@
 (declare-function agent-shell-markdown-reconstruct "agent-shell-markdown")
 (declare-function agent-shell-viewport--buffer "agent-shell-viewport")
 (declare-function agent-shell-viewport--prompt "agent-shell-viewport")
+(declare-function loki-assistant-status-trigger-sync "loki-assistant-monitor")
 
 (defvar agent-shell--state)
 (defvar agent-shell-prefer-viewport-interaction)
@@ -566,7 +567,7 @@
   (add-hook 'buffer-list-update-hook #'loki-assistant-agent-shell-stream--buffer-list-change nil t))
 
 (defun loki-assistant-agent-shell-stream--follow-restart (restart &rest arguments)
-  "在 RESTART 使用相同名称替换 buffer 后继续原会话推送。"
+  "在 RESTART 替换 buffer 后同步状态并继续原会话推送。"
   (let* ((buffer (agent-shell--current-shell))
          (name (buffer-name buffer))
          (clients (and buffer (buffer-local-value 'loki-assistant-agent-shell-stream--clients buffer))))
@@ -575,18 +576,20 @@
         (setq loki-assistant-agent-shell-stream--clients nil)))
     (unwind-protect
         (apply restart arguments)
-      (when clients
-        (let ((target (loki-assistant-agent-shell-stream--session-buffer name)))
-          (dolist (client clients)
-            (when (process-live-p client)
-              (if target
-                  (with-current-buffer target
-                    (unless (eq target buffer)
-                      (process-put client :revision nil)
-                      (process-put client :replay nil))
-                    (loki-assistant-agent-shell-stream--attach-client client)
-                    (loki-assistant-agent-shell-stream--schedule-flush))
-                (loki-assistant-agent-shell-stream--close-client client)))))))))
+      (let* ((target (and name (loki-assistant-agent-shell-stream--session-buffer name)))
+             (replaced (and target (not (eq target buffer)))))
+        (when replaced
+          (loki-assistant-status-trigger-sync))
+        (dolist (client clients)
+          (when (process-live-p client)
+            (if target
+                (with-current-buffer target
+                  (when replaced
+                    (process-put client :revision nil)
+                    (process-put client :replay nil))
+                  (loki-assistant-agent-shell-stream--attach-client client)
+                  (loki-assistant-agent-shell-stream--schedule-flush))
+              (loki-assistant-agent-shell-stream--close-client client))))))))
 
 (defun loki-assistant-agent-shell-stream-subscribe (session-id port token &optional recent)
   "向回环 PORT 的一次性 TOKEN 连接推送 SESSION-ID 的内容，可用 RECENT 限制初始范围。"

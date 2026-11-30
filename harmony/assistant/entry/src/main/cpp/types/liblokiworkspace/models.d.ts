@@ -151,7 +151,10 @@ export interface AlertStatusChanged { generation: number; alerts: AlertSummary[]
 
 export type AgentShellPhase = 'idle' | 'starting' | 'running' | 'waiting_input' | 'completed' |
   'cancelled' | 'failed' | 'disconnected' | 'unknown'
-export interface AgentShellSession { id: string; agent_id: string | null; title: string | null; phase: AgentShellPhase; stop_reason: string | null }
+export interface AgentShellSession {
+  id: string; agent_id: string | null; title: string | null; phase: AgentShellPhase; stop_reason: string | null
+  current_model_id: string | null; current_model_name: string | null
+}
 export interface AgentShellAgent { id: string; name: string; icon: string | null }
 export interface AgentShellProject { id: string; name: string; path: string | null }
 export interface AgentShellHistorySession { id: string; title: string | null; updated_at: string | null }

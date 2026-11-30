@@ -27,6 +27,8 @@ pub struct AgentShellSession {
     pub id: String,
     pub agent_id: Option<String>,
     pub title: Option<String>,
+    pub current_model_id: Option<String>,
+    pub current_model_name: Option<String>,
     pub phase: AgentShellPhase,
     pub stop_reason: Option<String>,
 }
