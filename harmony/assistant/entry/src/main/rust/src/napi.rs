@@ -14,7 +14,7 @@ use crate::{
     Workspace as RustWorkspace, WorkspaceOptions as RustWorkspaceOptions,
     agent_conversations::{ConversationObserver, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
-    agent_shell_attachments::{AttachmentCache, CachedAttachment},
+    agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
         InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -799,6 +799,28 @@ impl AgentShell {
     #[napi(ts_return_type = "Promise<ResponsError | null>")]
     pub async fn send_message(&self, session_id: String, text: String) -> Result<Value> {
         js_value(self.inner.send_message(&session_id, text).await.err())
+    }
+
+    #[napi]
+    pub async fn send_draft(
+        &self,
+        cache_dir: String,
+        endpoint_id: String,
+        session_id: String,
+        text: String,
+        files: Vec<DraftUploadFile>,
+    ) -> Result<()> {
+        self.attachments
+            .send_draft(
+                &self.inner,
+                cache_dir.into(),
+                endpoint_id,
+                session_id,
+                text,
+                files,
+            )
+            .await
+            .map_err(Error::from_reason)
     }
 
     #[napi(ts_return_type = "Promise<ResponsError | null>")]

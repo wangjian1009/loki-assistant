@@ -69,12 +69,20 @@ pub enum ResponseMode {
 #[derive(Clone)]
 pub(crate) struct AuthenticatedPeer(pub(super) EndpointId);
 
+impl AuthenticatedPeer {
+    pub(crate) fn endpoint_id(&self) -> EndpointId {
+        self.0
+    }
+}
+
 const DEVICE_HEADER: HeaderName = HeaderName::from_static("x-loki-device");
 const REMOTE_DEVICES_HEADER: HeaderName = HeaderName::from_static("x-loki-remote-devices");
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_HEADER_LIMIT: usize = 16_384;
 const JSON_BODY_LIMIT: usize = 4_000_000;
+const REQUEST_LIMIT: usize = 1024 * 1024;
+const ATTACHMENT_UPLOAD_REQUEST_LIMIT: usize = 3 * REQUEST_LIMIT;
 
 pub(crate) async fn strip_device_headers(mut request: Request<Body>, next: Next) -> Response {
     request.headers_mut().remove(DEVICE_HEADER);
@@ -228,6 +236,18 @@ struct WireRequest {
     response_mode: ResponseMode,
 }
 
+impl WireRequest {
+    fn is_attachment_upload(&self) -> bool {
+        self.method == Method::POST.as_str()
+            && self.response_mode == ResponseMode::Json
+            && self
+                .path
+                .strip_prefix("/agent-shell/sessions/")
+                .and_then(|path| path.strip_suffix("/attachments"))
+                .is_some_and(|session| !session.is_empty() && !session.contains('/'))
+    }
+}
+
 #[derive(Serialize)]
 struct SseResponseHead<'a> {
     api_version: &'static str,
@@ -280,7 +300,9 @@ impl RelayContext {
         mut recv: RecvStream,
     ) {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let bytes = match timeout_at(deadline, recv.read_to_end(1_048_576)).await {
+        let bytes = match timeout_at(deadline, recv.read_to_end(ATTACHMENT_UPLOAD_REQUEST_LIMIT))
+            .await
+        {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(_)) => {
                 let response = error(
@@ -297,6 +319,19 @@ impl RelayContext {
             }
         };
         let request = serde_json::from_slice::<WireRequest>(&bytes).ok();
+        if bytes.len() > REQUEST_LIMIT
+            && !request
+                .as_ref()
+                .is_some_and(WireRequest::is_attachment_upload)
+        {
+            let response = error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request-too-large",
+                "请求超过大小限制",
+            );
+            let _ = timeout_at(deadline, send_json_response(&mut send, None, response)).await;
+            return;
+        }
         let mode = request
             .as_ref()
             .map(|request| request.response_mode)

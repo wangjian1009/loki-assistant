@@ -27,10 +27,6 @@
     {
       "name": "draft_composer_title",
       "value": "草稿"
-    },
-    {
-      "name": "draft_list_title",
-      "value": "草稿箱"
     }
   ]
 }

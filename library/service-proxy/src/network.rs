@@ -469,7 +469,15 @@ impl Service {
             response_mode,
         })
         .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidBody))?;
-        if bytes.len() > 1_048_576 {
+        let upload = response_mode.is_none()
+            && request.method == Method::POST
+            && request
+                .path
+                .strip_prefix("/agent-shell/sessions/")
+                .and_then(|rest| rest.strip_suffix("/attachments"))
+                .is_some_and(|session| !session.is_empty() && !session.contains('/'));
+        let limit = if upload { 3_145_728 } else { 1_048_576 };
+        if bytes.len() > limit {
             return Err(InvalidRequestReason::RequestTooLarge.into());
         }
         let connection = self.connection().await?;

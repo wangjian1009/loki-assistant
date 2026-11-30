@@ -147,6 +147,25 @@ pub struct AgentShellAttachment {
     pub data: String,
 }
 
+#[derive(Deserialize)]
+pub struct AgentShellUpload {
+    pub id: String,
+    pub path: String,
+    pub source: String,
+    pub name: String,
+    pub mime: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Serialize)]
+pub struct AgentShellUploadRequest {
+    pub name: String,
+    pub mime: String,
+    pub data: String,
+    pub sha256: String,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentShellConversationUpdate {
@@ -396,14 +415,98 @@ impl AgentShell {
     }
 
     pub async fn send_message(&self, session_id: &str, text: String) -> Result<(), ResponsError> {
+        self.send_message_with_uploads(self.proxy.snapshot().generation, session_id, text, vec![])
+            .await
+    }
+
+    pub async fn send_message_with_uploads(
+        &self,
+        generation: u64,
+        session_id: &str,
+        text: String,
+        attachments: Vec<String>,
+    ) -> Result<(), ResponsError> {
+        let body = if attachments.is_empty() {
+            serde_json::json!({ "text": text })
+        } else {
+            serde_json::json!({ "text": text, "attachments": attachments })
+        };
         let request = ServiceRequest {
             method: Method::POST,
             path: format!("{}/messages", Self::session_path(session_id)?),
             query: vec![],
-            body: Some(serde_json::json!({ "text": text })),
+            body: Some(body),
         };
         self.proxy
-            .request::<serde_json::Value>(self.proxy.snapshot().generation, request)
+            .request::<serde_json::Value>(generation, request)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn find_upload(
+        &self,
+        generation: u64,
+        session_id: &str,
+        sha256: String,
+    ) -> Result<Option<AgentShellUpload>, ResponsError> {
+        let mut request =
+            ServiceRequest::get(format!("{}/attachments", Self::session_path(session_id)?));
+        request.query.push(QueryParameter {
+            name: "sha256".into(),
+            value: sha256,
+        });
+        match self
+            .proxy
+            .request::<AgentShellUpload>(generation, request)
+            .await
+        {
+            Ok(response) => Ok(Some(response.data)),
+            Err(ResponsError::Services(error))
+                if error.status == 404 && error.code == "agent-shell-upload-not-found" =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn upload_attachment(
+        &self,
+        generation: u64,
+        session_id: &str,
+        upload: AgentShellUploadRequest,
+    ) -> Result<AgentShellUpload, ResponsError> {
+        let request = ServiceRequest {
+            method: Method::POST,
+            path: format!("{}/attachments", Self::session_path(session_id)?),
+            query: vec![],
+            body: Some(upload),
+        };
+        self.proxy
+            .request::<AgentShellUpload>(generation, request)
+            .await
+            .map(|response| response.data)
+    }
+
+    pub async fn release_upload(
+        &self,
+        generation: u64,
+        session_id: &str,
+        upload_id: &str,
+    ) -> Result<(), ResponsError> {
+        let path = format!(
+            "{}/attachments/{}",
+            Self::session_path(session_id)?,
+            Self::path_segment(upload_id)?
+        );
+        let request = ServiceRequest::<serde_json::Value> {
+            method: Method::DELETE,
+            path,
+            query: vec![],
+            body: None,
+        };
+        self.proxy
+            .request::<serde_json::Value>(generation, request)
             .await
             .map(|_| ())
     }

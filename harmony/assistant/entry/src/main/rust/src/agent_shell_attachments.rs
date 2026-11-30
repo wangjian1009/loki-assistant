@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -12,10 +13,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::{agent_shell::AgentShell, service_proxy::StatusSubscription};
+use crate::{
+    agent_shell::{AgentShell, AgentShellUpload, AgentShellUploadRequest},
+    error::Outcome,
+    service_proxy::StatusSubscription,
+};
 
-const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_DIRECTORY: &str = "agent-shell-v2";
+const BLOB_DIRECTORY: &str = "attachment-blobs";
 
 #[derive(Serialize, Deserialize)]
 struct AttachmentMapping {
@@ -25,6 +31,14 @@ struct AttachmentMapping {
     name: String,
     #[serde(default)]
     mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+#[napi(object)]
+pub struct DraftUploadFile {
+    pub name: String,
+    pub path: String,
 }
 
 #[napi(object)]
@@ -83,8 +97,96 @@ fn valid_extension(extension: &str) -> bool {
         && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
+fn attachment_extension(name: &str, mime: &str) -> String {
+    image_extension(mime)
+        .or_else(|| {
+            name.rsplit_once('.')
+                .map(|(_, extension)| extension)
+                .filter(|ext| valid_extension(ext))
+        })
+        .unwrap_or("bin")
+        .to_owned()
+}
+
+fn digest(data: &[u8]) -> String {
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(data) {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
+fn upload_digest(source: &str) -> Option<&str> {
+    let rest = source
+        .strip_prefix("file:./.loki-attachments/")
+        .or_else(|| source.strip_prefix("./.loki-attachments/"))?;
+    let (scope, rest) = rest.split_once('/')?;
+    let (sha256, _) = rest.split_once('/')?;
+    (scope.len() == 64
+        && sha256.len() == 64
+        && [scope, sha256].iter().all(|value| {
+            value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }))
+    .then_some(sha256)
+}
+
+fn draft_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|_| "无法读取草稿附件")?;
+    if !file.metadata().map_err(|_| "无法读取草稿附件")?.is_file() {
+        return Err("草稿附件须为常规文件".into());
+    }
+    let mut data = Vec::new();
+    file.take((MAX_ATTACHMENT_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| "无法读取草稿附件")?;
+    if data.len() > MAX_ATTACHMENT_BYTES {
+        return Err("附件超过 2 MiB，请压缩后重新添加".into());
+    }
+    Ok(data)
+}
+
+fn upload_mime(data: &[u8]) -> &'static str {
+    if data.len() >= 12 {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return "image/png";
+        }
+        if data.starts_with(b"\xff\xd8\xff") {
+            return "image/jpeg";
+        }
+        if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+            return "image/gif";
+        }
+        if data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+            return "image/webp";
+        }
+    }
+    "application/octet-stream"
+}
+
+fn upload_link(upload: &AgentShellUpload) -> String {
+    let mut label = String::new();
+    for character in upload.name.chars() {
+        if matches!(character, '\\' | '[' | ']') {
+            label.push('\\');
+        }
+        label.push(character);
+    }
+    let path = upload
+        .path
+        .replace('%', "%25")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace(' ', "%20");
+    format!("![{label}](<{path}>)")
+}
+
 fn cached_attachment(
     directory: &Path,
+    blobs: &Path,
     mapping_path: &Path,
     key: &str,
     source: &str,
@@ -95,16 +197,23 @@ fn cached_attachment(
     if mapping.source != source || !valid_extension(extension) {
         return None;
     }
-    if mapping.mime.is_empty() {
+    let path = if let Some(sha256) = &mapping.sha256 {
+        if stem != sha256 || upload_digest(source) != Some(sha256.as_str()) {
+            return None;
+        }
+        blobs.join(&mapping.file)
+    } else if mapping.mime.is_empty() {
         if stem != key {
             return None;
         }
         mapping.mime = mime_from_legacy_extension(extension)?.into();
         mapping.name = format!("图片.{extension}");
+        directory.join(&mapping.file)
     } else if stem.strip_suffix("-file") != Some(key) {
         return None;
-    }
-    let path = directory.join(&mapping.file);
+    } else {
+        directory.join(&mapping.file)
+    };
     path.is_file().then(|| CachedAttachment {
         path: path.to_string_lossy().into_owned(),
         name: mapping.name,
@@ -117,8 +226,29 @@ impl AttachmentCache {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn reconcile(&self, directory: &Path, endpoint: &str, ids: &[String]) {
-        let device = directory.join(key(endpoint));
+    fn observe_sessions(
+        self: &Arc<Self>,
+        state: &mut CacheState,
+        shell: &AgentShell,
+        cache: PathBuf,
+    ) {
+        if state.observer.is_none() {
+            let weak = Arc::downgrade(self);
+            state.observer = Some(shell.watch_attachment_sessions(move |update| {
+                let Some(cache_state) = weak.upgrade() else {
+                    return false;
+                };
+                if let Some((endpoint, ids)) = update {
+                    cache_state.reconcile(&cache, &endpoint, &ids);
+                }
+                true
+            }));
+        }
+    }
+
+    fn reconcile(&self, cache: &Path, endpoint: &str, ids: &[String]) {
+        let endpoint = key(endpoint);
+        let device = cache.join(CACHE_DIRECTORY).join(&endpoint);
         let active = ids.iter().map(|id| key(id)).collect::<Vec<_>>();
         let mut state = self.state();
         state.sessions.retain(|path, _| {
@@ -128,10 +258,12 @@ impl AttachmentCache {
                     .and_then(|name| name.to_str())
                     .is_some_and(|id| active.iter().any(|key| key == id))
         });
-        if let Ok(entries) = fs::read_dir(&device) {
-            for entry in entries.flatten() {
-                if !active.iter().any(|id| entry.file_name() == id.as_str()) {
-                    remove_directory(&entry.path());
+        for directory in [device, cache.join(BLOB_DIRECTORY).join(endpoint)] {
+            if let Ok(entries) = fs::read_dir(directory) {
+                for entry in entries.flatten() {
+                    if !active.iter().any(|id| entry.file_name() == id.as_str()) {
+                        remove_directory(&entry.path());
+                    }
                 }
             }
         }
@@ -145,6 +277,114 @@ impl AttachmentCache {
         let mut state = self.state();
         state.sessions.remove(&path);
         remove_directory(&path);
+        remove_directory(
+            &cache
+                .join(BLOB_DIRECTORY)
+                .join(key(endpoint))
+                .join(key(session)),
+        );
+    }
+
+    pub(crate) async fn send_draft(
+        self: &Arc<Self>,
+        shell: &AgentShell,
+        cache: PathBuf,
+        endpoint: String,
+        session: String,
+        text: String,
+        files: Vec<DraftUploadFile>,
+    ) -> Result<(), String> {
+        let (target, generation) = shell.attachment_target();
+        if target.as_deref() != Some(&endpoint) {
+            return Err("电脑已切换，请重新打开草稿".into());
+        }
+        let was_visible = shell.has_session(generation, &session);
+        let mut uploads = Vec::<(AgentShellUpload, PathBuf)>::new();
+        for file in files {
+            let path = PathBuf::from(file.path);
+            let data = draft_bytes(&path)?;
+            let sha256 = digest(&data);
+            if uploads.iter().any(|(upload, _)| upload.sha256 == sha256) {
+                continue;
+            }
+            let upload = match shell
+                .find_upload(generation, &session, sha256.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                Some(upload) => upload,
+                None => shell
+                    .upload_attachment(
+                        generation,
+                        &session,
+                        AgentShellUploadRequest {
+                            name: file.name,
+                            mime: upload_mime(&data).into(),
+                            data: general_purpose::STANDARD.encode(&data),
+                            sha256: sha256.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?,
+            };
+            if upload.sha256 != sha256
+                || upload.bytes != data.len()
+                || upload_digest(&upload.source) != Some(sha256.as_str())
+            {
+                return Err("电脑返回的附件摘要无效".into());
+            }
+            uploads.push((upload, path));
+        }
+        let mut body = text;
+        let mut ids = Vec::new();
+        for (upload, _) in &uploads {
+            if !body.trim().is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&upload_link(upload));
+            ids.push(upload.id.clone());
+        }
+        shell
+            .send_message_with_uploads(generation, &session, body, ids)
+            .await
+            .map_err(|error| {
+                if error.outcome() == Outcome::Unknown {
+                    "发送结果未知，请先查看会话再重试".into()
+                } else {
+                    error.to_string()
+                }
+            })?;
+        let mut state = self.state();
+        if !uploads.is_empty()
+            && shell.attachment_target().1 == generation
+            && (!was_visible || shell.has_session(generation, &session))
+        {
+            self.observe_sessions(&mut state, shell, cache.clone());
+            let directory = cache
+                .join(CACHE_DIRECTORY)
+                .join(key(&endpoint))
+                .join(key(&session));
+            let blobs = cache
+                .join(BLOB_DIRECTORY)
+                .join(key(&endpoint))
+                .join(key(&session));
+            for (upload, path) in uploads {
+                if let Ok(data) = draft_bytes(&path)
+                    && digest(&data) == upload.sha256
+                {
+                    let _ = store_attachment(
+                        &directory,
+                        &blobs,
+                        upload.source,
+                        upload.name,
+                        upload.mime,
+                        Some(upload.sha256),
+                        &data,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn read(
@@ -156,29 +396,24 @@ impl AttachmentCache {
     ) -> Result<CachedAttachment, String> {
         let (endpoint, generation) = shell.attachment_target();
         let endpoint = endpoint.ok_or("没有当前设备")?;
-        let root = cache.join(CACHE_DIRECTORY);
-        let directory = root.join(key(&endpoint)).join(key(&session));
+        let directory = cache
+            .join(CACHE_DIRECTORY)
+            .join(key(&endpoint))
+            .join(key(&session));
+        let blobs = cache
+            .join(BLOB_DIRECTORY)
+            .join(key(&endpoint))
+            .join(key(&session));
         let source_key = key(&source);
         let mapping_path = directory.join(format!("{source_key}.json"));
         let mut closed = {
             let mut state = self.state();
-            if state.observer.is_none() {
-                let cache = Arc::downgrade(&self);
-                state.observer = Some(shell.watch_attachment_sessions(move |update| {
-                    let Some(cache) = cache.upgrade() else {
-                        return false;
-                    };
-                    if let Some((endpoint, ids)) = update {
-                        cache.reconcile(&root, &endpoint, &ids);
-                    }
-                    true
-                }));
-            }
+            self.observe_sessions(&mut state, shell, cache);
             if !shell.has_session(generation, &session) {
                 return Err("会话已关闭".into());
             }
             if let Some(attachment) =
-                cached_attachment(&directory, &mapping_path, &source_key, &source)
+                cached_attachment(&directory, &blobs, &mapping_path, &source_key, &source)
             {
                 return Ok(attachment);
             }
@@ -199,55 +434,84 @@ impl AttachmentCache {
         if name.trim().is_empty()
             || name == "."
             || name == ".."
-            || name.len() > 255
+            || name.len()
+                > if upload_digest(&source).is_some() {
+                    4096
+                } else {
+                    255
+                }
             || name.contains(['/', '\\'])
             || name.chars().any(char::is_control)
         {
             return Err("附件名称无效".into());
         }
-        let extension = image_extension(&attachment.mime)
-            .or_else(|| {
-                name.rsplit_once('.')
-                    .map(|(_, extension)| extension)
-                    .filter(|ext| valid_extension(ext))
-            })
-            .unwrap_or("bin");
-        // 数据文件与映射以不同名字保存，包含 .json 扩展名的附件也可正常下载。
-        let file = format!("{source_key}-file.{extension}");
         let data = general_purpose::STANDARD
             .decode(attachment.data)
             .map_err(|_| "附件数据无效")?;
         if data.len() > MAX_ATTACHMENT_BYTES {
             return Err("附件大小无效".into());
         }
+        let sha256 = upload_digest(&source).map(str::to_owned);
+        if sha256
+            .as_ref()
+            .is_some_and(|expected| *expected != digest(&data))
+        {
+            return Err("下载附件的摘要与会话引用不一致".into());
+        }
         let _state = self.state();
         if closed.has_changed().is_err() || !shell.has_session(generation, &session) {
             return Err("会话已关闭".into());
         }
-        if let Some(attachment) = cached_attachment(&directory, &mapping_path, &source_key, &source)
+        if let Some(attachment) =
+            cached_attachment(&directory, &blobs, &mapping_path, &source_key, &source)
         {
             return Ok(attachment);
         }
-        fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        let mapping = serde_json::to_vec(&AttachmentMapping {
+        store_attachment(
+            &directory,
+            &blobs,
             source,
-            file: file.clone(),
-            name: name.clone(),
-            mime: attachment.mime.clone(),
-        })
-        .map_err(|e| e.to_string())?;
-        let path = directory.join(file);
-        atomic_write(&path, &data).map_err(|e| e.to_string())?;
-        if let Err(error) = atomic_write(&mapping_path, &mapping) {
-            let _ = fs::remove_file(path);
-            return Err(error.to_string());
-        }
-        Ok(CachedAttachment {
-            path: path.to_string_lossy().into_owned(),
             name,
-            mime: attachment.mime,
-        })
+            attachment.mime,
+            sha256,
+            &data,
+        )
+        .map_err(|error| error.to_string())
     }
+}
+
+fn store_attachment(
+    directory: &Path,
+    blobs: &Path,
+    source: String,
+    name: String,
+    mime: String,
+    sha256: Option<String>,
+    data: &[u8],
+) -> std::io::Result<CachedAttachment> {
+    let source_key = key(&source);
+    let extension = attachment_extension(&name, &mime);
+    let (target, file) = match &sha256 {
+        Some(digest) => (blobs, format!("{digest}.{extension}")),
+        None => (directory, format!("{source_key}-file.{extension}")),
+    };
+    fs::create_dir_all(directory)?;
+    fs::create_dir_all(target)?;
+    let path = target.join(&file);
+    let mapping = serde_json::to_vec(&AttachmentMapping {
+        source,
+        file,
+        name: name.clone(),
+        mime: mime.clone(),
+        sha256,
+    })?;
+    atomic_write(&path, data)?;
+    atomic_write(&directory.join(format!("{source_key}.json")), &mapping)?;
+    Ok(CachedAttachment {
+        path: path.to_string_lossy().into_owned(),
+        name,
+        mime,
+    })
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {

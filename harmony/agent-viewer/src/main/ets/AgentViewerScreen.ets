@@ -46,6 +46,11 @@ export interface ViewerCommandState {
   error?: string
 }
 
+export interface ViewerComposerSeed {
+  nonce: number
+  text: string
+}
+
 const BACKGROUND: string = '#111318'
 const PANEL: string = '#1B1F28'
 const SELECTED: string = '#282F42'
@@ -58,6 +63,8 @@ const RED: string = '#FFB4B1'
 const AMBER: string = '#F5CF92'
 const DETAIL: string = '#929DB1'
 const COMPOSER_GAP: number = 16
+const COMPOSER_HEIGHT: number = 46
+const COMPOSER_RADIUS: number = 14
 const HORIZONTAL_SWIPE_DISTANCE: number = 48
 
 @Component
@@ -259,6 +266,8 @@ export struct AgentViewerScreen {
   onRequestCommands: () => void = () => {}
   onOpenModel: () => void = () => {}
   onOpenMode: () => void = () => {}
+  onOpenDraft: (text: string) => void = () => {}
+  @Prop @Watch('applyComposerSeed') seed: ViewerComposerSeed = { nonce: 0, text: '' }
   readAttachment: (source: string, sessionId?: string) => Promise<ViewerAttachment> =
     () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
@@ -804,6 +813,26 @@ export struct AgentViewerScreen {
       .backgroundColor(PANEL).border({ width: 1, color: BORDER }).clip(true)
   }
 
+  private draftEnabled(): boolean {
+    return !!this.sessionId && this.connected
+  }
+
+  private applyComposerSeed(): void {
+    this.draft = this.seed.text
+  }
+
+  @Builder
+  private draftButton() {
+    Button({ type: ButtonType.Normal }) {
+      SymbolGlyph($r('sys.symbol.pencil_line')).fontSize(18)
+        .fontColor([this.draftEnabled() ? ACCENT : DETAIL])
+    }.width(COMPOSER_HEIGHT).height(COMPOSER_HEIGHT).borderRadius(COMPOSER_RADIUS).flexShrink(0)
+      .backgroundColor(PANEL)
+      .accessibilityText('草稿编辑')
+      .enabled(this.draftEnabled())
+      .onClick(() => { this.onOpenDraft(this.draft) })
+  }
+
   @Builder
   private composer() {
     Column({ space: 4 }) {
@@ -815,9 +844,11 @@ export struct AgentViewerScreen {
         this.commandSuggestions(this.matchingCommands())
       }
       Row({ space: 8 }) {
+        this.draftButton()
         TextInput({ placeholder: '输入消息', text: this.draft, controller: this.composerInput }).layoutWeight(1)
           .fontSize(15).fontColor(TEXT).placeholderColor(SECONDARY).backgroundColor(PANEL)
-          .height(46).enterKeyType(EnterKeyType.Send).enabled(!!this.sessionId)
+          .height(COMPOSER_HEIGHT).borderRadius(COMPOSER_RADIUS)
+          .enterKeyType(EnterKeyType.Send).enabled(!!this.sessionId)
           .onFocus(() => {
             this.composerFocused = true
             this.following = true
@@ -834,8 +865,9 @@ export struct AgentViewerScreen {
             this.send()
           })
         Button(this.pendingMessages.includes(this.draft) ? '发送中' : '发送',
-          { type: ButtonType.Normal }).height(44)
+          { type: ButtonType.Normal }).height(COMPOSER_HEIGHT)
           .fontSize(14).fontColor('#182143').backgroundColor(ACCENT)
+          .borderRadius(COMPOSER_RADIUS).padding({ left: 18, right: 18 })
           .enabled(!!this.sessionId && !!this.draft.trim() && this.draft.trim() !== '/' &&
             !this.pendingMessages.includes(this.draft))
           .onClick(() => { this.send() })

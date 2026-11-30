@@ -6,7 +6,6 @@
     "pages/Health",
     "pages/Coffee",
     "pages/AgentViewer",
-    "pages/DraftComposer",
-    "pages/DraftList"
+    "pages/DraftComposer"
   ]
 }

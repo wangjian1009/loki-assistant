@@ -11,6 +11,7 @@ export interface DraftRecord {
   id: string
   text: string
   attachments: DraftAttachment[]
+  endpointId?: string
   sessionId: string
   sessionTitle: string
   createdAt: number
@@ -32,7 +33,7 @@ function generateId(): string {
   return 'd' + id
 }
 
-async function writeText(path: string, text: string): Promise<void> {
+function writeText(path: string, text: string): void {
   const encoder: util.TextEncoder = new util.TextEncoder()
   const data: Uint8Array = encoder.encodeInto(text)
   const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
@@ -43,7 +44,7 @@ async function writeText(path: string, text: string): Promise<void> {
   }
 }
 
-async function readText(path: string): Promise<string> {
+function readText(path: string): string {
   const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY)
   try {
     const stat: fileIo.Stat = fileIo.statSync(path)
@@ -65,10 +66,14 @@ export class DraftStore {
   }
 
   async load(): Promise<DraftRecord[]> {
+    return this.readAll()
+  }
+
+  private readAll(): DraftRecord[] {
     try {
       const path: string = draftFile(this.directory)
       if (!fileIo.accessSync(path)) return []
-      const content: string = await readText(path)
+      const content: string = readText(path)
       const stored: StoredFile = JSON.parse(content) as StoredFile
       if (!stored || !Array.isArray(stored.drafts)) return []
       return stored.drafts.filter((d: DraftRecord): boolean =>
@@ -86,28 +91,29 @@ export class DraftStore {
   }
 
   async save(record: DraftRecord): Promise<DraftRecord> {
-    const drafts: DraftRecord[] = await this.load()
+    const drafts: DraftRecord[] = this.readAll()
     const index: number = drafts.findIndex((d: DraftRecord): boolean => d.id === record.id)
     if (index >= 0) {
       drafts[index] = record
     } else {
       drafts.unshift(record)
     }
-    await this.writeAll(drafts)
+    this.writeAll(drafts)
     return record
   }
 
   async remove(id: string): Promise<void> {
-    const drafts: DraftRecord[] = (await this.load()).filter((d: DraftRecord): boolean => d.id !== id)
-    await this.writeAll(drafts)
+    const drafts = this.readAll()
+    const remaining = drafts.filter((d: DraftRecord): boolean => d.id !== id)
+    if (remaining.length !== drafts.length) this.writeAll(remaining)
   }
 
-  private async writeAll(drafts: DraftRecord[]): Promise<void> {
+  private writeAll(drafts: DraftRecord[]): void {
     const stored: StoredFile = { drafts: drafts }
     const content: string = JSON.stringify(stored)
     const path: string = draftFile(this.directory)
     const tmp: string = path + '.tmp'
-    await writeText(tmp, content)
+    writeText(tmp, content)
     fileIo.renameSync(tmp, path)
   }
 

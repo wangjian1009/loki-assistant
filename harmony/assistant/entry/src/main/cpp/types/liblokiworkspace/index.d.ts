@@ -309,6 +309,11 @@ export interface XbloomLocalError {
 
 export type XbloomResult<T> = XbloomSuccess<T> | XbloomLocalError | XbloomRemoteError
 
+export interface DraftUploadFile {
+  name: string
+  path: string
+}
+
 export interface CachedAttachment {
   path: string
   name: string
@@ -411,6 +416,7 @@ export class AgentShell {
   watchStatus(changed: (sessions: AgentShellSession[] | null) => void): StatusSubscription
   registerConversation(sessionId: string, changed: (change: AgentShellConversationChange) => void): ConversationSubscription
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>
+  sendDraft(cacheDir: string, endpointId: string, sessionId: string, text: string, files: Array<DraftUploadFile>): Promise<void>
   respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<ResponsError | null>
   restartSession(sessionId: string): Promise<ResponsError | null>
   clearBuffer(sessionId: string): Promise<ResponsError | null>

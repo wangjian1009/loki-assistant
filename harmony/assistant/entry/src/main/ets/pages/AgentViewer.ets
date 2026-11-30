@@ -1,7 +1,7 @@
 import { common } from "@kit.AbilityKit"
 import { KeyboardAvoidMode } from '@kit.ArkUI'
 import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
-  ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview, ViewerPermission,
+  ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview, ViewerPermission, ViewerComposerSeed,
   ViewerPermissionOption } from 'agent_viewer'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationChange,
   AgentShellSessionMetadata, AgentShellSessionOption, AgentShellPermission, AgentShellPermissionOption,
@@ -45,6 +45,8 @@ function viewerBlock(block: AgentShellBlock): ViewerBlock {
 struct AgentViewer {
   @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @StorageLink('lokiAgentSessionRequest') @Watch('applySessionRequest') private sessionRequest: string = ''
+  @StorageLink('lokiDraftReturnText') @Watch('consumeReturnedDraft') private returnedDraftText: string = ''
+  @State private composerSeed: ViewerComposerSeed = { nonce: 0, text: '' }
   @State private sessions: RemoteViewerSession[] = []
   @State private agents: ViewerAgent[] = []
   @State private conversationViews: ViewerSessionPreview[] = []
@@ -100,6 +102,7 @@ struct AgentViewer {
   private devices?: DeviceSubscription
   private readonly conversations: Map<string, ConversationSubscription> = new Map()
   private nextRevision: number = 0
+  private openingComposer: boolean = false
 
   private deviceOnline(): boolean { return this.deviceStatus === 'online' }
 
@@ -107,6 +110,7 @@ struct AgentViewer {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
     this.visible = true
     this.applySessionRequest()
+    this.consumeReturnedDraft()
     this.foregroundChanged()
   }
 
@@ -124,6 +128,18 @@ struct AgentViewer {
       this.pendingSessionId = ''
     } finally {
       this.sessionRequest = ''
+    }
+  }
+
+  private consumeReturnedDraft(): void {
+    if (!this.returnedDraftText || this.openingComposer) return
+    try {
+      const result = JSON.parse(this.returnedDraftText) as [string, string, string]
+      if (result[0] !== this.endpointId || result[1] !== this.selected) return
+      this.returnedDraftText = ''
+      this.composerSeed = { nonce: this.composerSeed.nonce + 1, text: result[2] }
+    } catch (_) {
+      this.returnedDraftText = ''
     }
   }
 
@@ -315,6 +331,7 @@ struct AgentViewer {
     this.restoreMetadata()
     this.conversationKey += 1
     this.registerConversation(sessionId)
+    this.consumeReturnedDraft()
   }
 
   private restoreMetadata(): void {
@@ -1051,53 +1068,43 @@ struct AgentViewer {
   private modePickerPage() {
     AppPage({ title: '模式', onBack: () => { this.closeModePicker() }, content: () => { this.modePickerContent() } })
   }
-
-
-  private openComposer(): void {
-    if (!this.deviceOnline()) return
+  private async openComposer(seed: string): Promise<void> {
+    if (!this.deviceOnline() || !this.selected || this.openingComposer) return
+    this.openingComposer = true
+    const endpoint = this.endpointId
+    const sessionId = this.selected
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const session: RemoteViewerSession | undefined = this.sessions.find((s: RemoteViewerSession): boolean => s.id === this.selected)
       const params: Record<string, string> = {
         "mode": "session",
-        "sessionId": this.selected,
-        "sessionTitle": session ? session.title : ""
+        "endpointId": endpoint,
+        "sessionId": sessionId,
+        "sessionTitle": session ? session.title : "",
+        "text": seed
       }
-      context.startAbility({
+      await context.startAbility({
         bundleName: context.abilityInfo.bundleName,
         moduleName: "entry",
         abilityName: "DraftComposerAbility",
         parameters: { "lokiDraftComposerParams": JSON.stringify(params) }
       })
+      if (this.endpointId === endpoint && this.selected === sessionId) {
+        this.composerSeed = { nonce: this.composerSeed.nonce + 1, text: '' }
+      }
     } catch (_) {
       console.error("打开草稿编辑器失败")
+    } finally {
+      this.openingComposer = false
+      this.consumeReturnedDraft()
     }
   }
 
-  private openDraftList(): void {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      context.startAbility({
-        bundleName: context.abilityInfo.bundleName,
-        moduleName: "entry",
-        abilityName: "DraftListAbility"
-      })
-    } catch (_) {
-      console.error("打开草稿列表失败")
-    }
-  }
   @Builder
   private sessionMenu() {
     PopupMenu({
       accessibilityLabel: '更多',
       items: [{
-        id: 'compose', label: '草稿编辑', icon: $r('sys.symbol.pencil_line'),
-        enabled: this.deviceOnline() && !!this.selected,
-        action: () => { this.openComposer() }
-      }, {
-        id: 'drafts', label: '草稿箱', icon: $r('sys.symbol.archivebox'),
-        action: () => { this.openDraftList() }
-      }, {
         id: 'new-session', label: '新建', icon: $r('sys.symbol.plus'),
         enabled: this.deviceOnline() && !this.creating,
         action: () => { this.openSessionCreation() }
@@ -1209,6 +1216,7 @@ struct AgentViewer {
         reconnecting: this.deviceReconnecting,
         parseDocument: renderDocument,
         conversationKey: this.conversationKey,
+        seed: this.composerSeed,
         onSelect: (id: string): void => { this.select(id) },
         onSend: (value: string): Promise<string> => this.submit(value),
         onRespondPermission: (permissionId: string, optionId: string): Promise<string> =>
@@ -1216,6 +1224,7 @@ struct AgentViewer {
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
         onOpenMode: (): void => { this.openModePicker() },
+        onOpenDraft: (text: string): void => { this.openComposer(text) },
         readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session) })
         .visibility(this.creationOpen || this.modelPickerOpen || this.modePickerOpen ? Visibility.None : Visibility.Visible)
       if (this.creationOpen) {

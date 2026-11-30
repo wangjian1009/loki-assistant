@@ -586,6 +586,17 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     assert_eq!(valid["status"], 200);
     assert_eq!(valid["body"]["device_type"], "computer");
     assert!(!valid["body"]["name"].as_str().unwrap().is_empty());
+    let mut oversize = raw.clone();
+    oversize["method"] = json!("POST");
+    oversize["path"] = json!("/network-test/echo/phone");
+    oversize["body"] = json!({"value":"x".repeat(1024 * 1024)});
+    let rejected = exchange_alpn(
+        serde_json::to_vec(&oversize).unwrap(),
+        super::protocol::SERVICES_ALPN,
+    )
+    .await;
+    assert_eq!(rejected["status"], 413);
+    assert_eq!(rejected["body"]["error"]["code"], "request-too-large");
     assert_eq!(online["endpoint_id"], created.qr_payload.endpoint_id);
     let spoofed_status = serde_json::to_vec(&json!({
         "api_version": "1", "type": "device.status", "endpoint_id": phone_id.to_string(),
@@ -815,6 +826,19 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     .unwrap_err();
     assert!(matches!(response, ResponsError::Services(error)
             if error.status == 406 && error.code == "agent-shell-stream-required"));
+    let mut upload = ServiceRequest::get(format!(
+        "/agent-shell/sessions/{encoded_buffer}/attachments"
+    ));
+    upload.method = axum::http::Method::POST;
+    upload.body = Some(json!({
+        "name": "data.bin",
+        "mime": "application/octet-stream",
+        "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0; 2 * 1024 * 1024]),
+        "sha256": "0".repeat(64),
+    }));
+    let response = channel_request(network.clone(), upload).await.unwrap_err();
+    assert!(matches!(response, ResponsError::Services(error)
+            if error.status == 400 && error.code == "invalid-request"));
     request.body = None;
     assert_eq!(
         channel_request(network.clone(), request.clone())

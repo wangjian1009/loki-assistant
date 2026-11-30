@@ -736,6 +736,96 @@ async fn agent_shell_messages_forward_exact_text_and_distinguish_emacs_outcomes(
 }
 
 #[tokio::test]
+async fn agent_shell_upload_routes_validate_and_forward_attachment_references() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let contents = vec![b'x'; 2 * 1024 * 1024];
+    let sha256 = format!("{:x}", Sha256::digest(&contents));
+    let oversize = vec![b'x'; contents.len() + 1];
+    let oversize_sha256 = format!("{:x}", Sha256::digest(&oversize));
+    let scope = format!("{:x}", Sha256::digest("local"));
+    let reference = format!("file:./.loki-attachments/{scope}/{sha256}/notes.txt");
+    let response = json!({
+        "kind": "found", "id": "upload-1", "path": "/private/notes.txt", "source": reference,
+        "name": "notes.txt", "mime": "text/plain", "bytes": contents.len(), "sha256": sha256
+    });
+    let (emacs, runner, _) = service(vec![
+        conversation_reply(response.clone()),
+        conversation_reply(response),
+        conversation_reply(json!({"kind": "referenced"})),
+        conversation_reply(json!({"kind": "released"})),
+        conversation_reply(json!({"kind": "not_found"})),
+        conversation_reply(json!({"kind": "accepted"})),
+        conversation_reply(json!({"kind": "invalid"})),
+    ]);
+    let path = "/agent-shell/sessions/chat/attachments";
+    for body in [
+        json!({"name": "../notes.txt", "mime": "text/plain", "data": "eA==", "sha256": sha256}),
+        json!({"name": "notes.txt", "mime": "text/plain", "data": "eA==", "sha256": sha256}),
+        json!({"name": "notes.txt", "mime": "image/jpeg", "data": "eA==", "sha256": sha256}),
+        json!({"name": "notes.txt", "mime": "text/plain", "data": STANDARD.encode(oversize), "sha256": oversize_sha256}),
+    ] {
+        let (status, reply) = request(emacs.clone(), "POST", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid-request");
+    }
+    assert!(runner.calls.lock().unwrap().is_empty());
+
+    let (status, uploaded) = request(
+        emacs.clone(), "POST", path,
+        json!({"name": "notes.txt", "mime": "text/plain", "data": STANDARD.encode(contents), "sha256": sha256}),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(uploaded["api_version"], "1");
+    assert_eq!(uploaded["source"], reference);
+    assert!(uploaded.get("kind").is_none());
+
+    let probe = format!("{path}?sha256={sha256}");
+    assert_eq!(
+        request(emacs.clone(), "GET", &probe, Value::Null).await,
+        (StatusCode::OK, uploaded)
+    );
+    let release = format!("{path}/upload-1");
+    let (status, reply) = request(emacs.clone(), "DELETE", &release, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["code"], "agent-shell-upload-referenced");
+    assert_eq!(
+        request(emacs.clone(), "DELETE", &release, Value::Null).await,
+        (
+            StatusCode::OK,
+            json!({"api_version": "1", "released": true})
+        )
+    );
+    let (status, reply) = request(emacs.clone(), "GET", &probe, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(reply["error"]["code"], "agent-shell-upload-not-found");
+
+    let message_path = "/agent-shell/sessions/chat/messages";
+    let body = json!({"text": "", "attachments": ["upload-1"]});
+    assert_eq!(
+        request(emacs.clone(), "POST", message_path, body.clone())
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        request(emacs, "POST", message_path, body).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls[0].1[3].len() < 4096);
+    assert!(calls[0].1[3].contains("loki-assistant-agent-shell-upload-attachment name scope path"));
+    assert!(calls[1].1[3].contains("loki-assistant-agent-shell-find-upload name scope sha256"));
+    assert!(calls[2].1[3].contains("loki-assistant-agent-shell-release-upload name scope id"));
+    assert!(
+        calls[5].1[3]
+            .contains("loki-assistant-agent-shell-send-message name argument scope attachments")
+    );
+    assert!(calls[5].1[3].contains(&STANDARD.encode("[\"upload-1\"]")));
+}
+
+#[tokio::test]
 async fn agent_shell_permission_response_forwards_the_selected_option() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -1227,11 +1317,13 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     let source = "file:本周 记录.org";
-    let data = STANDARD.encode("* 本周记录");
+    let data = STANDARD.encode(vec![b'x'; 2 * 1024 * 1024]);
+    let oversize = STANDARD.encode(vec![b'x'; 2 * 1024 * 1024 + 1]);
     let (emacs, runner, _) = service(vec![
         conversation_reply(json!({"name": "本周 记录.org", "mime": "text/org", "data": data})),
         conversation_reply(Value::Null),
-        conversation_reply(json!({"name": "../secret.org", "mime": "text/org", "data": data})),
+        conversation_reply(json!({"name": "../secret.org", "mime": "text/org", "data": "eA=="})),
+        conversation_reply(json!({"name": "本周 记录.org", "mime": "text/org", "data": oversize})),
     ]);
     let route = "/agent-shell/sessions/session/attachment";
     let (status, reply) = request(emacs.clone(), "GET", route, Value::Null).await;
@@ -1251,6 +1343,7 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
     );
     for (expected, code) in [
         (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
+        (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
         (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
     ] {
         let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
@@ -1666,7 +1759,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 26);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 29);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1734,6 +1827,21 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "agent-shell-read-attachment",
                     "GET",
                     "/agent-shell/sessions/{session_id}/attachment",
+                ),
+                (
+                    "agent-shell-upload-attachment",
+                    "POST",
+                    "/agent-shell/sessions/{session_id}/attachments",
+                ),
+                (
+                    "agent-shell-find-upload",
+                    "GET",
+                    "/agent-shell/sessions/{session_id}/attachments",
+                ),
+                (
+                    "agent-shell-release-upload",
+                    "DELETE",
+                    "/agent-shell/sessions/{session_id}/attachments/{upload_id}",
                 ),
             ] {
                 let api = body["apis"]
