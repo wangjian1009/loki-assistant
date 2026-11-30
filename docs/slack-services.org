@@ -161,6 +161,12 @@ GET /slack/users?id=T123.U123&id=T456.U456
 
 消息中可包含 ~attachments~ 和 ~tables~ 。附件包含 ~title~ 、 ~mimetype~ 、 ~size~ 、 ~url~ 、 ~text~ 和 ~image~ ，其中 ~url~ 是供用户打开的链接， ~image~ 表示可读取图片预览。 ~tables~ 以表格、行、单元格的数组返回 Slack 原生表格的文本。
 
+~attachments~ 依次包含消息的 ~files~ 、unfurl 卡片和 Block Kit ~image~ 区块，同一来源内按在消息中出现的顺序排列， ~index~ 因此保持稳定。 ~image~ 区块的 ~title~ 依次取区块标题、 ~alt_text~ 和 ~fallback~ ，都为空时用「附件」； ~size~ 取 ~image_bytes~ ； ~mimetype~ 没有可靠来源，为 ~null~ ，预览类型由下载响应推断； ~url~ 回退为图片地址， ~image~ 区块没有 ~permalink~ 可用。区块的 ~slack_file.id~ 已出现在同一条消息的 ~files~ 中时只保留 ~files~ 里的附件，避免同一张图片重复。
+
+图片地址优先取 ~slack_file.url~ ，回退顶层 ~image_url~ ，并按附件下载白名单判断是否允许下载。Slack 自有域名的图片 ~image~ 为 ~true~ ， ~original_available~ 为 ~true~ ，services 会缓存预览并在 ~preview_path~ 提供本机路径。外部域名的图片 ~image~ 同样为 ~true~ ，services 也会缓存预览并提供 ~preview_path~ ，但 ~original_available~ 为 ~false~ ，不提供 ~original_path~ ，原图只能用 ~url~ 打开。
+
+外部域名图片的下载边界：只接受 ~https~ 且 host 为域名的地址，不带用户名、密码或显式端口；DNS 解析后拦截回环、内网、链路本地、运营商级 NAT、组播与文档保留网段，没有可用公网地址时放弃下载；只接受 ~png~ 、 ~jpeg~ 、 ~gif~ 、 ~webp~ 且不超过 5 MiB；请求不携带 Slack 令牌与 ~d~ cookie，也不跟随重定向。下载失败、超时或被拦截时静默跳过预览，不影响消息正文投递，不返回额外错误码。
+
 服务启动时预热用户与已知机器人的头像，历史分页及订阅投递可在 ~author.avatar_path~ 提供本地头像。services 获取消息后先尝试缓存支持的图片预览，缓存成功时在 ~attachments[].preview_path~ 提供本地绝对路径。下载失败或超时后继续提供消息与附件信息。Emacs 只显示由这些路径指向的本地图片。
 
 带独立图标的 Slack 消息可提供 ~icon_path~ 或 ~icon_emoji~ 。前者指向 services 缓存的 PNG，后者是 Slack emoji 短代码。Emacs 在对应消息正文开头显示图标，同一机器人发出的消息可以带不同图标。
@@ -244,6 +250,8 @@ services 在后台流式写入临时文件，连接或传输停滞时可超时�
 #+end_src
 
 services 按原顺序解析区块，逐项跳过未知类型或无效数据。已有的附件内表格按原顺序追加到正文区块末尾。协议版本维持 ~1~ ，旧客户端可继续读取 ~text~ 、 ~tables~ 与 ~attachments~ 。新客户端优先使用 ~blocks~ 中的表格，缺少可渲染区块时回退到 ~tables~ ，避免重复显示。
+
+~image~ 区块不进入 ~blocks~ ，services 将其解析为 ~attachments~ 中的图片附件，客户端按附件显示预览或链接。 [[*消息读取][消息读取]]
 
 消息中有 ~<@用户ID>~ 提及时，services 通过当前工作区的用户目录补充 ~mentions~ 。每个提及用户出现一次，提供复合 ~id~ 、Slack 显示 ~name~ 和本机 ~nickname~ 。缺少用户资料时使用 Slack 提供的提及标签或用户 ID。代码和 ~plain_text~ 中的字面内容按原样显示。
 

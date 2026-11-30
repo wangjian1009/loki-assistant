@@ -17,6 +17,7 @@ use axum::{
 };
 use futures_util::SinkExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
@@ -604,7 +605,11 @@ async fn socket_notifications_threads_and_idempotent_sends() {
     });
     let media = get(
         |axum::extract::Path(name): axum::extract::Path<String>, headers: HeaderMap| async move {
-            if name == "preview.png" {
+            if name == "external.png" {
+                // 外部域名图片不得携带任何 Slack 凭据。
+                assert!(!headers.contains_key("authorization"));
+                assert!(!headers.contains_key("cookie"));
+            } else if matches!(name.as_str(), "preview.png" | "block.png") {
                 assert_eq!(headers["authorization"], "Bearer xoxc-test-user");
             } else {
                 assert!(!headers.contains_key("authorization"));
@@ -776,7 +781,21 @@ async fn socket_notifications_threads_and_idempotent_sends() {
         channel_ready.await.unwrap();
         let ordinary = json!({"type":"message","channel":"CWORK","ts":socket_mock.root,
             "user":"UYOU","text":"<!channel> 请 <@UMEOTHER> 看一下",
-            "blocks":[alert_section("&gt;实时告警 `节点记录冲突`")],
+            "blocks":[alert_section("&gt;实时告警 `节点记录冲突`"),
+                {"type":"image","block_id":"cc8sB",
+                 "slack_file":{"id":"FBLOCK","url":"https://files.slack.com/media/block.png"},
+                 "image_url":"https://files.slack.com/files-pri/TTEAM-FBLOCK/block.png",
+                 "title":{"type":"plain_text","text":"活跃变化: ","emoji":true},
+                 "alt_text":"活跃变化（点击展开）","image_bytes":11199,
+                 "fallback":"400x250px image","is_animated":true},
+                {"type":"image","block_id":"ext01",
+                 "image_url":"https://files.mastodon.social/media/external.png",
+                 "alt_text":"",
+                 "title":{"type":"plain_text","text":"监控指标详情","emoji":true}},
+                {"type":"image","block_id":"dup01",
+                 "slack_file":{"id":"FPREVIEW","url":"https://files.slack.com/media/preview.png"},
+                 "image_url":"https://files.slack.com/media/preview.png",
+                 "alt_text":"重复的截图"}],
             "icons":{"image_48":"https://s3-us-west-2.amazonaws.com/slack-files2/bot_icons/alert.png"},
             "files":[{"id":"FPREVIEW","name":"截图.png","mimetype":"image/png",
                        "thumb_480":"https://files.slack.com/media/preview.png",
@@ -1181,6 +1200,38 @@ async fn socket_notifications_threads_and_idempotent_sends() {
         .join("cache/TTEAM/attachments/FPREVIEW.preview.png");
     assert_eq!(first["attachments"][0]["preview_path"], json!(preview_path));
     assert!(preview_path.is_file());
+    assert_eq!(first["attachments"].as_array().unwrap().len(), 3);
+    let block_preview = directory
+        .0
+        .join("cache/TTEAM/attachments/FBLOCK.preview.png");
+    assert_eq!(first["attachments"][1]["title"], "活跃变化: ");
+    assert_eq!(first["attachments"][1]["image"], true);
+    assert_eq!(first["attachments"][1]["size"], 11199);
+    assert_eq!(first["attachments"][1]["original_available"], true);
+    assert_eq!(
+        first["attachments"][1]["url"],
+        json!("https://files.slack.com/media/block.png")
+    );
+    assert_eq!(
+        first["attachments"][1]["preview_path"],
+        json!(block_preview)
+    );
+    assert!(block_preview.is_file());
+    let external_url = "https://files.mastodon.social/media/external.png";
+    let external_preview = directory.0.join(format!(
+        "cache/TTEAM/attachments/url-{:x}.preview.png",
+        Sha256::digest(external_url)
+    ));
+    assert_eq!(first["attachments"][2]["title"], "监控指标详情");
+    assert_eq!(first["attachments"][2]["image"], true);
+    assert_eq!(first["attachments"][2]["original_available"], false);
+    assert_eq!(first["attachments"][2]["url"], json!(external_url));
+    assert_eq!(
+        first["attachments"][2]["preview_path"],
+        json!(external_preview)
+    );
+    assert!(external_preview.is_file());
+    assert!(first["attachments"][2].get("original_path").is_none());
     let icon = std::path::Path::new(first["icon_path"].as_str().unwrap());
     assert!(icon.starts_with(directory.0.join("cache/TTEAM/icons")) && icon.is_file());
     assert!(first.get("icon_url").is_none());
@@ -3718,6 +3769,168 @@ fn message_mentions_embed_user_directory_names_and_ids() {
             {"id":"TTEAM.WOTHER","name":"替补"}
         ])
     );
+}
+
+#[test]
+fn image_blocks_become_attachments_after_files_and_unfurls() {
+    use super::protocol::Message;
+
+    let message = Message::from_slack(
+        &json!({
+            "ts":"105.000001", "text":"",
+            "files":[{"id":"F1","name":"报告.pdf","mimetype":"application/pdf",
+                      "url_private_download":"https://files.slack.com/download"}],
+            "attachments":[{"title":"链接卡片",
+                            "image_url":"https://files.slack.com/media/card.png"},
+                           {"title":"外部卡片",
+                            "image_url":"https://files.mastodon.social/media/card.png"}],
+            "blocks":[
+                {"type":"section","text":{"type":"mrkdwn","text":"正文"}},
+                {"type":"image","block_id":"cc8sB",
+                 "slack_file":{"id":"F2","url":"https://files.slack.com/media/block.png"},
+                 "image_url":"https://files.slack.com/files-pri/TTEAM-F2/block.png",
+                 "title":{"type":"plain_text","text":"活跃变化: ","emoji":true},
+                 "alt_text":"活跃变化（点击展开）","image_bytes":11199,
+                 "fallback":"400x250px image","is_animated":true},
+                {"type":"image","image_url":"https://files.mastodon.social/media/original.png",
+                 "alt_text":"  ","fallback":"400x250px image"},
+                {"type":"image",
+                 "slack_file":{"id":"F1","url":"https://files.slack.com/media/duplicate.png"}},
+                {"type":"image"}
+            ]
+        }),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(message.attachments.len(), 5);
+    assert_eq!(message.attachments[0].title, "报告.pdf");
+    assert_eq!(message.attachments[0].image, false);
+    assert_eq!(message.attachments[1].title, "链接卡片");
+    assert_eq!(message.attachments[1].image, true);
+    assert!(message.attachments[1].download_url.is_some());
+
+    let card = &message.attachments[2];
+    assert_eq!(card.title, "外部卡片");
+    assert_eq!(card.image, true);
+    assert_eq!(
+        card.image_url.as_deref(),
+        Some("https://files.mastodon.social/media/card.png")
+    );
+    assert_eq!(card.download_url, None);
+
+    let block = &message.attachments[3];
+    assert_eq!(block.title, "活跃变化: ");
+    assert_eq!(block.size, Some(11199));
+    assert_eq!(block.mimetype, None);
+    assert_eq!(block.text, None);
+    assert_eq!(block.filename, None);
+    assert_eq!(block.file_id.as_deref(), Some("F2"));
+    assert_eq!(block.image, true);
+    assert_eq!(
+        block.image_url.as_deref(),
+        Some("https://files.slack.com/media/block.png")
+    );
+    assert_eq!(block.download_url, block.image_url);
+    assert_eq!(block.url, block.image_url);
+
+    let external = &message.attachments[4];
+    assert_eq!(external.title, "400x250px image");
+    assert_eq!(external.image, true);
+    assert_eq!(external.download_url, None);
+    assert_eq!(
+        external.url.as_deref(),
+        Some("https://files.mastodon.social/media/original.png")
+    );
+    assert_eq!(external.image_url, external.url);
+
+    assert_eq!(
+        message
+            .attachments
+            .iter()
+            .filter(|item| item.file_id.as_deref() == Some("F1"))
+            .count(),
+        1
+    );
+    assert_eq!(message.preview(|_| None), "附件 · 报告.pdf");
+}
+
+#[test]
+fn external_image_url_requires_https_domain_without_port_or_credentials() {
+    use super::client::external_image_url;
+
+    assert!(external_image_url("https://files.mastodon.social/x.png"));
+    assert!(external_image_url("https://cdn.example.com/media/图片.png"));
+    for url in [
+        "http://files.mastodon.social/x.png",
+        "https://files.mastodon.social:8443/x.png",
+        "https://user@files.mastodon.social/x.png",
+        "https://user:pass@files.mastodon.social/x.png",
+        "https://127.0.0.1/x.png",
+        "https://192.168.1.1/x.png",
+        "https://2130706433/x.png",
+        "https://[::1]/x.png",
+        "https://[::ffff:127.0.0.1]/x.png",
+        "/media/x.png",
+    ] {
+        assert!(!external_image_url(url), "{url} 不应通过外部图片白名单");
+    }
+}
+
+#[test]
+fn foreign_image_url_excludes_slack_owned_hosts() {
+    use super::client::foreign_image_url;
+
+    assert!(foreign_image_url("https://files.mastodon.social/x.png"));
+    for url in [
+        "https://files.slack.com/x.png",
+        "https://files-origin.slack.com/x.png",
+        "https://cdn.slack-edge.com/x.png",
+        "http://files.mastodon.social/x.png",
+        "https://127.0.0.1/x.png",
+    ] {
+        assert!(!foreign_image_url(url), "{url} 不应走外部图片客户端");
+    }
+}
+
+#[test]
+fn blocked_ip_rejects_loopback_internal_and_reserved_addresses() {
+    use super::client::blocked_ip;
+
+    for value in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "192.0.2.1",
+        "198.18.0.1",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(blocked_ip(&value.parse().unwrap()), "{value} 应被拦截");
+    }
+    for value in [
+        "8.8.8.8",
+        "93.184.216.34",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ] {
+        assert!(!blocked_ip(&value.parse().unwrap()), "{value} 应放行");
+    }
+}
+
+#[tokio::test]
+async fn public_address_resolver_rejects_internal_names() {
+    use super::client::PublicAddressResolver;
+    use reqwest::dns::{Name, Resolve};
+
+    let name = "localhost".parse::<Name>().unwrap();
+    assert!(PublicAddressResolver.resolve(name).await.is_err());
 }
 
 #[test]

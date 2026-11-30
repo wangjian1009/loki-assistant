@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 
 use axum::{
     http::{HeaderValue, StatusCode, header::RETRY_AFTER},
@@ -348,6 +348,18 @@ fn array_items(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
+// Block Kit `image` 区块解析为附件，跳过已在 `files` 中出现的同一 Slack 文件。
+fn image_block_attachments(blocks: &Value, files: &Value) -> impl Iterator<Item = Attachment> {
+    let known: HashSet<&str> = array_items(files)
+        .filter_map(|file| file["id"].as_str())
+        .filter(|id| valid_id(id))
+        .collect();
+    array_items(blocks)
+        .filter(|block| block["type"] == "image")
+        .filter_map(Attachment::image_from_block)
+        .filter(move |item| item.file_id.as_deref().is_none_or(|id| !known.contains(id)))
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Attachment {
     pub title: String,
@@ -396,9 +408,11 @@ impl Attachment {
             size: value["size"].as_u64(),
             url: field(&["permalink", "title_link", "from_url"]),
             text: (!file).then(|| field(&["text", "pretext"])).flatten(),
-            image: image_url
-                .as_deref()
-                .is_some_and(super::client::slack_image_url),
+            // unfurl 链接卡片的预览图放宽到外部域名；用户上传文件仍只认 Slack 域名。
+            image: image_url.as_deref().is_some_and(|url| {
+                super::client::slack_image_url(url)
+                    || (!file && super::client::external_image_url(url))
+            }),
             image_url,
             file_id: file
                 .then(|| field(&["id"]).filter(|id| valid_id(id)))
@@ -410,6 +424,45 @@ impl Attachment {
                 field(&["image_url", "thumb_url"])
             }
             .filter(|url| super::client::slack_image_url(url)),
+        })
+    }
+
+    // `image` 区块只提供图片地址，没有原件文件名和可靠的 MIME 类型。
+    fn image_from_block(value: &Value) -> Option<Self> {
+        if value["type"] != "image" {
+            return None;
+        }
+        let source = value["slack_file"]["url"]
+            .as_str()
+            .or_else(|| value["image_url"].as_str())
+            .filter(|url| !url.trim().is_empty())?;
+        let slack = super::client::slack_image_url(source);
+        // 外部域名图片只缓存预览，不提供原件下载。
+        let previewable = slack || super::client::external_image_url(source);
+        let image_url = previewable.then(|| source.to_owned());
+        let title = [
+            value["title"]["text"].as_str(),
+            value["alt_text"].as_str(),
+            value["fallback"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or("附件");
+        Some(Self {
+            title: title.to_owned(),
+            mimetype: None,
+            size: value["image_bytes"].as_u64(),
+            url: Some(source.to_owned()),
+            text: None,
+            image: previewable,
+            image_url,
+            file_id: value["slack_file"]["id"]
+                .as_str()
+                .filter(|id| valid_id(id))
+                .map(str::to_owned),
+            filename: None,
+            download_url: slack.then(|| source.to_owned()),
         })
     }
 }
@@ -550,6 +603,7 @@ impl Message {
                     .clone()
                     .filter_map(|card| Attachment::from_slack(card, false)),
             )
+            .chain(image_block_attachments(&value["blocks"], &value["files"]))
             .collect();
         let attachment = attachments.first().map(|file| {
             format!(

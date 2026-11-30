@@ -1,9 +1,10 @@
 use crate::process::Process;
 
-use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use std::{collections::HashMap, net::IpAddr, sync::LazyLock, time::Duration};
 
 use reqwest::{
     Client, Method, RequestBuilder, StatusCode,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{ACCEPT_ENCODING, IF_RANGE, RANGE, RETRY_AFTER},
 };
 use serde_json::Value;
@@ -39,6 +40,24 @@ pub(super) fn slack_image_url(value: &str) -> bool {
     })
 }
 
+// 外部域名图片：仅 https、无凭据、无显式端口，host 必须是域名。
+// 实际连接地址由 `external` 客户端的 `PublicAddressResolver` 再次校验，
+// Slack 自有域名同样通过此判定，凭据仍由 `download_request` 的 `private` 分支单独控制。
+pub(super) fn external_image_url(value: &str) -> bool {
+    Url::parse(value).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && matches!(url.host(), Some(url::Host::Domain(_)))
+    })
+}
+
+// 非 Slack 自有域名的图片地址：需要公网解析器，并且不得携带 Slack 凭据。
+pub(super) fn foreign_image_url(value: &str) -> bool {
+    external_image_url(value) && !slack_image_url(value)
+}
+
 fn slack_bot_icon_storage(value: &str) -> bool {
     Url::parse(value).ok().is_some_and(|url| {
         url.scheme() == "https"
@@ -53,6 +72,63 @@ fn slack_bot_icon_storage(value: &str) -> bool {
 
 pub(super) fn message_icon_url(value: &str) -> bool {
     slack_image_url(value) || slack_bot_icon_storage(value)
+}
+
+// 拦截非公网地址，避免外部图片请求指向本机、内网或保留网段。
+pub(super) fn blocked_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => blocked_ipv4(ip.octets()),
+        IpAddr::V6(ip) => {
+            // IPv4 映射地址按其内嵌 IPv4 判定。
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return blocked_ipv4(mapped.octets());
+            }
+            let [head, ..] = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || head & 0xfe00 == 0xfc00 // fc00::/7 唯一本地地址
+                || head & 0xffc0 == 0xfe80 // fe80::/10 链路本地地址
+        }
+    }
+}
+
+fn blocked_ipv4([first, second, third, _]: [u8; 4]) -> bool {
+    matches!(first, 0 | 10 | 127) // 本网络、10/8 私有、回环
+        || first == 100 && second & 0xc0 == 0x40 // 100.64/10 运营商级 NAT
+        || first == 169 && second == 254 // 169.254/16 链路本地
+        || first == 172 && second & 0xf0 == 0x10 // 172.16/12 私有
+        || first == 192 && second == 0 && third == 2 // 192.0.2/24 文档示例
+        || first == 192 && second == 168 // 192.168/16 私有
+        || first == 198 && second & 0xfe == 18 // 198.18/15 基准测试
+        || first == 203 && second == 0 && third == 113 // 203.0.113/24 文档示例
+        || first >= 224 // 224/4 组播与 240/4 保留
+}
+
+// 只解析到公网地址的解析器，挂载在外部图片客户端上；全部地址被拦截时返回解析错误。
+#[derive(Clone, Copy)]
+pub(super) struct PublicAddressResolver;
+
+impl Resolve for PublicAddressResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+            let public: Vec<_> = resolved
+                .filter(|address| !blocked_ip(&address.ip()))
+                .collect();
+            if public.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "外部图片域名没有可用的公网地址",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(public.into_iter()) as Addrs)
+        })
+    }
 }
 
 pub(super) const WEB_TOKEN_PATTERN: &str = r"^xoxc-[A-Za-z0-9_-]{1,4091}$";
@@ -106,6 +182,7 @@ impl WebSession {
 pub(super) struct SlackClient {
     http: Client,
     attachments: Client,
+    external: Client,
     api: String,
     limits: Process<HashMap<String, Instant>>,
 }
@@ -211,7 +288,13 @@ impl SlackClient {
                             || host.ends_with(".gravatar.com")
                     })
             });
-        if !slack_image_url(url) && !approved_avatar && !(avatar && slack_bot_icon_storage(url)) {
+        // 头像与消息图标不放宽；外部域名只允许图片预览下载。
+        let external = !avatar && external_image_url(url);
+        if !slack_image_url(url)
+            && !external
+            && !approved_avatar
+            && !(avatar && slack_bot_icon_storage(url))
+        {
             return Err(Error::Attachment);
         }
         let url = Url::parse(url).map_err(|_| Error::Attachment)?;
@@ -228,6 +311,13 @@ impl SlackClient {
                 api.set_query(url.query());
                 api
             });
+        // 按重写后的地址选择客户端：非 Slack 域名的图片走带公网解析器的专用客户端；
+        // Slack 域名、头像，以及测试中重写到 127.0.0.1 假服务器的请求，仍用调用方传入的客户端。
+        let client = if external && foreign_image_url(url.as_str()) {
+            &self.external
+        } else {
+            client
+        };
         let mut request = client.get(url);
         if private && !avatar {
             request = request.bearer_auth(web.map_or(token, |web| &web.token));
@@ -258,6 +348,18 @@ impl SlackClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("Slack 附件 HTTP 客户端配置有效"),
+            external: Client::builder()
+                .connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(30))
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(PublicAddressResolver)
+                .build()
+                .expect("外部图片 HTTP 客户端配置有效"),
             api: api.trim_end_matches('/').to_owned(),
             limits: Process::start(HashMap::new()),
         }
