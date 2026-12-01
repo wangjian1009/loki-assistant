@@ -54,7 +54,7 @@ export struct PermissionPrompt {
       }.width('100%')
       if (this.permission.title) {
         OrgRenderer({ source: this.permission.title, format: 'auto', subdued: true,
-          parse: this.parseDocument, onOpenWebLink: this.onOpenWebLink })
+          zoomEnabled: false, parse: this.parseDocument, onOpenWebLink: this.onOpenWebLink })
       } else if (this.fallbackText) {
         Text(this.fallbackText).width('100%').fontSize(14).fontColor(TEXT)
           .lineHeight(22).wordBreak(WordBreak.BREAK_ALL)

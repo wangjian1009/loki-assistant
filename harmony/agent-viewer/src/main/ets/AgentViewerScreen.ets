@@ -208,7 +208,7 @@ struct ConversationMessage {
         (this.row.content.kind === 'user' &&
           (this.row.content.text.includes('](') || this.row.content.text.includes('[[')))) {
         OrgRenderer({ source: this.row.content.text, format: 'auto',
-          subdued: this.row.content.foldable, parse: this.parseDocument,
+          subdued: this.row.content.foldable, zoomEnabled: false, parse: this.parseDocument,
           readImage: (source: string): Promise<string> => this.readInlineImage(source),
           onOpenAttachment: this.onOpenAttachment,
           onOpenWebLink: this.onOpenWebLink,

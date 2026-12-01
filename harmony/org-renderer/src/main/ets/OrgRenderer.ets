@@ -74,6 +74,7 @@ export struct OrgRenderer {
   @Prop @Watch('loadContent') source: string = ''
   @Prop @Watch('loadContent') format: string = 'auto'
   @Prop @Watch('loadContent') subdued: boolean = false
+  @Prop zoomEnabled: boolean = true
   parse: (source: string, format: string) => string = () => ''
   readImage: (source: string) => Promise<string> = () => Promise.reject(new Error('图片不可用'))
   onOpenAttachment?: OpenAttachment
@@ -164,6 +165,7 @@ export struct OrgRenderer {
     } else {
       Web({ src: '', controller: this.controller })
         .width('100%').backgroundColor(Color.Transparent).layoutMode(WebLayoutMode.FIT_CONTENT)
+        .zoomAccess(this.zoomEnabled)
         .javaScriptAccess(false).domStorageAccess(false).fileAccess(false).blockNetwork(true)
         .onInterceptRequest(event => this.interceptImage(event?.request.getRequestUrl() ?? '') as WebResourceResponse)
         .onLoadIntercept(event => {
