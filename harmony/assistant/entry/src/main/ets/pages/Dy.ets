@@ -20,8 +20,8 @@ struct Dy {
 
   onBackPress(): boolean {
     if (this.playing) this.playing = ''
-    else if (this.downloading) this.downloading = false
     else if (this.collectionOpen) this.collectionOpen = false
+    else if (this.downloading) this.downloading = false
     else this.close()
     return true
   }

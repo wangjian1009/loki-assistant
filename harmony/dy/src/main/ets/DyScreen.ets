@@ -31,7 +31,6 @@ interface ResultRow {
   cover?: image.PixelMap
 }
 
-const SEARCH_PAGE_WIDTH: number = PAGE_MAX_WIDTH
 const SEARCH_PAGE_SIZE: number = 15
 const PREFETCH_ROWS: number = 5
 
@@ -39,7 +38,7 @@ const PREFETCH_ROWS: number = 5
 export struct DyScreen {
   @Prop @Watch('visibilityChanged') visible: boolean = false
   @Link @Watch('playingChanged') playing: string
-  @Link @Watch('downloadViewChanged') downloading: boolean
+  @Link downloading: boolean
   @Link @Watch('collectionOpenChanged') collectionOpen: boolean
   connect: () => Promise<DyConnection> = async () => { throw new Error('手机助理尚未初始化') }
   @State private keyword: string = ''
@@ -61,6 +60,7 @@ export struct DyScreen {
   @State private playingTitle: string = ''
   @State private localVideos: DyLocalVideo[] = []
   @State private endpoint: string = ''
+  private readonly homeSwiper: SwiperController = new SwiperController()
   private submitted: string = ''
   private collectionKind: DyCollectionKind = 'keyword'
   private collectionStore?: DyCollections
@@ -144,7 +144,7 @@ export struct DyScreen {
         this.online = state.online
         if (state.online && endpoint) this.downloads?.connect(endpoint, connection.module, connection.downloader)
         else this.downloads?.disconnect(endpoint)
-        if (state.online && this.collectionOpen && !this.downloading) {
+        if (state.online && this.collectionOpen) {
           this.prefetchCovers(Math.max(0, this.initialIndex - PREFETCH_ROWS), this.initialIndex + SEARCH_PAGE_SIZE)
           this.prefetchNext()
         }
@@ -180,10 +180,6 @@ export struct DyScreen {
     this.actionError = ''
   }
 
-  private downloadViewChanged(): void {
-    if (this.downloading) this.rememberPosition()
-  }
-
   private refreshCollections(): void {
     this.collections = this.collectionStore?.list() ?? []
     this.storage?.setCollectionVideos(this.collectionStore?.videoIds() ?? new Set<string>())
@@ -215,19 +211,18 @@ export struct DyScreen {
   private selectCollection(entry: DyCollection): void {
     const saved = this.collectionStore?.get(entry.id) ?? entry
     this.openCollection(saved.kind, saved.name, saved, true)
-    if (!this.downloading) this.prefetchNext()
+    this.prefetchNext()
   }
 
   private selectAuthor(video: DyVideo): void {
     const name = video.author?.trim()
-    if (!name || (!this.downloading && this.collectionKind === 'author' && this.collectionName === name)) return
+    if (!name || (this.collectionOpen && this.collectionKind === 'author' && this.collectionName === name)) return
     const store = this.collectionStore
     const saved = store?.find('author', name)
     const local = this.localVideos.map(entry => entry.video)
     const source = mergeDyVideos(this.rows.map(row => row.video), mergeDyVideos(local, [video]))
     const matches = store?.authorVideos(name, source) ?? source.filter(item => item.author?.trim() === name)
     this.openCollection('author', name, saved, true, matches)
-    this.downloading = false
     if (saved) this.saveOpenCollection()
   }
 
@@ -331,7 +326,7 @@ export struct DyScreen {
   }
 
   private visibleRows(revision: number, first: number, last: number): void {
-    if (revision !== this.listRevision || !this.collectionOpen || this.downloading || first < 0 || !this.rows[first]) return
+    if (revision !== this.listRevision || !this.collectionOpen || first < 0 || !this.rows[first]) return
     this.storage?.retainViewedPreviews(this.rows.slice(first, last + 1).map(row => row.video.id))
     this.visibleVideoId = this.rows[first].video.id
     this.lastVisible = last
@@ -340,7 +335,7 @@ export struct DyScreen {
   }
 
   private prefetchNext(): void {
-    if (this.online && this.nextPage > 0 && !this.searchError && !this.downloading &&
+    if (this.collectionOpen && this.online && this.nextPage > 0 && !this.searchError &&
       this.lastVisible >= this.rows.length - PREFETCH_ROWS) {
       this.loadPage(this.nextPage)
     }
@@ -449,7 +444,10 @@ export struct DyScreen {
   }
 
   private playingChanged(): void {
-    if (this.playing) return
+    if (this.playing) {
+      this.rememberPosition()
+      return
+    }
     this.playback?.close()
     this.playback = undefined
     if (this.playbackCacheId) {
@@ -557,7 +555,7 @@ export struct DyScreen {
     const local = this.localVideo(id)
     if (local) {
       this.play(local)
-    } else if (!this.downloading) {
+    } else if (this.collectionOpen) {
       this.playRemote(row.video)
     } else {
       const task = this.downloadTask(id)
@@ -569,6 +567,7 @@ export struct DyScreen {
     this.actionError = ''
     if (row.action === '下载') {
       this.downloads?.enqueue(row.video, this.endpoint, row.cover)
+      this.collectionOpen = false
       this.downloading = true
     } else if (row.action === '取消') {
       this.downloads?.cancel(row.video.id)
@@ -584,7 +583,7 @@ export struct DyScreen {
   }
 
   @Builder
-  private onlineResults() {
+  private home() {
     Column({ space: CONTENT_GAP }) {
       Row({ space: CONTENT_GAP }) {
         TextInput({ placeholder: '搜索视频', text: this.keyword }).layoutWeight(1)
@@ -595,6 +594,81 @@ export struct DyScreen {
           .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).enabled(!!this.keyword.trim())
           .onClick(() => { this.startSearch() })
       }.width('100%')
+      if (this.searchError || this.collectionError) {
+        Text(this.searchError || this.collectionError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%')
+      }
+      Scroll() {
+        Column({ space: CONTENT_GAP }) {
+          Text('收藏集合').fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
+          if (this.collections.length > 0) {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(this.collections, (entry: DyCollection) => {
+                Button(entry.kind === 'author' ? '@' + entry.name : entry.name, { type: ButtonType.Capsule })
+                  .height(36).padding({ left: 14, right: 14 }).constraintSize({ maxWidth: '100%' })
+                  .margin({ right: CONTENT_GAP, bottom: CONTENT_GAP }).fontSize(BODY_SIZE)
+                  .fontColor(entry.kind === 'author' ? ACCENT : PRIMARY_TEXT).backgroundColor(SURFACE)
+                  .border({ width: 1, color: BORDER })
+                  .onClick(() => { this.selectCollection(entry) })
+              }, (entry: DyCollection) => entry.id)
+            }.width('100%')
+          } else {
+            Text('点亮星标后，集合会显示在这里').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 4 })
+      }.layoutWeight(1).width('100%').align(Alignment.TopStart)
+    }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH }).height('100%')
+      .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 4 })
+  }
+
+  @Builder
+  private localLibrary() {
+    Column({ space: CONTENT_GAP }) {
+      if (this.queueError || this.actionError) {
+        Text(this.queueError || this.actionError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%')
+      }
+      if (this.downloadedRows().length) {
+        DyLibraryScreen({ rows: this.downloadedRows(), onOpen: row => { this.openRow(row) },
+          onAction: row => { this.swipeAction(row) }, onAuthor: video => { this.selectAuthor(video) } })
+      } else {
+        Column() {
+          Text('暂无已下载视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+        }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+      }
+    }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH }).height('100%')
+      .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 4 })
+  }
+
+  @Builder
+  private homePages() {
+    Swiper(this.homeSwiper) {
+      Column() { this.home() }.width('100%').height('100%')
+      Column() { this.localLibrary() }.width('100%').height('100%')
+    }.width('100%').layoutWeight(1).index(this.downloading ? 1 : 0)
+      .loop(false).indicator(false)
+      .onChange((index: number) => {
+        if (index === 1) this.getUIContext().getFocusController().clearFocus()
+        this.actionError = ''
+        this.downloading = index === 1
+      })
+  }
+
+  @Builder
+  private homeActions() {
+    Row({ space: 4 }) {
+      Button('首页', { type: ButtonType.Capsule }).height(32).fontSize(META_SIZE)
+        .fontColor(this.downloading ? ACCENT : ACCENT_TEXT)
+        .backgroundColor(this.downloading ? Color.Transparent : ACCENT)
+        .onClick(() => { this.homeSwiper.changeIndex(0, true) })
+      Button('本地视频', { type: ButtonType.Capsule }).height(32).fontSize(META_SIZE)
+        .fontColor(this.downloading ? ACCENT_TEXT : ACCENT)
+        .backgroundColor(this.downloading ? ACCENT : Color.Transparent)
+        .onClick(() => { this.homeSwiper.changeIndex(1, true) })
+    }
+  }
+
+  @Builder
+  private collectionContent() {
+    Column({ space: CONTENT_GAP }) {
       if (this.searchError || this.actionError || this.collectionError) {
         Row({ space: CONTENT_GAP }) {
           Text(this.searchError || this.actionError || this.collectionError)
@@ -605,93 +679,32 @@ export struct DyScreen {
           }
         }.width('100%')
       }
-      if (this.collectionOpen) {
+      if (this.rows.length > 0) {
+        ForEach([this.listRevision], (revision: number) => {
+          DyLibraryScreen({ rows: this.searchRows(), initialIndex: this.initialIndex, onOpen: row => { this.openRow(row) },
+            onAction: row => { this.swipeAction(row) }, onAuthor: video => { this.selectAuthor(video) },
+            onVisible: (first, last) => { this.visibleRows(revision, first, last) },
+            onSettled: () => { this.rememberPosition() } })
+        }, (revision: number) => revision.toString())
+      } else if (!this.searching && !this.searchError) {
+        Text('没有找到视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT).width('100%').padding(12)
+      }
+      if (this.searching) {
         Row({ space: CONTENT_GAP }) {
-          Text(this.collectionName).fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-            .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Button(this.collectionId ? '★' : '☆', { type: ButtonType.Capsule })
-            .width(TOUCH_SIZE).height(TOUCH_SIZE).fontSize(22).fontColor(ACCENT).backgroundColor(SURFACE)
-            .accessibilityText(this.collectionId ? '取消收藏集合' : '收藏集合')
-            .onClick(() => { this.toggleFavorite() })
-        }.width('100%')
-        if (this.rows.length > 0) {
-          ForEach([this.listRevision], (revision: number) => {
-            DyLibraryScreen({ rows: this.searchRows(), initialIndex: this.initialIndex, onOpen: row => { this.openRow(row) },
-              onAction: row => { this.swipeAction(row) }, onAuthor: video => { this.selectAuthor(video) },
-              onVisible: (first, last) => { this.visibleRows(revision, first, last) },
-              onSettled: () => { this.rememberPosition() } })
-          }, (revision: number) => revision.toString())
-        } else if (!this.searching && !this.searchError) {
-          Text('没有找到视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT).width('100%').padding(12)
-        }
-        if (this.searching) {
-          Row({ space: CONTENT_GAP }) {
-            LoadingProgress().width(18).height(18).color(ACCENT)
-            Text('正在加载视频…').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-          }.width('100%').height(32).justifyContent(FlexAlign.Center)
-        }
-      } else {
-        Scroll() {
-          Column({ space: CONTENT_GAP }) {
-            Text('收藏集合').fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-            if (this.collections.length > 0) {
-              Flex({ wrap: FlexWrap.Wrap }) {
-                ForEach(this.collections, (entry: DyCollection) => {
-                  Button(entry.kind === 'author' ? '@' + entry.name : entry.name, { type: ButtonType.Capsule })
-                    .height(36).padding({ left: 14, right: 14 }).constraintSize({ maxWidth: '100%' })
-                    .margin({ right: CONTENT_GAP, bottom: CONTENT_GAP }).fontSize(BODY_SIZE)
-                    .fontColor(entry.kind === 'author' ? ACCENT : PRIMARY_TEXT).backgroundColor(SURFACE)
-                    .border({ width: 1, color: BORDER })
-                    .onClick(() => { this.selectCollection(entry) })
-                }, (entry: DyCollection) => entry.id)
-              }.width('100%')
-            } else {
-              Text('点亮星标后，集合会显示在这里').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-            }
-          }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 4 })
-        }.layoutWeight(1).width('100%').align(Alignment.TopStart)
+          LoadingProgress().width(18).height(18).color(ACCENT)
+          Text('正在加载视频…').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+        }.width('100%').height(32).justifyContent(FlexAlign.Center)
       }
-    }.width('100%').layoutWeight(1)
-  }
-
-  @Builder
-  private screen() {
-    Column({ space: CONTENT_GAP }) {
-      if (this.downloading) {
-        if (this.queueError || this.actionError) {
-          Text(this.queueError || this.actionError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%')
-        }
-        if (this.downloadedRows().length) {
-          DyLibraryScreen({ rows: this.downloadedRows(), onOpen: row => { this.openRow(row) },
-            onAction: row => { this.swipeAction(row) }, onAuthor: video => { this.selectAuthor(video) } })
-        } else {
-          Column() {
-            Text('暂无已下载视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
-        }
-      } else {
-        this.onlineResults()
-      }
-    }.width('100%').constraintSize({ maxWidth: SEARCH_PAGE_WIDTH }).layoutWeight(1)
+    }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH }).layoutWeight(1)
       .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 4 })
   }
 
   @Builder
-  private actions() {
-    Row({ space: 4 }) {
-      Button('搜索', { type: ButtonType.Capsule }).height(32).fontSize(META_SIZE)
-        .fontColor(this.downloading ? ACCENT : ACCENT_TEXT)
-        .backgroundColor(this.downloading ? Color.Transparent : ACCENT)
-        .onClick(() => {
-          this.actionError = ''
-          if (this.downloading) this.downloading = false
-          else this.collectionOpen = false
-        })
-      Button('已下载', { type: ButtonType.Capsule }).height(32).fontSize(META_SIZE)
-        .fontColor(this.downloading ? ACCENT_TEXT : ACCENT)
-        .backgroundColor(this.downloading ? ACCENT : Color.Transparent)
-        .onClick(() => { this.actionError = ''; this.downloading = true })
-    }
+  private collectionActions() {
+    Button(this.collectionId ? '★' : '☆', { type: ButtonType.Capsule })
+      .width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).fontSize(22).fontColor(ACCENT)
+      .backgroundColor(Color.Transparent).accessibilityText(this.collectionId ? '取消收藏集合' : '收藏集合')
+      .onClick(() => { this.toggleFavorite() })
   }
 
   build() {
@@ -705,9 +718,11 @@ export struct DyScreen {
             this.refreshLocalVideos()
             this.actionError = remote ? '无法播放在线视频' : '无法播放离线视频'
           } })
+      } else if (this.collectionOpen) {
+        DyPage({ title: this.collectionName, detail: true, onBack: () => { this.collectionOpen = false },
+          content: () => { this.collectionContent() }, actions: () => { this.collectionActions() } })
       } else {
-        DyPage({ title: 'Dy',
-          content: () => { this.screen() }, actions: () => { this.actions() } })
+        DyPage({ title: 'Dy', content: () => { this.homePages() }, actions: () => { this.homeActions() } })
       }
     }.width('100%').height('100%')
   }
