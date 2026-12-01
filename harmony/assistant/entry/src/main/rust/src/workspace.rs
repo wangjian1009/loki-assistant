@@ -12,7 +12,7 @@ use loki_service_proxy::{
     daily::Daily,
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
     download::Download,
-    dy::Dy,
+    dy::{Dy, DyLibrary},
     mail::{Mail, MailActivity, MailStatus},
     service_proxy::{
         ComputerStatus, DeviceConnection, ServiceProxy, ServiceSnapshot, StatusSubscription,
@@ -26,7 +26,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -101,6 +101,8 @@ pub struct Workspace {
     proxy: Arc<ServiceProxy>,
     mail: Mail,
     health: Health,
+    dy_library: OnceLock<DyLibrary>,
+    dy_directory: PathBuf,
     xbloom: Mutex<Option<Arc<Xbloom>>>,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
@@ -139,6 +141,8 @@ impl Workspace {
             proxy,
             mail,
             health: Health::new(options.directory.join("health-cache.db")),
+            dy_library: OnceLock::new(),
+            dy_directory: options.directory.join("dy"),
             xbloom: Mutex::new(None),
             storage: Mutex::new((path, store)),
             executor: runtime.handle().clone(),
@@ -254,6 +258,12 @@ impl Workspace {
 
     pub fn dy(&self) -> Dy {
         Dy::new(self.proxy.clone())
+    }
+
+    pub fn dy_library(&self) -> DyLibrary {
+        self.dy_library
+            .get_or_init(|| DyLibrary::new(self.proxy.clone(), self.dy_directory.clone()))
+            .clone()
     }
 
     pub fn alert(&self) -> Alert {

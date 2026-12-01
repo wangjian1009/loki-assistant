@@ -320,10 +320,57 @@ export interface DyVideo {
   id: string
   title: string
   author: string | null
+  author_id?: string
   duration_seconds: number | null
   category?: string
   play_count?: number
   download_path?: string | null
 }
-export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }
-export interface DyDownloadTicket { download_id: string }
+export type DyCollectionKey = { kind: 'search'; keyword: string } |
+  { kind: 'author'; author_id: string } | { kind: 'legacy_author'; name: string }
+export interface DyCollectionSummary {
+  key: DyCollectionKey
+  name: string
+  favorite: boolean
+  loaded_count: number
+  total_count: number | null
+}
+export interface DyCollectionsSnapshot {
+  total_count: number
+  items: DyCollectionSummary[]
+  error: string | null
+}
+export interface DyViewport { first: number; last: number; forward: boolean }
+export interface DyCollectionRow {
+  video: DyVideo
+  thumbnail_path: string | null
+  preview_loading: boolean
+}
+export interface DyCollectionSnapshot extends DyCollectionSummary {
+  position: number
+  rows: DyCollectionRow[]
+  loading: boolean
+  error: string | null
+  storage_error: string | null
+  can_retry: boolean
+}
+export interface DyLocalVideo {
+  video: DyVideo
+  path: string
+  thumbnail_path: string | null
+  downloaded_at: number
+}
+export interface DyDownloadTask {
+  video: DyVideo
+  endpoint: string
+  status: 'queued' | 'starting' | 'downloading' | 'saving' | 'completed' | 'failed'
+  received: number
+  waiting_for_connection: boolean
+  total: number | null
+  error: string | null
+}
+export interface DyOfflineLibrary {
+  videos: DyLocalVideo[]
+  tasks: DyDownloadTask[]
+  error: string | null
+}

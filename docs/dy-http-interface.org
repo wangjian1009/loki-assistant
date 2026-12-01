@@ -2,7 +2,7 @@
 
 * 范围
 
-本文定义 Dy 的 HTTP 契约。手机通过现有 Network 绑定连接调用电脑上的 services。services 持有 Dy 账号会话，直接请求上游搜索、视频详情、封面和 HLS 数据。部署时无需安装 ~dy~ 命令行。本机接口使用 loopback，手机接口声明 ~access = "paired"~ 。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]]
+本文定义 Dy 的 HTTP 契约。手机通过现有 Network 绑定连接调用电脑上的 services。services 持有 Dy 账号会话，直接请求上游搜索、博主视频列表、视频详情、封面和 HLS 数据。部署时无需安装 ~dy~ 命令行。本机接口使用 loopback，手机接口声明 ~access = "paired"~ 。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]]
 
 在 HarmonyOS 助理主应用的「设置 → 应用程序」中打开 Dy。用户在电脑配置中心保存账号后，即可在手机搜索、播放和下载。下载的视频先写入手机应用目录，完成后可用系统文件选择器导出。 [[file:../design/harmony/dy.fig][手机界面]]
 
@@ -11,6 +11,7 @@
 | 方法与路径 | 访问范围 | 成功响应 |
 |-----------+----------+----------|
 | ~GET /dy/search?q=旅行&page=1~ | 本机、已配对手机 | ~200~ ，一页视频 |
+| ~GET /dy/authors/{author_id}/videos?page=1~ | 本机、已配对手机 | ~200~ ，一页博主视频 |
 | ~GET /dy/media/{id}/thumb~ | 本机、已配对手机 | ~200~ ，缩略图 |
 | ~GET /dy/media/{id}/watch~ | 本机 | ~200~ ，播放页 |
 | ~GET /dy/media/{id}/index.m3u8~ | 本机、已配对手机 | ~200~ ，HLS 播放列表 |
@@ -33,6 +34,7 @@
       "id": "123456",
       "title": "视频标题",
       "author": "作者",
+      "author_id": "123",
       "duration_seconds": 95,
       "category": "vip",
       "play_count": 12600,
@@ -47,6 +49,14 @@
 ~category~ 可取 ~vip~ （VIP）、 ~coins~ （金币）或 ~exclusive~ （专属），对应上游 ~is_free~ 的 1、2、3。上游分类缺失或取值未知时省略该字段。客户端可用此字段展示分类，实际播放权限由上游针对当前账号和视频返回的详情确定。
 
 ~play_count~ 是上游 ~rating~ 对应的非负整数播放量。上游缺失有效值时省略该字段。
+
+~author_id~ 是上游用户 ID 对应的十进制字符串，供客户端打开博主视频列表。上游缺失有效用户 ID 时省略该字段。
+
+* 博主视频列表
+
+~GET /dy/authors/{author_id}/videos~ 使用有效 Dy 账号直接读取指定博主的视频。 ~author_id~ 为正整数的十进制字符串， ~page~ 为可选正整数，默认 1。路径参数或页码无效时返回 ~400 invalid-request~ 。
+
+响应复用搜索的 ~page~ 、 ~next_page~ 和 ~items~ 结构，每页最多 15 条。满页时提供下一页，短页和空页的 ~next_page~ 为 ~null~ 。列表条目缺失作者昵称时， ~author~ 为 ~null~ ，客户端可以沿用打开列表时的昵称。
 
 * 缩略图
 
@@ -66,7 +76,7 @@
 
 配置中心注册模块 ~dy~ 。 ~username~ 和 ~password~ 均使用 ~Password~ 类型，共用 ~pass~ 条目 ~loki-assistant/dy/account.gpg~ 。第一行保存密码，后续的 ~login: xxxx~ 行保存用户名。本机通过现有配置中心界面或 ~/config/password/dy/{key}~ 分别读取和更新两个字段。普通配置查询只显示是否已设置。 [[file:config-module.org::*结构中的密码字段][配置中心密码字段]]
 
-services 启动时注册模块和配置，收到业务请求后按需登录上游。会话过期或被拒绝时，services 刷新一次并重试本次上游操作。同一组凭据的并发请求共享一次登录。搜索、封面、播放列表和下载入口读取当前凭据。分片请求每隔 15 秒重新检查凭据。发现凭据变化时，services 丢弃旧账号及其封面缓存，旧账号创建的播放会话随即失效。
+services 启动时注册模块和配置，收到业务请求后按需登录上游。会话过期或被拒绝时，services 刷新一次并重试本次上游操作。同一组凭据的并发请求共享一次登录。搜索、博主视频列表、封面、播放列表和下载入口读取当前凭据。分片请求每隔 15 秒重新检查凭据。发现凭据变化时，services 丢弃旧账号及其封面缓存，旧账号创建的播放会话随即失效。
 
 * 视频播放
 

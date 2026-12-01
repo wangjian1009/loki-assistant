@@ -34,7 +34,7 @@ use crate::{
     service_proxy::ServiceProxy,
 };
 
-use super::{Dy, parse_video_id};
+use super::{Dy, cache::PlaybackCacheLease, parse_video_id};
 
 const CHUNK_LIMIT: usize = 512 * 1024;
 const SEGMENT_LIMIT: usize = 16 * 1024 * 1024;
@@ -43,10 +43,20 @@ type Body = UnsyncBoxBody<Bytes, ResponsError>;
 pub struct Playback {
     url: String,
     server_errors: Arc<SegmentErrors>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+    pub(super) cache_lease: Mutex<Option<PlaybackCacheLease>>,
 }
 
 impl Playback {
+    pub(super) fn local(path: PathBuf) -> Self {
+        Self {
+            url: path.to_string_lossy().into_owned(),
+            server_errors: Arc::default(),
+            task: None,
+            cache_lease: Mutex::default(),
+        }
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -56,7 +66,10 @@ impl Playback {
     }
 
     pub fn close(&self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+        self.cache_lease.lock().unwrap().take();
     }
 }
 
@@ -190,7 +203,8 @@ impl Dy {
         Ok(Playback {
             url: format!("http://127.0.0.1:{port}/{secret}/index.m3u8"),
             server_errors,
-            task,
+            task: Some(task),
+            cache_lease: Mutex::default(),
         })
     }
 }

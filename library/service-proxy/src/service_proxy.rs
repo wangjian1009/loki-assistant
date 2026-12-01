@@ -380,6 +380,10 @@ impl ServiceProxy {
         proxy
     }
 
+    pub(crate) fn runtime_handle(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
     pub(crate) fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
         self.runtime.spawn(future);
     }

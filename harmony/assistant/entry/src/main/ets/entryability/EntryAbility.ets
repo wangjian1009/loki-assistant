@@ -1,7 +1,6 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
 import { Application } from '../app/Application'
-import { dyStorage } from 'dy'
 import { registerNavigationRoute } from '../app/HttpNavigation'
 import { NavigatorManager, launchPath } from '../app/NavigatorManager'
 import { sharedApplication } from '../app/SharedApplication'
@@ -63,7 +62,6 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     AppStorage.setOrCreate('lokiForeground', true)
-    dyStorage(this.context.filesDir).collect()
   }
 
   onBackground(): void {

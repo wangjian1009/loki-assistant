@@ -780,7 +780,7 @@ services 在 =~/.assistant/xbloom-brews.json= 保存冲煮日志，按 UUID 去�
 
 * dy 模块
 
-~dy~ 通过本机 HTTP 和已配对设备的 Network 通道提供搜索、缩略图、视频播放和下载。services 从本机配置中心读取 ~dy.username~ 和 ~dy.password~ ，按需登录并保留内存会话。两项凭据共用一个 ~pass~ 条目，密码位于首行，用户名位于 ~login~ 字段。 [[file:dy-http-interface.org][Dy 路由、字段和错误]]
+~dy~ 通过本机 HTTP 和已配对设备的 Network 通道提供搜索、博主视频列表、缩略图、视频播放和下载。services 从本机配置中心读取 ~dy.username~ 和 ~dy.password~ ，按需登录并保留内存会话。两项凭据共用一个 ~pass~ 条目，密码位于首行，用户名位于 ~login~ 字段。 [[file:dy-http-interface.org][Dy 路由、字段和错误]]
 
 客户端用搜索结果中的视频 ID 请求封面和播放列表。Dy 在 services 进程内处理播放列表和分片解密，本机 HTTP 可直接播放 HLS。已配对设备通过同一 Network 通道收取 HLS 列表和 Base64 分片块。 [[file:dy-http-interface.org::*视频播放][Dy 播放协议]]
 

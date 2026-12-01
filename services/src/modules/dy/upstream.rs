@@ -264,7 +264,34 @@ impl Upstream {
             )
             .await?
             .authenticated_data()?;
-        search_page(&data, page)
+        let rows = data["list"].as_array().ok_or(Error::Upstream)?;
+        video_page(rows, page)
+    }
+
+    pub(super) async fn author_videos(
+        &self,
+        session: &Session,
+        author_id: u64,
+        page: u32,
+    ) -> Result<SearchPage, Error> {
+        let data = self
+            .call(
+                "/api/works/videos",
+                &session.device_id,
+                Some(&session.token),
+                [
+                    ("uid".into(), json!(author_id)),
+                    ("type".into(), json!(0)),
+                    ("page".into(), json!(page)),
+                    ("limit".into(), json!(PAGE_SIZE)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .await?
+            .authenticated_data()?;
+        let rows = data["data"].as_array().ok_or(Error::Upstream)?;
+        video_page(rows, page)
     }
 
     pub(super) async fn media(&self, session: &Session, id: u64) -> Result<Url, Error> {
@@ -462,18 +489,20 @@ fn flag(value: &Value) -> bool {
             .is_some_and(|value| matches!(value, "1" | "true"))
 }
 
-fn search_page(data: &Value, page: u32) -> Result<SearchPage, Error> {
-    let rows = data["list"].as_array().ok_or(Error::Upstream)?;
+fn identifier(value: &Value) -> Option<String> {
+    value
+        .as_u64()
+        .map(|id| id.to_string())
+        .or_else(|| value.as_str().map(str::to_owned))
+        .filter(|id| valid_id(id))
+}
+
+fn video_page(rows: &[Value], page: u32) -> Result<SearchPage, Error> {
     let items = rows
         .iter()
         .take(PAGE_SIZE)
         .map(|row| {
-            let id = row["id"]
-                .as_u64()
-                .map(|id| id.to_string())
-                .or_else(|| row["id"].as_str().map(str::to_owned))
-                .filter(|id| valid_id(id))
-                .ok_or(Error::Upstream)?;
+            let id = identifier(&row["id"]).ok_or(Error::Upstream)?;
             Ok(Video {
                 id,
                 title: row["title"].as_str().unwrap_or_default().to_owned(),
@@ -481,6 +510,7 @@ fn search_page(data: &Value, page: u32) -> Result<SearchPage, Error> {
                     .as_str()
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned),
+                author_id: identifier(&row["user"]["uid"]).or_else(|| identifier(&row["uid"])),
                 duration_seconds: row["duration"].as_u64(),
                 category: match row["is_free"].as_u64() {
                     Some(1) => Some(VideoCategory::Vip),
@@ -685,7 +715,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn logs_in_and_searches_through_the_authenticated_upstream_protocol() {
+    async fn reads_video_lists_through_the_authenticated_upstream_protocol() {
         async fn reply(
             uri: Uri,
             State(requests): State<&'static AtomicUsize>,
@@ -718,9 +748,25 @@ pub(super) mod tests {
                         "duration": 95,
                         "is_free": 1,
                         "rating": 12600,
-                        "user":{"nickname":"作者"}
-                    }, {"id":124,"is_free":2,"rating":0}, {"id":125,"is_free":3,"rating":"321"},
+                        "user":{"nickname":"作者","uid":456}
+                    }, {"id":124,"is_free":2,"rating":0,"uid":"457"},
+                        {"id":125,"is_free":3,"rating":"321","uid":"0"},
                         {"id":126,"is_free":4,"rating":-1}, {"id":127}]}})
+                }
+                "/api/works/videos" => {
+                    assert_eq!(request["token"], "fixture-token");
+                    assert_eq!(request["uid"], 456);
+                    assert_eq!(request["type"], 0);
+                    assert_eq!(request["limit"], PAGE_SIZE);
+                    let page = request["page"].as_u64().unwrap();
+                    let rows = match page {
+                        1 => (0..PAGE_SIZE)
+                            .map(|index| json!({"id":1000 + index,"uid":456}))
+                            .collect(),
+                        2 => vec![json!({"id":2000,"uid":456})],
+                        _ => panic!("意外的页码"),
+                    };
+                    json!({"status":1,"isLogin":true,"data":{"data":rows}})
                 }
                 "/api/mv/detail" if request["id"] == 123 => {
                     assert_eq!(request["token"], "fixture-token");
@@ -745,6 +791,7 @@ pub(super) mod tests {
         let router = Router::new()
             .route("/api/users/login", post(reply))
             .route("/api/search/mv", post(reply))
+            .route("/api/works/videos", post(reply))
             .route("/api/mv/detail", post(reply))
             .with_state(&REQUESTS);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -766,6 +813,9 @@ pub(super) mod tests {
         assert!(response["items"][3].get("category").is_none());
         assert!(response["items"][4].get("category").is_none());
         assert_eq!(response["items"][0]["play_count"], 12600);
+        assert_eq!(response["items"][0]["author_id"], "456");
+        assert_eq!(response["items"][1]["author_id"], "457");
+        assert!(response["items"][2].get("author_id").is_none());
         assert_eq!(response["items"][1]["play_count"], 0);
         assert_eq!(response["items"][2]["play_count"], 321);
         assert!(response["items"][3].get("play_count").is_none());
@@ -781,6 +831,15 @@ pub(super) mod tests {
                 "https://new2.qnlycc.cn/original.webp"
             ]
         );
+        let first = upstream.author_videos(&session, 456, 1).await.unwrap();
+        assert_eq!(first.items.len(), PAGE_SIZE);
+        assert_eq!(first.next_page, Some(2));
+        assert_eq!(first.items[0].author_id.as_deref(), Some("456"));
+        assert!(first.items[0].author.is_none());
+        let second = upstream.author_videos(&session, 456, 2).await.unwrap();
+        assert_eq!(second.page, 2);
+        assert_eq!(second.next_page, None);
+        assert_eq!(second.items[0].id, "2000");
         assert_eq!(
             upstream.media(&session, 123).await.unwrap().path(),
             "/full.m3u8"
@@ -789,7 +848,7 @@ pub(super) mod tests {
             upstream.media(&session, 124).await,
             Err(Error::AuthRequired)
         );
-        assert_eq!(REQUESTS.load(Ordering::Relaxed), 4);
+        assert_eq!(REQUESTS.load(Ordering::Relaxed), 6);
         server.abort();
     }
 

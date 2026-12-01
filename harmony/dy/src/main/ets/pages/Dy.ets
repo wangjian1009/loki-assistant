@@ -1,13 +1,14 @@
 import { common } from '@kit.AbilityKit'
-import { DyConnection, DyScreen } from '../DyScreen'
+import { Dy } from 'liblokiworkspace.so'
+import { DyScreen } from '../DyScreen'
 
 export interface DyHost {
-  connect(): Promise<DyConnection>
+  connect(): Promise<Dy>
 }
 
 @Entry({ routeName: 'Dy' })
 @Component
-struct Dy {
+struct DyPageEntry {
   @State private visible: boolean = false
   @State private playing: string = ''
   @State private downloading: boolean = false
@@ -36,7 +37,7 @@ struct Dy {
     })
   }
 
-  private async connect(): Promise<DyConnection> {
+  private async connect(): Promise<Dy> {
     const host = this.getUIContext().getSharedLocalStorage()?.get<DyHost>('dyHost')
     if (!host) throw new Error('手机助理尚未初始化')
     return host.connect()

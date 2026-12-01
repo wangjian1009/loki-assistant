@@ -45,6 +45,7 @@ export struct DyLibraryScreen {
   onAction: (row: DyVideoRow) => void = () => {}
   onAuthor: (video: DyVideo) => void = () => {}
   onVisible: (first: number, last: number) => void = () => {}
+  onForwardScroll: () => void = () => {}
   onSettled: () => void = () => {}
 
   @Builder
@@ -148,11 +149,15 @@ export struct DyLibraryScreen {
           end: row.action ? { builder: () => { this.action(row) } } : undefined,
           edgeEffect: SwipeEdgeEffect.None
         })
-      }, (row: DyVideoRow) => JSON.stringify([row.video.id, row.video.title, row.video.author,
+      }, (row: DyVideoRow) => JSON.stringify([row.video.id, row.video.title, row.video.author, row.video.author_id,
         row.video.duration_seconds, row.video.category, row.video.play_count, row.thumbnailPath, row.previewState,
         row.playbackError, row.state, row.received, row.total, row.action]))
     }.width('100%').layoutWeight(1).lanes(2, CONTENT_GAP).scrollBar(BarState.Auto)
       .onScrollIndex((first, last) => { this.onVisible(first, last) })
+      .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
+        if (offset > 0 && (source === ScrollSource.DRAG || source === ScrollSource.OTHER_USER_INPUT ||
+          source === ScrollSource.SCROLL_BAR)) this.onForwardScroll()
+      })
       .onScrollStop(() => { this.onSettled() })
   }
 }

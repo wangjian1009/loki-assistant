@@ -321,13 +321,60 @@ export interface DyVideo {
   id: string
   title: string
   author: string | null
+  author_id?: string
   duration_seconds: number | null
   category?: string
   play_count?: number
   download_path?: string | null
 }
-export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }
-export interface DyDownloadTicket { download_id: string }
+export type DyCollectionKey = { kind: 'search'; keyword: string } |
+  { kind: 'author'; author_id: string } | { kind: 'legacy_author'; name: string }
+export interface DyCollectionSummary {
+  key: DyCollectionKey
+  name: string
+  favorite: boolean
+  loaded_count: number
+  total_count: number | null
+}
+export interface DyCollectionsSnapshot {
+  total_count: number
+  items: DyCollectionSummary[]
+  error: string | null
+}
+export interface DyViewport { first: number; last: number; forward: boolean }
+export interface DyCollectionRow {
+  video: DyVideo
+  thumbnail_path: string | null
+  preview_loading: boolean
+}
+export interface DyCollectionSnapshot extends DyCollectionSummary {
+  position: number
+  rows: DyCollectionRow[]
+  loading: boolean
+  error: string | null
+  storage_error: string | null
+  can_retry: boolean
+}
+export interface DyLocalVideo {
+  video: DyVideo
+  path: string
+  thumbnail_path: string | null
+  downloaded_at: number
+}
+export interface DyDownloadTask {
+  video: DyVideo
+  endpoint: string
+  status: 'queued' | 'starting' | 'downloading' | 'saving' | 'completed' | 'failed'
+  received: number
+  waiting_for_connection: boolean
+  total: number | null
+  error: string | null
+}
+export interface DyOfflineLibrary {
+  videos: DyLocalVideo[]
+  tasks: DyDownloadTask[]
+  error: string | null
+}
 
 export interface HealthStepTotal {
   date: string
@@ -374,7 +421,7 @@ export class Workspace {
   health(): Health
   mail(): Mail
   download(): Download
-  dy(): Dy
+  dy(): Promise<Dy>
   alert(): Alert
   slack(): Slack
   agentShell(): AgentShell
@@ -431,10 +478,17 @@ export class Download {
 
 export class Dy {
   private constructor()
-  openPlayback(endpointId: string, videoId: string, cacheDirectory?: string | undefined | null): Promise<DyPlayback>
-  search(endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void): void
-  thumbnail(endpointId: string, videoId: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void): void
-  startDownload(endpointId: string, path: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void): void
+  collections(): DyCollectionsSnapshot
+  openCollection(key: DyCollectionKey): DyCollection
+  subscribe(changed: () => void): DyCollectionSubscription
+  online(): boolean
+  openPlayback(videoId: string): Promise<DyPlayback>
+  offlineVideos(): DyOfflineLibrary
+  importDownloads(contents: string): void
+  download(id: string): void
+  retryDownload(id: string): void
+  cancelDownload(id: string): void
+  deleteDownload(id: string): void
 }
 
 export class DyPlayback {
@@ -442,6 +496,23 @@ export class DyPlayback {
   url(): string
   serverError(): string | null
   close(): void
+}
+
+export class DyCollection {
+  private constructor()
+  snapshot(): DyCollectionSnapshot
+  subscribe(changed: (snapshot: DyCollectionSnapshot) => void): DyCollectionSubscription
+  setViewport(viewport: DyViewport): void
+  forwardScroll(): void
+  settle(): void
+  setEnabled(enabled: boolean): void
+  setFavorite(favorite: boolean): void
+  retry(): void
+}
+
+export class DyCollectionSubscription {
+  private constructor()
+  cancel(): void
 }
 
 export class Mail {

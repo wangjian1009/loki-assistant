@@ -3,7 +3,10 @@ use std::{future::Future, sync::Arc, time::Duration};
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
     download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
-    dy::{Dy as RustDy, Playback as RustDyPlayback},
+    dy::{
+        Collection as RustDyCollection, DyLibrary as RustDy, DySubscription as RustDySubscription,
+        Playback as RustDyPlayback,
+    },
 };
 use napi_derive_ohos::napi;
 use napi_ohos::{
@@ -171,10 +174,14 @@ impl Workspace {
     }
 
     #[napi]
-    pub fn dy(&self) -> Dy {
-        Dy {
-            inner: self.inner.dy(),
-        }
+    pub async fn dy(&self) -> Result<Dy> {
+        let workspace = self.inner.clone();
+        blocking(move || {
+            Ok(Dy {
+                inner: workspace.dy_library(),
+            })
+        })
+        .await
     }
 
     #[napi]
@@ -542,98 +549,155 @@ impl DyPlayback {
 }
 
 #[napi]
-impl Dy {
+pub struct DyCollection {
+    inner: RustDyCollection,
+}
+
+#[napi]
+pub struct DyCollectionSubscription {
+    inner: RustDySubscription,
+}
+
+#[napi]
+impl DyCollectionSubscription {
     #[napi]
-    pub async fn open_playback(
-        &self,
-        endpoint_id: String,
-        video_id: String,
-        cache_directory: Option<String>,
-    ) -> Result<DyPlayback> {
-        let inner = self
-            .inner
-            .open_cached_playback(
-                &endpoint_id,
-                &video_id,
-                cache_directory.as_deref().map(std::path::Path::new),
-            )
-            .await
-            .map_err(|error| Error::from_reason(error.to_string()))?;
-        Ok(DyPlayback { inner })
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+fn subscribe_dy<T: Serialize + 'static>(
+    changed: Function<'_, Value, ()>,
+    subscribe: impl FnOnce(Box<dyn FnMut(T) -> bool + Send>) -> RustDySubscription,
+) -> Result<DyCollectionSubscription> {
+    let changed = changed
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .weak::<true>()
+        .build()?;
+    Ok(DyCollectionSubscription {
+        inner: subscribe(Box::new(move |value| {
+            js_value(value).is_ok_and(|value| changed.call(value, NonBlocking) == Status::Ok)
+        })),
+    })
+}
+
+#[napi]
+impl DyCollection {
+    #[napi(ts_return_type = "DyCollectionSnapshot")]
+    pub fn snapshot(&self) -> Result<Value> {
+        js_value(self.inner.snapshot())
     }
 
-    #[napi(
-        ts_args_type = "endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void"
-    )]
-    pub fn search(
-        &self,
-        endpoint_id: String,
-        query: String,
-        page: u32,
-        on_success: Function<'_, Value, ()>,
-        on_error: Function<'_, Value, ()>,
-    ) -> Result<()> {
-        let dy = self.inner.clone();
-        forward_request(
-            async move { dy.search(&endpoint_id, &query, page).await },
-            on_success,
-            on_error,
-        )
+    #[napi(ts_args_type = "changed: (snapshot: DyCollectionSnapshot) => void")]
+    pub fn subscribe(&self, changed: Function<'_, Value, ()>) -> Result<DyCollectionSubscription> {
+        subscribe_dy(changed, |changed| self.inner.subscribe(changed))
     }
 
-    #[napi(
-        ts_args_type = "endpointId: string, videoId: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void"
-    )]
-    pub fn thumbnail(
-        &self,
-        endpoint_id: String,
-        video_id: String,
-        on_success: Function<'_, Uint8Array, ()>,
-        on_error: Function<'_, Value, ()>,
-    ) -> Result<()> {
-        let on_success = on_success
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .weak::<true>()
-            .build()?;
-        let on_error = on_error
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .weak::<true>()
-            .build()?;
-        let dy = self.inner.clone();
-        spawn(async move {
-            match dy.thumbnail(&endpoint_id, &video_id).await {
-                Ok(bytes) => {
-                    on_success.call(Uint8Array::new(bytes), NonBlocking);
-                }
-                Err(error) => {
-                    if let Ok(value) = js_value(error) {
-                        on_error.call(value, NonBlocking);
-                    }
-                }
-            }
-        });
+    #[napi(ts_args_type = "viewport: DyViewport")]
+    pub fn set_viewport(&self, viewport: Value) -> Result<()> {
+        self.inner.set_viewport(
+            serde_json::from_value(viewport)
+                .map_err(|error| Error::from_reason(error.to_string()))?,
+        );
         Ok(())
     }
 
-    #[napi(
-        ts_args_type = "endpointId: string, path: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void"
-    )]
-    pub fn start_download(
-        &self,
-        endpoint_id: String,
-        path: String,
-        video_id: String,
-        on_success: Function<'_, Value, ()>,
-        on_error: Function<'_, Value, ()>,
-    ) -> Result<()> {
-        let dy = self.inner.clone();
-        forward_request(
-            async move { dy.start_download(&endpoint_id, &path, &video_id).await },
-            on_success,
-            on_error,
-        )
+    #[napi]
+    pub fn forward_scroll(&self) {
+        self.inner.forward_scroll();
+    }
+
+    #[napi]
+    pub fn settle(&self) -> Result<()> {
+        self.inner.settle().map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.set_enabled(enabled);
+    }
+
+    #[napi]
+    pub fn set_favorite(&self, favorite: bool) -> Result<()> {
+        self.inner
+            .set_favorite(favorite)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn retry(&self) {
+        self.inner.retry();
+    }
+}
+
+#[napi]
+impl Dy {
+    #[napi(ts_return_type = "DyCollectionsSnapshot")]
+    pub fn collections(&self) -> Result<Value> {
+        js_value(self.inner.collections())
+    }
+
+    #[napi(ts_args_type = "key: DyCollectionKey")]
+    pub fn open_collection(&self, key: Value) -> Result<DyCollection> {
+        self.inner
+            .open_collection(
+                serde_json::from_value(key)
+                    .map_err(|error| Error::from_reason(error.to_string()))?,
+            )
+            .map(|inner| DyCollection { inner })
+            .map_err(Error::from_reason)
+    }
+
+    #[napi(ts_args_type = "changed: () => void")]
+    pub fn subscribe(&self, changed: Function<'_, Value, ()>) -> Result<DyCollectionSubscription> {
+        subscribe_dy(changed, |changed| self.inner.subscribe(changed))
+    }
+
+    #[napi]
+    pub fn online(&self) -> bool {
+        self.inner.online()
+    }
+
+    #[napi]
+    pub async fn open_playback(&self, video_id: String) -> Result<DyPlayback> {
+        self.inner
+            .open_playback(&video_id)
+            .await
+            .map(|inner| DyPlayback { inner })
+            .map_err(Error::from_reason)
+    }
+
+    #[napi(ts_return_type = "DyOfflineLibrary")]
+    pub fn offline_videos(&self) -> Result<Value> {
+        js_value(self.inner.offline_videos())
+    }
+
+    #[napi]
+    pub fn import_downloads(&self, contents: String) -> Result<()> {
+        self.inner
+            .import_downloads(&contents)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn download(&self, id: String) -> Result<()> {
+        self.inner.download(&id).map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn retry_download(&self, id: String) -> Result<()> {
+        self.inner.retry_download(&id).map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn cancel_download(&self, id: String) {
+        self.inner.cancel_download(&id);
+    }
+
+    #[napi]
+    pub fn delete_download(&self, id: String) -> Result<()> {
+        self.inner.delete_download(&id).map_err(Error::from_reason)
     }
 }
 

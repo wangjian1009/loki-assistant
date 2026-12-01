@@ -11,7 +11,18 @@ use crate::{
     service_proxy::ServiceProxy,
 };
 
+mod cache;
+#[cfg(target_env = "ohos")]
+mod cache_ohos;
+mod collections;
+mod downloads;
 mod playback;
+pub use cache::LocalVideo;
+pub use collections::{
+    Collection, CollectionKey, CollectionSnapshot, CollectionsSnapshot, DyLibrary, DySubscription,
+    Viewport,
+};
+pub use downloads::OfflineLibrary;
 pub use playback::Playback;
 
 #[derive(Clone)]
@@ -26,11 +37,13 @@ pub struct SearchPage {
     pub items: Vec<Video>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Video {
     pub id: String,
     pub title: String,
     pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
     pub duration_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -73,6 +86,22 @@ impl Dy {
                 value: page.to_string(),
             },
         ];
+        Ok(self.proxy.request(generation, request).await?.data)
+    }
+
+    pub async fn author_videos(
+        &self,
+        endpoint: &str,
+        author_id: &str,
+        page: u32,
+    ) -> Result<SearchPage, ResponsError> {
+        let author = parse_video_id(author_id).ok_or(InvalidRequestReason::InvalidPath)?;
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let mut request = ServiceRequest::get(format!("/dy/authors/{author}/videos"));
+        request.query.push(QueryParameter {
+            name: "page".into(),
+            value: page.to_string(),
+        });
         Ok(self.proxy.request(generation, request).await?.data)
     }
 

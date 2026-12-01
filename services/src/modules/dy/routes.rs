@@ -16,8 +16,8 @@ use uuid::Uuid;
 use super::{
     DyService,
     protocol::{
-        Accepted, Download, EncodedImage, Error, PlaylistReply, Reply, SearchPage, SearchQuery,
-        SegmentQuery, SegmentReply, valid_id,
+        Accepted, Download, EncodedImage, Error, PageQuery, PlaylistReply, Reply, SearchPage,
+        SearchQuery, SegmentQuery, SegmentReply, valid_id,
     },
 };
 use crate::{
@@ -144,6 +144,38 @@ async fn search(
 #[loki_api(
     module = "dy",
     mount = "DyRoutes",
+    id = "author-videos",
+    method = "GET",
+    path = "/dy/authors/{author_id}/videos",
+    access = "paired",
+    summary = "分页读取博主视频",
+    description = "按博主 ID 从 Dy 读取一页视频。"
+)]
+async fn author_videos(
+    State(service): State<DyRoutes>,
+    peer: Option<Extension<AuthenticatedPeer>>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<Reply<SearchPage>>, Response> {
+    let Path(author_id) = path.map_err(|_| invalid_request())?;
+    let Query(query) = query.map_err(|_| invalid_request())?;
+    let page = query.page.unwrap_or(1);
+    if page == 0 {
+        return Err(invalid_request());
+    }
+    let author_id = parse_id(&author_id)?;
+    let peer = peer.map(|Extension(peer)| peer.endpoint_id());
+    let page = service
+        .dy
+        .author_videos(peer, author_id, page)
+        .await
+        .map_err(error_response)?;
+    Ok(Json(page.into()))
+}
+
+#[loki_api(
+    module = "dy",
+    mount = "DyRoutes",
     id = "thumbnail",
     method = "GET",
     path = "/dy/media/{id}/thumb",
@@ -160,7 +192,7 @@ async fn thumbnail(
     let peer = peer.map(|Extension(peer)| peer.endpoint_id());
     let image = service
         .dy
-        .thumbnail(peer, video_id(&id)?)
+        .thumbnail(peer, parse_id(&id)?)
         .await
         .map_err(error_response)?;
     if peer.is_some() {
@@ -192,7 +224,7 @@ async fn thumbnail(
 )]
 async fn watch(id: Result<Path<String>, PathRejection>) -> Result<Response, Response> {
     let Path(id) = id.map_err(|_| invalid_request())?;
-    let id = video_id(&id)?;
+    let id = parse_id(&id)?;
 
     let page = format!(
         "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Dy 视频</title>\
@@ -224,7 +256,7 @@ async fn playlist(
     let peer = peer.map(|Extension(peer)| peer.endpoint_id());
     let playlist = service
         .dy
-        .playlist(peer, video_id(&id)?)
+        .playlist(peer, parse_id(&id)?)
         .await
         .map_err(error_response)?;
     if peer.is_some() {
@@ -273,7 +305,7 @@ async fn segment(
     }
     let data = service
         .dy
-        .segment(peer, video_id(&id)?, session, index)
+        .segment(peer, parse_id(&id)?, session, index)
         .await
         .map_err(error_response)?;
     if peer.is_some() {
@@ -347,7 +379,7 @@ fn invalid_range(total: usize) -> Response {
     reply
 }
 
-fn video_id(value: &str) -> Result<u64, Response> {
+fn parse_id(value: &str) -> Result<u64, Response> {
     value
         .parse::<u64>()
         .ok()
@@ -371,7 +403,7 @@ async fn download(
     body: Result<Json<Download>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Reply<Accepted>>), Response> {
     let Json(Download { id }) = body.map_err(|_| invalid_request())?;
-    let video_id = video_id(&id)?;
+    let video_id = parse_id(&id)?;
     let owner = DownloadOwner::from_extensions(&extensions);
     let url = service.dy.media(video_id).await.map_err(error_response)?;
     let source = DownloadSource {
@@ -479,6 +511,25 @@ mod tests {
 
     use super::*;
     use crate::modules::config::service::ConfigService;
+
+    #[tokio::test]
+    async fn author_videos_rejects_invalid_ids_and_pages() {
+        let service = DyService::new(Arc::new(ConfigService::from_registry()));
+        let router = service.router(DownloadService::new());
+        for path in [
+            "/dy/authors/0/videos",
+            "/dy/authors/abc/videos",
+            "/dy/authors/456/videos?page=0",
+            "/dy/authors/456/videos?page=invalid",
+        ] {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["error"]["code"], "invalid-request");
+        }
+    }
 
     #[tokio::test]
     async fn playback_rewrites_a_protected_playlist_and_serves_decrypted_ranges() {

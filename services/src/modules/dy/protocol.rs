@@ -26,6 +26,11 @@ pub(super) struct SearchQuery {
     pub page: Option<u32>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct PageQuery {
+    pub page: Option<u32>,
+}
+
 #[derive(Serialize)]
 pub(super) struct SearchPage {
     pub page: u32,
@@ -38,6 +43,8 @@ pub(super) struct Video {
     pub id: String,
     pub title: String,
     pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
     pub duration_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<VideoCategory>,

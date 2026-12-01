@@ -166,14 +166,36 @@ impl DyService {
         keyword: String,
         page: u32,
     ) -> Result<SearchPage, Error> {
-        let (mut result, epoch) = self
+        let (result, epoch) = self
             .authorized(|upstream, session| {
                 let keyword = keyword.clone();
                 async move { upstream.search(&session, &keyword, page).await }
             })
             .await?;
-        Ok(self
-            .account
+        Ok(self.cache_list_thumbnails(peer, result, epoch).await)
+    }
+
+    pub(super) async fn author_videos(
+        &self,
+        peer: Option<EndpointId>,
+        author_id: u64,
+        page: u32,
+    ) -> Result<SearchPage, Error> {
+        let (result, epoch) = self
+            .authorized(|upstream, session| async move {
+                upstream.author_videos(&session, author_id, page).await
+            })
+            .await?;
+        Ok(self.cache_list_thumbnails(peer, result, epoch).await)
+    }
+
+    async fn cache_list_thumbnails(
+        &self,
+        peer: Option<EndpointId>,
+        mut result: SearchPage,
+        epoch: u64,
+    ) -> SearchPage {
+        self.account
             .call(move |state| {
                 for item in &mut result.items {
                     let sources = std::mem::take(&mut item.thumbnail_sources);
@@ -186,7 +208,7 @@ impl DyService {
                 }
                 result
             })
-            .await)
+            .await
     }
 
     pub(super) async fn media(&self, id: u64) -> Result<Url, Error> {
