@@ -1,16 +1,13 @@
 import { fileUri } from '@kit.CoreFileKit'
-import { image } from '@kit.ImageKit'
 import { DyVideo } from 'liblokiworkspace.so'
 import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT,
   SURFACE, TOUCH_SIZE } from './DyPage'
 
 export interface DyVideoRow {
   video: DyVideo
-  cover?: image.PixelMap
   thumbnailPath?: string
   previewState?: string
-  category?: string
-  playCount?: number
+  playbackError?: string
   state?: string
   failed?: boolean
   received?: number
@@ -24,6 +21,15 @@ function durationText(seconds: number): string {
   return minutes + ':' + String(remaining).padStart(2, '0')
 }
 
+function categoryText(category?: string): string {
+  switch (category) {
+    case 'vip': return 'VIP'
+    case 'coins': return '金币'
+    case 'exclusive': return '专属'
+    default: return ''
+  }
+}
+
 function playCountText(count: number): string {
   if (count >= 100_000_000) return (count / 100_000_000).toFixed(1).replace(/\.0$/, '') + ' 亿'
   if (count >= 10_000) return (count / 10_000).toFixed(1).replace(/\.0$/, '') + ' 万'
@@ -35,6 +41,7 @@ export struct DyLibraryScreen {
   @Prop rows: DyVideoRow[] = []
   @Prop initialIndex: number = 0
   onOpen: (row: DyVideoRow) => void = () => {}
+  onPlaybackError: (row: DyVideoRow) => void = () => {}
   onAction: (row: DyVideoRow) => void = () => {}
   onAuthor: (video: DyVideo) => void = () => {}
   onVisible: (first: number, last: number) => void = () => {}
@@ -49,11 +56,24 @@ export struct DyLibraryScreen {
 
   @Builder
   private card(row: DyVideoRow) {
+    Stack({ alignContent: Alignment.TopStart }) {
+      this.cardContent(row)
+      if (row.playbackError) {
+        Button({ type: ButtonType.Normal }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_circle')).fontSize(16).fontColor([ERROR_TEXT])
+            .padding(4).borderRadius(4).backgroundColor('#D0111318')
+        }.width(TOUCH_SIZE).height(TOUCH_SIZE).padding({ left: 4, top: 4 }).align(Alignment.TopStart)
+          .backgroundColor(Color.Transparent).accessibilityText('查看播放错误')
+          .onClick(() => { this.onPlaybackError(row) })
+      }
+    }.width('100%').borderRadius(PANEL_RADIUS).clip(true)
+  }
+
+  @Builder
+  private cardContent(row: DyVideoRow) {
     Column() {
       Stack({ alignContent: Alignment.BottomEnd }) {
-        if (row.cover) {
-          Image(row.cover).width('100%').height('100%').objectFit(ImageFit.Cover)
-        } else if (row.thumbnailPath) {
+        if (row.thumbnailPath) {
           Image(fileUri.getUriFromPath(row.thumbnailPath)).width('100%').height('100%').objectFit(ImageFit.Cover)
         } else {
           Column({ space: 2 }) {
@@ -66,16 +86,16 @@ export struct DyLibraryScreen {
           }.width('100%').height('100%').justifyContent(FlexAlign.Center)
         }
         Column() {
-          if (row.category) {
+          if (categoryText(row.video.category)) {
             Row() {
               Blank()
-              this.coverBadge(row.category, ACCENT)
+              this.coverBadge(categoryText(row.video.category), ACCENT)
             }.width('100%')
           }
           Blank()
           Row() {
-            if (row.playCount !== undefined) {
-              this.coverBadge('▶ ' + playCountText(row.playCount), '#FFFFFF')
+            if (row.video.play_count !== undefined) {
+              this.coverBadge('▶ ' + playCountText(row.video.play_count), '#FFFFFF')
             }
             Blank()
             if (row.video.duration_seconds !== null) {
@@ -105,8 +125,7 @@ export struct DyLibraryScreen {
         }
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-    }.width('100%').backgroundColor(SURFACE)
-      .borderRadius(PANEL_RADIUS).clip(true).onClick(() => { this.onOpen(row) })
+    }.width('100%').backgroundColor(SURFACE).onClick(() => { this.onOpen(row) })
       .accessibilityDescription(row.failed ? '点击重试，左滑显示删除' : row.action ? '点击播放，左滑显示' + row.action : '点击播放')
   }
 
@@ -130,8 +149,8 @@ export struct DyLibraryScreen {
           edgeEffect: SwipeEdgeEffect.None
         })
       }, (row: DyVideoRow) => JSON.stringify([row.video.id, row.video.title, row.video.author,
-        row.video.duration_seconds, !!row.cover, row.thumbnailPath, row.previewState, row.category, row.playCount, row.state,
-        row.received, row.total, row.action]))
+        row.video.duration_seconds, row.video.category, row.video.play_count, row.thumbnailPath, row.previewState,
+        row.playbackError, row.state, row.received, row.total, row.action]))
     }.width('100%').layoutWeight(1).lanes(2, CONTENT_GAP).scrollBar(BarState.Auto)
       .onScrollIndex((first, last) => { this.onVisible(first, last) })
       .onScrollStop(() => { this.onSettled() })

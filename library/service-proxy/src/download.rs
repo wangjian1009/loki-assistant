@@ -9,7 +9,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
-use tokio::sync::oneshot;
+use tokio::{
+    sync::{oneshot, watch},
+    time::{Instant as TokioInstant, sleep_until},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -23,6 +26,8 @@ use crate::{
 const MAX_BLOCK: usize = 512 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(350);
 const RETRY_LIMIT: Duration = Duration::from_secs(90);
+const DOWNLOAD_BYTES_PER_SECOND: u64 = 2 * 1024 * 1024;
+const PLAYBACK_DOWNLOAD_BYTES_PER_SECOND: u64 = 256 * 1024;
 
 #[derive(Clone)]
 pub struct Download {
@@ -166,6 +171,26 @@ fn is_retryable(error: &ResponsError) -> bool {
         | NetworkReason::ReceiveFailed | NetworkReason::RequestTimeout))
 }
 
+async fn wait_for_download_slot(
+    active_playbacks: &mut watch::Receiver<usize>,
+    previous_block: TokioInstant,
+    previous_bytes: usize,
+) {
+    loop {
+        let limit = if *active_playbacks.borrow_and_update() > 0 {
+            PLAYBACK_DOWNLOAD_BYTES_PER_SECOND
+        } else {
+            DOWNLOAD_BYTES_PER_SECOND
+        };
+        let interval = Duration::from_secs_f64(previous_bytes as f64 / limit as f64);
+        tokio::select! {
+            biased;
+            Ok(()) = active_playbacks.changed() => {},
+            _ = sleep_until(previous_block + interval) => return,
+        }
+    }
+}
+
 impl Download {
     pub fn new(proxy: Arc<ServiceProxy>) -> Self {
         Self { proxy }
@@ -242,7 +267,10 @@ impl Download {
         let mut received = 0_u64;
         let mut index = 0_u64;
         let mut last_size = metadata.block_size;
+        let mut active_playbacks = self.proxy.active_playbacks.subscribe();
+        let mut previous_block = TokioInstant::now();
         loop {
+            wait_for_download_slot(&mut active_playbacks, previous_block, last_size).await;
             let request = BlockRequest {
                 block_index: index,
                 ack_through: index.checked_sub(1),
@@ -273,6 +301,7 @@ impl Download {
                         return Err(invalid_response());
                     }
                     last_size = byte_count;
+                    previous_block = TokioInstant::now();
                     index = index.checked_add(1).ok_or_else(invalid_response)?;
                     progress(DownloadProgress {
                         received_bytes: received,
@@ -350,5 +379,34 @@ impl Download {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_active_playback_reduces_the_rate_until_it_closes() {
+        let (playbacks, mut active_playbacks) = watch::channel(0);
+        let previous_block = TokioInstant::now();
+        let slot = wait_for_download_slot(&mut active_playbacks, previous_block, MAX_BLOCK);
+        tokio::pin!(slot);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut slot)
+                .await
+                .is_err()
+        );
+        playbacks.send_replace(1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), &mut slot)
+                .await
+                .is_err()
+        );
+        playbacks.send_replace(0);
+        tokio::time::timeout(Duration::from_millis(500), &mut slot)
+            .await
+            .unwrap();
     }
 }

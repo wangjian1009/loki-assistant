@@ -1,4 +1,5 @@
 import { fileIo } from '@kit.CoreFileKit'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { media } from '@kit.MediaKit'
 import { ACCENT, ACCENT_TEXT, META_SIZE, PAGE_INSET, PAGE_MAX_WIDTH, PRIMARY_TEXT,
   SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from './DyPage'
@@ -19,7 +20,8 @@ export struct DyPlayer {
   @Prop path: string
   @Prop title: string = ''
   onClose: () => void = () => {}
-  onError: () => void = () => {}
+  onStarted: () => void = () => {}
+  onError: (message: string) => void = () => {}
   @State private state: media.AVPlayerState = 'idle'
   @State private duration: number = 0
   @State private elapsed: number = 0
@@ -29,6 +31,7 @@ export struct DyPlayer {
   private player?: media.AVPlayer
   private file?: fileIo.File
   private closed: boolean = false
+  private failed: boolean = false
 
   private async load(): Promise<void> {
     try {
@@ -40,14 +43,16 @@ export struct DyPlayer {
       this.player = player
       const surfaceId = this.surface.getXComponentSurfaceId()
       player.on('stateChange', state => {
-        if (this.closed) return
+        if (this.closed || this.failed) return
         this.state = state
         if (state === 'initialized') {
           player.surfaceId = surfaceId
-          player.prepare().catch(() => { this.fail() })
+          player.prepare().catch((error: BusinessError) => { this.fail(error) })
         } else if (state === 'prepared') {
           this.duration = Math.max(0, player.duration)
-          player.play().catch(() => { this.fail() })
+          player.play().catch((error: BusinessError) => { this.fail(error) })
+        } else if (state === 'playing') {
+          this.onStarted()
         } else if (state === 'completed') {
           this.elapsed = this.duration
         }
@@ -58,20 +63,23 @@ export struct DyPlayer {
       player.on('timeUpdate', position => {
         if (!this.closed && this.state !== 'completed') this.elapsed = position
       })
-      player.on('error', () => { this.fail() })
+      player.on('error', error => { this.fail(error) })
       if (this.path.startsWith('http://127.0.0.1:')) {
         await player.setMediaSource(media.createMediaSourceWithUrl(this.path))
       } else {
         this.file = fileIo.openSync(this.path, fileIo.OpenMode.READ_ONLY)
         player.fdSrc = { fd: this.file.fd, offset: 0, length: fileIo.statSync(this.file.fd).size }
       }
-    } catch (_) {
-      this.fail()
+    } catch (error) {
+      this.fail(error as BusinessError)
     }
   }
 
-  private fail(): void {
-    if (!this.closed) this.onError()
+  private fail(error: BusinessError): void {
+    if (this.closed || this.failed) return
+    this.failed = true
+    const message = error.message || '播放器无法继续播放。'
+    this.onError(error.code ? `${message}\n错误码 ${error.code}` : message)
   }
 
   private async togglePlayback(): Promise<void> {
@@ -80,8 +88,8 @@ export struct DyPlayer {
       if (!player) return
       if (this.state === 'playing') await player.pause()
       else await player.play()
-    } catch (_) {
-      this.fail()
+    } catch (error) {
+      this.fail(error as BusinessError)
     }
   }
 

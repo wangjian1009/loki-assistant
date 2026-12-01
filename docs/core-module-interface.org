@@ -202,6 +202,8 @@ impl SseEvent for SyncEvent {
 
 ~dy~ 注册搜索、缩略图、HLS 播放列表、分片和下载发起接口，声明 ~access = "paired"~ 。 ~GET /dy/media/{id}/watch~ 提供本机播放页，声明 ~access = "local"~ 。services 按需读取本机配置并登录 Dy。HLS 会话按本机或绑定设备身份隔离，媒体分片由 Dy 解密。本机 HTTP 返回原生媒体响应，配对通道使用 JSON。下载响应包含通用下载标识。 [[file:dy-http-interface.org][Dy 服务协议]]
 
+~GET /dy/search~ 的视频条目可包含 ~category~ 和 ~play_count~ ，供客户端展示 VIP、金币或专属分类以及播放量。 [[file:dy-http-interface.org::*搜索][Dy 搜索响应]]
+
 ** 通用分块下载
 
 ~download~ 注册状态查询和取块接口，声明 ~access = "paired"~ 。业务模块提供经过权限校验的流，客户端使用业务返回的下载标识按块读取。每个请求由 services 校验对应的下载所有者。 [[file:download-transfer.org][通用下载模块协议]]

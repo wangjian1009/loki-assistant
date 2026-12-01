@@ -13,7 +13,7 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::protocol::{Error, SearchPage, Video, valid_id};
+use super::protocol::{Error, SearchPage, Video, VideoCategory, valid_id};
 
 const API_ROOT: &str = "https://api5.bf73s86z.cc/api.php";
 const PAGE_SIZE: usize = 15;
@@ -482,6 +482,15 @@ fn search_page(data: &Value, page: u32) -> Result<SearchPage, Error> {
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned),
                 duration_seconds: row["duration"].as_u64(),
+                category: match row["is_free"].as_u64() {
+                    Some(1) => Some(VideoCategory::Vip),
+                    Some(2) => Some(VideoCategory::Coins),
+                    Some(3) => Some(VideoCategory::Exclusive),
+                    _ => None,
+                },
+                play_count: row["rating"]
+                    .as_u64()
+                    .or_else(|| row["rating"].as_str()?.parse().ok()),
                 thumbnail_sources: cover_urls(&row["cover_thumb_url"]),
                 download_path: "/dy/download",
             })
@@ -707,8 +716,11 @@ pub(super) mod tests {
                         "title":"旅程",
                         "cover_thumb_url": "{\"ori\":\"https://new2.qnlycc.cn/original.webp\",\"360\":\"https://new2.qnlycc.cn/360.webp\"}",
                         "duration": 95,
+                        "is_free": 1,
+                        "rating": 12600,
                         "user":{"nickname":"作者"}
-                    }]}})
+                    }, {"id":124,"is_free":2,"rating":0}, {"id":125,"is_free":3,"rating":"321"},
+                        {"id":126,"is_free":4,"rating":-1}, {"id":127}]}})
                 }
                 "/api/mv/detail" if request["id"] == 123 => {
                     assert_eq!(request["token"], "fixture-token");
@@ -747,6 +759,17 @@ pub(super) mod tests {
         assert_eq!(page.page, 2);
         assert_eq!(page.items[0].id, "123");
         assert_eq!(page.items[0].download_path, "/dy/download");
+        let response = serde_json::to_value(&page).unwrap();
+        assert_eq!(response["items"][0]["category"], "vip");
+        assert_eq!(response["items"][1]["category"], "coins");
+        assert_eq!(response["items"][2]["category"], "exclusive");
+        assert!(response["items"][3].get("category").is_none());
+        assert!(response["items"][4].get("category").is_none());
+        assert_eq!(response["items"][0]["play_count"], 12600);
+        assert_eq!(response["items"][1]["play_count"], 0);
+        assert_eq!(response["items"][2]["play_count"], 321);
+        assert!(response["items"][3].get("play_count").is_none());
+        assert!(response["items"][4].get("play_count").is_none());
         assert_eq!(
             page.items[0]
                 .thumbnail_sources

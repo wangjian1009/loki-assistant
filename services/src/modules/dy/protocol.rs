@@ -39,9 +39,21 @@ pub(super) struct Video {
     pub title: String,
     pub author: Option<String>,
     pub duration_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<VideoCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
     #[serde(skip)]
     pub thumbnail_sources: Vec<reqwest::Url>,
     pub download_path: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum VideoCategory {
+    Vip,
+    Coins,
+    Exclusive,
 }
 
 #[derive(Deserialize)]

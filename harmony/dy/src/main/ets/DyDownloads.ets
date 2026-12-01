@@ -1,6 +1,5 @@
 import { common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
-import { image } from '@kit.ImageKit'
 import { Download, DownloadError, DownloadHandle, DownloadedFile, Dy, DyDownloadTicket, DyVideo } from
   'liblokiworkspace.so'
 import { DyPendingVideo, DyStorage } from './DyStorage'
@@ -47,7 +46,6 @@ export function downloadSize(bytes: number): string {
 
 export class DyDownloads {
   private readonly listeners: Set<(state: DownloadQueueState) => void> = new Set()
-  private readonly covers: Map<string, image.PixelMap> = new Map()
   private readonly storage: DyStorage
   private readonly store: preferences.Preferences
   private tasks: DyDownloadTask[] = []
@@ -95,11 +93,10 @@ export class DyDownloads {
     this.connection = undefined
   }
 
-  enqueue(video: DyVideo, endpoint: string, cover?: image.PixelMap): void {
+  enqueue(video: DyVideo, endpoint: string): void {
     if (!endpoint || !/^\d+$/.test(video.id)) return
     const existing = this.tasks.find(task => task.video.id === video.id)
     if (existing && existing.status !== 'completed' && existing.status !== 'failed') return
-    if (cover) this.covers.set(video.id, cover)
     this.tasks = [...this.tasks.filter(task => task.video.id !== video.id),
       { video, endpoint, status: 'queued', received: 0 }]
     this.publish(true)
@@ -114,7 +111,6 @@ export class DyDownloads {
     const task = this.tasks.find(item => item.video.id === id)
     if (task && task.status !== 'completed' && task.status !== 'failed' && task.status !== 'queued') return
     this.storage.deleteDownload(id)
-    this.covers.delete(id)
     this.tasks = this.tasks.filter(item => item.video.id !== id)
     this.publish(true)
   }
@@ -158,8 +154,6 @@ export class DyDownloads {
 
   private async run(task: DyDownloadTask, connection: DownloadConnection): Promise<void> {
     const id = task.video.id
-    const cover = this.covers.get(id)
-    this.covers.delete(id)
     let stage: DyPendingVideo | undefined
     try {
       this.update(withStatus(task, 'starting'))
@@ -183,7 +177,7 @@ export class DyDownloads {
       })
       this.handle = undefined
       this.update(withStatus(task, 'saving', file.bytes_written))
-      await this.storage.complete(stage, task.video, cover)
+      await this.storage.complete(stage, task.video)
       this.update(withStatus(task, 'completed', file.bytes_written))
     } catch (error) {
       if (stage) this.storage.discard(stage)

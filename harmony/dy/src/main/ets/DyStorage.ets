@@ -12,6 +12,8 @@ interface DyInfo {
   title: string
   author: string | null
   duration_seconds: number | null
+  category?: string
+  play_count?: number
   cached_at?: number
   downloaded_at?: number
   playback_at?: number
@@ -42,25 +44,22 @@ function removeEntry(directory: string): void {
   }
 }
 
-async function writeThumbnail(video: string, destination: string, cover?: image.PixelMap): Promise<void> {
+async function writeThumbnail(video: string, destination: string): Promise<void> {
   let extracted: image.PixelMap | undefined
   let input: fileIo.File | undefined
   let generator: media.AVImageGenerator | undefined
   let packer: image.ImagePacker | undefined
   let output: fileIo.File | undefined
   try {
-    if (!cover) {
-      input = fileIo.openSync(video, fileIo.OpenMode.READ_ONLY)
-      generator = await media.createAVImageGenerator()
-      generator.fdSrc = { fd: input.fd }
-      extracted = await generator.fetchFrameByTime(0, media.AVImageQueryOptions.AV_IMAGE_QUERY_CLOSEST_SYNC,
-        { width: 360 })
-    }
-    const frame = cover ?? extracted
-    if (!frame) return
+    input = fileIo.openSync(video, fileIo.OpenMode.READ_ONLY)
+    generator = await media.createAVImageGenerator()
+    generator.fdSrc = { fd: input.fd }
+    extracted = await generator.fetchFrameByTime(0, media.AVImageQueryOptions.AV_IMAGE_QUERY_CLOSEST_SYNC,
+      { width: 360 })
+    if (!extracted) return
     packer = image.createImagePacker()
     output = fileIo.openSync(destination, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY)
-    await packer.packToFile(frame, output.fd, { format: 'image/jpeg', quality: 85 })
+    await packer.packToFile(extracted, output.fd, { format: 'image/jpeg', quality: 85 })
   } catch (_) {
     throw new Error('无法生成视频缩略图')
   } finally {
@@ -116,7 +115,9 @@ export class DyStorage {
     const old = this.readInfo(directory, video.id)
     const now = Date.now()
     const info: DyInfo = { id: video.id, title: video.title, author: video.author,
-      duration_seconds: video.duration_seconds, cached_at: old?.cached_at ?? now, playback_at: now }
+      duration_seconds: video.duration_seconds, category: video.category ?? old?.category,
+      play_count: video.play_count ?? old?.play_count,
+      cached_at: old?.cached_at ?? now, playback_at: now }
     writeDyFile(directory + '/info.json', JSON.stringify(info))
     this.playing.set(video.id, (this.playing.get(video.id) ?? 0) + 1)
     return playback
@@ -205,17 +206,21 @@ export class DyStorage {
     const directory = this.cacheDirectory(video.id)
     const previous = this.readInfo(directory, video.id)
     const info: DyInfo = { id: video.id, title: video.title, author: video.author,
-      duration_seconds: video.duration_seconds, cached_at: now, playback_at: previous?.playback_at }
+      duration_seconds: video.duration_seconds, category: video.category ?? previous?.category,
+      play_count: video.play_count ?? previous?.play_count,
+      cached_at: now, playback_at: previous?.playback_at }
     writeDyFile(directory + '/info.json', JSON.stringify(info))
   }
 
-  cacheThumbnail(video: DyVideo, content: ArrayBuffer): void {
+  cacheThumbnail(video: DyVideo, content: ArrayBuffer): string | undefined {
     if (!/^\d+$/.test(video.id) || content.byteLength === 0) return
     const directory = this.cache + '/' + video.id
     const now = Date.now()
     if (!this.readInfo(directory, video.id)) this.cacheVideoInfo(video, now)
-    writeDyFile(directory + '/thumbnail', content)
+    const path = directory + '/thumbnail'
+    writeDyFile(path, content)
     if (!this.retainsPreview(video.id)) this.scheduleCleanup(now + CACHE_TTL_MS, now)
+    return path
   }
 
   previewThumbnail(id: string, now: number = Date.now()): string | undefined {
@@ -266,19 +271,20 @@ export class DyStorage {
     }
   }
 
-  async complete(stage: DyPendingVideo, video: DyVideo, cover?: image.PixelMap): Promise<void> {
+  async complete(stage: DyPendingVideo, video: DyVideo): Promise<void> {
     try {
       const cached = this.previewThumbnail(stage.id)
       const thumbnail = stage.directory + '/thumbnail.jpg'
       try {
         if (cached) fileIo.copyFileSync(cached, stage.directory + '/thumbnail')
-        else await writeThumbnail(stage.path, thumbnail, cover)
+        else await writeThumbnail(stage.path, thumbnail)
       } catch (_) {
         removeFileIfPresent(thumbnail)
       }
       if (!this.pending.has(stage.directory) || this.find(stage.id)) return
       const info: DyInfo = { id: stage.id, title: video.title, author: video.author,
-        duration_seconds: video.duration_seconds, downloaded_at: Date.now() }
+        duration_seconds: video.duration_seconds, category: video.category, play_count: video.play_count,
+        downloaded_at: Date.now() }
       writeDyFile(stage.directory + '/info.json', JSON.stringify(info))
       fileIo.renameSync(stage.directory, this.data + '/' + stage.id)
       this.notify()
@@ -403,7 +409,8 @@ export class DyStorage {
   }
 
   private video(info: DyInfo): DyVideo {
-    return { id: info.id, title: info.title, author: info.author, duration_seconds: info.duration_seconds }
+    return { id: info.id, title: info.title, author: info.author, duration_seconds: info.duration_seconds,
+      category: info.category, play_count: info.play_count }
   }
 
   private cacheDirectory(id: string): string {

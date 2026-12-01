@@ -321,6 +321,8 @@ export interface DyVideo {
   title: string
   author: string | null
   duration_seconds: number | null
+  category?: string
+  play_count?: number
   download_path?: string | null
 }
 export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }

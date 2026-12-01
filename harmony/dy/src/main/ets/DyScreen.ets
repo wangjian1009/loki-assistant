@@ -1,6 +1,4 @@
 import { common } from '@kit.AbilityKit'
-import { fileIo } from '@kit.CoreFileKit'
-import { image } from '@kit.ImageKit'
 import { Download, Dy as NativeDy, DyPlayback, DySearchPage, DyVideo, ResponsError } from 'liblokiworkspace.so'
 import { DyLocalVideo, DyStorage, dyStorage } from './DyStorage'
 import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_INSET,
@@ -9,7 +7,7 @@ import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT
 import { DyPlayer } from './DyPlayer'
 import { DyLibraryScreen, DyVideoRow } from './DyLibraryScreen'
 import { DyDownloads, DyDownloadTask, downloadSize, dyDownloads } from './DyDownloads'
-import { dyTransferScheduler } from './DyTransferScheduler'
+import { dyTransferScheduler, PreviewJob } from './DyTransferScheduler'
 import { DyCollection, DyCollectionKind, DyCollectionTag, DyCollections, dyCollections, mergeDyVideos } from './DyCollections'
 
 export interface DyConnectionState {
@@ -29,7 +27,7 @@ export interface DyConnection {
 
 interface ResultRow {
   video: DyVideo
-  cover?: image.PixelMap
+  thumbnailPath?: string
   previewLoading?: boolean
 }
 
@@ -61,16 +59,19 @@ export struct DyScreen {
   @State private online: boolean = false
   @State private openingPlayback: boolean = false
   @State private playingTitle: string = ''
+  @State private playbackErrors: Map<string, string> = new Map()
   @State private localVideos: DyLocalVideo[] = []
   @State private endpoint: string = ''
   private submitted: string = ''
   private collectionKind: DyCollectionKind = 'keyword'
   private collectionStore?: DyCollections
   private visibleVideoId: string = ''
+  private firstVisible: number = 0
   private lastVisible: number = -1
   private coverRequested: Set<string> = new Set()
   private searchRevision: number = 0
   private playbackRevision: number = 0
+  private playingVideoId: string = ''
   private pageRevision: number = 0
   private observer?: DySubscription
   private module?: NativeDy
@@ -113,11 +114,13 @@ export struct DyScreen {
     }
     this.storage.collect()
     this.refreshLocalVideos()
+    this.refreshPreviewQueue()
     if (!this.observer) this.watch(++this.pageRevision)
   }
 
   private hide(): void {
     this.rememberPosition()
+    dyTransferScheduler.replacePreviews([])
     this.pageRevision++
     this.observer?.cancel()
     this.observer = undefined
@@ -148,7 +151,7 @@ export struct DyScreen {
         if (state.online && endpoint) this.downloads?.connect(endpoint, connection.module, connection.downloader)
         else this.downloads?.disconnect(endpoint)
         if (state.online && this.collectionOpen) {
-          this.prefetchCovers(Math.max(0, this.initialIndex - PREFETCH_ROWS), this.initialIndex + SEARCH_PAGE_SIZE)
+          this.refreshPreviewQueue()
           this.prefetchNext()
         }
       }, (message: string) => {
@@ -164,6 +167,7 @@ export struct DyScreen {
   private resetTarget(): void {
     this.playbackRevision++
     this.openingPlayback = false
+    this.playbackErrors = new Map()
     if (this.playback) this.playing = ''
     this.collectionOpen = false
   }
@@ -171,7 +175,10 @@ export struct DyScreen {
   private collectionOpenChanged(): void {
     if (this.collectionOpen) return
     this.rememberPosition()
+    this.playbackRevision++
+    this.openingPlayback = false
     this.searchRevision++
+    dyTransferScheduler.replacePreviews([])
     this.collectionId = ''
     this.collectionFavorite = false
     this.collectionName = ''
@@ -283,10 +290,11 @@ export struct DyScreen {
     this.rows = videos.map((video): ResultRow => ({ video }))
     this.visibleVideoId = resume ? entry?.position ?? '' : ''
     this.initialIndex = Math.max(0, videos.findIndex(video => video.id === this.visibleVideoId))
+    this.firstVisible = this.initialIndex
     this.lastVisible = this.initialIndex
     this.nextPage = resume ? entry?.next_page ?? (kind === 'keyword' ? 1 : 0) : 0
     this.collectionOpen = true
-    this.prefetchCovers(this.initialIndex, this.initialIndex + SEARCH_PAGE_SIZE)
+    this.refreshPreviewQueue()
   }
 
   private loadPage(page: number): void {
@@ -325,19 +333,20 @@ export struct DyScreen {
     const items = mergeDyVideos(this.rows.map(row => row.video), videos)
     this.rows = items.map((video): ResultRow => {
       const row = previous.get(video.id)
-      return { video, cover: row?.cover, previewLoading: row?.previewLoading }
+      return { video, thumbnailPath: row?.thumbnailPath, previewLoading: row?.previewLoading }
     })
     this.rememberItems(items, nextPage)
     this.storage?.cacheSearchResults(videos)
-    this.prefetchCovers(this.lastVisible, this.lastVisible + PREFETCH_ROWS)
+    this.refreshPreviewQueue()
   }
 
   private visibleRows(revision: number, first: number, last: number): void {
     if (revision !== this.listRevision || !this.collectionOpen || first < 0 || !this.rows[first]) return
     this.storage?.retainViewedPreviews(this.rows.slice(first, last + 1).map(row => row.video.id))
     this.visibleVideoId = this.rows[first].video.id
+    this.firstVisible = first
     this.lastVisible = last
-    this.prefetchCovers(first, last + PREFETCH_ROWS)
+    this.refreshPreviewQueue()
     this.prefetchNext()
   }
 
@@ -348,64 +357,46 @@ export struct DyScreen {
     }
   }
 
-  private prefetchCovers(first: number, last: number): void {
-    const revision = this.searchRevision
-    for (const row of this.rows.slice(Math.max(0, first), last + 1)) {
-      if (row.cover || this.coverRequested.has(row.video.id)) continue
-      this.coverRequested.add(row.video.id)
-      dyTransferScheduler.enqueuePreview(() => this.fetchCover(row.video, revision),
-        () => revision === this.searchRevision)
-    }
+  private previewRows(): ResultRow[] {
+    if (!this.visible || !this.collectionOpen || this.playing) return []
+    return this.rows.slice(this.firstVisible, this.lastVisible + PREFETCH_ROWS + 1)
   }
 
-  private async readCachedCover(id: string): Promise<image.PixelMap | undefined> {
-    try {
-      const path = this.storage?.previewThumbnail(id)
-      if (!path) return undefined
-      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY)
-      try {
-        const source = image.createImageSource(file.fd)
-        try {
-          return await source.createPixelMap()
-        } finally {
-          await source.release()
-        }
-      } finally {
-        fileIo.closeSync(file)
-      }
-    } catch (_) {
-      return undefined
+  private refreshPreviewQueue(): void {
+    const revision = this.searchRevision
+    const jobs: PreviewJob[] = []
+    for (const row of this.previewRows()) {
+      if (row.thumbnailPath || this.coverRequested.has(row.video.id)) continue
+      jobs.push({ run: () => this.fetchCover(row.video, revision),
+        isCurrent: () => revision === this.searchRevision && !this.coverRequested.has(row.video.id) })
     }
+    dyTransferScheduler.replacePreviews(jobs)
+  }
+
+  private canRequestPreview(id: string, revision: number): boolean {
+    if (revision !== this.searchRevision) return false
+    const wanted = this.previewRows().some(row => row.video.id === id)
+    if (wanted && !dyTransferScheduler.playbackActive()) return true
+    this.coverRequested.delete(id)
+    if (wanted) this.refreshPreviewQueue()
+    return false
   }
 
   private async fetchCover(video: DyVideo, revision: number): Promise<void> {
     const id = video.id
-    let cover: image.PixelMap | undefined
+    this.coverRequested.add(id)
+    let thumbnailPath: string | undefined
     let loading = false
     try {
-      cover = await this.readCachedCover(id)
+      thumbnailPath = this.storage?.previewThumbnail(id)
       const module = this.online ? this.module : undefined
-      if (!cover && module && revision === this.searchRevision) {
-        if (dyTransferScheduler.playbackActive()) {
-          dyTransferScheduler.enqueuePreview(() => this.fetchCover(video, revision),
-            () => revision === this.searchRevision)
-          return
-        }
+      if (!thumbnailPath && module && this.canRequestPreview(id, revision)) {
         this.updateCover(id, undefined, true)
         loading = true
         const bytes = await this.requestPreview(module, this.endpoint, id, revision)
-        if (!bytes) return
-        const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-        const source = image.createImageSource(buffer)
-        try {
-          cover = await source.createPixelMap()
-        } finally {
-          await source.release()
-        }
-        try {
-          this.storage?.cacheThumbnail(video, buffer)
-        } catch (_) {
-          // 封面仍可用于当前搜索结果。
+        if (bytes) {
+          const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+          thumbnailPath = this.storage?.cacheThumbnail(video, buffer)
         }
       }
     } catch (_) {
@@ -413,9 +404,7 @@ export struct DyScreen {
     } finally {
       if (revision === this.searchRevision) {
         if (!this.online) this.coverRequested.delete(id)
-        if (cover || loading) this.updateCover(id, cover, false)
-      } else if (cover) {
-        await cover.release()
+        if (thumbnailPath || loading) this.updateCover(id, thumbnailPath, false)
       }
     }
   }
@@ -429,7 +418,7 @@ export struct DyScreen {
           return
         }
         setTimeout(() => {
-          if (revision !== this.searchRevision || dyTransferScheduler.playbackActive()) {
+          if (!this.canRequestPreview(id, revision)) {
             resolve(undefined)
             return
           }
@@ -439,11 +428,11 @@ export struct DyScreen {
     })
   }
 
-  private updateCover(id: string, cover: image.PixelMap | undefined, loading: boolean): void {
+  private updateCover(id: string, thumbnailPath: string | undefined, loading: boolean): void {
     const index = this.rows.findIndex(row => row.video.id === id)
     if (index < 0) return
     const current = this.rows.slice()
-    current[index] = { video: current[index].video, cover, previewLoading: loading }
+    current[index] = { video: current[index].video, thumbnailPath, previewLoading: loading }
     this.rows = current
   }
 
@@ -469,16 +458,40 @@ export struct DyScreen {
   }
 
   private play(entry: DyLocalVideo): void {
-    this.actionError = ''
-    this.playingTitle = entry.video.title
-    this.playing = entry.path
+    this.showPlayer(entry.video, entry.path)
+  }
+
+  private showPlayer(video: DyVideo, path: string): void {
+    this.playingVideoId = video.id
+    this.playingTitle = video.title
+    this.playing = path
+  }
+
+  private setPlaybackError(id: string, message?: string): void {
+    if (!id || this.playbackErrors.get(id) === message) return
+    const errors = new Map(this.playbackErrors)
+    if (message) errors.set(id, message)
+    else errors.delete(id)
+    this.playbackErrors = errors
+  }
+
+  private showPlaybackError(row: DyVideoRow): void {
+    if (!row.playbackError) return
+    this.getUIContext().showAlertDialog({
+      title: '播放失败',
+      subtitle: row.video.title || '视频 ' + row.video.id,
+      message: row.playbackError,
+      confirm: { value: '确定', action: () => {} }
+    })
   }
 
   private playingChanged(): void {
     if (this.playing) {
       this.rememberPosition()
+      dyTransferScheduler.replacePreviews([])
       return
     }
+    this.playingVideoId = ''
     this.playback?.close()
     this.playback = undefined
     this.releasePlaybackPriority?.()
@@ -487,6 +500,7 @@ export struct DyScreen {
       this.releasePlaybackCache(this.playbackCacheId)
       this.playbackCacheId = undefined
     }
+    this.refreshPreviewQueue()
   }
 
   private releasePlaybackCache(id: string): void {
@@ -500,7 +514,7 @@ export struct DyScreen {
   private async playRemote(video: DyVideo): Promise<void> {
     const module = this.module
     if (!module || !this.online) {
-      this.actionError = '请连接电脑后播放'
+      this.setPlaybackError(video.id, '请连接电脑后播放。')
       return
     }
     if (this.openingPlayback) return
@@ -508,7 +522,6 @@ export struct DyScreen {
     this.openingPlayback = true
     const releasePriority = dyTransferScheduler.prioritizePlayback()
     let opened = false
-    this.actionError = ''
     let cacheDirectory: string | undefined
     try {
       cacheDirectory = this.storage?.beginPlayback(video)
@@ -526,11 +539,12 @@ export struct DyScreen {
       this.releasePlaybackPriority = releasePriority
       opened = true
       if (cacheDirectory) this.playbackCacheId = video.id
-      this.playingTitle = video.title
-      this.playing = playback.url()
+      this.showPlayer(video, playback.url())
     } catch (error) {
       if (cacheDirectory) this.releasePlaybackCache(video.id)
-      if (revision === this.playbackRevision) this.actionError = (error as Error).message || '无法打开在线视频'
+      if (revision === this.playbackRevision) {
+        this.setPlaybackError(video.id, (error as Error).message || '无法打开在线视频。')
+      }
     } finally {
       if (!opened) releasePriority()
       if (revision === this.playbackRevision) this.openingPlayback = false
@@ -542,16 +556,19 @@ export struct DyScreen {
       const local = this.localVideo(row.video.id)
       const task = this.downloadTask(row.video.id)
       const active = task && task.status !== 'failed' && task.status !== 'completed'
-      return { video: row.video, cover: row.cover, thumbnailPath: local?.thumbnailPath,
+      const thumbnailPath = row.thumbnailPath ?? local?.thumbnailPath
+      return { video: row.video, thumbnailPath,
+        playbackError: this.playbackErrors.get(row.video.id),
         state: local ? '已下载' : undefined,
-        previewState: !row.cover && !local?.thumbnailPath ? (row.previewLoading ? '预览下载中' : '预览未下载') : undefined,
+        previewState: !thumbnailPath ? (row.previewLoading ? '预览下载中' : '预览未下载') : undefined,
         action: !local && !active && this.online && this.downloads ? '下载' : undefined }
     })
   }
 
   private downloadedRows(): DyVideoRow[] {
     const rows: DyVideoRow[] = this.localVideos.map((entry: DyLocalVideo): DyVideoRow => ({
-      video: entry.video, thumbnailPath: entry.thumbnailPath, action: '删除'
+      video: entry.video, thumbnailPath: entry.thumbnailPath, action: '删除',
+      playbackError: this.playbackErrors.get(entry.video.id)
     }))
     for (const task of this.tasks) {
       if (task.status === 'completed' || this.localVideo(task.video.id)) continue
@@ -605,7 +622,7 @@ export struct DyScreen {
   private swipeAction(row: DyVideoRow): void {
     this.actionError = ''
     if (row.action === '下载') {
-      this.downloads?.enqueue(row.video, this.endpoint, row.cover)
+      this.downloads?.enqueue(row.video, this.endpoint)
       this.collectionOpen = false
       this.downloading = true
     } else if (row.action === '取消') {
@@ -669,6 +686,7 @@ export struct DyScreen {
       }
       if (this.downloadedRows().length) {
         DyLibraryScreen({ rows: this.downloadedRows(), onOpen: row => { this.openRow(row) },
+          onPlaybackError: row => { this.showPlaybackError(row) },
           onAction: row => { this.swipeAction(row) }, onAuthor: video => { this.selectAuthor(video) } })
       } else {
         Column() {
@@ -710,6 +728,7 @@ export struct DyScreen {
       if (this.rows.length > 0) {
         ForEach([this.listRevision], (revision: number) => {
           DyLibraryScreen({ rows: this.searchRows(), initialIndex: this.initialIndex, onOpen: row => { this.openRow(row) },
+            onPlaybackError: row => { this.showPlaybackError(row) },
             onAction: row => { this.swipeAction(row) }, onAuthor: video => { this.selectAuthor(video) },
             onVisible: (first, last) => { this.visibleRows(revision, first, last) },
             onSettled: () => { this.rememberPosition() } })
@@ -740,11 +759,10 @@ export struct DyScreen {
       if (this.playing) {
         DyPlayer({ path: this.playing, title: this.playingTitle,
           onClose: () => { this.playing = '' },
-          onError: () => {
-            const remote = this.playback !== undefined
+          onStarted: () => { this.setPlaybackError(this.playingVideoId) },
+          onError: message => {
+            this.setPlaybackError(this.playingVideoId, message)
             this.playing = ''
-            this.refreshLocalVideos()
-            this.actionError = remote ? '无法播放在线视频' : '无法播放离线视频'
           } })
       } else if (this.collectionOpen) {
         DyPage({ title: this.collectionName, detail: true, onBack: () => { this.collectionOpen = false },

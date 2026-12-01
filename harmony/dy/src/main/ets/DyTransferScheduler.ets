@@ -1,12 +1,12 @@
 const PREVIEW_LIMIT: number = 5
 
-interface PreviewJob {
+export interface PreviewJob {
   run: () => Promise<void>
   isCurrent: () => boolean
 }
 
 export class DyTransferScheduler {
-  private readonly previews: PreviewJob[] = []
+  private previews: PreviewJob[] = []
   private activePreviews: number = 0
   private playbacks: number = 0
   private readonly playbackEnded: Set<() => void> = new Set()
@@ -32,8 +32,8 @@ export class DyTransferScheduler {
     this.playbackEnded.add(listener)
   }
 
-  enqueuePreview(run: () => Promise<void>, isCurrent: () => boolean): void {
-    this.previews.push({ run, isCurrent })
+  replacePreviews(jobs: PreviewJob[]): void {
+    this.previews = jobs.slice()
     this.pumpPreviews()
   }
 

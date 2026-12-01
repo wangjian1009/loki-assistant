@@ -32,6 +32,10 @@ pub struct Video {
     pub title: String,
     pub author: Option<String>,
     pub duration_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_count: Option<u64>,
     pub download_path: Option<String>,
 }
 

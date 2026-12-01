@@ -17,6 +17,7 @@ use tokio::{
     fs,
     io::AsyncReadExt,
     net::TcpListener,
+    sync::watch,
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
@@ -51,6 +52,22 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+struct PlaybackPriority(watch::Sender<usize>);
+
+impl PlaybackPriority {
+    fn start(proxy: &ServiceProxy) -> Self {
+        let active = proxy.active_playbacks.clone();
+        active.send_modify(|count| *count += 1);
+        Self(active)
+    }
+}
+
+impl Drop for PlaybackPriority {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -89,6 +106,7 @@ impl Dy {
     ) -> Result<Playback, ResponsError> {
         let video = parse_video_id(id).ok_or(InvalidRequestReason::InvalidPath)?;
         let generation = self.proxy.bound_generation(endpoint)?;
+        let priority = PlaybackPriority::start(&self.proxy);
         let path = format!("/dy/media/{video}");
         let request = ServiceRequest::get(format!("{path}/index.m3u8"));
         let manifest = self
@@ -115,7 +133,10 @@ impl Dy {
             segments,
             cache,
         });
-        let task = tokio::spawn(serve(listener, stream));
+        let task = tokio::spawn(async move {
+            let _priority = priority;
+            serve(listener, stream).await;
+        });
         Ok(Playback {
             url: format!("http://127.0.0.1:{port}/{secret}/index.m3u8"),
             task,

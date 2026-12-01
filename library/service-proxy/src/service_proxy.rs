@@ -337,6 +337,7 @@ pub struct ServiceProxy {
     observer_added: Arc<Notify>,
     reconnect_requested: Arc<Notify>,
     local_network: watch::Sender<bool>,
+    pub(crate) active_playbacks: watch::Sender<usize>,
     cache: Mutex<Cache>,
 }
 
@@ -363,6 +364,7 @@ impl ServiceProxy {
             observer_added: Arc::new(Notify::new()),
             reconnect_requested: Arc::new(Notify::new()),
             local_network: watch::Sender::new(true),
+            active_playbacks: watch::Sender::new(0),
             cache: Mutex::new(Cache::default()),
         });
         let worker = Arc::downgrade(&proxy);

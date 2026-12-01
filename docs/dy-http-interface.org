@@ -34,6 +34,8 @@
       "title": "视频标题",
       "author": "作者",
       "duration_seconds": 95,
+      "category": "vip",
+      "play_count": 12600,
       "download_path": "/dy/download"
     }
   ]
@@ -41,6 +43,10 @@
 #+end_src
 
 ~id~ 是十进制字符串。缺失的作者或时长使用 ~null~ 。手机通过同一台电脑的配对连接按 ~id~ 请求 ~/dy/media/{id}/thumb~ 。封面获取失败时，可继续显示对应的视频结果。 ~download_path~ 指向下载发起接口，客户端将当前视频的 ~id~ 作为请求参数。
+
+~category~ 可取 ~vip~ （VIP）、 ~coins~ （金币）或 ~exclusive~ （专属），对应上游 ~is_free~ 的 1、2、3。上游分类缺失或取值未知时省略该字段。客户端可用此字段展示分类，实际播放权限由上游针对当前账号和视频返回的详情确定。
+
+~play_count~ 是上游 ~rating~ 对应的非负整数播放量。上游缺失有效值时省略该字段。
 
 * 缩略图
 
