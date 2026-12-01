@@ -29,22 +29,17 @@ export function setSystemColors(context: common.UIAbilityContext): void {
 @Component
 export struct DyPage {
   @Prop title: string
-  onBack: () => void = () => {}
   @BuilderParam content: () => void
   @BuilderParam actions?: () => void
 
   build() {
     Column() {
       Row() {
-        Button({ type: ButtonType.Normal }) {
-          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([ACCENT])
-        }.width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).borderRadius(PANEL_RADIUS)
-          .backgroundColor(Color.Transparent).accessibilityText('返回').onClick(() => { this.onBack() })
         Text(this.title).fontSize(18).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.actions) this.actions()
       }.width('100%').constraintSize({ minHeight: 52, maxWidth: PAGE_MAX_WIDTH })
-        .padding({ left: 4, right: PAGE_INSET, top: 4, bottom: 4 })
+        .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 4 })
       Divider().color(BORDER).strokeWidth(0.5).width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH })
       this.content()
     }.width('100%').height('100%').backgroundColor(PAGE_BACKGROUND).expandSafeArea([SafeAreaType.SYSTEM],

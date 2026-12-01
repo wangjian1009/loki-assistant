@@ -7,7 +7,6 @@
     "pages/Coffee",
     "pages/AgentViewer",
     "pages/DraftComposer",
-    "pages/Dy",
-    "pages/DyLibrary"
+    "pages/Dy"
   ]
 }

@@ -160,9 +160,9 @@ export class DyStorage {
     return this.legacy(id)
   }
 
-  private listLocations(cached: boolean, now: number): DyLocalVideo[] {
+  list(now: number = Date.now()): DyLocalVideo[] {
     const ids = new Set<string>()
-    if (cached && stat(this.cache)) {
+    if (stat(this.cache)) {
       fileIo.listFileSync(this.cache).forEach(name => { if (/^\d+$/.test(name)) ids.add(name) })
     }
     if (stat(this.data)) fileIo.listFileSync(this.data).forEach(name => { if (/^\d+$/.test(name)) ids.add(name) })
@@ -171,18 +171,10 @@ export class DyStorage {
     })
     const results: DyLocalVideo[] = []
     ids.forEach(id => {
-      const entry = cached ? this.find(id, now) : this.read(this.data, id, true) ?? this.legacy(id)
+      const entry = this.find(id, now)
       if (entry) results.push(entry)
     })
     return results.sort((first, second) => second.downloadedAt - first.downloadedAt)
-  }
-
-  list(now: number = Date.now()): DyLocalVideo[] {
-    return this.listLocations(true, now)
-  }
-
-  listKept(): DyLocalVideo[] {
-    return this.listLocations(false, Date.now())
   }
 
   collect(now: number = Date.now()): void {

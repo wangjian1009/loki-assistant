@@ -9,6 +9,7 @@ import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT
   PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE,
   setSystemColors } from './DyPage'
 import { DyPlayer, exportDyVideo } from './DyPlayer'
+import { DyLibraryScreen } from './DyLibraryScreen'
 
 export interface DyConnectionState {
   endpointId: string
@@ -63,7 +64,6 @@ export struct DyScreen {
   @Prop @Watch('visibilityChanged') visible: boolean = false
   @Link playing: string
   connect: () => Promise<DyConnection> = async () => { throw new Error('手机助理尚未初始化') }
-  onClose: () => void = () => {}
   @State private keyword: string = ''
   @State private rows: ResultRow[] = []
   @State private saves: SaveState[] = []
@@ -74,7 +74,7 @@ export struct DyScreen {
   @State private actionError: string = ''
   @State private online: boolean = false
   @State private allowLocalDownload: boolean = true
-  @State private showingOffline: boolean = false
+  @State private slide: number = 0
   @State private localVideos: DyLocalVideo[] = []
   private endpoint: string = ''
   private submitted: string = ''
@@ -138,22 +138,6 @@ export struct DyScreen {
     this.hide()
     this.playing = ''
     this.resetTarget()
-  }
-
-  private goBack(): void {
-    if (this.playing) {
-      this.playing = ''
-      return
-    }
-    this.onClose()
-  }
-
-  private async openLibrary(): Promise<void> {
-    try {
-      await this.getUIContext().getRouter().pushUrl({ url: 'pages/DyLibrary' })
-    } catch (_) {
-      this.actionError = '无法打开已保留的视频'
-    }
   }
 
   private async watch(revision: number): Promise<void> {
@@ -460,12 +444,6 @@ export struct DyScreen {
   private onlineResults() {
     Column({ space: CONTENT_GAP }) {
       Row({ space: CONTENT_GAP }) {
-        Toggle({ type: ToggleType.Switch, isOn: this.allowLocalDownload })
-          .selectedColor(ACCENT).accessibilityText('服务端下载失败时使用手机网络')
-          .onChange((enabled: boolean) => { this.setAllowLocalDownload(enabled) })
-        Text('手机直连').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-      }.width('100%')
-      Row({ space: CONTENT_GAP }) {
         TextInput({ placeholder: '搜索视频', text: this.keyword }).layoutWeight(1)
           .fontColor(PRIMARY_TEXT).placeholderColor(SECONDARY_TEXT).backgroundColor(SURFACE)
           .height(TOUCH_SIZE).enterKeyType(EnterKeyType.Search)
@@ -512,23 +490,6 @@ export struct DyScreen {
   }
 
   @Builder
-  private offlineResults() {
-    if (this.localVideos.some(entry => !entry.kept)) {
-      Grid() {
-        ForEach(this.localVideos.filter(entry => !entry.kept), (entry: DyLocalVideo) => {
-          GridItem() {
-            this.result({ video: entry.video }, entry)
-          }
-        }, (entry: DyLocalVideo) => entry.video.id + (entry.kept ? '-kept' : '-cached'))
-      }.columnsTemplate('1fr 1fr').columnsGap(12).rowsGap(14).layoutWeight(1).width('100%')
-    } else {
-      Column() {
-          Text('暂无缓存视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-      }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
-    }
-  }
-
-  @Builder
   private screen() {
     Column({ space: CONTENT_GAP }) {
       if (this.playing) {
@@ -538,24 +499,21 @@ export struct DyScreen {
           this.actionError = '无法播放离线视频'
         } })
       } else {
-        Row({ space: CONTENT_GAP }) {
-          Button('搜索').fontSize(META_SIZE).height(TOUCH_SIZE)
-            .backgroundColor(this.showingOffline ? SURFACE : ACCENT)
-            .fontColor(this.showingOffline ? ACCENT : ACCENT_TEXT)
-            .onClick(() => { this.showingOffline = false })
-          Button('缓存').fontSize(META_SIZE).height(TOUCH_SIZE)
-            .backgroundColor(this.showingOffline ? ACCENT : SURFACE)
-            .fontColor(this.showingOffline ? ACCENT_TEXT : ACCENT)
-            .onClick(() => { this.refreshLocalVideos(); this.showingOffline = true })
-        }.width('100%')
-        if (this.showingOffline) {
-          if (this.actionError) {
-            Text(this.actionError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%').maxLines(3)
-          }
-          this.offlineResults()
-        } else {
-          this.onlineResults()
-        }
+        Swiper() {
+          Column() {
+            this.onlineResults()
+          }.width('100%').height('100%').padding({ bottom: 24 })
+          Column({ space: CONTENT_GAP }) {
+            if (this.actionError) {
+              Text(this.actionError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%').maxLines(3)
+            }
+            DyLibraryScreen({ entries: this.localVideos,
+              onPlay: entry => { this.play(entry) }, onKeep: id => { this.keepVideo(id) },
+              onExport: entry => { this.exportFile(entry.path, entry.video.id) } })
+          }.width('100%').height('100%').padding({ bottom: 24 })
+        }.width('100%').layoutWeight(1).index(this.slide).loop(false).vertical(false).cachedCount(1)
+          .indicator(new DotIndicator().bottom(2).color(BORDER).selectedColor(ACCENT))
+          .onChange((index: number) => { this.slide = index })
       }
     }.width('100%').constraintSize({ maxWidth: SEARCH_PAGE_WIDTH }).layoutWeight(1)
       .padding({ left: PAGE_INSET, right: PAGE_INSET, top: PAGE_INSET, bottom: 4 })
@@ -563,13 +521,17 @@ export struct DyScreen {
 
   @Builder
   private actions() {
-    Button('已保留').fontSize(META_SIZE).fontColor(ACCENT).backgroundColor(SURFACE)
-      .height(TOUCH_SIZE).onClick(() => { this.openLibrary() })
+    Row({ space: CONTENT_GAP }) {
+      Text('手机直连').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+      Toggle({ type: ToggleType.Switch, isOn: this.allowLocalDownload })
+        .selectedColor(ACCENT).accessibilityText('服务端下载失败时使用手机网络')
+        .onChange((enabled: boolean) => { this.setAllowLocalDownload(enabled) })
+    }
   }
 
   build() {
     Stack() {
-      DyPage({ title: 'Dy', onBack: () => { this.goBack() },
+      DyPage({ title: this.slide === 0 ? 'Dy' : '本地视频',
         content: () => { this.screen() }, actions: () => { this.actions() } })
     }.width('100%').height('100%')
   }

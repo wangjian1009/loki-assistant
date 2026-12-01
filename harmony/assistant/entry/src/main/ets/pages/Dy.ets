@@ -45,8 +45,7 @@ struct Dy {
 
   build() {
     Stack() {
-      DyScreen({ visible: this.visible, playing: this.$playing, connect: () => this.connect(),
-        onClose: () => { this.close() } })
+      DyScreen({ visible: this.visible, playing: this.$playing, connect: () => this.connect() })
     }.width('100%').height('100%')
   }
 }

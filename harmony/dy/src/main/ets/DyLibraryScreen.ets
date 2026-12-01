@@ -1,41 +1,14 @@
-import { common } from '@kit.AbilityKit'
 import { fileUri } from '@kit.CoreFileKit'
-import { DyLocalVideo, dyStorage } from './DyStorage'
-import { ACCENT, DyPage, BODY_SIZE, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET, PAGE_MAX_WIDTH,
-  PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE, setSystemColors } from './DyPage'
-import { DyPlayer, exportDyVideo } from './DyPlayer'
+import { DyLocalVideo } from './DyStorage'
+import { ACCENT, BODY_SIZE, CONTENT_GAP, META_SIZE, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE,
+  TOUCH_SIZE } from './DyPage'
 
 @Component
 export struct DyLibraryScreen {
-  @Link playing: string
-  @State private entries: DyLocalVideo[] = []
-  @State private error: string = ''
-
-  aboutToAppear(): void {
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-    setSystemColors(context)
-    try {
-      this.entries = dyStorage(context.filesDir).listKept()
-    } catch (_) {
-      this.error = '无法读取保留的视频'
-    }
-  }
-
-  private back(): void {
-    if (this.playing) this.playing = ''
-    else this.getUIContext().getRouter().back()
-  }
-
-  private async exportVideo(entry: DyLocalVideo): Promise<void> {
-    this.error = ''
-    try {
-      const context = this.getUIContext().getHostContext()
-      if (!context) throw new Error('无法取得应用上下文')
-      await exportDyVideo(context, entry.path, entry.video.id)
-    } catch (_) {
-      this.error = '无法将视频导出到所选位置'
-    }
-  }
+  @Prop entries: DyLocalVideo[] = []
+  onPlay: (entry: DyLocalVideo) => void = () => {}
+  onKeep: (id: string) => void = () => {}
+  onExport: (entry: DyLocalVideo) => void = () => {}
 
   @Builder
   private card(entry: DyLocalVideo) {
@@ -50,47 +23,40 @@ export struct DyLibraryScreen {
       }.width('100%').aspectRatio(1.55).borderRadius(PANEL_RADIUS).clip(true).backgroundColor(SURFACE)
       Text(entry.video.title || '视频 ' + entry.video.id).fontSize(BODY_SIZE).fontWeight(FontWeight.Medium)
         .fontColor(PRIMARY_TEXT).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-      if (entry.video.author) {
-        Text(entry.video.author).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
+      Row({ space: 4 }) {
+        Text(entry.video.author ?? '').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        Text(entry.kept ? '已保留' : '缓存').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+      }.width('100%')
       Row({ space: 4 }) {
         Button('播放').fontSize(META_SIZE).fontColor(ACCENT).backgroundColor(SURFACE)
-          .height(TOUCH_SIZE).layoutWeight(1).onClick(() => { this.error = ''; this.playing = entry.path })
+          .padding({ left: 6, right: 6 }).height(TOUCH_SIZE).layoutWeight(1)
+          .onClick(() => { this.onPlay(entry) })
+        if (!entry.kept) {
+          Button('保留').fontSize(META_SIZE).fontColor(ACCENT).backgroundColor(SURFACE)
+            .padding({ left: 6, right: 6 }).height(TOUCH_SIZE).layoutWeight(1)
+            .onClick(() => { this.onKeep(entry.video.id) })
+        }
         Button('导出').fontSize(META_SIZE).fontColor(ACCENT).backgroundColor(SURFACE)
-          .height(TOUCH_SIZE).layoutWeight(1).onClick(() => { this.exportVideo(entry) })
+          .padding({ left: 6, right: 6 }).height(TOUCH_SIZE).layoutWeight(1)
+          .onClick(() => { this.onExport(entry) })
       }.width('100%')
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
-  @Builder
-  private content() {
+  build() {
     Column({ space: CONTENT_GAP }) {
-      if (this.error) {
-        Text(this.error).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%').maxLines(3)
-      }
-      if (this.playing) {
-        DyPlayer({ path: this.playing, onClose: () => { this.playing = '' }, onError: () => {
-          this.playing = ''
-          this.error = '无法播放离线视频'
-        } })
-      } else if (this.entries.length) {
+      if (this.entries.length) {
         Grid() {
           ForEach(this.entries, (entry: DyLocalVideo) => {
             GridItem() { this.card(entry) }
-          }, (entry: DyLocalVideo) => entry.video.id)
+          }, (entry: DyLocalVideo) => entry.video.id + (entry.kept ? '-kept' : '-cached'))
         }.columnsTemplate('1fr 1fr').columnsGap(12).rowsGap(14).layoutWeight(1).width('100%')
       } else {
         Column() {
-          Text('暂无保留的视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+          Text('暂无本地视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
         }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
       }
-    }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH }).layoutWeight(1).padding(PAGE_INSET)
-  }
-
-  build() {
-    Stack() {
-      DyPage({ title: '已保留', onBack: () => { this.back() }, content: () => { this.content() } })
-    }.width('100%').height('100%')
+    }.width('100%').layoutWeight(1)
   }
 }
