@@ -35,9 +35,10 @@ interface AttachmentItem {
 
 const MAX_PICK_COUNT: number = 9
 const MAX_ATTACHMENT_BYTES: number = 2 * 1024 * 1024
-const ATTACHMENT_DIRECTORY: string = '/draft-attachments'
 const IMAGE_TILE_SIZE: number = 72
 const IMAGE_TILE_RADIUS: number = 10
+const COMPOSER_HEIGHT: number = 46
+const COMPOSER_RADIUS: number = 14
 
 function attachmentItem(a: DraftAttachment): AttachmentItem {
   return { name: a.name, uri: a.uri, type: a.type }
@@ -129,19 +130,18 @@ async function compressAttachmentImage(fd: number): Promise<CompressedImage> {
   throw new Error('图片压缩后仍超过 2 MiB')
 }
 
-function combineDraftText(saved: string, seeded: string): string {
-  if (!seeded.trim()) return saved
-  if (!saved.trim() || saved.trim() === seeded.trim()) return seeded
-  return saved + '\n' + seeded
-}
-
 @Entry
 @Component
 struct DraftComposer {
   @StorageLink('lokiApplication') application: Application | undefined = undefined
   @State private text: string = ''
   @State private attachments: AttachmentItem[] = []
-  @State private mode: string = 'share'
+  @State private drafts: DraftRecord[] = []
+  @State private historyIndex: number = -1
+  private readonly historySwiper: SwiperController = new SwiperController()
+  private unsavedDraftId: string = ''
+  private returnText: boolean = false
+  private clearSourceText: boolean = false
   @State private targetSessionId: string = ''
   @State private targetSessionTitle: string = ''
   @State private sessions: SessionOption[] = []
@@ -163,22 +163,37 @@ struct DraftComposer {
   private deviceWatchVersion: number = 0
 
   async aboutToAppear(): Promise<void> {
-    this.readParams()
+    const fromSession = this.readParams()
     const directory = AppStorage.get<string>('lokiDraftDirectory')
     if (directory) {
       this.draftStore = new DraftStore(directory)
-      await this.loadDraft()
+      try {
+        this.drafts = this.draftStore.load()
+        const draft = this.editId ? this.drafts.find((item: DraftRecord): boolean => item.id === this.editId) :
+          fromSession && !this.returnText ? this.drafts[0] : undefined
+        if (draft) {
+          this.openDraft(draft)
+        } else if (this.drafts.length && (this.returnText || this.sharedUris.length)) {
+          // 给新编辑内容预留稳定的分页 ID，首次保存时继续使用同一个页面。
+          const pending = this.draftStore.create('', [])
+          this.drafts = [pending, ...this.drafts]
+          this.editId = pending.id
+          this.unsavedDraftId = pending.id
+          this.historyIndex = 0
+        }
+      } catch (_) {
+        this.error = '读取草稿失败，请重试'
+      }
       await this.importAttachments(this.sharedUris)
     }
     this.loading = false
   }
 
-  private readParams(): void {
+  private readParams(): boolean {
     try {
       const raw = AppStorage.get<string>('lokiDraftComposerParams')
-      if (!raw) return
+      if (!raw) return false
       const params = JSON.parse(raw) as ComposerParams
-      if (params.mode) this.mode = params.mode
       this.endpointId = params.endpointId || this.application?.selectedEndpointId() || ''
       if (params.sessionId) this.targetSessionId = params.sessionId
       if (params.sessionTitle) this.targetSessionTitle = params.sessionTitle
@@ -189,36 +204,30 @@ struct DraftComposer {
         this.sessions = params.sessions
       }
       if (params.editId) this.editId = params.editId
-      if (params.text) this.text = params.text
+      this.text = params.text || ''
+      const fromSession = params.mode === 'session'
+      this.returnText = fromSession && !this.editId && !!this.text.trim()
       AppStorage.setOrCreate('lokiDraftComposerParams', '')
+      return fromSession
     } catch (_) {
-      // 参数解析失败，使用默认值。
+      return false
     }
   }
 
-  private async loadDraft(): Promise<void> {
-    if (!this.draftStore) return
-    try {
-      const drafts = await this.draftStore.load()
-      let draft: DraftRecord | undefined = undefined
-      if (this.editId) {
-        draft = drafts.find((d: DraftRecord): boolean => d.id === this.editId)
-      } else if (this.mode === 'session' && this.targetSessionId) {
-        draft = drafts.find((d: DraftRecord): boolean => d.sessionId === this.targetSessionId &&
-          (!d.endpointId || d.endpointId === this.endpointId))
-      }
-      if (!draft) return
-      this.loadedDraft = draft
-      this.editId = draft.id
-      this.text = combineDraftText(draft.text, this.text)
-      this.attachments = draft.attachments.map(attachmentItem)
-      if (draft.sessionId && !this.targetSessionId) {
-        this.targetSessionId = draft.sessionId
-        this.targetSessionTitle = draft.sessionTitle
-      }
-    } catch (_) {
-      // 加载草稿失败。
-    }
+  private openDraft(draft: DraftRecord): void {
+    this.loadedDraft = draft.id === this.unsavedDraftId ? undefined : draft
+    this.historyIndex = this.drafts.findIndex((item: DraftRecord): boolean => item.id === draft.id)
+    this.editId = draft.id
+    this.text = draft.text
+    this.attachments = draft.attachments.map(attachmentItem)
+    this.returnText = false
+    this.error = ''
+    this.importNotice = ''
+  }
+
+  private notifyDraftsChanged(): void {
+    const revision = AppStorage.get<number>('lokiDraftsRevision') ?? 0
+    AppStorage.setOrCreate('lokiDraftsRevision', revision + 1)
   }
 
   private async watchDevice(): Promise<void> {
@@ -230,7 +239,7 @@ struct DraftComposer {
         const active = devices.find((device: ComputerDevice): boolean => device.active)
         this.deviceOnline = active?.status === 'online' &&
           (!this.endpointId || active.endpoint_id === this.endpointId)
-        if (this.mode !== 'share' || !this.deviceOnline || !active) return
+        if (!this.deviceOnline || !active) return
         this.endpointId = active.endpoint_id
         const sessions = active.dashboard?.agent_shell_sessions
         if (!sessions) return
@@ -275,22 +284,28 @@ struct DraftComposer {
     return true
   }
 
-  private async saveDraft(): Promise<void> {
-    if (!this.draftStore) return
-    if (!this.text.trim() && this.attachments.length === 0) return
+  private saveDraft(): void {
+    if (!this.text.trim() && this.attachments.length === 0 && !this.loadedDraft) return
+    if (!this.draftStore) throw new Error('草稿目录无效')
+    const previous = this.loadedDraft
+    if (previous && previous.text === this.text && previous.attachments.length === this.attachments.length &&
+      previous.attachments.every((item: DraftAttachment, index: number): boolean =>
+        item.uri === this.attachments[index].uri)) return
     const id = this.ensureDraftId()
-    if (!id) return
     const record: DraftRecord = {
       id: id,
       text: this.text,
       attachments: this.attachments.map(draftAttachment),
-      sessionId: this.targetSessionId,
-      endpointId: this.endpointId,
-      sessionTitle: this.targetSessionTitle,
       createdAt: this.loadedDraft && this.loadedDraft.id === id ? this.loadedDraft.createdAt : Date.now(),
       updatedAt: Date.now()
     }
-    await this.draftStore.save(record)
+    this.draftStore.save(record)
+    if (this.historyIndex >= 0) {
+      this.drafts = this.drafts.map((draft: DraftRecord): DraftRecord => draft.id === id ? record : draft)
+    }
+    this.loadedDraft = record
+    if (this.unsavedDraftId === id) this.unsavedDraftId = ''
+    this.notifyDraftsChanged()
   }
 
   private async sendMessage(): Promise<void> {
@@ -307,7 +322,7 @@ struct DraftComposer {
         const sessionId = await this.createSession(shell, endpointId)
         this.selectSession({ id: sessionId, title: this.targetSessionTitle })
       }
-      await this.saveDraft()
+      this.saveDraft()
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const files = this.attachments.map((item: AttachmentItem): DraftUploadFile => ({
         name: item.name,
@@ -320,10 +335,9 @@ struct DraftComposer {
       return
     }
     try {
-      await this.draftStore?.remove(this.editId)
-      this.removeDraftDirectory(this.editId)
+      await this.removeCurrentDraft()
     } finally {
-      this.closePage()
+      await this.closePage(this.returnText || this.clearSourceText ? '' : undefined)
     }
   }
 
@@ -340,9 +354,20 @@ struct DraftComposer {
     })
   }
 
-  private closePage(): void {
+  private closePage(text?: string): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-    context.terminateSelf()
+    if (text === undefined) return context.terminateSelf()
+    return context.terminateSelfWithResult({ resultCode: 0, want: { parameters: { draftText: text } } })
+  }
+
+  private async removeCurrentDraft(): Promise<void> {
+    if (!this.draftStore) return
+    if (this.editId) {
+      this.drafts = await this.draftStore.remove(this.editId)
+      this.notifyDraftsChanged()
+    } else {
+      this.drafts = this.draftStore.load()
+    }
   }
 
   private async handleClose(): Promise<void> {
@@ -350,22 +375,49 @@ struct DraftComposer {
     this.closing = true
     this.error = ''
     try {
-      if (this.attachments.length > 0 || (this.mode === 'share' && this.text.trim())) {
-        await this.saveDraft()
+      if (this.returnText && this.attachments.length === 0) {
+        if (this.editId) await this.removeCurrentDraft()
+        await this.closePage(this.text)
       } else {
-        if (this.editId.length > 0 && this.draftStore) {
-          await this.draftStore.remove(this.editId)
-          this.removeDraftDirectory(this.editId)
-        }
-        if (this.mode === 'session') {
-          AppStorage.setOrCreate('lokiDraftReturnText',
-            JSON.stringify([this.endpointId, this.targetSessionId, this.text]))
-        }
+        this.saveDraft()
+        await this.closePage(this.returnText || this.clearSourceText ? '' : undefined)
       }
-      this.closePage()
     } catch (_) {
-      this.closing = false
       this.error = '保存草稿失败，请重试'
+    } finally {
+      this.closing = false
+    }
+  }
+
+  private switchHistory(index: number): void {
+    const draft = this.drafts[index]
+    if (!draft || index === this.historyIndex) return
+    try {
+      this.saveDraft()
+      if (this.returnText) this.clearSourceText = true
+      this.openDraft(draft)
+    } catch (_) {
+      this.error = '保存草稿失败，请重试'
+      this.historySwiper.changeIndex(this.historyIndex, false)
+    }
+  }
+
+  private async deleteDraft(): Promise<void> {
+    if (this.busy()) return
+    this.closing = true
+    this.error = ''
+    const currentIndex = this.drafts.findIndex((draft: DraftRecord): boolean => draft.id === this.editId)
+    try {
+      await this.removeCurrentDraft()
+      if (this.drafts.length > 0) {
+        this.openDraft(this.drafts[Math.min(Math.max(0, currentIndex), this.drafts.length - 1)])
+      } else {
+        await this.closePage(this.clearSourceText ? '' : undefined)
+      }
+    } catch (_) {
+      this.error = '删除草稿失败，请重试'
+    } finally {
+      this.closing = false
     }
   }
 
@@ -385,15 +437,12 @@ struct DraftComposer {
     return this.loading || this.picking || this.importing || this.sending || this.closing
   }
 
-  private canSend(): boolean {
+  private canSend(draft?: DraftRecord): boolean {
+    const isOtherDraft = draft && draft.id !== this.editId
+    const text = isOtherDraft ? draft.text : this.text
+    const attachments = isOtherDraft ? draft.attachments : this.attachments
     return this.deviceOnline && !this.busy() && this.targetSessionId.length > 0 &&
-      (this.text.trim().length > 0 || this.attachments.length > 0)
-  }
-
-  private sendLabel(): string {
-    if (!this.deviceOnline) return '电脑未连接'
-    if (this.sending) return '发送中...'
-    return '发送'
+      (text.trim().length > 0 || attachments.length > 0)
   }
 
   private removeAttachment(uri: string): void {
@@ -456,45 +505,19 @@ struct DraftComposer {
   private ensureDraftId(): string {
     if (this.editId.length > 0) return this.editId
     if (!this.draftStore) return ''
-    this.editId = this.draftStore.create(this.text, [], this.targetSessionId, this.targetSessionTitle).id
+    this.editId = this.draftStore.create(this.text, []).id
     return this.editId
   }
 
-  private draftDirectory(id: string): string {
-    const directory = AppStorage.get<string>('lokiDraftDirectory')
-    return directory && /^d[a-z0-9]{16}$/.test(id) ? directory + ATTACHMENT_DIRECTORY + '/' + id : ''
-  }
-
-  private removeDraftDirectory(id: string): void {
-    const directory = this.draftDirectory(id)
-    if (!directory) return
-    try {
-      if (!fileIo.accessSync(directory)) return
-      const names: string[] = fileIo.listFileSync(directory)
-      for (const name of names) {
-        fileIo.unlinkSync(directory + '/' + name)
-      }
-      fileIo.rmdirSync(directory)
-    } catch (_) {
-      // 清理草稿目录失败时忽略，保留文件。
-    }
-  }
-
   private async importAttachment(uri: string, fromPhotos: boolean): Promise<boolean> {
-    const directory = AppStorage.get<string>('lokiDraftDirectory')
-    if (!directory) throw new Error('草稿目录无效')
+    if (!this.draftStore) throw new Error('草稿目录无效')
     const id = this.ensureDraftId()
-    if (!id) throw new Error('无法创建草稿')
     const original = fileName(uri)
     let name = original.length > 0 ? original : 'attachment'
     const mime = imageMimeType(name)
     let type = fromPhotos || mime !== 'image/*' ? mime : 'application/octet-stream'
     let compressed = false
-    const storeDirectory = this.draftDirectory(id)
-    if (!storeDirectory) throw new Error('草稿目录无效')
-    const root = directory + ATTACHMENT_DIRECTORY
-    if (!fileIo.accessSync(root)) fileIo.mkdirSync(root)
-    if (!fileIo.accessSync(storeDirectory)) fileIo.mkdirSync(storeDirectory)
+    const storeDirectory = this.draftStore.prepareAttachmentDirectory(id)
     const target = storeDirectory + '/' + util.generateRandomUUID()
     const source = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY)
     try {
@@ -540,16 +563,20 @@ struct DraftComposer {
 
   build() {
     Stack() {
-      Column() {
-        this.navBar()
-        Divider().color(BORDER).strokeWidth(0.5)
-        this.editorArea()
-        this.attachmentArea()
-        Blank()
-        this.bottomBar()
+      if (this.historyIndex >= 0) {
+        Swiper(this.historySwiper) {
+          ForEach(this.drafts, (draft: DraftRecord, index: number) => {
+            this.editorPage(draft, index)
+          }, (draft: DraftRecord): string => draft.id)
+        }
+        .width('100%').height('100%').index(this.historyIndex).loop(false).indicator(false)
+        .cachedCount(1).disableSwipe(this.busy() || this.sessionPickerOpen)
+        .accessibilityDescription('左右滑动切换草稿')
+        .onChange((index: number) => { this.switchHistory(index) })
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+      } else {
+        this.editorPage()
       }
-      .width('100%').height('100%').backgroundColor(PAGE_BACKGROUND)
-      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       if (this.sessionPickerOpen) {
         this.sessionPickerSheet()
@@ -559,70 +586,75 @@ struct DraftComposer {
   }
 
   @Builder
-  private navBar() {
+  private editorPage(draft?: DraftRecord, index: number = -1) {
+    Column() {
+      this.navBar(index)
+      Divider().color(BORDER).strokeWidth(0.5)
+      this.editorArea(draft)
+      this.attachmentArea(draft && draft.id !== this.editId ? draft.attachments : this.attachments)
+      Blank()
+      this.bottomBar(draft)
+    }
+    .width('100%').height('100%').backgroundColor(PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  @Builder
+  private navBar(index: number) {
     Row() {
       Button({ type: ButtonType.Normal }) {
-        SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([ACCENT])
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([ACCENT])
       }
       .width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).borderRadius(PANEL_RADIUS)
-      .backgroundColor(Color.Transparent)
+      .backgroundColor(Color.Transparent).accessibilityText('返回')
       .enabled(!this.busy())
       .onClick(() => { this.handleClose() })
 
-      Column() {
-        if (this.mode === 'share') {
-          Text('草稿').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 4 }) {
-              Text(this.targetSessionTitle || '选择会话')
-                .fontSize(TITLE_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([SECONDARY_TEXT])
-            }
-          }
-          .padding(0).backgroundColor(Color.Transparent)
-          .onClick(() => { this.sessionPickerOpen = true })
-        } else {
-          Text('发送到').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-          Text(this.targetSessionTitle || '会话')
-            .fontSize(TITLE_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
+      Text(index >= 0 && this.drafts.length > 1 ? `草稿  ${index + 1} / ${this.drafts.length}` : '草稿')
+        .fontSize(TITLE_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
+        .layoutWeight(1).margin({ left: 4 })
+
+      Button({ type: ButtonType.Normal }) {
+        SymbolGlyph($r('sys.symbol.trash')).fontSize(18).fontColor([ERROR_TEXT])
       }
-      .alignItems(HorizontalAlign.Start).layoutWeight(1).margin({ left: 4 })
+      .width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText('删除草稿')
+      .enabled(!this.busy() && (index >= 0 || !!this.editId || !!this.text || this.attachments.length > 0))
+      .onClick(() => { this.deleteDraft() })
     }
     .width('100%').padding({ left: 4, right: PAGE_INSET, top: 4, bottom: 4 })
     .constraintSize({ minHeight: 52 })
   }
 
   @Builder
-  private editorArea() {
+  private editorArea(draft?: DraftRecord) {
     Column() {
-      TextArea({ text: this.text, placeholder: '输入任务规划...' })
+      TextArea({ text: draft && draft.id !== this.editId ? draft.text : this.text, placeholder: '输入任务规划...' })
         .fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).placeholderColor(SECONDARY_TEXT)
         .backgroundColor(SURFACE).borderRadius(PANEL_RADIUS)
         .border({ width: 0.5, color: BORDER })
         .padding(PAGE_INSET).constraintSize({ minHeight: 88, maxHeight: 280 })
         .enabled(!this.busy())
         .onChange((value: string) => {
-          this.text = value
+          if (!draft || draft.id === this.editId) this.text = value
         })
     }
     .width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: PAGE_INSET })
   }
 
   @Builder
-  private attachmentArea() {
+  private attachmentArea(attachments: AttachmentItem[]) {
     Column({ space: CONTENT_GAP }) {
       Scroll() {
         Row({ space: 10 }) {
-          ForEach(this.attachments.filter((item: AttachmentItem): boolean => isImageType(item.type)),
+          ForEach(attachments.filter((item: AttachmentItem): boolean => isImageType(item.type)),
             (item: AttachmentItem) => {
               Stack({ alignContent: Alignment.TopEnd }) {
                 Image(item.uri.startsWith('/') ? fileUri.getUriFromPath(item.uri) : item.uri)
                   .width(IMAGE_TILE_SIZE).height(IMAGE_TILE_SIZE).borderRadius(IMAGE_TILE_RADIUS)
                   .objectFit(ImageFit.Cover)
                   .border({ width: 0.5, color: BORDER })
+                  .accessibilityText(item.name)
                 Button({ type: ButtonType.Normal }) {
                   SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor([PRIMARY_TEXT])
                 }
@@ -660,7 +692,7 @@ struct DraftComposer {
           .enabled(!this.busy())
           .onClick(() => { this.pickFiles() })
 
-          ForEach(this.attachments.filter((item: AttachmentItem): boolean => !isImageType(item.type)),
+          ForEach(attachments.filter((item: AttachmentItem): boolean => !isImageType(item.type)),
             (item: AttachmentItem) => {
               Row({ space: 6 }) {
                 SymbolGlyph($r('sys.symbol.doc')).fontSize(16).fontColor([SECONDARY_TEXT])
@@ -691,30 +723,47 @@ struct DraftComposer {
   }
 
   @Builder
-  private bottomBar() {
+  private bottomBar(draft?: DraftRecord) {
     Column() {
-      if (this.importNotice) {
+      if ((!draft || draft.id === this.editId) && this.importNotice) {
         Text(this.importNotice).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
       }
-      if (this.error) {
+      if ((!draft || draft.id === this.editId) && this.error) {
         Text(this.error).fontSize(META_SIZE).fontColor(ERROR_TEXT)
       }
-      Divider().color(BORDER).strokeWidth(0.5)
-      Button({ type: ButtonType.Normal }) {
-        Text(this.sendLabel()).fontSize(BODY_SIZE).fontWeight(FontWeight.Medium)
+      if (!this.deviceOnline) {
+        Text('电脑未连接').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+          .width('100%').margin({ bottom: 4 })
       }
-      .width('100%').height(48).borderRadius(PANEL_RADIUS)
-      .backgroundColor(this.canSend() ? ACCENT : SURFACE)
-      .fontColor(this.canSend() ? ACCENT_TEXT : SECONDARY_TEXT)
-      .enabled(this.canSend())
-      .onClick(() => { this.sendMessage() })
+      Row({ space: 8 }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 6 }) {
+            Text(this.targetSessionTitle || '选择会话').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_up')).fontSize(12).fontColor([SECONDARY_TEXT])
+          }
+          .width('100%')
+        }
+        .height(COMPOSER_HEIGHT).layoutWeight(1).borderRadius(COMPOSER_RADIUS)
+        .padding({ left: 12, right: 12 }).backgroundColor(SURFACE)
+        .enabled(!this.busy())
+        .accessibilityText(this.targetSessionTitle ? '发送到，' + this.targetSessionTitle : '选择会话')
+        .onClick(() => { this.sessionPickerOpen = true })
+
+        Button(this.sending ? '发送中' : '发送', { type: ButtonType.Normal }).height(COMPOSER_HEIGHT)
+          .fontSize(BODY_SIZE).fontColor(ACCENT_TEXT).backgroundColor(ACCENT)
+          .borderRadius(COMPOSER_RADIUS).padding({ left: 18, right: 18 })
+          .enabled(this.canSend(draft))
+          .onClick(() => { this.sendMessage() })
+      }
+      .width('100%')
     }
     .width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: CONTENT_GAP, bottom: PAGE_INSET })
   }
 
   @Builder
   private sessionPickerSheet() {
-    Stack() {
+    Stack({ alignContent: Alignment.Bottom }) {
       Column()
         .width('100%').height('100%')
         .onClick(() => { this.sessionPickerOpen = false })
@@ -743,33 +792,32 @@ struct DraftComposer {
 
         if (this.sessions.length > 0) {
           Divider().color(BORDER).strokeWidth(0.5).margin({ top: 4, bottom: 4 })
-        }
 
-        Scroll() {
-          Column({ space: 2 }) {
-            ForEach(this.sessions, (session: SessionOption) => {
-              Button({ type: ButtonType.Normal }) {
-                Row({ space: 10 }) {
-                  Text(session.title || '未命名会话').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
-                    .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (session.id === this.targetSessionId) {
-                    SymbolGlyph($r('sys.symbol.checkmark')).fontSize(14).fontColor([ACCENT])
-                  }
-                }.width('100%')
-              }
-              .width('100%').height(TOUCH_SIZE).padding({ left: PAGE_INSET, right: PAGE_INSET })
-              .backgroundColor(session.id === this.targetSessionId ? '#282F42' : Color.Transparent)
-              .borderRadius(8)
-              .onClick(() => { this.selectSession(session) })
-            })
-          }.width('100%')
+          Scroll() {
+            Column({ space: 2 }) {
+              ForEach(this.sessions, (session: SessionOption) => {
+                Button({ type: ButtonType.Normal }) {
+                  Row({ space: 10 }) {
+                    Text(session.title || '未命名会话').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
+                      .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (session.id === this.targetSessionId) {
+                      SymbolGlyph($r('sys.symbol.checkmark')).fontSize(14).fontColor([ACCENT])
+                    }
+                  }.width('100%')
+                }
+                .width('100%').height(TOUCH_SIZE).padding({ left: PAGE_INSET, right: PAGE_INSET })
+                .backgroundColor(session.id === this.targetSessionId ? '#282F42' : Color.Transparent)
+                .borderRadius(8)
+                .onClick(() => { this.selectSession(session) })
+              })
+            }.width('100%')
+          }
+          .constraintSize({ maxHeight: '45%' }).scrollBar(BarState.Auto)
         }
-        .layoutWeight(1).scrollBar(BarState.Off)
       }
       .width('100%').backgroundColor(SURFACE)
       .borderRadius({ topLeft: 16, topRight: 16 })
-      .constraintSize({ maxHeight: '60%' })
     }
-    .width('100%').height('100%').position({ x: 0, y: 0 })
+    .width('100%').height('100%')
   }
 }

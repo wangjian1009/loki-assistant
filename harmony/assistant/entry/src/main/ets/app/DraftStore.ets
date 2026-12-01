@@ -11,18 +11,11 @@ export interface DraftRecord {
   id: string
   text: string
   attachments: DraftAttachment[]
-  endpointId?: string
-  sessionId: string
-  sessionTitle: string
   createdAt: number
   updatedAt: number
 }
 
 interface StoredFile { drafts: DraftRecord[] }
-
-function draftFile(directory: string): string {
-  return directory + '/drafts.json'
-}
 
 function generateId(): string {
   const chars: string = 'abcdefghijklmnopqrstuvwxyz0123456789'
@@ -47,34 +40,31 @@ function writeText(path: string, text: string): void {
 }
 
 export class DraftStore {
-  private directory: string
+  private readonly directory: string
+  private readonly root: string
 
   constructor(directory: string) {
     this.directory = directory
+    this.root = directory + '/drafts'
   }
 
-  async load(): Promise<DraftRecord[]> {
-    return this.readAll()
-  }
-
-  private readAll(): DraftRecord[] {
-    const path: string = draftFile(this.directory)
+  load(): DraftRecord[] {
+    const index = this.root + '/index.json'
+    const path = fileIo.accessSync(index) ? index : this.directory + '/drafts.json'
     if (!fileIo.accessSync(path)) return []
     const stored: StoredFile = JSON.parse(fileIo.readTextSync(path)) as StoredFile
     if (!stored || !Array.isArray(stored.drafts)) throw new Error('草稿文件格式无效')
     return stored.drafts.filter((d: DraftRecord): boolean =>
-      typeof d.id === 'string' && d.id.length > 0 &&
+      d !== null && typeof d.id === 'string' && d.id.length > 0 &&
       typeof d.text === 'string' &&
       Array.isArray(d.attachments) &&
-      typeof d.sessionId === 'string' &&
-      typeof d.sessionTitle === 'string' &&
       typeof d.createdAt === 'number' &&
       typeof d.updatedAt === 'number'
     ).sort((a: DraftRecord, b: DraftRecord): number => b.updatedAt - a.updatedAt)
   }
 
-  async save(record: DraftRecord): Promise<DraftRecord> {
-    const drafts: DraftRecord[] = this.readAll()
+  save(record: DraftRecord): void {
+    const drafts: DraftRecord[] = this.load()
     const index: number = drafts.findIndex((d: DraftRecord): boolean => d.id === record.id)
     if (index >= 0) {
       drafts[index] = record
@@ -82,27 +72,46 @@ export class DraftStore {
       drafts.unshift(record)
     }
     this.writeAll(drafts)
-    return record
   }
 
-  async remove(id: string): Promise<void> {
-    const drafts = this.readAll()
+  async remove(id: string): Promise<DraftRecord[]> {
+    const drafts = this.load()
     const remaining = drafts.filter((d: DraftRecord): boolean => d.id !== id)
     if (remaining.length !== drafts.length) this.writeAll(remaining)
+    this.removeAttachmentDirectories(id)
+    return remaining
   }
 
   private writeAll(drafts: DraftRecord[]): void {
     const stored: StoredFile = { drafts: drafts }
     const content: string = JSON.stringify(stored)
-    const path: string = draftFile(this.directory)
+    if (!fileIo.accessSync(this.root)) fileIo.mkdirSync(this.root, true)
+    const path = this.root + '/index.json'
     const tmp: string = path + '.tmp'
     writeText(tmp, content)
     fileIo.renameSync(tmp, path)
   }
 
-  create(text: string, attachments: DraftAttachment[], sessionId: string, sessionTitle: string): DraftRecord {
+  create(text: string, attachments: DraftAttachment[]): DraftRecord {
     const now: number = Date.now()
-    return { id: generateId(), text: text, attachments: attachments, sessionId: sessionId,
-      sessionTitle: sessionTitle, createdAt: now, updatedAt: now }
+    return { id: generateId(), text: text, attachments: attachments, createdAt: now, updatedAt: now }
+  }
+
+  prepareAttachmentDirectory(id: string): string {
+    if (!/^d[a-z0-9]{16}$/.test(id)) throw new Error('草稿目录无效')
+    const path = this.root + '/attachments/' + id
+    if (!fileIo.accessSync(path)) fileIo.mkdirSync(path, true)
+    return path
+  }
+
+  private removeAttachmentDirectories(id: string): void {
+    if (!/^d[a-z0-9]{16}$/.test(id)) return
+    for (const path of [this.root + '/attachments/' + id, this.directory + '/draft-attachments/' + id]) {
+      try {
+        if (fileIo.accessSync(path)) fileIo.rmdirSync(path)
+      } catch (_) {
+        // 附件清理失败时保留文件，草稿索引已更新。
+      }
+    }
   }
 }

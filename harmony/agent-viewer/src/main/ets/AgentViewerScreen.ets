@@ -266,6 +266,7 @@ export struct AgentViewerScreen {
   @Prop commandState: ViewerCommandState = {}
   @Prop notice: string = ''
   @Prop connected: boolean = false
+  @Prop draftCount: number = 0
   @Prop connectionColor: string = SECONDARY
   @Prop connectionLabel: string = '离线'
   @Prop reconnecting: boolean = false
@@ -851,10 +852,6 @@ export struct AgentViewerScreen {
       .backgroundColor(PANEL).border({ width: 1, color: BORDER }).clip(true)
   }
 
-  private draftEnabled(): boolean {
-    return !!this.sessionId && this.connected
-  }
-
   private applyComposerSeed(): void {
     this.draft = this.seed.text
   }
@@ -862,12 +859,21 @@ export struct AgentViewerScreen {
   @Builder
   private draftButton() {
     Button({ type: ButtonType.Normal }) {
-      SymbolGlyph($r('sys.symbol.pencil_line')).fontSize(18)
-        .fontColor([this.draftEnabled() ? ACCENT : DETAIL])
-    }.width(COMPOSER_HEIGHT).height(COMPOSER_HEIGHT).borderRadius(COMPOSER_RADIUS).flexShrink(0)
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Row() {
+          SymbolGlyph($r('sys.symbol.pencil_line')).fontSize(18).fontColor([ACCENT])
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+        if (this.draftCount > 0) {
+          Text(this.draftCount > 99 ? '99+' : this.draftCount.toString())
+            .fontSize(10).fontWeight(FontWeight.Medium).fontColor('#182143')
+            .height(16).constraintSize({ minWidth: 16 }).padding({ left: 3, right: 3 })
+            .textAlign(TextAlign.Center).backgroundColor(ACCENT).borderRadius(8)
+            .margin({ top: 2, right: 2 }).accessibilityLevel('no')
+        }
+      }.width('100%').height('100%')
+    }.width(COMPOSER_HEIGHT).height(COMPOSER_HEIGHT).padding(0).borderRadius(COMPOSER_RADIUS).flexShrink(0)
       .backgroundColor(PANEL)
-      .accessibilityText('草稿编辑')
-      .enabled(this.draftEnabled())
+      .accessibilityText(this.draftCount > 0 ? `草稿，${this.draftCount} 份草稿` : '草稿')
       .onClick(() => { this.onOpenDraft(this.draft) })
   }
 

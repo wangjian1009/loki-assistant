@@ -7,6 +7,7 @@ import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession,
   AgentShellSessionMetadata, AgentShellSessionOption, AgentShellPermission, AgentShellPermissionOption,
   ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { Application, ComputerDevice } from '../app/Application'
+import { DraftStore } from '../app/DraftStore'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
   PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from '../components/AppPage'
 import { deviceConnectionAppearance } from '../components/DeviceConnection'
@@ -45,7 +46,8 @@ function viewerBlock(block: AgentShellBlock): ViewerBlock {
 struct AgentViewer {
   @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @StorageLink('lokiAgentSessionRequest') @Watch('applySessionRequest') private sessionRequest: string = ''
-  @StorageLink('lokiDraftReturnText') @Watch('consumeReturnedDraft') private returnedDraftText: string = ''
+  @StorageLink('lokiDraftsRevision') @Watch('refreshDraftCount') private draftsRevision: number = 0
+  @State private draftCount: number = 0
   @State private composerSeed: ViewerComposerSeed = { nonce: 0, text: '' }
   @State private sessions: RemoteViewerSession[] = []
   @State private agents: ViewerAgent[] = []
@@ -110,7 +112,7 @@ struct AgentViewer {
     this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
     this.visible = true
     this.applySessionRequest()
-    this.consumeReturnedDraft()
+    this.refreshDraftCount()
     this.foregroundChanged()
   }
 
@@ -131,15 +133,12 @@ struct AgentViewer {
     }
   }
 
-  private consumeReturnedDraft(): void {
-    if (!this.returnedDraftText || this.openingComposer) return
+  private refreshDraftCount(): void {
     try {
-      const result = JSON.parse(this.returnedDraftText) as [string, string, string]
-      if (result[0] !== this.endpointId || result[1] !== this.selected) return
-      this.returnedDraftText = ''
-      this.composerSeed = { nonce: this.composerSeed.nonce + 1, text: result[2] }
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      this.draftCount = new DraftStore(context.filesDir).load().length
     } catch (_) {
-      this.returnedDraftText = ''
+      // 读取失败时保留上一次计数，草稿页会显示错误。
     }
   }
 
@@ -331,7 +330,6 @@ struct AgentViewer {
     this.restoreMetadata()
     this.conversationKey += 1
     this.registerConversation(sessionId)
-    this.consumeReturnedDraft()
   }
 
   private restoreMetadata(): void {
@@ -1068,8 +1066,8 @@ struct AgentViewer {
   private modePickerPage() {
     AppPage({ title: '模式', onBack: () => { this.closeModePicker() }, content: () => { this.modePickerContent() } })
   }
-  private async openComposer(seed: string): Promise<void> {
-    if (!this.deviceOnline() || !this.selected || this.openingComposer) return
+  private async openDraftComposer(seed: string): Promise<void> {
+    if (this.openingComposer) return
     this.openingComposer = true
     const endpoint = this.endpointId
     const sessionId = this.selected
@@ -1083,20 +1081,21 @@ struct AgentViewer {
         "sessionTitle": session ? session.title : "",
         "text": seed
       }
-      await context.startAbility({
+      const result = await context.startAbilityForResult({
         bundleName: context.abilityInfo.bundleName,
         moduleName: "entry",
         abilityName: "DraftComposerAbility",
         parameters: { "lokiDraftComposerParams": JSON.stringify(params) }
       })
-      if (this.endpointId === endpoint && this.selected === sessionId) {
-        this.composerSeed = { nonce: this.composerSeed.nonce + 1, text: '' }
+      const text = result.want?.parameters?.draftText
+      if (typeof text === 'string' && this.endpointId === endpoint && this.selected === sessionId) {
+        this.composerSeed = { nonce: this.composerSeed.nonce + 1, text: text }
       }
     } catch (_) {
-      console.error("打开草稿编辑器失败")
+      console.error('打开草稿失败')
     } finally {
       this.openingComposer = false
-      this.consumeReturnedDraft()
+      this.refreshDraftCount()
     }
   }
 
@@ -1224,7 +1223,8 @@ struct AgentViewer {
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
         onOpenMode: (): void => { this.openModePicker() },
-        onOpenDraft: (text: string): void => { this.openComposer(text) },
+        draftCount: this.draftCount,
+        onOpenDraft: (text: string): void => { this.openDraftComposer(text) },
         readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session) })
         .visibility(this.creationOpen || this.modelPickerOpen || this.modePickerOpen ? Visibility.None : Visibility.Visible)
       if (this.creationOpen) {

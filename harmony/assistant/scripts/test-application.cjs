@@ -184,12 +184,16 @@ function request(network) {
   return new Promise(resolve => network.request({ method: 'GET', path: '/network/session', query: [] }, { timeout_ms: 10000 }, () => assert.fail('请求不得成功'), resolve));
 }
 
-test('草稿可保存并重新读取中文正文和图片，写入不完整时保留上次保存结果', async () => {
+test('独立草稿目录兼容旧草稿，写入失败时保留正文和图片，删除后可读取剩余草稿', async () => {
   const files = new Map();
+  const directories = new Set();
+  const removedDirectories = [];
   let shortWrite = false;
   const fileIo = {
     OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
-    accessSync: name => files.has(name),
+    accessSync: name => files.has(name) || directories.has(name),
+    mkdirSync: name => directories.add(name),
+    rmdirSync(name) { directories.delete(name); removedDirectories.push(name); },
     readTextSync: name => files.get(name).toString('utf8'),
     openSync: name => ({ fd: name }),
     closeSync() {},
@@ -210,18 +214,31 @@ test('草稿可保存并重新读取中文正文和图片，写入不完整时�
   const store = new DraftStore('/private');
   const record = store.create('分析装修风格 🏠', [
     { name: '截图.png', uri: '/private/draft-attachments/image', type: 'image/png' }
-  ], 'session-id', '设计讨论');
+  ]);
+  const legacy = { ...store.create('以前的草稿', []), sessionId: 'old-session', sessionTitle: '旧会话',
+    updatedAt: record.updatedAt - 1 };
+  files.set('/private/drafts.json', Buffer.from(JSON.stringify({ drafts: [legacy] })));
+  assert.deepEqual(store.load(), [legacy]);
   await store.save(record);
-  assert.deepEqual(await new DraftStore('/private').load(), [record]);
+  assert.ok(files.has('/private/drafts/index.json'));
+  assert.deepEqual(new DraftStore('/private').load(), [record, legacy]);
 
   const updated = { ...record, text: '补充说明', updatedAt: record.updatedAt + 1 };
   shortWrite = true;
-  await assert.rejects(store.save(updated), /草稿写入不完整/);
-  assert.deepEqual(await store.load(), [record]);
+  assert.throws(() => store.save(updated), /草稿写入不完整/);
+  assert.deepEqual(store.load(), [record, legacy]);
 
   shortWrite = false;
   await store.save(updated);
-  assert.deepEqual(await store.load(), [updated]);
+  assert.deepEqual(store.load(), [updated, legacy]);
+  const newAttachments = store.prepareAttachmentDirectory(record.id);
+  const legacyAttachments = '/private/draft-attachments/' + record.id;
+  directories.add(legacyAttachments);
+  assert.deepEqual(await store.remove(record.id), [legacy]);
+  assert.ok(newAttachments.startsWith('/private/drafts/attachments/'));
+  assert.deepEqual(removedDirectories, [newAttachments, legacyAttachments]);
+  assert.deepEqual(await store.remove(legacy.id), []);
+  assert.deepEqual(new DraftStore('/private').load(), []);
 });
 
 test('斜杠补全按光标筛选并保留命令词前后的草稿', () => {
