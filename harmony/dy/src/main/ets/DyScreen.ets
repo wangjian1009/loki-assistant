@@ -3,13 +3,14 @@ import { fileIo } from '@kit.CoreFileKit'
 import { image } from '@kit.ImageKit'
 import { Download, Dy as NativeDy, DyPlayback, DySearchPage, DyVideo, ResponsError } from 'liblokiworkspace.so'
 import { DyLocalVideo, DyStorage, dyStorage } from './DyStorage'
-import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
+import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_INSET,
   PAGE_MAX_WIDTH, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE,
   setSystemColors } from './DyPage'
 import { DyPlayer } from './DyPlayer'
 import { DyLibraryScreen, DyVideoRow } from './DyLibraryScreen'
 import { DyDownloads, DyDownloadTask, downloadSize, dyDownloads } from './DyDownloads'
-import { DyCollection, DyCollectionKind, DyCollections, dyCollections, mergeDyVideos } from './DyCollections'
+import { dyTransferScheduler } from './DyTransferScheduler'
+import { DyCollection, DyCollectionKind, DyCollectionTag, DyCollections, dyCollections, mergeDyVideos } from './DyCollections'
 
 export interface DyConnectionState {
   endpointId: string
@@ -29,6 +30,7 @@ export interface DyConnection {
 interface ResultRow {
   video: DyVideo
   cover?: image.PixelMap
+  previewLoading?: boolean
 }
 
 const SEARCH_PAGE_SIZE: number = 15
@@ -45,9 +47,10 @@ export struct DyScreen {
   @State private rows: ResultRow[] = []
   @State private tasks: DyDownloadTask[] = []
   @State private queueError: string = ''
-  @State private collections: DyCollection[] = []
+  @State private collections: DyCollectionTag[] = []
   @State private collectionError: string = ''
-  @State private collectionId: string = ''
+  @State private collectionFavorite: boolean = false
+  private collectionId: string = ''
   @State private collectionName: string = ''
   @State private listRevision: number = 0
   @State private initialIndex: number = 0
@@ -60,7 +63,6 @@ export struct DyScreen {
   @State private playingTitle: string = ''
   @State private localVideos: DyLocalVideo[] = []
   @State private endpoint: string = ''
-  private readonly homeSwiper: SwiperController = new SwiperController()
   private submitted: string = ''
   private collectionKind: DyCollectionKind = 'keyword'
   private collectionStore?: DyCollections
@@ -78,6 +80,7 @@ export struct DyScreen {
   private stopWatchingDownloads?: () => void
   private playback?: DyPlayback
   private playbackCacheId?: string
+  private releasePlaybackPriority?: () => void
 
   private visibilityChanged(): void {
     if (this.visible) this.show()
@@ -170,6 +173,7 @@ export struct DyScreen {
     this.rememberPosition()
     this.searchRevision++
     this.collectionId = ''
+    this.collectionFavorite = false
     this.collectionName = ''
     this.rows = []
     this.submitted = ''
@@ -181,7 +185,7 @@ export struct DyScreen {
   }
 
   private refreshCollections(): void {
-    this.collections = this.collectionStore?.list() ?? []
+    this.collections = this.collectionStore?.tags() ?? []
     this.storage?.setCollectionVideos(this.collectionStore?.videoIds() ?? new Set<string>())
     this.collectionError = this.collectionStore?.hasUnreadableEntries ? '部分集合无法读取' : ''
   }
@@ -202,15 +206,13 @@ export struct DyScreen {
     const query = this.keyword.trim()
     if (!query) return
     this.getUIContext().getFocusController().clearFocus()
-    const entry = this.collectionStore?.find('keyword', query)
-    this.openCollection('keyword', query, entry, false)
+    this.openCollection('keyword', query, false)
     this.nextPage = 1
     this.loadPage(1)
   }
 
-  private selectCollection(entry: DyCollection): void {
-    const saved = this.collectionStore?.get(entry.id) ?? entry
-    this.openCollection(saved.kind, saved.name, saved, true)
+  private selectCollection(entry: DyCollectionTag): void {
+    this.openCollection(entry.kind, entry.name, true)
     this.prefetchNext()
   }
 
@@ -218,50 +220,53 @@ export struct DyScreen {
     const name = video.author?.trim()
     if (!name || (this.collectionOpen && this.collectionKind === 'author' && this.collectionName === name)) return
     const store = this.collectionStore
-    const saved = store?.find('author', name)
     const local = this.localVideos.map(entry => entry.video)
     const source = mergeDyVideos(this.rows.map(row => row.video), mergeDyVideos(local, [video]))
     const matches = store?.authorVideos(name, source) ?? source.filter(item => item.author?.trim() === name)
-    this.openCollection('author', name, saved, true, matches)
-    if (saved) this.saveOpenCollection()
+    this.openCollection('author', name, true, matches)
+    this.rememberItems(this.rows.map(row => row.video))
   }
 
   private toggleFavorite(): void {
     const store = this.collectionStore
-    if (!store) {
+    if (!store || !this.collectionId) {
       this.collectionError = '无法读取集合'
       return
     }
-    if (!this.collectionId) {
-      this.saveOpenCollection(this.collectionKind === 'keyword' ? this.nextPage : undefined)
-      return
-    }
     try {
-      store.unfavorite(this.collectionId)
-      this.collectionId = ''
+      this.rememberPosition()
+      if (this.collectionFavorite) store.unfavorite(this.collectionId)
+      else store.favorite(this.collectionId)
+      this.collectionFavorite = store.isFavorite(this.collectionId)
       this.refreshCollections()
     } catch (_) {
-      this.collectionError = '无法取消收藏'
+      this.collectionError = this.collectionFavorite ? '无法取消收藏' : '无法收藏集合'
     }
   }
 
-  private saveOpenCollection(nextPage?: number): void {
+  private rememberItems(items: DyVideo[], nextPage?: number): void {
+    if (!this.collectionId) return
     try {
-      const position = this.visibleVideoId || this.rows[this.initialIndex]?.video.id
-      const saved = this.collectionStore?.favorite(this.collectionKind, this.collectionName,
-        this.rows.map(row => row.video), nextPage, position)
-      if (saved) {
-        this.collectionId = saved.id
-        this.refreshCollections()
+      this.collectionStore?.rememberItems(this.collectionId, items, nextPage)
+      if (this.collectionFavorite) {
+        this.storage?.setCollectionVideos(this.collectionStore?.videoIds() ?? new Set<string>())
       }
     } catch (_) {
-      this.collectionError = '无法保存收藏'
+      this.collectionError = '无法保存集合内容'
     }
   }
 
-  private openCollection(kind: DyCollectionKind, name: string, entry: DyCollection | undefined,
-    resume: boolean, extra: DyVideo[] = []): void {
+  private openCollection(kind: DyCollectionKind, name: string, resume: boolean, extra: DyVideo[] = []): void {
     this.rememberPosition()
+    const store = this.collectionStore
+    let entry: DyCollection | undefined
+    try {
+      entry = store?.open(kind, name)
+      this.refreshCollections()
+    } catch (_) {
+      entry = store?.find(kind, name)
+      this.collectionError = '无法保存集合的打开时间'
+    }
     this.searchRevision++
     this.listRevision++
     this.coverRequested = new Set()
@@ -269,6 +274,7 @@ export struct DyScreen {
     this.searchError = ''
     this.actionError = ''
     this.collectionId = entry?.id ?? ''
+    this.collectionFavorite = store?.isFavorite(this.collectionId) ?? false
     this.collectionKind = kind
     this.collectionName = name
     this.submitted = kind === 'keyword' ? name : ''
@@ -278,7 +284,7 @@ export struct DyScreen {
     this.visibleVideoId = resume ? entry?.position ?? '' : ''
     this.initialIndex = Math.max(0, videos.findIndex(video => video.id === this.visibleVideoId))
     this.lastVisible = this.initialIndex
-    this.nextPage = resume ? entry?.next_page ?? 0 : 0
+    this.nextPage = resume ? entry?.next_page ?? (kind === 'keyword' ? 1 : 0) : 0
     this.collectionOpen = true
     this.prefetchCovers(this.initialIndex, this.initialIndex + SEARCH_PAGE_SIZE)
   }
@@ -314,13 +320,14 @@ export struct DyScreen {
   }
 
   private acceptResults(videos: DyVideo[], nextPage?: number): void {
-    const covers = new Map<string, image.PixelMap>()
-    this.rows.forEach(row => {
-      if (row.cover) covers.set(row.video.id, row.cover)
-    })
+    const previous = new Map<string, ResultRow>()
+    this.rows.forEach(row => { previous.set(row.video.id, row) })
     const items = mergeDyVideos(this.rows.map(row => row.video), videos)
-    this.rows = items.map((video): ResultRow => ({ video, cover: covers.get(video.id) }))
-    if (this.collectionId) this.saveOpenCollection(nextPage)
+    this.rows = items.map((video): ResultRow => {
+      const row = previous.get(video.id)
+      return { video, cover: row?.cover, previewLoading: row?.previewLoading }
+    })
+    this.rememberItems(items, nextPage)
     this.storage?.cacheSearchResults(videos)
     this.prefetchCovers(this.lastVisible, this.lastVisible + PREFETCH_ROWS)
   }
@@ -342,15 +349,12 @@ export struct DyScreen {
   }
 
   private prefetchCovers(first: number, last: number): void {
-    const candidates: ResultRow[] = []
+    const revision = this.searchRevision
     for (const row of this.rows.slice(Math.max(0, first), last + 1)) {
       if (row.cover || this.coverRequested.has(row.video.id)) continue
       this.coverRequested.add(row.video.id)
-      candidates.push(row)
-    }
-    const module = this.online ? this.module : undefined
-    for (let lane = 0; lane < Math.min(3, candidates.length); lane++) {
-      this.fetchCovers(this.searchRevision, candidates, lane, module, this.endpoint)
+      dyTransferScheduler.enqueuePreview(() => this.fetchCover(row.video, revision),
+        () => revision === this.searchRevision)
     }
   }
 
@@ -374,46 +378,73 @@ export struct DyScreen {
     }
   }
 
-  private async fetchCovers(revision: number, rows: ResultRow[], lane: number,
-    module?: NativeDy, endpoint: string = ''): Promise<void> {
-    for (let index = lane; index < rows.length && revision === this.searchRevision; index += 3) {
-      const id = rows[index].video.id
-      try {
-        let cover = await this.readCachedCover(id)
-        if (!cover && module && revision === this.searchRevision) {
-          const bytes = await new Promise<Uint8Array>((resolve, reject) => {
-            module.thumbnail(endpoint, id, resolve, reject)
-          })
-          const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-          const source = image.createImageSource(buffer)
-          try {
-            cover = await source.createPixelMap()
-          } finally {
-            await source.release()
-          }
-          try {
-            this.storage?.cacheThumbnail(rows[index].video, buffer)
-          } catch (_) {
-            // 封面仍可用于当前搜索结果。
-          }
+  private async fetchCover(video: DyVideo, revision: number): Promise<void> {
+    const id = video.id
+    let cover: image.PixelMap | undefined
+    let loading = false
+    try {
+      cover = await this.readCachedCover(id)
+      const module = this.online ? this.module : undefined
+      if (!cover && module && revision === this.searchRevision) {
+        if (dyTransferScheduler.playbackActive()) {
+          dyTransferScheduler.enqueuePreview(() => this.fetchCover(video, revision),
+            () => revision === this.searchRevision)
+          return
         }
-        if (!cover) continue
-        if (revision === this.searchRevision) {
-          const current = this.rows.slice()
-          const visibleIndex = current.findIndex(row => row.video.id === id)
-          if (visibleIndex >= 0) {
-            current[visibleIndex] = { video: current[visibleIndex].video, cover }
-            this.rows = current
-            continue
-          }
+        this.updateCover(id, undefined, true)
+        loading = true
+        const bytes = await this.requestPreview(module, this.endpoint, id, revision)
+        if (!bytes) return
+        const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+        const source = image.createImageSource(buffer)
+        try {
+          cover = await source.createPixelMap()
+        } finally {
+          await source.release()
         }
+        try {
+          this.storage?.cacheThumbnail(video, buffer)
+        } catch (_) {
+          // 封面仍可用于当前搜索结果。
+        }
+      }
+    } catch (_) {
+      // 单张封面失败时保留该条结果的占位图。
+    } finally {
+      if (revision === this.searchRevision) {
+        if (!this.online) this.coverRequested.delete(id)
+        if (cover || loading) this.updateCover(id, cover, false)
+      } else if (cover) {
         await cover.release()
-      } catch (_) {
-        // 单张封面失败时保留该条结果的占位图。
-      } finally {
-        if (revision === this.searchRevision && !module) this.coverRequested.delete(id)
       }
     }
+  }
+
+  private requestPreview(module: NativeDy, endpoint: string, id: string, revision: number,
+    retry: boolean = true): Promise<Uint8Array | undefined> {
+    return new Promise((resolve) => {
+      module.thumbnail(endpoint, id, resolve, (error: ResponsError) => {
+        if (!retry || error.kind !== 'services' || error.code !== 'too-many-requests') {
+          resolve(undefined)
+          return
+        }
+        setTimeout(() => {
+          if (revision !== this.searchRevision || dyTransferScheduler.playbackActive()) {
+            resolve(undefined)
+            return
+          }
+          this.requestPreview(module, endpoint, id, revision, false).then(resolve, () => { resolve(undefined) })
+        }, 350)
+      })
+    })
+  }
+
+  private updateCover(id: string, cover: image.PixelMap | undefined, loading: boolean): void {
+    const index = this.rows.findIndex(row => row.video.id === id)
+    if (index < 0) return
+    const current = this.rows.slice()
+    current[index] = { video: current[index].video, cover, previewLoading: loading }
+    this.rows = current
   }
 
   private downloadTask(id: string): DyDownloadTask | undefined {
@@ -450,6 +481,8 @@ export struct DyScreen {
     }
     this.playback?.close()
     this.playback = undefined
+    this.releasePlaybackPriority?.()
+    this.releasePlaybackPriority = undefined
     if (this.playbackCacheId) {
       this.releasePlaybackCache(this.playbackCacheId)
       this.playbackCacheId = undefined
@@ -473,6 +506,8 @@ export struct DyScreen {
     if (this.openingPlayback) return
     const revision = ++this.playbackRevision
     this.openingPlayback = true
+    const releasePriority = dyTransferScheduler.prioritizePlayback()
+    let opened = false
     this.actionError = ''
     let cacheDirectory: string | undefined
     try {
@@ -488,6 +523,8 @@ export struct DyScreen {
         return
       }
       this.playback = playback
+      this.releasePlaybackPriority = releasePriority
+      opened = true
       if (cacheDirectory) this.playbackCacheId = video.id
       this.playingTitle = video.title
       this.playing = playback.url()
@@ -495,6 +532,7 @@ export struct DyScreen {
       if (cacheDirectory) this.releasePlaybackCache(video.id)
       if (revision === this.playbackRevision) this.actionError = (error as Error).message || '无法打开在线视频'
     } finally {
+      if (!opened) releasePriority()
       if (revision === this.playbackRevision) this.openingPlayback = false
     }
   }
@@ -506,6 +544,7 @@ export struct DyScreen {
       const active = task && task.status !== 'failed' && task.status !== 'completed'
       return { video: row.video, cover: row.cover, thumbnailPath: local?.thumbnailPath,
         state: local ? '已下载' : undefined,
+        previewState: !row.cover && !local?.thumbnailPath ? (row.previewLoading ? '预览下载中' : '预览未下载') : undefined,
         action: !local && !active && this.online && this.downloads ? '下载' : undefined }
     })
   }
@@ -599,20 +638,20 @@ export struct DyScreen {
       }
       Scroll() {
         Column({ space: CONTENT_GAP }) {
-          Text('收藏集合').fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
+          Text('集合').fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
           if (this.collections.length > 0) {
             Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(this.collections, (entry: DyCollection) => {
-                Button(entry.kind === 'author' ? '@' + entry.name : entry.name, { type: ButtonType.Capsule })
+              ForEach(this.collections, (entry: DyCollectionTag) => {
+                Button((entry.favorite ? '★ ' : '') + (entry.kind === 'author' ? '@' : '') + entry.name, { type: ButtonType.Capsule })
                   .height(36).padding({ left: 14, right: 14 }).constraintSize({ maxWidth: '100%' })
                   .margin({ right: CONTENT_GAP, bottom: CONTENT_GAP }).fontSize(BODY_SIZE)
                   .fontColor(entry.kind === 'author' ? ACCENT : PRIMARY_TEXT).backgroundColor(SURFACE)
                   .border({ width: 1, color: BORDER })
                   .onClick(() => { this.selectCollection(entry) })
-              }, (entry: DyCollection) => entry.id)
+              }, (entry: DyCollectionTag) => entry.id + ':' + entry.favorite)
             }.width('100%')
           } else {
-            Text('点亮星标后，集合会显示在这里').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
+            Text('搜索后可以在这里重新打开集合').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
           }
         }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 4 })
       }.layoutWeight(1).width('100%').align(Alignment.TopStart)
@@ -623,6 +662,8 @@ export struct DyScreen {
   @Builder
   private localLibrary() {
     Column({ space: CONTENT_GAP }) {
+      Text('离线').fontSize(18).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
+        .height(TOUCH_SIZE).width('100%')
       if (this.queueError || this.actionError) {
         Text(this.queueError || this.actionError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%')
       }
@@ -640,30 +681,17 @@ export struct DyScreen {
 
   @Builder
   private homePages() {
-    Swiper(this.homeSwiper) {
+    Swiper() {
       Column() { this.home() }.width('100%').height('100%')
       Column() { this.localLibrary() }.width('100%').height('100%')
-    }.width('100%').layoutWeight(1).index(this.downloading ? 1 : 0)
+    }.width('100%').height('100%').index(this.downloading ? 1 : 0)
+      .backgroundColor(PAGE_BACKGROUND).expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       .loop(false).indicator(false)
       .onChange((index: number) => {
         if (index === 1) this.getUIContext().getFocusController().clearFocus()
         this.actionError = ''
         this.downloading = index === 1
       })
-  }
-
-  @Builder
-  private homeActions() {
-    Row({ space: 4 }) {
-      Button('首页', { type: ButtonType.Capsule }).height(32).fontSize(META_SIZE)
-        .fontColor(this.downloading ? ACCENT : ACCENT_TEXT)
-        .backgroundColor(this.downloading ? Color.Transparent : ACCENT)
-        .onClick(() => { this.homeSwiper.changeIndex(0, true) })
-      Button('本地视频', { type: ButtonType.Capsule }).height(32).fontSize(META_SIZE)
-        .fontColor(this.downloading ? ACCENT_TEXT : ACCENT)
-        .backgroundColor(this.downloading ? ACCENT : Color.Transparent)
-        .onClick(() => { this.homeSwiper.changeIndex(1, true) })
-    }
   }
 
   @Builder
@@ -701,9 +729,9 @@ export struct DyScreen {
 
   @Builder
   private collectionActions() {
-    Button(this.collectionId ? '★' : '☆', { type: ButtonType.Capsule })
+    Button(this.collectionFavorite ? '★' : '☆', { type: ButtonType.Capsule })
       .width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).fontSize(22).fontColor(ACCENT)
-      .backgroundColor(Color.Transparent).accessibilityText(this.collectionId ? '取消收藏集合' : '收藏集合')
+      .backgroundColor(Color.Transparent).accessibilityText(this.collectionFavorite ? '取消收藏集合' : '收藏集合')
       .onClick(() => { this.toggleFavorite() })
   }
 
@@ -722,7 +750,7 @@ export struct DyScreen {
         DyPage({ title: this.collectionName, detail: true, onBack: () => { this.collectionOpen = false },
           content: () => { this.collectionContent() }, actions: () => { this.collectionActions() } })
       } else {
-        DyPage({ title: 'Dy', content: () => { this.homePages() }, actions: () => { this.homeActions() } })
+        this.homePages()
       }
     }.width('100%').height('100%')
   }

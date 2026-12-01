@@ -8,6 +8,9 @@ export interface DyVideoRow {
   video: DyVideo
   cover?: image.PixelMap
   thumbnailPath?: string
+  previewState?: string
+  category?: string
+  playCount?: number
   state?: string
   failed?: boolean
   received?: number
@@ -21,6 +24,12 @@ function durationText(seconds: number): string {
   return minutes + ':' + String(remaining).padStart(2, '0')
 }
 
+function playCountText(count: number): string {
+  if (count >= 100_000_000) return (count / 100_000_000).toFixed(1).replace(/\.0$/, '') + ' 亿'
+  if (count >= 10_000) return (count / 10_000).toFixed(1).replace(/\.0$/, '') + ' 万'
+  return count.toString()
+}
+
 @Component
 export struct DyLibraryScreen {
   @Prop rows: DyVideoRow[] = []
@@ -32,27 +41,52 @@ export struct DyLibraryScreen {
   onSettled: () => void = () => {}
 
   @Builder
+  private coverBadge(label: string, color: string) {
+    Text(label).fontSize(10).fontColor(color).maxLines(1)
+      .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+      .backgroundColor('#D0111318').borderRadius(4)
+  }
+
+  @Builder
   private card(row: DyVideoRow) {
-    Row({ space: 12 }) {
+    Column() {
       Stack({ alignContent: Alignment.BottomEnd }) {
         if (row.cover) {
           Image(row.cover).width('100%').height('100%').objectFit(ImageFit.Cover)
         } else if (row.thumbnailPath) {
           Image(fileUri.getUriFromPath(row.thumbnailPath)).width('100%').height('100%').objectFit(ImageFit.Cover)
         } else {
-          Row() {
-            SymbolGlyph($r('sys.symbol.picture')).fontSize(22).fontColor([SECONDARY_TEXT])
+          Column({ space: 2 }) {
+            if (row.previewState === '预览下载中') {
+              LoadingProgress().width(16).height(16).color(ACCENT)
+            } else {
+              SymbolGlyph($r('sys.symbol.picture')).fontSize(18).fontColor([SECONDARY_TEXT])
+            }
+            Text(row.previewState ?? '预览未下载').fontSize(10).fontColor(SECONDARY_TEXT)
           }.width('100%').height('100%').justifyContent(FlexAlign.Center)
         }
-        if (row.video.duration_seconds !== null) {
-          Text(durationText(row.video.duration_seconds)).fontSize(10).fontColor(Color.White)
-            .padding({ left: 4, right: 4, top: 2, bottom: 2 }).margin(4)
-            .backgroundColor('#D0111318').borderRadius(4)
-        }
-      }.width(104).height(66).borderRadius(6).clip(true).backgroundColor(BORDER)
-      Column({ space: 4 }) {
+        Column() {
+          if (row.category) {
+            Row() {
+              Blank()
+              this.coverBadge(row.category, ACCENT)
+            }.width('100%')
+          }
+          Blank()
+          Row() {
+            if (row.playCount !== undefined) {
+              this.coverBadge('▶ ' + playCountText(row.playCount), '#FFFFFF')
+            }
+            Blank()
+            if (row.video.duration_seconds !== null) {
+              this.coverBadge(durationText(row.video.duration_seconds), '#FFFFFF')
+            }
+          }.width('100%')
+        }.width('100%').height('100%').padding(4).hitTestBehavior(HitTestMode.None)
+      }.width('100%').aspectRatio(16 / 9).clip(true).backgroundColor(BORDER)
+      Column({ space: 2 }) {
         Text(row.video.title || '视频 ' + row.video.id).fontSize(BODY_SIZE).fontWeight(FontWeight.Medium)
-          .fontColor(PRIMARY_TEXT).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontColor(PRIMARY_TEXT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (row.video.author) {
           Text(row.video.author).fontSize(META_SIZE).fontColor(ACCENT)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -69,9 +103,10 @@ export struct DyLibraryScreen {
             LoadingProgress().width(14).height(14).color(ACCENT).accessibilityText('下载中')
           }
         }
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-    }.width('100%').constraintSize({ minHeight: 86 }).padding(10).backgroundColor(SURFACE)
-      .borderRadius(PANEL_RADIUS).onClick(() => { this.onOpen(row) })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+        .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+    }.width('100%').backgroundColor(SURFACE)
+      .borderRadius(PANEL_RADIUS).clip(true).onClick(() => { this.onOpen(row) })
       .accessibilityDescription(row.failed ? '点击重试，左滑显示删除' : row.action ? '点击播放，左滑显示' + row.action : '点击播放')
   }
 
@@ -95,9 +130,9 @@ export struct DyLibraryScreen {
           edgeEffect: SwipeEdgeEffect.None
         })
       }, (row: DyVideoRow) => JSON.stringify([row.video.id, row.video.title, row.video.author,
-        row.video.duration_seconds, !!row.cover, row.thumbnailPath, row.state,
+        row.video.duration_seconds, !!row.cover, row.thumbnailPath, row.previewState, row.category, row.playCount, row.state,
         row.received, row.total, row.action]))
-    }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+    }.width('100%').layoutWeight(1).lanes(2, CONTENT_GAP).scrollBar(BarState.Auto)
       .onScrollIndex((first, last) => { this.onVisible(first, last) })
       .onScrollStop(() => { this.onSettled() })
   }

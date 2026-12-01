@@ -4,6 +4,7 @@ import { image } from '@kit.ImageKit'
 import { Download, DownloadError, DownloadHandle, DownloadedFile, Dy, DyDownloadTicket, DyVideo } from
   'liblokiworkspace.so'
 import { DyPendingVideo, DyStorage } from './DyStorage'
+import { dyTransferScheduler } from './DyTransferScheduler'
 
 export type DyDownloadStatus = 'queued' | 'starting' | 'downloading' | 'saving' | 'completed' | 'failed'
 
@@ -74,6 +75,7 @@ export class DyDownloads {
     } catch (_) {
       this.storageError = '无法读取下载记录'
     }
+    dyTransferScheduler.onPlaybackEnded(() => { this.runNext() })
   }
 
   observe(listener: (state: DownloadQueueState) => void): () => void {
@@ -144,7 +146,7 @@ export class DyDownloads {
 
   private runNext(): void {
     const connection = this.connection
-    if (!connection || this.active) return
+    if (!connection || this.active || dyTransferScheduler.playbackActive()) return
     const task = this.tasks.find(item => item.status === 'queued' && item.endpoint === connection.endpoint)
     if (!task) return
     this.active = true
