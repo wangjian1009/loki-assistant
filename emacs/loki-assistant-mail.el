@@ -6,6 +6,7 @@
 (require 'subr-x)
 
 (declare-function loki-assistant-request "loki-assistant")
+(declare-function mu4e "mu4e")
 (declare-function mu4e--init-handlers "mu4e")
 (declare-function mu4e--start "mu4e")
 (declare-function mu4e--server-find "mu4e-server")
@@ -82,6 +83,17 @@ INDEX-INFO 非空时附带索引计数。"
   "判断当前 Emacs 是否持有正在运行的 mu 进程。"
   (and (fboundp 'mu4e-running-p) (mu4e-running-p)))
 
+(defun loki-assistant-mail--ensure-mu4e ()
+  "按需加载 mu4e，在后台启动并检查 mu 进程。"
+  (let ((command (symbol-function 'mu4e)))
+    ;; 加载时用户的配置也可能启动 mu4e，先执行配置再检查进程。
+    (when (autoloadp command)
+      (autoload-do-load command 'mu4e))
+    (unless (loki-assistant-mail--mu4e-running-p)
+      (when (or (fboundp 'mu4e) (require 'mu4e nil t))
+        (mu4e t)))
+    (loki-assistant-mail--mu4e-running-p)))
+
 (defun loki-assistant-mail--inbox-query ()
   "解析用于打开收件箱和发布未读列表的 mu4e 书签查询。"
   (let* ((key loki-assistant-mail-inbox-bookmark-key)
@@ -149,7 +161,7 @@ INDEX-INFO 非空时附带索引计数。"
 (defun loki-assistant-mail-unread-for-refresh ()
   "按打开收件箱时的 mu4e 搜索设置查询可见的未读邮件，返回 JSON 文本。"
   (cond
-   ((not (loki-assistant-mail--mu4e-running-p)) 'unavailable)
+   ((not (loki-assistant-mail--ensure-mu4e)) 'unavailable)
    ((or mu4e--server-indexing
         (and loki-assistant-mail--unread-job
              (eq mu4e--server-process
@@ -318,7 +330,7 @@ INDEX-INFO 非空时附带索引计数。"
 (defun loki-assistant-mail-start-index (request-id timeout)
   "接受 services 的 REQUEST-ID，在 TIMEOUT 秒内等待、索引并回报结果。"
   (cond
-   ((not (loki-assistant-mail--mu4e-running-p)) 'unavailable)
+   ((not (loki-assistant-mail--ensure-mu4e)) 'unavailable)
    (loki-assistant-mail--index-job (error "Emacs 已接收一轮邮件索引请求"))
    (t
     (let ((job (make-loki-assistant-mail--index-job
