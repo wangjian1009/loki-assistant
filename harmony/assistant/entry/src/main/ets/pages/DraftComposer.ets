@@ -36,6 +36,8 @@ interface AttachmentItem {
 const MAX_PICK_COUNT: number = 9
 const MAX_ATTACHMENT_BYTES: number = 2 * 1024 * 1024
 const ATTACHMENT_DIRECTORY: string = '/draft-attachments'
+const IMAGE_TILE_SIZE: number = 72
+const IMAGE_TILE_RADIUS: number = 10
 
 function attachmentItem(a: DraftAttachment): AttachmentItem {
   return { name: a.name, uri: a.uri, type: a.type }
@@ -147,12 +149,12 @@ struct DraftComposer {
   @State private deviceOnline: boolean = false
   @State private sending: boolean = false
   @State private loading: boolean = true
+  @State private picking: boolean = false
   @State private importing: boolean = false
   @State private closing: boolean = false
   @State private error: string = ''
   @State private importNotice: string = ''
   @State private editId: string = ''
-  @State private attachmentPickerOpen: boolean = false
   private draftStore?: DraftStore
   private loadedDraft?: DraftRecord
   private sharedUris: string[] = []
@@ -265,8 +267,7 @@ struct DraftComposer {
   }
 
   onBackPress(): boolean {
-    if (this.attachmentPickerOpen || this.sessionPickerOpen) {
-      this.attachmentPickerOpen = false
+    if (this.sessionPickerOpen) {
       this.sessionPickerOpen = false
     } else {
       this.handleClose()
@@ -347,6 +348,7 @@ struct DraftComposer {
   private async handleClose(): Promise<void> {
     if (this.busy()) return
     this.closing = true
+    this.error = ''
     try {
       if (this.attachments.length > 0 || (this.mode === 'share' && this.text.trim())) {
         await this.saveDraft()
@@ -380,7 +382,7 @@ struct DraftComposer {
   }
 
   private busy(): boolean {
-    return this.loading || this.importing || this.sending || this.closing
+    return this.loading || this.picking || this.importing || this.sending || this.closing
   }
 
   private canSend(): boolean {
@@ -394,12 +396,13 @@ struct DraftComposer {
     return '发送'
   }
 
-  private removeAttachment(index: number): void {
-    this.attachments = this.attachments.filter((_: AttachmentItem, i: number) => i !== index)
+  private removeAttachment(uri: string): void {
+    this.attachments = this.attachments.filter((item: AttachmentItem): boolean => item.uri !== uri)
   }
 
   private async pickImages(): Promise<void> {
-    this.attachmentPickerOpen = false
+    if (this.busy()) return
+    this.picking = true
     try {
       const photoPicker = new photoAccessHelper.PhotoViewPicker()
       const result = await photoPicker.select({
@@ -409,17 +412,22 @@ struct DraftComposer {
       await this.importAttachments(result.photoUris, true)
     } catch (_) {
       // 取消选择或读取失败，保留已有附件。
+    } finally {
+      this.picking = false
     }
   }
 
   private async pickFiles(): Promise<void> {
-    this.attachmentPickerOpen = false
+    if (this.busy()) return
+    this.picking = true
     try {
       const documentPicker = new picker.DocumentViewPicker()
       const uris = await documentPicker.select({ maxSelectNumber: MAX_PICK_COUNT })
       await this.importAttachments(uris)
     } catch (_) {
       // 取消选择或读取失败，保留已有附件。
+    } finally {
+      this.picking = false
     }
   }
 
@@ -546,9 +554,6 @@ struct DraftComposer {
       if (this.sessionPickerOpen) {
         this.sessionPickerSheet()
       }
-      if (this.attachmentPickerOpen) {
-        this.attachmentPickerSheet()
-      }
     }
     .width('100%').height('100%')
   }
@@ -609,61 +614,78 @@ struct DraftComposer {
   @Builder
   private attachmentArea() {
     Column({ space: CONTENT_GAP }) {
-      if (this.attachments.length > 0) {
-        Scroll() {
-          Row({ space: 10 }) {
-            ForEach(this.attachments, (item: AttachmentItem, index: number) => {
-              if (isImageType(item.type)) {
-                Stack({ alignContent: Alignment.TopEnd }) {
-                  Image(item.uri.startsWith('/') ? fileUri.getUriFromPath(item.uri) : item.uri)
-                    .width(72).height(72).borderRadius(10)
-                    .objectFit(ImageFit.Cover)
-                    .border({ width: 0.5, color: BORDER })
-                  Button({ type: ButtonType.Normal }) {
-                    SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor([PRIMARY_TEXT])
-                  }
-                  .width(20).height(20).borderRadius(10).padding(0)
-                  .backgroundColor('#303744')
-                  .position({ x: -4, y: -4 })
-                  .onClick(() => { this.removeAttachment(index) })
+      Scroll() {
+        Row({ space: 10 }) {
+          ForEach(this.attachments.filter((item: AttachmentItem): boolean => isImageType(item.type)),
+            (item: AttachmentItem) => {
+              Stack({ alignContent: Alignment.TopEnd }) {
+                Image(item.uri.startsWith('/') ? fileUri.getUriFromPath(item.uri) : item.uri)
+                  .width(IMAGE_TILE_SIZE).height(IMAGE_TILE_SIZE).borderRadius(IMAGE_TILE_RADIUS)
+                  .objectFit(ImageFit.Cover)
+                  .border({ width: 0.5, color: BORDER })
+                Button({ type: ButtonType.Normal }) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor([PRIMARY_TEXT])
                 }
-              } else {
-                Row({ space: 6 }) {
-                  SymbolGlyph($r('sys.symbol.doc')).fontSize(16).fontColor([SECONDARY_TEXT])
-                  Column() {
-                    Text(item.name).fontSize(META_SIZE).fontColor(PRIMARY_TEXT)
-                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(fileExtension(item.name)).fontSize(10).fontColor(SECONDARY_TEXT)
-                  }
-                  Button({ type: ButtonType.Normal }) {
-                    SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor([SECONDARY_TEXT])
-                  }
-                  .width(20).height(20).padding(0).backgroundColor(Color.Transparent)
-                  .onClick(() => { this.removeAttachment(index) })
-                }
-                .padding({ left: 10, right: 6, top: 8, bottom: 8 }).borderRadius(8)
-                .backgroundColor(SURFACE).border({ width: 0.5, color: BORDER })
-                .constraintSize({ maxWidth: 180 })
+                .width(20).height(20).borderRadius(10).padding(0).margin({ top: 2, right: 2 })
+                .backgroundColor(BORDER)
+                .accessibilityText('移除图片')
+                .enabled(!this.busy())
+                .onClick(() => { this.removeAttachment(item.uri) })
               }
-            })
+            }, (item: AttachmentItem): string => item.uri)
+          Button({ type: ButtonType.Normal }) {
+            SymbolGlyph($r('sys.symbol.plus')).fontSize(24).fontColor([ACCENT])
           }
-          .padding({ left: PAGE_INSET, right: PAGE_INSET })
+          .width(IMAGE_TILE_SIZE).height(IMAGE_TILE_SIZE).padding(0)
+          .backgroundColor(SURFACE).border({ width: 0.5, color: BORDER, radius: IMAGE_TILE_RADIUS })
+          .accessibilityText('添加图片')
+          .enabled(!this.busy())
+          .onClick(() => { this.pickImages() })
         }
-        .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+        .padding({ left: PAGE_INSET, right: PAGE_INSET })
       }
-      Row() {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 6 }) {
-            SymbolGlyph($r('sys.symbol.paperclip')).fontSize(14).fontColor([ACCENT])
-            Text('添加附件').fontSize(META_SIZE).fontColor(ACCENT)
+      .width('100%').align(Alignment.Start)
+      .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+
+      Scroll() {
+        Row({ space: 10 }) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.paperclip')).fontSize(14).fontColor([ACCENT])
+              Text('添加附件').fontSize(META_SIZE).fontColor(ACCENT)
+            }
           }
+          .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+          .backgroundColor(SURFACE).border({ width: 0.5, color: BORDER, radius: 8 })
+          .enabled(!this.busy())
+          .onClick(() => { this.pickFiles() })
+
+          ForEach(this.attachments.filter((item: AttachmentItem): boolean => !isImageType(item.type)),
+            (item: AttachmentItem) => {
+              Row({ space: 6 }) {
+                SymbolGlyph($r('sys.symbol.doc')).fontSize(16).fontColor([SECONDARY_TEXT])
+                Column() {
+                  Text(item.name).fontSize(META_SIZE).fontColor(PRIMARY_TEXT)
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(fileExtension(item.name)).fontSize(10).fontColor(SECONDARY_TEXT)
+                }
+                Button({ type: ButtonType.Normal }) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor([SECONDARY_TEXT])
+                }
+                .width(20).height(20).padding(0).backgroundColor(Color.Transparent)
+                .accessibilityText('移除附件')
+                .enabled(!this.busy())
+                .onClick(() => { this.removeAttachment(item.uri) })
+              }
+              .padding({ left: 10, right: 6, top: 8, bottom: 8 }).borderRadius(8)
+              .backgroundColor(SURFACE).border({ width: 0.5, color: BORDER })
+              .constraintSize({ maxWidth: 180 })
+            }, (item: AttachmentItem): string => item.uri)
         }
-        .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-        .backgroundColor(SURFACE).borderRadius(8).border({ width: 0.5, color: BORDER })
-        .enabled(!this.busy())
-        .onClick(() => { this.attachmentPickerOpen = true })
+        .padding({ left: PAGE_INSET, right: PAGE_INSET })
       }
-      .width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET })
+      .width('100%').align(Alignment.Start)
+      .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
     }
     .width('100%').padding({ top: CONTENT_GAP })
   }
@@ -688,51 +710,6 @@ struct DraftComposer {
       .onClick(() => { this.sendMessage() })
     }
     .width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: CONTENT_GAP, bottom: PAGE_INSET })
-  }
-
-  @Builder
-  private attachmentPickerSheet() {
-    Stack() {
-      Column()
-        .width('100%').height('100%')
-        .onClick(() => { this.attachmentPickerOpen = false })
-
-      Column() {
-        Row() {
-          Text('添加附件').fontSize(BODY_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-          Blank()
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize(16).fontColor([SECONDARY_TEXT])
-          }
-          .width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).backgroundColor(Color.Transparent)
-          .onClick(() => { this.attachmentPickerOpen = false })
-        }
-        .width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: 8, bottom: 4 })
-
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 10 }) {
-            SymbolGlyph($r('sys.symbol.picture')).fontSize(16).fontColor([PRIMARY_TEXT])
-            Text('图片').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
-          }.width('100%')
-        }
-        .width('100%').height(TOUCH_SIZE).padding({ left: PAGE_INSET, right: PAGE_INSET })
-        .backgroundColor(Color.Transparent)
-        .onClick(() => { this.pickImages() })
-
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 10 }) {
-            SymbolGlyph($r('sys.symbol.doc')).fontSize(16).fontColor([PRIMARY_TEXT])
-            Text('文件').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT)
-          }.width('100%')
-        }
-        .width('100%').height(TOUCH_SIZE).padding({ left: PAGE_INSET, right: PAGE_INSET })
-        .backgroundColor(Color.Transparent)
-        .onClick(() => { this.pickFiles() })
-      }
-      .width('100%').backgroundColor(SURFACE)
-      .borderRadius({ topLeft: 16, topRight: 16 })
-    }
-    .width('100%').height('100%').position({ x: 0, y: 0 })
   }
 
   @Builder

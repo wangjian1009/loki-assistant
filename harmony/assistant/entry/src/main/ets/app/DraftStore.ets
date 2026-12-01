@@ -38,21 +38,9 @@ function writeText(path: string, text: string): void {
   const data: Uint8Array = encoder.encodeInto(text)
   const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
   try {
-    fileIo.writeSync(file.fd, data)
-  } finally {
-    fileIo.closeSync(file)
-  }
-}
-
-function readText(path: string): string {
-  const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY)
-  try {
-    const stat: fileIo.Stat = fileIo.statSync(path)
-    const size: number = stat.size
-    const buf: Uint8Array = new Uint8Array(size)
-    fileIo.readSync(file.fd, buf)
-    const decoder: util.TextDecoder = new util.TextDecoder('utf-8')
-    return decoder.decodeToString(buf)
+    if (fileIo.writeSync(file.fd, data.buffer, { length: data.byteLength }) !== data.byteLength) {
+      throw new Error('草稿写入不完整')
+    }
   } finally {
     fileIo.closeSync(file)
   }
@@ -70,24 +58,19 @@ export class DraftStore {
   }
 
   private readAll(): DraftRecord[] {
-    try {
-      const path: string = draftFile(this.directory)
-      if (!fileIo.accessSync(path)) return []
-      const content: string = readText(path)
-      const stored: StoredFile = JSON.parse(content) as StoredFile
-      if (!stored || !Array.isArray(stored.drafts)) return []
-      return stored.drafts.filter((d: DraftRecord): boolean =>
-        typeof d.id === 'string' && d.id.length > 0 &&
-        typeof d.text === 'string' &&
-        Array.isArray(d.attachments) &&
-        typeof d.sessionId === 'string' &&
-        typeof d.sessionTitle === 'string' &&
-        typeof d.createdAt === 'number' &&
-        typeof d.updatedAt === 'number'
-      ).sort((a: DraftRecord, b: DraftRecord): number => b.updatedAt - a.updatedAt)
-    } catch (_) {
-      return []
-    }
+    const path: string = draftFile(this.directory)
+    if (!fileIo.accessSync(path)) return []
+    const stored: StoredFile = JSON.parse(fileIo.readTextSync(path)) as StoredFile
+    if (!stored || !Array.isArray(stored.drafts)) throw new Error('草稿文件格式无效')
+    return stored.drafts.filter((d: DraftRecord): boolean =>
+      typeof d.id === 'string' && d.id.length > 0 &&
+      typeof d.text === 'string' &&
+      Array.isArray(d.attachments) &&
+      typeof d.sessionId === 'string' &&
+      typeof d.sessionTitle === 'string' &&
+      typeof d.createdAt === 'number' &&
+      typeof d.updatedAt === 'number'
+    ).sort((a: DraftRecord, b: DraftRecord): number => b.updatedAt - a.updatedAt)
   }
 
   async save(record: DraftRecord): Promise<DraftRecord> {

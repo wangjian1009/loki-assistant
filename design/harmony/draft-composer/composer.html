@@ -59,8 +59,8 @@
   .text-area.large { min-height: 200px; }
 
   /* Attachments */
-  .attachments {
-    display: flex; gap: 10px; flex-wrap: wrap;
+  .images, .attachments {
+    display: flex; align-items: center; gap: 10px; overflow-x: auto;
   }
   .img-thumb {
     width: 72px; height: 72px; border-radius: 10px;
@@ -71,7 +71,7 @@
     width: 100%; height: 100%; object-fit: cover;
   }
   .img-thumb .remove-badge {
-    position: absolute; top: -4px; right: -4px;
+    position: absolute; top: 2px; right: 2px;
     width: 20px; height: 20px; border-radius: 10px;
     background: #303744; color: #f1f3fa;
     display: flex; align-items: center; justify-content: center;
@@ -84,11 +84,16 @@
     font-size: 13px; color: #f1f3fa;
   }
   .file-chip .ext { color: #a8b1c4; font-size: 11px; }
-  .add-attach {
-    width: 72px; height: 72px; border-radius: 10px;
-    border: 1px dashed #303744; background: transparent;
+  .add-image, .add-file {
+    border: 0.5px solid #303744; background: #1b1f28; color: #c2ccff;
     display: flex; align-items: center; justify-content: center;
-    font-size: 24px; color: #6b7280;
+    flex-shrink: 0;
+  }
+  .add-image {
+    width: 72px; height: 72px; border-radius: 10px; font-size: 24px;
+  }
+  .add-file {
+    padding: 7px 12px; border-radius: 8px; gap: 6px; font-size: 13px;
   }
 
   /* Bottom bar */
@@ -172,12 +177,15 @@
     <div class="divider"></div>
     <div class="content">
       <textarea class="text-area" placeholder="输入任务规划..."></textarea>
-      <div class="attachments">
+      <div class="images">
         <div class="img-thumb">
           <div style="width:100%;height:100%;background:linear-gradient(135deg,#2d3340,#4a5568);display:flex;align-items:center;justify-content:center;font-size:10px;color:#a8b1c4;">截图</div>
           <div class="remove-badge">✕</div>
         </div>
-        <div class="add-attach">+</div>
+        <button class="add-image" aria-label="添加图片">+</button>
+      </div>
+      <div class="attachments">
+        <button class="add-file"><span aria-hidden="true">📎</span>添加附件</button>
       </div>
     </div>
     <div class="bottom-bar">
@@ -202,11 +210,15 @@
     <div class="divider"></div>
     <div class="content">
       <textarea class="text-area" placeholder="输入任务规划..."></textarea>
-      <div class="attachments">
+      <div class="images">
         <div class="img-thumb">
           <div style="width:100%;height:100%;background:linear-gradient(135deg,#2d3340,#4a5568);display:flex;align-items:center;justify-content:center;font-size:10px;color:#a8b1c4;">截图</div>
           <div class="remove-badge">✕</div>
         </div>
+        <button class="add-image" aria-label="添加图片">+</button>
+      </div>
+      <div class="attachments">
+        <button class="add-file"><span aria-hidden="true">📎</span>添加附件</button>
       </div>
     </div>
     <!-- Sheet -->
@@ -239,11 +251,14 @@
     <div class="divider"></div>
     <div class="content">
       <textarea class="text-area large" placeholder="输入任务规划..."></textarea>
+      <div class="images">
+        <button class="add-image" aria-label="添加图片">+</button>
+      </div>
       <div class="attachments">
+        <button class="add-file"><span aria-hidden="true">📎</span>添加附件</button>
         <div class="file-chip">
           📄 design-spec.pdf <span class="ext">.pdf</span>
         </div>
-        <div class="add-attach">+</div>
       </div>
     </div>
     <div class="bottom-bar">
@@ -268,11 +283,15 @@
     <div class="divider"></div>
     <div class="content">
       <textarea class="text-area" placeholder="输入任务规划...">帮我分析这个截图里的报错信息</textarea>
-      <div class="attachments">
+      <div class="images">
         <div class="img-thumb">
           <div style="width:100%;height:100%;background:linear-gradient(135deg,#2d3340,#4a5568);display:flex;align-items:center;justify-content:center;font-size:10px;color:#a8b1c4;">截图</div>
           <div class="remove-badge">✕</div>
         </div>
+        <button class="add-image" aria-label="添加图片">+</button>
+      </div>
+      <div class="attachments">
+        <button class="add-file"><span aria-hidden="true">📎</span>添加附件</button>
       </div>
     </div>
     <div class="bottom-bar">

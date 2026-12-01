@@ -12,7 +12,7 @@ const credential = { token: 'b'.repeat(64), bound_at: 123 };
 const error = (kind, reason, extra = {}) => ({ kind, reason, message: reason, request_id: 'request', outcome: 'not_sent', ...extra });
 const invitation = number => ({ version: 1, pairing_id: '12345678-1234-1234-1234-123456789abc', endpoint_id: id(number), relay_url: 'https://relay.example/', relay_token: 'relay-secret', alpn: 'loki-assistant/pair/1', pairing_token: 'a'.repeat(64), expires_at: Math.floor(Date.now() / 1000) + 300 });
 
-function fixture(initial = {}) {
+function fixture(initial = {}, modules = {}) {
   const control = { saved: clone(initial), calls: [], bindingError: undefined, holdBinding: false, bindingStarts: [], finishBinding: undefined, requestError: undefined, writes: 0, failSave: false };
   function publishStatus(handle) {
     const service = handle.service;
@@ -170,7 +170,8 @@ function fixture(initial = {}) {
     if (cache.has(filename)) return cache.get(filename).exports;
     const module = { exports: {} }; cache.set(filename, module);
     const code = ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText;
-    const localRequire = name => name === 'liblokiworkspace.so' ? native : load(path.resolve(path.dirname(filename), `${name}.ets`));
+    const localRequire = name => name === 'liblokiworkspace.so' ? native :
+      modules[name] ?? load(path.resolve(path.dirname(filename), `${name}.ets`));
     const observed = value => value;
     vm.runInThisContext(`(function(require,module,exports,Observed){${code}\n})`, { filename })(localRequire, module, module.exports, observed);
     return module.exports;
@@ -182,6 +183,46 @@ function fixture(initial = {}) {
 function request(network) {
   return new Promise(resolve => network.request({ method: 'GET', path: '/network/session', query: [] }, { timeout_ms: 10000 }, () => assert.fail('请求不得成功'), resolve));
 }
+
+test('草稿可保存并重新读取中文正文和图片，写入不完整时保留上次保存结果', async () => {
+  const files = new Map();
+  let shortWrite = false;
+  const fileIo = {
+    OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
+    accessSync: name => files.has(name),
+    readTextSync: name => files.get(name).toString('utf8'),
+    openSync: name => ({ fd: name }),
+    closeSync() {},
+    writeSync(fd, buffer, options) {
+      assert.ok(buffer instanceof ArrayBuffer, '系统写入接口需要 ArrayBuffer');
+      const length = shortWrite ? options.length - 1 : options.length;
+      files.set(fd, Buffer.from(buffer, 0, length));
+      return length;
+    },
+    renameSync(source, destination) {
+      files.set(destination, files.get(source));
+      files.delete(source);
+    }
+  };
+  const util = { TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } } };
+  const { load } = fixture({}, { '@kit.CoreFileKit': { fileIo }, '@kit.ArkTS': { util } });
+  const { DraftStore } = load(path.join(etsRoot, 'app/DraftStore.ets'));
+  const store = new DraftStore('/private');
+  const record = store.create('分析装修风格 🏠', [
+    { name: '截图.png', uri: '/private/draft-attachments/image', type: 'image/png' }
+  ], 'session-id', '设计讨论');
+  await store.save(record);
+  assert.deepEqual(await new DraftStore('/private').load(), [record]);
+
+  const updated = { ...record, text: '补充说明', updatedAt: record.updatedAt + 1 };
+  shortWrite = true;
+  await assert.rejects(store.save(updated), /草稿写入不完整/);
+  assert.deepEqual(await store.load(), [record]);
+
+  shortWrite = false;
+  await store.save(updated);
+  assert.deepEqual(await store.load(), [updated]);
+});
 
 test('斜杠补全按光标筛选并保留命令词前后的草稿', () => {
   const { load } = fixture();
