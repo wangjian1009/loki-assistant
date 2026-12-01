@@ -675,7 +675,6 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
                 ((not (seq-find (lambda (mode) (equal mode-id (alist-get 'id mode)))
                                 (alist-get 'modes metadata)))
                  '((kind . "mode_not_found")))
-                ((not (eq (agent-shell-status) 'ready)) '((kind . "busy")))
                 ((not (fboundp 'agent-shell--config-option-set-mode-id))
                  '((kind . "mode_not_found")))
                 (t

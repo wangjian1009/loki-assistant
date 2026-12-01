@@ -1269,7 +1269,7 @@ HTTP 200 响应包含 ~api_version: "1"~ 和下列字段。成功响应带 ~Cach
 | 404 | ~agent-shell-session-not-found~ | 会话不存在。 |
 | 404 | ~agent-shell-mode-not-found~ | 会话没有此模式。 |
 | 409 | ~agent-shell-metadata-initializing~ | 会话仍在初始化。 |
-| 409 | ~agent-shell-session-busy~ | 会话已有待确认的模式切换或正在处理其他请求。 |
+| 409 | ~agent-shell-session-busy~ | 会话已有待确认的模式切换。 |
 | 409 | ~agent-shell-mode-change-failed~ | Agent 未能切换模式。 |
 | 503 | ~emacs-unavailable~ | 无法通过 Emacs 发起模式切换。 |
 | 504 | ~agent-shell-mode-outcome-unknown~ | 未能确认模式是否已切换。 |

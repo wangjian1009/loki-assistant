@@ -13,6 +13,7 @@
           (session (buffer-name))
           (read-json (lambda (text) (json-parse-string text :object-type 'alist)))
           (initialized nil)
+          (status 'ready)
           captured-success captured-failure requests
           captured-mode-success captured-mode-failure mode-requests)
       (setq-local agent-shell--state
@@ -27,7 +28,7 @@
                                               (input . ((hint . "主题"))))]))))
       (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list buffer)))
                 ((symbol-function 'agent-shell-initialized-p) (lambda (&rest _) initialized))
-                ((symbol-function 'agent-shell-status) (lambda (&rest _) 'ready))
+                ((symbol-function 'agent-shell-status) (lambda (&rest _) status))
                 ((symbol-function 'agent-shell--config-option-set-model-id)
                  (lambda (&rest args)
                    (push (plist-get args :model-id) requests)
@@ -71,6 +72,7 @@
         (should (equal "mode_not_found"
                        (alist-get 'kind (funcall read-json
                                                 (loki-assistant-agent-shell-set-session-mode session "other" "m0")))))
+        (setq status 'busy)
         (should (equal "pending"
                        (alist-get 'kind (funcall read-json
                                                 (loki-assistant-agent-shell-set-session-mode session "build" "m1")))))
@@ -85,7 +87,10 @@
           (should (equal "ready" (alist-get 'kind mode-result)))
           (should (equal "build" (alist-get 'id (alist-get 'current_mode mode-result))))
           (should (equal "Build" (alist-get 'name (alist-get 'current_mode mode-result)))))
-        (loki-assistant-agent-shell-set-session-mode session "plan" "m3")
+        (setq status 'blocked)
+        (should (equal "pending"
+                       (alist-get 'kind (funcall read-json
+                                                (loki-assistant-agent-shell-set-session-mode session "plan" "m3")))))
         (funcall captured-mode-failure)
         (should (equal "failed"
                        (alist-get 'kind (funcall read-json
