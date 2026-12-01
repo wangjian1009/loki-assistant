@@ -1,3 +1,4 @@
+import { common } from '@kit.AbilityKit'
 import { AnimatorResult } from '@kit.ArkUI'
 import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { filePreview } from '@kit.PreviewKit'
@@ -159,6 +160,7 @@ struct ConversationMessage {
   parseDocument: (source: string, format: string) => string = () => ''
   onToggle: (row: ConversationRow) => void = () => {}
   onOpenAttachment: OpenAttachment = () => null
+  onOpenWebLink: (url: string) => void = () => {}
   onContentReady: () => void = () => {}
   onRespondPermission: (permissionId: string, optionId: string) => void = () => {}
   @State private inlineImageDownloads: number = 0
@@ -209,6 +211,7 @@ struct ConversationMessage {
           subdued: this.row.content.foldable, parse: this.parseDocument,
           readImage: (source: string): Promise<string> => this.readInlineImage(source),
           onOpenAttachment: this.onOpenAttachment,
+          onOpenWebLink: this.onOpenWebLink,
           onContentReady: (): void => { this.onContentReady() } })
         if (this.inlineImageDownloads > 0) {
           AttachmentDownloadProgress({ label: '正在下载图片' })
@@ -230,6 +233,7 @@ struct ConversationMessage {
             busyOption: this.respondingPermission === this.row.content.permission.id ? this.respondingOption : '',
             error: this.permissionErrorId === this.row.content.permission.id ? this.permissionError : '',
             parseDocument: this.parseDocument,
+            onOpenWebLink: this.onOpenWebLink,
             onRespond: this.onRespondPermission })
         } else {
           this.messageBody()
@@ -445,6 +449,15 @@ export struct AgentViewerScreen {
         this.respondingPermission = ''
         this.respondingOption = ''
       }
+    }
+  }
+
+  private async openWebLink(url: string): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      await context.openLink(url, { appLinkingOnly: false })
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '无法打开网页链接' })
     }
   }
 
@@ -733,6 +746,7 @@ export struct AgentViewerScreen {
               onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },
               onOpenAttachment: (source: string, onDownload: () => void): Promise<AttachmentOpenIssue | undefined> | null =>
                 this.openAttachment(source, id, onDownload),
+              onOpenWebLink: (url: string): void => { if (this.isCurrent(id)) void this.openWebLink(url) },
               onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() },
               onRespondPermission: (permissionId: string, optionId: string): void => {
                 if (this.isCurrent(id)) this.respondPermission(permissionId, optionId)
@@ -925,7 +939,8 @@ export struct AgentViewerScreen {
           ConversationImagePreview({ source: this.preview.attachment.path, onClose: () => { this.preview = null } })
         } else {
           ConversationAttachmentPreview({ attachment: this.preview.attachment, orgSource: this.preview.orgSource,
-            parseDocument: this.parseDocument, onClose: () => { this.preview = null } })
+            parseDocument: this.parseDocument, onOpenWebLink: (url: string): void => { void this.openWebLink(url) },
+            onClose: () => { this.preview = null } })
         }
       }
     }.width('100%').height('100%').backgroundColor(BACKGROUND)

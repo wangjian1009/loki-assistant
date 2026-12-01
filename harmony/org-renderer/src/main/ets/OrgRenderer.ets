@@ -77,6 +77,7 @@ export struct OrgRenderer {
   parse: (source: string, format: string) => string = () => ''
   readImage: (source: string) => Promise<string> = () => Promise.reject(new Error('图片不可用'))
   onOpenAttachment?: OpenAttachment
+  onOpenWebLink?: (url: string) => void
   onContentReady: () => void = () => {}
   @State private failed: boolean = false
   private readonly controller: webview.WebviewController = new webview.WebviewController()
@@ -166,9 +167,16 @@ export struct OrgRenderer {
         .javaScriptAccess(false).domStorageAccess(false).fileAccess(false).blockNetwork(true)
         .onInterceptRequest(event => this.interceptImage(event?.request.getRequestUrl() ?? '') as WebResourceResponse)
         .onLoadIntercept(event => {
-          const url = event?.data.getRequestUrl() ?? ''
+          const request = event?.data
+          if (!request) return true
+          const url = request.getRequestUrl()
           if (url.startsWith(OPEN_ATTACHMENT_PREFIX)) {
             try { this.openAttachment(url) } catch (_) {}
+            return true
+          }
+          if (request.isMainFrame() && request.isRequestGesture() && /^https?:\/\//i.test(url) &&
+            !url.startsWith(ATTACHMENT_PREFIX)) {
+            this.onOpenWebLink?.(url)
             return true
           }
           return url !== 'about:blank' && url !== 'https://localhost/' && !url.startsWith('data:text/html')

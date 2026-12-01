@@ -22,6 +22,7 @@ export struct ConversationAttachmentPreview {
   @Prop attachment: ViewerAttachment
   @Prop orgSource: string | undefined = undefined
   parseDocument: (source: string, format: string) => string = () => ''
+  onOpenWebLink: (url: string) => void = () => {}
   onClose: () => void = () => {}
   @State private saving: boolean = false
 
@@ -68,7 +69,8 @@ export struct ConversationAttachmentPreview {
       if (this.orgSource !== undefined) {
         if (this.orgSource.trim()) {
           Scroll() {
-            OrgRenderer({ source: this.orgSource, format: 'org', parse: this.parseDocument })
+            OrgRenderer({ source: this.orgSource, format: 'org', parse: this.parseDocument,
+              onOpenWebLink: this.onOpenWebLink })
           }.width('100%').layoutWeight(1).align(Alignment.TopStart).padding(16).edgeEffect(EdgeEffect.None)
         } else {
           Text('此 Org 文件没有正文').fontSize(14).fontColor('#A8B1C4')
