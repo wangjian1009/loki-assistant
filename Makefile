@@ -18,16 +18,12 @@ XBLOOM_MANIFEST := $(PROJECT_ROOT)/apps/xbloom/Cargo.toml
 XBLOOM_TARGET := $(PROJECT_ROOT)/apps/xbloom/target
 XBLOOM_APP_DIR ?= $(HOME)/app/xbloom
 XBLOOM_LIBRARY_DIR ?= $(HOME)/library/xbloom
-DY_MANIFEST := $(PROJECT_ROOT)/apps/dy/Cargo.toml
-DY_TARGET := $(PROJECT_ROOT)/apps/dy/target
-DY_DIST := $(PROJECT_ROOT)/dist/dy
 HARMONY_ASSISTANT_DIR := $(PROJECT_ROOT)/harmony/assistant
 WEBDAV_PLATFORM ?= linux/amd64
 WEBDAV_LINUX_OUTPUT ?= $(PROJECT_ROOT)/.build/webdav/$(subst /,-,$(WEBDAV_PLATFORM))
 
 .PHONY: emacs-deps emacs-load emacs-test emacs-config emacs-devices chrome-build chrome-test export-icons
 .PHONY: relay-image webdav-build webdav-linux-build webdav-test harmony-test install org-daily-build org-daily-test xbloom-build xbloom-test
-.PHONY: dy-build dy-test
 
 .PHONY: help configure build test test-mac services-test services-fmt services-run install-service uninstall-service start-service stop-service restart-service service-status run restart-center xcode release deploy harmony-help harmony-deps harmony-check-sdk harmony-build harmony-install harmony-run harmony-deploy harmony-devices harmony-clean clean
 
@@ -45,12 +41,10 @@ help:
 	  'make chrome-build    构建 Chrome 插件' \
 	  'make chrome-test     构建并执行 Chrome 插件测试' \
 	  'make org-daily-build 构建 Org-roam 日记查询命令行程序' \
-	  'make install         构建并安装 org-daily、xbloom 和 dy 命令行程序' \
+	  'make install         构建并安装 org-daily 和 xbloom 命令行程序' \
 	  'make org-daily-test  执行 Org-roam 日记查询测试' \
 	  'make xbloom-build    构建 xBloom 命令行程序' \
 	  'make xbloom-test     执行 xBloom 配方导出和设备控制测试' \
-	  'make dy-build    构建抖音 MAX 命令行程序' \
-	  'make dy-test     执行抖音 MAX 命令行程序测试' \
 	  'make export-icons    从公共 SVG 母版导出 macOS、HarmonyOS 和 Chrome 图标' \
 	  'make services-test   执行 services Rust 测试' \
 	  'make services-fmt    检查 services Rust 格式' \
@@ -192,17 +186,9 @@ org-daily-build:
 xbloom-build:
 	"$(CARGO)" build --locked --release --manifest-path "$(XBLOOM_MANIFEST)" --target-dir "$(XBLOOM_TARGET)"
 
-dy-build:
-	"$(CARGO)" build --locked --release --manifest-path "$(DY_MANIFEST)" --target-dir "$(DY_TARGET)"
-	@mkdir -p "$(PROJECT_ROOT)/dist"
-	@set -eu; temporary=$$(mktemp "$(DY_DIST).XXXXXX"); \
-	  trap 'rm -f "$$temporary"' EXIT; \
-	  install -m 755 "$(DY_TARGET)/release/dy" "$$temporary"; \
-	  mv -f "$$temporary" "$(DY_DIST)"
-
-install: org-daily-build xbloom-build dy-build
+install: org-daily-build xbloom-build
 	@set -eu; \
-	  for link in "$(LOCAL_BIN)/org-daily" "$(LOCAL_BIN)/xbloom" "$(LOCAL_BIN)/dy" "$(XBLOOM_LIBRARY_DIR)"; do \
+	  for link in "$(LOCAL_BIN)/org-daily" "$(LOCAL_BIN)/xbloom" "$(XBLOOM_LIBRARY_DIR)"; do \
 	    if [ -e "$$link" ] && [ ! -L "$$link" ]; then \
 	      printf '%s\n' "$$link 已存在且不是符号链接" >&2; exit 1; \
 	    fi; \
@@ -219,7 +205,6 @@ install: org-daily-build xbloom-build dy-build
 	  app_dir=$$(cd "$(XBLOOM_APP_DIR)" && pwd -P); \
 	  ln -sfn "$(ORG_DAILY_DIST)" "$(LOCAL_BIN)/org-daily"; \
 	  ln -sfn "$$app_dir/xbloom" "$(LOCAL_BIN)/xbloom"; \
-	  ln -sfn "$(DY_DIST)" "$(LOCAL_BIN)/dy"; \
 	  ln -sfn "$(PROJECT_ROOT)/library/xbloom" "$(XBLOOM_LIBRARY_DIR)"
 
 org-daily-test:
@@ -227,9 +212,6 @@ org-daily-test:
 
 xbloom-test:
 	"$(CARGO)" test --locked --manifest-path "$(XBLOOM_MANIFEST)" --target-dir "$(XBLOOM_TARGET)"
-
-dy-test:
-	"$(CARGO)" test --locked --manifest-path "$(DY_MANIFEST)" --target-dir "$(DY_TARGET)"
 
 export-icons:
 	python3 "$(PROJECT_ROOT)/scripts/export-icons.py"

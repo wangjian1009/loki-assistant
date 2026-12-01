@@ -10,7 +10,7 @@ struct Credential {
 }
 
 impl ConfigService {
-    pub(in crate::modules::config) async fn read_password(
+    pub(crate) async fn read_password(
         &self,
         module: &str,
         key: &str,

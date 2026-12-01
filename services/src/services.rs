@@ -4,8 +4,9 @@ use axum::Router;
 
 use crate::{
     modules::{
-        alert::AlertService, config, control_center, discover, doc, emacs, health, llm, network,
-        notification::NotificationService, password, service, status::StatusService, xbloom,
+        alert::AlertService, config, control_center, discover, doc, download, dy, emacs, health,
+        llm, network, notification::NotificationService, password, service, status::StatusService,
+        xbloom,
     },
     runtime::RuntimeState,
 };
@@ -49,6 +50,8 @@ pub struct Services {
     pub alert: Arc<AlertService>,
     pub emacs: emacs::Module,
     pub doc: doc::DocService,
+    dy: dy::DyService,
+    downloads: download::DownloadService,
     pub xbloom: xbloom::XbloomService,
     llm: Arc<llm::LlmService>,
     pub network: Arc<network::NetworkService>,
@@ -145,14 +148,18 @@ impl Services {
         let service = service::Module::new(Arc::clone(&status));
         let password = password::Module::new(password_environment);
         let config = config.with_password_service(password.service());
-        let network = Arc::new(network::NetworkService::new(
-            config.clone(),
-            Arc::new(network::IrohRelayRegistrar::new()),
-            Arc::clone(&notification),
-            Arc::clone(&alert),
-            Arc::clone(&status),
-            Duration::from_secs(10),
-        ));
+        let downloads = download::DownloadService::new();
+        let network = Arc::new(
+            network::NetworkService::new(
+                config.clone(),
+                Arc::new(network::IrohRelayRegistrar::new()),
+                Arc::clone(&notification),
+                Arc::clone(&alert),
+                Arc::clone(&status),
+                Duration::from_secs(10),
+            )
+            .with_downloads(downloads.clone()),
+        );
         let base_config = Arc::new(config.clone());
         let emacs = emacs::Module::new(
             Arc::clone(&base_config),
@@ -160,6 +167,7 @@ impl Services {
             Arc::clone(&status),
         );
         let doc = doc::DocService::new(emacs.service());
+        let dy = dy::DyService::new(Arc::clone(&base_config));
         let xbloom = xbloom::XbloomService::new(emacs.service(), brew_log);
         let llm = Arc::new(llm::LlmService::new(
             Arc::clone(&base_config),
@@ -201,6 +209,8 @@ impl Services {
             alert,
             emacs,
             doc,
+            dy,
+            downloads,
             xbloom,
             llm,
             network,
@@ -221,6 +231,8 @@ impl Services {
             .merge(self.network.router())
             .merge(self.emacs.router())
             .merge(self.doc.router())
+            .merge(self.dy.router(self.downloads.clone()))
+            .merge(self.downloads.router())
             .merge(self.xbloom.router())
             .merge(self.llm.router())
             .merge(self.password.router());
@@ -243,6 +255,10 @@ impl Services {
         for task in tasks {
             let _ = task.await;
         }
+    }
+
+    pub async fn stop_downloads(&self) {
+        self.downloads.stop().await;
     }
 
     pub async fn flush_llm_usage(&self) -> bool {

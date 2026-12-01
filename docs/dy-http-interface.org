@@ -1,0 +1,89 @@
+#+TITLE: Dy HTTP 接口
+
+* 范围
+
+本文定义 HarmonyOS 助理中 Dy 入口使用的 HTTP 契约。手机通过现有 Network 绑定连接调用电脑上的 services。services 持有 Dy 账号会话，直接请求上游搜索和视频详情，并代理封面下载。部署时无需安装 ~dy~ 命令行。本机接口使用 loopback，手机接口声明 ~access = "paired"~ 。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]]
+
+在 HarmonyOS 助理主应用的「设置 → 应用程序」中打开 Dy。用户在电脑配置中心保存账号后，即可在手机搜索和下载。视频先写入手机应用目录，完成后可用系统文件选择器导出。 [[file:../design/harmony/dy.fig][手机界面]]
+
+* 路由
+
+| 方法与路径 | 访问范围 | 成功响应 |
+|-----------+----------+----------|
+| ~GET /dy/search?q=旅行&page=1~ | 本机、已配对手机 | ~200~ ，一页视频 |
+| ~GET /dy/thumbnails/{id}~ | 本机、已配对手机 | ~200~ ，缩略图 |
+| ~POST /dy/download~ | 本机、已配对手机 | ~202~ ，返回通用下载任务 ID |
+
+有 JSON 响应体的成功响应包含字符串 ~api_version~ ，值为 ~"1"~ 。各接口沿用 services 的版本化错误外壳。
+
+* 搜索
+
+~GET /dy/search~ 接收 UTF-8 URL 编码的 ~q~ 和可选 ~page~ 。关键词首尾去空白后必须非空，页码为正整数，默认 1，每页最多 15 条。搜索使用有效 Dy 账号会话。没有匹配时返回 ~200~ 和空的 ~items~ 。满页时提供 ~next_page~ ，其余情况返回 ~null~ 。如果继续翻页得到空结果，手机可保留上一页并禁用“下一页”。
+
+#+begin_src json
+{
+  "api_version": "1",
+  "page": 1,
+  "next_page": 2,
+  "items": [
+    {
+      "id": "123456",
+      "title": "视频标题",
+      "author": "作者",
+      "duration_seconds": 95,
+      "thumbnail_url": "/dy/thumbnails/5a3d6560-a5cf-4efc-b2ea-001c807237bd"
+    }
+  ]
+}
+#+end_src
+
+~id~ 是字符串。缺失的作者、时长或缩略图地址使用 ~null~ 。有封面时， ~thumbnail_url~ 是 services 分配的相对路径。手机从同一台电脑的配对连接发起图片请求，并可在封面失败时保留对应的视频结果。
+
+* 缩略图
+
+~GET /dy/thumbnails/{id}~ 接收搜索结果分配的 UUID，使用与搜索相同的访问身份。services 在有限期内保留 UUID 与上游地址的对应关系，优先使用上游 360 像素封面。过期或不存在时返回 ~404~ ，客户端可重新搜索取得新引用。
+
+本机 HTTP 默认返回原始图片字节与实际 ~Content-Type~ 。已配对手机使用现有 JSON 转发，services 返回以下结构，手机解码 ~data_base64~ 后渲染图片。单张图片上限 2 MiB，以便编码后的响应满足 Network 4 MiB 的 JSON 限制。
+
+#+begin_src json
+{
+  "api_version": "1",
+  "content_type": "image/webp",
+  "data_base64": "<标准 Base64 编码的图片字节>"
+}
+#+end_src
+
+* 账号配置与按需登录
+
+配置中心注册模块 ~dy~ 。 ~username~ 为用户名字符串， ~password~ 使用配置中心的 ~Password~ 类型，存入 ~pass~ 的 ~loki-assistant/dy/account.gpg~ 。两项配置均为本机可访问，使用已有的配置读写接口。 [[file:config-module.org::*结构中的密码字段][配置中心密码字段]]
+
+账号设置生效后供下一次业务请求使用。services 启动时只注册模块和配置，收到搜索或需要访问上游的下载任务时才检查会话。首次请求没有会话时，用当前配置直接登录上游。会话过期或被拒绝时，由 services 刷新一次并重试本次上游操作一次。同一组凭据的并发请求共享一次登录。任一凭据变化后，下一次业务请求使用新凭据，并丢弃旧会话及旧会话下的缩略图引用。手机处理搜索、图片和下载响应即可。
+
+* 发起视频下载
+
+~POST /dy/download~ 接收 ~{"id":"123456"}~ 。Dy 用当前账号会话查询视频详情并校验完整视频的下载权限，然后向通用下载模块注册媒体数据源，流式输出 MP4。接受后返回 ~202 Accepted~ 和 ~download_id~ 。同一调用方对同一视频已有活动下载时返回原任务 ID。
+
+#+begin_src json
+{
+  "api_version": "1",
+  "download_id": "5a3d6560-a5cf-4efc-b2ea-001c807237bd"
+}
+#+end_src
+
+手机 Dy 业务将 ~download_id~ 和本地目标路径交给核心层的 ~workspace.download().downloadToFile(...)~ ，使用回调展示下载进度和结果。核心层逐块取回数据，写入后在请求下一块时确认，电脑上的通用下载模块立即释放已确认块。最终确认成功后，核心层发布本地文件。连续 2 分钟无有效取块请求的任务由服务端清理。 [[file:download-transfer.org::*HarmonyOS 核心下载模块][手机核心下载接口]]
+
+* 主要错误
+
+| HTTP | 代码 | 含义 |
+|------+-----+------|
+| 400 | ~invalid-request~ | 请求参数或 JSON 无效 |
+| 403 | ~dy-download-forbidden~ | 当前会话缺少完整视频下载权限 |
+| 404 | ~dy-thumbnail-not-found~ | 缩略图引用已过期或不可用 |
+| 429 | ~download-concurrency-limit~ | 通用下载模块已达到并发任务上限 |
+| 502 | ~dy-login-rejected~ | 上游拒绝配置中的账号凭据 |
+| 502 | ~dy-thumbnail-unavailable~ | 上游图片获取失败或返回格式无效 |
+| 502 | ~dy-upstream-error~ | 上游搜索、账号或媒体响应无效 |
+| 503 | ~dy-config-required~ | 电脑上的 Dy 用户名或密码缺失 |
+| 504 | ~dy-timeout~ | 上游操作超时 |
+
+任务建立后的通用下载错误由 ~/downloads~ 返回。 [[file:download-transfer.org][通用下载模块协议]]

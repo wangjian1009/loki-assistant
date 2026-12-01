@@ -307,3 +307,21 @@ export interface XbloomLocalError {
 }
 
 export type XbloomResult<T> = XbloomSuccess<T> | XbloomLocalError | XbloomRemoteError
+
+export interface DownloadProgress { received_bytes: number; total_bytes?: number }
+export interface DownloadedFile { path: string; bytes_written: number }
+export interface DownloadFileError {
+  kind: 'file'
+  reason: 'destination_exists' | 'open_failed' | 'write_failed' | 'publish_failed'
+}
+export type DownloadError = ResponsError | DownloadFileError
+
+export interface DyVideo {
+  id: string
+  title: string
+  author: string | null
+  duration_seconds: number | null
+  thumbnail_url: string | null
+}
+export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }
+export interface DyDownloadTicket { download_id: string }

@@ -18,6 +18,8 @@
 | ~modules/control_center~         | 控制中心配置和菜单栏登录启动                                | 已实现                           |
 | ~modules/emacs~                  | emacsclient gateway、buffer 查询和激活、Emacs 通知转换      | 已实现                           |
 | ~modules/xbloom~                 | 通过 Emacs 查询 Org 配方库与日记，保存日记配方              | 已实现                           |
+| ~modules/dy~                     | 直连上游视频搜索、缩略图代理与下载发起                        | 已实现                           |
+| ~modules/download~               | 字节流分块、累计确认与下载缓冲回收                          | 已实现                           |
 | ~modules/doc~                    | 提交网页全文、按 Org ID 查询文档和管理稍后阅读              | 已实现                           |
 | ~modules/llm~                    | 转发 Codex 和 Claude HTTP 请求，管理本机客户端绑定及用量    | 已实现                           |
 | ~modules/status~                 | 通用状态发布、内存存储与查询                                | 已实现                           |
@@ -59,6 +61,8 @@ services/
     │   ├── control_center/ 控制中心配置和登录启动处理器
     │   ├── discover/       模块/API 静态描述和发现路由
     │   ├── doc/            网页全文提交与 Org 文档查询
+    │   ├── download/       通用字节流分块与确认
+    │   ├── dy/             视频搜索、缩略图与下载
     │   ├── emacs/          Lisp 求值、buffer 查询和激活、Emacs 通知转换
     │   ├── mail/           邮件同步、索引、通知与草稿
     │   ├── network/        本地身份、中转注册、配置处理与状态发布
@@ -109,6 +113,11 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | GET | ~/doc/daily/blocks~ | 按日期与标题条件通过 SSE 查询 Org 日记块 |
 | PATCH | ~/doc/daily/{date}/blocks~ | 合并指定日期的 Org 日记块并通过 SSE 返回结果 |
 | GET | ~/xbloom/recipes~ | 本机和已绑定设备可查询 Org 配方库和日记中的配方 |
+| GET | ~/dy/search~ | 按关键词分页搜索视频 |
+| GET | ~/dy/thumbnails/{id}~ | 读取搜索结果缩略图 |
+| POST | ~/dy/download~ | 发起视频下载并返回通用下载标识 |
+| GET | ~/downloads/{download_id}~ | 查询通用下载状态 |
+| POST | ~/downloads/{download_id}/blocks~ | 获取下一块并累计确认已保存的块 |
 | POST | ~/xbloom/recipes~ | 在当天日记中新建配方 |
 | PUT | ~/xbloom/recipes/{id}~ | 修改日记配方 |
 | POST | ~/xbloom/sync~ | 与已绑定设备同步配方和冲煮日志 |
@@ -765,6 +774,16 @@ data: {"type":"done"}
 | ~note~ | 备注，可为 ~null~ |
 
 services 在 =~/.assistant/xbloom-brews.json= 保存冲煮日志，按 UUID 去重。相同 ID 的不同内容返回 HTTP 409 ~brew-entry-conflict~ 。返回的日志按时间倒序，时间相同按 ID 排序。配方和日志分别持久化，断线后可用原请求重试。
+
+* dy 模块
+
+~dy~ 通过本机 HTTP 和已配对设备的 Network 通道提供搜索、缩略图和视频下载。services 从本机配置中心读取 ~dy.username~ 和 ~dy.password~ ，按需登录并保留内存会话。密码通过配置中心保存到 ~pass~ 密码库。 [[file:dy-http-interface.org][Dy 路由、字段和错误]]
+
+搜索结果返回限期有效的缩略图路径。配对设备收到 Base64 JSON，本机 HTTP 收到图片字节。视频由 ~ffmpeg~ 通过管道生成 MP4，发起接口返回通用下载标识。 [[file:download-transfer.org][通用下载模块]]
+
+* 通用下载模块
+
+~download~ 模块接收已完成权限校验的业务字节流。客户端分块读取，通过下一次取块请求累计确认已保存的块。services 按设备划分下载所有权并回收已确认数据。 [[file:download-transfer.org][分块下载和累计确认协议]]
 
 * 密码管理模块
 

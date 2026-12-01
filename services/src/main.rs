@@ -81,6 +81,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     notification_retry.abort();
     let _ = notification_retry.await;
     network_start.abort();
+    services.stop_downloads().await;
     services.stop_extensions(extensions).await;
     let _ = network_start.await;
     services.network.shutdown().await;

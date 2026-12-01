@@ -10,6 +10,8 @@ use loki_service_proxy::{
     alert::Alert,
     daily::Daily,
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
+    download::Download,
+    dy::Dy,
     mail::{Mail, MailActivity, MailStatus},
     service_proxy::{
         ComputerStatus, DeviceConnection, ServiceProxy, ServiceSnapshot, StatusSubscription,
@@ -233,6 +235,14 @@ impl Workspace {
 
     pub fn daily(&self) -> Daily {
         Daily::new(self.proxy.clone())
+    }
+
+    pub fn download(&self) -> Download {
+        Download::new(self.proxy.clone())
+    }
+
+    pub fn dy(&self) -> Dy {
+        Dy::new(self.proxy.clone())
     }
 
     pub fn open_alert(&self) -> Alert {

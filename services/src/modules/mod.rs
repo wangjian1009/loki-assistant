@@ -5,6 +5,8 @@ pub mod config;
 pub mod control_center;
 pub mod discover;
 pub mod doc;
+pub(crate) mod download;
+pub(crate) mod dy;
 pub mod emacs;
 pub mod health;
 pub mod llm;

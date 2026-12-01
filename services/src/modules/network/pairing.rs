@@ -231,7 +231,11 @@ impl PairingService {
     }
 
     // 独立任务持有提交，避免请求取消发生在磁盘提交与内存更新之间。
-    pub async fn remove(&self, endpoint: EndpointId) -> Result<(), NetworkError> {
+    pub async fn remove(
+        &self,
+        endpoint: EndpointId,
+        downloads: Option<crate::modules::download::DownloadService>,
+    ) -> Result<(), NetworkError> {
         let service = self.clone();
         self.state
             .with(move |state| {
@@ -258,6 +262,9 @@ impl PairingService {
                         .filter(|connection| connection.remote_id() == endpoint)
                     {
                         connection.close(0u32.into(), b"unbound");
+                    }
+                    if let Some(downloads) = &downloads {
+                        downloads.cancel_peer(endpoint).await;
                     }
                     Ok(())
                 })

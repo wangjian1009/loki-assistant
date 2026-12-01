@@ -11,9 +11,11 @@ resolver = "2"
 
 [dependencies]
 anyhow = "1"
+aes = "0.8"
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
 axum = "0.8"
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 cap-std = "4"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
@@ -22,6 +24,7 @@ lexpr = "0.2"
 linkme = "0.3"
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
+md-5 = "0.10"
 loki-services-macros = { path = "macros" }
 loki-webdav-protocol = { path = "../library/webdav-protocol" }
 notify = "8"

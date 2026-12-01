@@ -40,6 +40,8 @@ ArkTS 通过原生 ~Workspace~ 获取 ~Network~ 、 ~Mail~ 和 ~Slack~ 对象。
 
 首页的「应用启动器」面板提供个人健康、咖啡管理和 AI 远程对话。三个入口随面板一起排序，电脑离线时也可使用。点击入口打开独立窗口。三个窗口可分别启动和返回，共用手机助手的安装包和进程。分屏和浮窗的可用性由设备窗口模式决定。
 
+在助理主应用的「设置 → 应用程序」中打开 Dy。Dy 使用当前配对电脑上的 services，电脑配置中心的 Dy 分组提供用户名和密码设置。打开 Dy 后可搜索视频并翻页，下载完成后可用「导出」将视频保存到所选目录。 [[file:../../docs/dy-http-interface.org][Dy HTTP 接口]]
+
 左滑应用图标，点击方框加号，可通过 HarmonyOS 添加一格大小的桌面快捷方式。系统确认后即可从桌面直达对应应用。编辑模式下，左滑应用图标还会显示划线眼睛图标，用于隐藏该入口。 [[https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/store-productviewmanager][桌面快捷方式接口]]
 
 * 构建与运行

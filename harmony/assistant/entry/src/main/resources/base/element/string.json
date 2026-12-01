@@ -25,6 +25,10 @@
       "value": "AI 远程对话"
     },
     {
+      "name": "dy_title",
+      "value": "Dy"
+    },
+    {
       "name": "draft_composer_title",
       "value": "草稿"
     }

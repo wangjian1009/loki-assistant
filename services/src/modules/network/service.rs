@@ -81,6 +81,7 @@ pub struct NetworkService {
     commands: mpsc::UnboundedSender<RelayCommand>,
     settings_changed: watch::Sender<()>,
     pub(super) pairings: Arc<PairingService>,
+    downloads: Option<crate::modules::download::DownloadService>,
 }
 
 #[derive(Clone, Debug)]
@@ -146,7 +147,7 @@ impl NetworkService {
         &self,
         id: iroh::EndpointId,
     ) -> Result<(), super::protocol::NetworkError> {
-        self.pairings.remove(id).await
+        self.pairings.remove(id, self.downloads.clone()).await
     }
 
     pub(super) async fn peer_session(
@@ -200,7 +201,16 @@ impl NetworkService {
             commands,
             settings_changed,
             pairings,
+            downloads: None,
         }
+    }
+
+    pub(crate) fn with_downloads(
+        mut self,
+        downloads: crate::modules::download::DownloadService,
+    ) -> Self {
+        self.downloads = Some(downloads);
+        self
     }
 
     pub async fn start(&self) -> Result<(), String> {

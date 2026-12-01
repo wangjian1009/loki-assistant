@@ -1,6 +1,10 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
-use loki_service_proxy::alert::{Alert as RustAlert, AlertStatusChanged};
+use loki_service_proxy::{
+    alert::{Alert as RustAlert, AlertStatusChanged},
+    download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
+    dy::Dy as RustDy,
+};
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env, Error, Result, Status,
@@ -148,6 +152,20 @@ impl Workspace {
     pub fn open_mail(&self) -> Mail {
         Mail {
             inner: self.inner.open_mail(),
+        }
+    }
+
+    #[napi]
+    pub fn download(&self) -> Download {
+        Download {
+            inner: self.inner.download(),
+        }
+    }
+
+    #[napi]
+    pub fn dy(&self) -> Dy {
+        Dy {
+            inner: self.inner.dy(),
         }
     }
 
@@ -390,6 +408,156 @@ impl RequestHandle {
         if let Some(handle) = &self.inner {
             handle.cancel();
         }
+    }
+}
+
+#[napi]
+pub struct DownloadHandle {
+    inner: RustDownloadHandle,
+}
+
+#[napi]
+impl DownloadHandle {
+    #[napi]
+    pub fn cancel(&mut self) {
+        self.inner.cancel();
+    }
+}
+
+#[napi]
+pub struct Download {
+    inner: RustDownload,
+}
+
+#[napi]
+impl Download {
+    #[napi(
+        ts_args_type = "downloadId: string, destination: string, onProgress: (progress: DownloadProgress) => void, onSuccess: (file: DownloadedFile) => void, onError: (error: DownloadError) => void"
+    )]
+    pub fn download_to_file(
+        &self,
+        download_id: String,
+        destination: String,
+        on_progress: Function<'_, Value, ()>,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<DownloadHandle> {
+        let on_progress = on_progress
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let on_success = on_success
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let on_error = on_error
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let handle = self.inner.download_to_file(
+            download_id,
+            destination.into(),
+            move |progress| {
+                if let Ok(value) = js_value(progress) {
+                    on_progress.call(value, NonBlocking);
+                }
+            },
+            move |file| {
+                if let Ok(value) = js_value(file) {
+                    on_success.call(value, NonBlocking);
+                }
+            },
+            move |error| {
+                if let Ok(value) = js_value(error) {
+                    on_error.call(value, NonBlocking);
+                }
+            },
+        );
+        Ok(DownloadHandle { inner: handle })
+    }
+}
+
+#[napi]
+pub struct Dy {
+    inner: RustDy,
+}
+
+#[napi]
+impl Dy {
+    #[napi(
+        ts_args_type = "endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn search(
+        &self,
+        endpoint_id: String,
+        query: String,
+        page: u32,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let dy = self.inner.clone();
+        forward_request(
+            async move { dy.search(&endpoint_id, &query, page).await },
+            on_success,
+            on_error,
+        )
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, path: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn thumbnail(
+        &self,
+        endpoint_id: String,
+        path: String,
+        on_success: Function<'_, Uint8Array, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let on_success = on_success
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let on_error = on_error
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let dy = self.inner.clone();
+        spawn(async move {
+            match dy.thumbnail(&endpoint_id, &path).await {
+                Ok(bytes) => {
+                    on_success.call(Uint8Array::new(bytes), NonBlocking);
+                }
+                Err(error) => {
+                    if let Ok(value) = js_value(error) {
+                        on_error.call(value, NonBlocking);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn start_download(
+        &self,
+        endpoint_id: String,
+        video_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let dy = self.inner.clone();
+        forward_request(
+            async move { dy.start_download(&endpoint_id, &video_id).await },
+            on_success,
+            on_error,
+        )
     }
 }
 

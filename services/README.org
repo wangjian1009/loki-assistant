@@ -205,6 +205,10 @@ Chrome 通过 ~POST /doc/article~ 发送 Org 全文，services 转交给目标 E
 
 稍后阅读的捕获和列表共用 ~/doc/read-later/entries~ 。客户端以 ~POST /doc/read-later/entries/{id}/read~ 标记已读，以 ~DELETE /doc/read-later/entries/{id}~ 移除节点 ID。services 将操作交给目标 Emacs 的 ~loki-assistant-read-later~ 模块。 [[file:../docs/control-center-services.org::*稍后阅读][稍后阅读协议]]
 
+* Dy 搜索与下载
+
+在电脑配置中心设置 Dy 用户名和密码后，本机与已配对设备可以搜索视频、获取缩略图和发起下载。services 按需直连 Dy。完整视频需要电脑安装 ~ffmpeg~ ，配对客户端通过通用下载接口取回数据并保存。 [[file:../docs/dy-http-interface.org][Dy HTTP 接口]] [[file:../docs/download-transfer.org][通用下载协议]]
+
 * 邮件同步
 
 安装 ~mbsync~ 与 ~mu~ ，准备好 Maildir 和 ~mu init~ 所用的索引。在 mbsync 配置中加入 ~loki-auto~ 组，例如：

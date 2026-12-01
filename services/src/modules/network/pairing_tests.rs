@@ -205,14 +205,14 @@ async fn concurrent_binding_consumes_invitation_and_later_attempts_expire() {
         winner.to_string()
     );
     assert!(restarted.query(&created.pairing_id, false).await.is_err());
-    manager.remove(winner).await.unwrap();
+    manager.remove(winner, None).await.unwrap();
     assert!(manager.list().await.unwrap().is_empty());
     assert_eq!(
         manager.bind(winner, bind()).await.unwrap_err().code(),
         "pairing-expired"
     );
     assert_eq!(
-        manager.remove(winner).await.unwrap_err().code(),
+        manager.remove(winner, None).await.unwrap_err().code(),
         "peer-not-found"
     );
 }
@@ -263,7 +263,7 @@ async fn storage_failure_keeps_invitation_available_and_corrupt_records_are_pres
     fs::rename(&path, &backup).unwrap();
     fs::create_dir(&path).unwrap();
     assert_eq!(
-        manager.remove(phone).await.unwrap_err().code(),
+        manager.remove(phone, None).await.unwrap_err().code(),
         "peer-storage-error"
     );
     assert_eq!(manager.list().await.unwrap().len(), 1);
@@ -430,6 +430,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             Duration::from_secs(1),
         ),
     );
+    let downloads = crate::modules::download::DownloadService::new();
     let service = Arc::new(NetworkService::new(
         fixture.stored_config(),
         Arc::new(IrohRelayRegistrar::new()),
@@ -469,6 +470,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let routes = remote_config
         .router()
         .merge(crate::modules::discover::Module::new().router())
+        .merge(downloads.router())
         .merge(fixture.status.router())
         .merge(crate::modules::mail::relay_test_sync_router())
         .merge(crate::modules::password::Module::new(None).router())
@@ -763,6 +765,13 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     assert_eq!(restored.data["device_type"], "computer");
     assert!(!restored.data["name"].as_str().unwrap().is_empty());
     assert!(!restored.data.to_string().contains(&token));
+    check_bound_download(
+        &downloads,
+        &workspace,
+        mobile_id.parse().unwrap(),
+        &mobile_path,
+    )
+    .await;
     let debug_address = workspace.start_http_server(0).unwrap();
     let (status, body) = mobile_http(debug_address, "/service/network/session").await;
     assert_eq!(status, 200);
@@ -952,6 +961,62 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     service.shutdown().await;
     phone.close().await.unwrap();
     relay.shutdown().await.unwrap();
+}
+
+async fn check_bound_download(
+    downloads: &crate::modules::download::DownloadService,
+    workspace: &loki_mobile_network::Workspace,
+    phone_id: iroh::EndpointId,
+    directory: &std::path::Path,
+) {
+    use crate::modules::download::{DownloadOwner, DownloadSource};
+    use loki_mobile_network::network::ServiceRequest;
+    use tokio::io::AsyncWriteExt;
+
+    let expected = Vec::from_iter((0..(512 * 1024 + 7)).map(|index| (index % 251) as u8));
+    let produced = expected.clone();
+    let download_id = downloads
+        .start(
+            DownloadOwner::Peer(phone_id),
+            DownloadSource {
+                key: "test:paired-download".to_owned(),
+                filename: "测试视频.mp4".to_owned(),
+                content_type: "video/mp4".to_owned(),
+            },
+            |mut stream| async move { stream.write_all(&produced).await },
+        )
+        .await
+        .unwrap();
+    let path = format!("/downloads/{download_id}");
+    assert_eq!(http(downloads.router(), "GET", &path).await.0, 404);
+
+    let destination = directory.join("测试视频.mp4");
+    let (success, result) = tokio::sync::oneshot::channel();
+    let (failure, errors) = tokio::sync::oneshot::channel();
+    let _handle = workspace.download().download_to_file(
+        download_id.to_string(),
+        destination.clone(),
+        |_| {},
+        move |file| assert!(success.send(file).is_ok()),
+        move |error| assert!(failure.send(error).is_ok()),
+    );
+    let file = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            Ok(file) = result => file,
+            Ok(error) = errors => panic!("配对手机下载失败：{error:?}"),
+            else => panic!("配对手机下载未返回结果"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(file.path, destination);
+    assert_eq!(file.bytes_written, expected.len() as u64);
+    assert_eq!(fs::read(destination).unwrap(), expected);
+    let status = channel_request(workspace.network(), ServiceRequest::get(path))
+        .await
+        .unwrap();
+    assert_eq!(status.data["state"], "completed");
+    assert_eq!(status.data["ack_through"], 1);
 }
 
 async fn check_service_proxy(
@@ -1741,7 +1806,7 @@ async fn binding_credentials_are_persistent_peer_scoped_and_revoked_on_rebinding
             .code(),
         "pairing-expired"
     );
-    manager.remove(phone).await.unwrap();
+    manager.remove(phone, None).await.unwrap();
     assert_eq!(
         manager
             .authenticate(phone, &rebound.binding_token.0)

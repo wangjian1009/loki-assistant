@@ -550,6 +550,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2137,6 +2146,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
+ "block-padding",
  "generic-array",
 ]
 
@@ -2672,6 +2682,7 @@ dependencies = [
  "iroh",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "url",
  "uuid",
@@ -2681,10 +2692,12 @@ dependencies = [
 name = "loki-services"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "cap-std",
+ "cbc",
  "chrono",
  "futures-util",
  "getrandom 0.4.3",
@@ -2698,6 +2711,7 @@ dependencies = [
  "loki-mobile-network",
  "loki-services-macros",
  "loki-webdav-protocol",
+ "md-5",
  "notify",
  "percent-encoding",
  "pgp",

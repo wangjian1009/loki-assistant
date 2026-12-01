@@ -5,7 +5,6 @@ library/org-parser/target/
 services/target/
 apps/org-daily/target/
 apps/xbloom/target/
-apps/dy/target/
 library/xbloom/*/target/
 DerivedData/
 *.xcuserstate
@@ -26,4 +25,3 @@ harmony/*/entry/src/main/rust/target/
 # Chrome extension build output
 /dist/chrome-plugin/
 /dist/org-daily
-/dist/dy
