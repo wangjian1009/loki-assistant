@@ -1,1 +1,1 @@
-export { OrgRenderer } from './src/main/ets/OrgRenderer'
+export { AttachmentOpenIssue, OpenAttachment, OrgRenderer } from './src/main/ets/OrgRenderer'

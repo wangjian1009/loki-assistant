@@ -1,7 +1,7 @@
 import { AnimatorResult } from '@kit.ArkUI'
 import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { filePreview } from '@kit.PreviewKit'
-import { OrgRenderer } from 'org_renderer'
+import { AttachmentOpenIssue, OpenAttachment, OrgRenderer } from 'org_renderer'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentShellStatusIcon, agentShellAppearance } from './AgentShellStatusIcon'
 import { ComposerCommandRange, composerCommandAt, composerCommandReplacement } from './ComposerCommand'
@@ -112,6 +112,14 @@ function blockLabel(kind: string): string {
   }
 }
 
+function attachmentExtension(source: string): string {
+  const path = /^(?:https?|file):\/\//i.test(source) ? source.split(/[?#]/, 1)[0] : source
+  // 链接中的文件名可能仍含百分号转义。
+  let name = path.substring(path.lastIndexOf('/') + 1)
+  try { name = decodeURIComponent(name) } catch (_) {}
+  return name.match(/\.([a-zA-Z0-9]+)$/)?.[1].toLowerCase() ?? ''
+}
+
 function samePermission(current: ConversationRow, next: ConversationRow): boolean {
   const left = current.permission
   const right = next.permission
@@ -150,7 +158,7 @@ struct ConversationMessage {
   readAttachment: (source: string) => Promise<ViewerAttachment> = () => Promise.reject(new Error('附件不可用'))
   parseDocument: (source: string, format: string) => string = () => ''
   onToggle: (row: ConversationRow) => void = () => {}
-  onOpenAttachment: (source: string) => void = () => {}
+  onOpenAttachment: OpenAttachment = () => null
   onContentReady: () => void = () => {}
   onRespondPermission: (permissionId: string, optionId: string) => void = () => {}
   @State private inlineImageDownloads: number = 0
@@ -196,8 +204,8 @@ struct ConversationMessage {
       if (this.row.content.kind === 'assistant' || this.row.content.kind === 'thought' ||
         this.row.content.kind === 'tool' ||
         (this.row.content.kind === 'user' &&
-          (this.row.content.text.includes('![图片](') || this.row.content.text.includes('](file:')))) {
-        OrgRenderer({ source: this.row.content.text, format: this.row.content.kind === 'user' ? 'markdown' : 'auto',
+          (this.row.content.text.includes('](') || this.row.content.text.includes('[[')))) {
+        OrgRenderer({ source: this.row.content.text, format: 'auto',
           subdued: this.row.content.foldable, parse: this.parseDocument,
           readImage: (source: string): Promise<string> => this.readInlineImage(source),
           onOpenAttachment: this.onOpenAttachment,
@@ -285,8 +293,7 @@ export struct AgentViewerScreen {
   @State private respondingOption: string = ''
   @State private permissionErrorId: string = ''
   @State private permissionError: string = ''
-  @State private attachmentLoading: boolean = false
-  @State private failedAttachment: string = ''
+  private attachmentLoading: boolean = false
   @State private sessionOffset: number = 0
   @State private switchingTo: string = ''
   @State private slideDirection: number = 0
@@ -315,7 +322,6 @@ export struct AgentViewerScreen {
     this.permissionErrorId = ''
     this.permissionError = ''
     this.attachmentLoading = false
-    this.failedAttachment = ''
     this.preview = null
   }
 
@@ -442,15 +448,44 @@ export struct AgentViewerScreen {
     }
   }
 
-  private async openAttachment(source: string, session: string): Promise<void> {
-    if (!this.isCurrent(session) || this.attachmentLoading || this.preview || this.switchingTo) return
-    const key = this.conversationKey
+  private openAttachment(source: string, session: string,
+    onDownload: () => void): Promise<AttachmentOpenIssue | undefined> | null {
+    if (!this.isCurrent(session) || this.attachmentLoading || this.preview || this.switchingTo) return null
     this.attachmentLoading = true
-    this.failedAttachment = ''
+    return this.previewAttachment(source, session, this.conversationKey, onDownload)
+  }
+
+  private async canPreviewExtension(extension: string): Promise<boolean> {
+    if (!extension || !canIUse('SystemCapability.FileManagement.FilePreview.Core')) return false
+    const context = this.getUIContext().getHostContext()
+    if (!context) throw new Error('无法取得应用上下文')
+    const directory = await fileIo.mkdtemp(context.cacheDir + '/loki-preview-XXXXXX')
+    const path = `${directory}/attachment.${extension}`
     try {
+      // 系统只检查实际存在的文件，因此用同后缀的空文件查询。
+      const file = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY)
+      try {
+        await fileIo.close(file)
+        return await filePreview.canPreview(context, fileUri.getUriFromPath(path))
+      } finally {
+        await fileIo.unlink(path)
+      }
+    } finally {
+      await fileIo.rmdir(directory)
+    }
+  }
+
+  private async previewAttachment(source: string, session: string, key: number,
+    onDownload: () => void): Promise<AttachmentOpenIssue | undefined> {
+    try {
+      const extension = attachmentExtension(source)
+      const builtIn = ['org', 'png', 'jpg', 'jpeg', 'gif', 'webp'].includes(extension)
+      if (!builtIn && !await this.canPreviewExtension(extension)) return 'unsupported'
+      if (key !== this.conversationKey || !this.isCurrent(session)) return
+      onDownload()
       const attachment = await this.readAttachment(source, session)
       if (key !== this.conversationKey || !this.isCurrent(session)) return
-      const isOrg = attachment.mime === 'text/org' || attachment.name.toLowerCase().endsWith('.org')
+      const isOrg = extension === 'org' || attachment.mime === 'text/org' || attachment.name.toLowerCase().endsWith('.org')
       if (!isOrg && !isPreviewImage(attachment.mime)) {
         try {
           const context = this.getUIContext().getHostContext()
@@ -469,10 +504,11 @@ export struct AgentViewerScreen {
         this.preview = { attachment, orgSource }
       }
     } catch (_) {
-      if (key === this.conversationKey && this.isCurrent(session)) this.failedAttachment = source
+      if (key === this.conversationKey && this.isCurrent(session)) return 'failed'
     } finally {
       if (key === this.conversationKey && this.isCurrent(session)) this.attachmentLoading = false
     }
+    return undefined
   }
 
   private toggleFold(row: ConversationRow): void {
@@ -695,7 +731,8 @@ export struct AgentViewerScreen {
               permissionErrorId: this.permissionErrorId,
               permissionError: this.permissionError,
               onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },
-              onOpenAttachment: (source: string): void => { this.openAttachment(source, id) },
+              onOpenAttachment: (source: string, onDownload: () => void): Promise<AttachmentOpenIssue | undefined> | null =>
+                this.openAttachment(source, id, onDownload),
               onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() },
               onRespondPermission: (permissionId: string, optionId: string): void => {
                 if (this.isCurrent(id)) this.respondPermission(permissionId, optionId)
@@ -721,19 +758,6 @@ export struct AgentViewerScreen {
     Column() {
       this.chatHeader(id)
       Divider().color(BORDER).strokeWidth(0.5)
-      if (this.isCurrent(id)) {
-        if (this.attachmentLoading) {
-          Row() {
-            AttachmentDownloadProgress()
-          }.width('100%').padding({ top: 8, bottom: 8 })
-        } else if (this.failedAttachment) {
-          Row({ space: 8 }) {
-            Text('无法下载或读取附件').fontSize(12).fontColor(RED).layoutWeight(1)
-            Button('重试', { type: ButtonType.Normal }).height(44).fontColor(ACCENT).backgroundColor(PANEL)
-              .onClick(() => { this.openAttachment(this.failedAttachment, id) })
-          }.width('100%')
-        }
-      }
       this.chat(id)
       if (this.noticeFor(id)) {
         Text(this.noticeFor(id)).width('100%').fontSize(13).fontColor(SECONDARY)
