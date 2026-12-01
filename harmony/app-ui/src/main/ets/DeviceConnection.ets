@@ -170,7 +170,9 @@ export struct ComputerConnection {
         .accessibilityText(this.label()).accessibilityDescription('查看电脑连接详情')
         .onClick(() => { this.toggle() })
         .bindPopup(this.open, { builder: () => { this.dropdown() }, placement: Placement.BottomLeft,
-          popupColor: Color.Transparent, enableArrow: false, autoCancel: true,
+          // 弹层容器与卡片同色同圆角并关闭毛玻璃材质,避免展开动画首帧出现模糊与阴影闪烁。
+          popupColor: SURFACE, radius: PANEL_RADIUS, backgroundBlurStyle: BlurStyle.NONE,
+          enableArrow: false, autoCancel: true,
           onStateChange: (event) => { if (!event.isVisible) this.close() } })
     } else {
       Row() {
