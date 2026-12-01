@@ -1133,27 +1133,35 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
 
 (defun loki-assistant-agent-shell-stream--local-attachment-bytes (file)
   "读取本机 FILE，超限的 PNG 和 JPEG 使用符合传输上限的预览。"
-  (let* ((size (file-attribute-size (file-attributes file)))
-         (format (pcase (downcase (or (file-name-extension file) ""))
-                   ((or "jpg" "jpeg") "jpeg")
-                   ("png" "png"))))
-    (cond
-     ((<= size loki-assistant-agent-shell-stream--attachment-limit)
-      (loki-assistant-agent-shell-stream--bounded-file-bytes file))
-     ((and format (eq system-type 'darwin) (file-executable-p "/usr/bin/sips"))
-      (let ((preview (make-temp-file "loki-agent-image-")))
+  (if (<= (file-attribute-size (file-attributes file))
+          loki-assistant-agent-shell-stream--attachment-limit)
+      (loki-assistant-agent-shell-stream--bounded-file-bytes file)
+    (when-let* ((preview (loki-assistant-agent-shell-stream--resize-attachment file)))
+      (unwind-protect
+          (loki-assistant-agent-shell-stream--bounded-file-bytes preview)
+        (delete-file preview)))))
+
+(defun loki-assistant-agent-shell-stream--resize-attachment (file)
+  "为超限的 PNG 或 JPEG 文件 FILE 生成可传输的临时预览。"
+  (let ((format (pcase (downcase (or (file-name-extension file) ""))
+                  ((or "jpg" "jpeg") "jpeg")
+                  ("png" "png"))))
+    (when (and format (eq system-type 'darwin) (file-executable-p "/usr/bin/sips"))
+      (let ((preview (make-temp-file "loki-agent-image-"))
+            ready)
         (unwind-protect
-            (when (seq-some
-                   (lambda (dimension)
-                     (and (eq 0 (apply #'call-process "/usr/bin/sips" nil nil nil
-                                       "-Z" dimension "-s" "format" format
-                                       (append (when (equal format "jpeg") '("-s" "formatOptions" "75"))
-                                               (list file "--out" preview))))
-                          (<= 12 (file-attribute-size (file-attributes preview))
-                              loki-assistant-agent-shell-stream--attachment-limit)))
-                   '("1600" "1024" "640" "384"))
-              (loki-assistant-agent-shell-stream--bounded-file-bytes preview))
-          (delete-file preview)))))))
+            (when (setq ready
+                        (seq-some
+                         (lambda (dimension)
+                           (and (eq 0 (apply #'call-process "/usr/bin/sips" nil nil nil
+                                             "-Z" dimension "-s" "format" format
+                                             (append (when (equal format "jpeg") '("-s" "formatOptions" "75"))
+                                                     (list file "--out" preview))))
+                                (<= 12 (file-attribute-size (file-attributes preview))
+                                    loki-assistant-agent-shell-stream--attachment-limit)))
+                         '("1600" "1024" "640" "384")))
+              preview)
+          (unless ready (delete-file preview)))))))
 
 (defun loki-assistant-agent-shell-stream--local-attachment-path (source)
   "解析 SOURCE，返回可读取的本机常规文件路径。"
@@ -1181,18 +1189,6 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
           ((or (string-prefix-p "GIF87a" data) (string-prefix-p "GIF89a" data)) "image/gif")
           ((and (string-prefix-p "RIFF" data) (string= (substring data 8 12) "WEBP")) "image/webp"))))
 
-(defun loki-assistant-agent-shell-stream--attachment-mime (name)
-  "按文件名 NAME 返回供下载预览使用的 MIME 类型。"
-  (pcase (downcase (or (file-name-extension name) ""))
-    ("org" "text/org")
-    ((or "md" "markdown") "text/markdown")
-    ((or "txt" "log") "text/plain")
-    ("csv" "text/csv")
-    ("tsv" "text/tab-separated-values")
-    ("json" "application/json")
-    ("pdf" "application/pdf")
-    (_ "application/octet-stream")))
-
 (defun loki-assistant-agent-shell-stream--remote-image-name (source mime)
   "从 SOURCE 取文件名，缺少可用名称时按 MIME 为图片命名。"
   (let* ((url (url-generic-parse-url source))
@@ -1203,34 +1199,37 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
         (concat "图片." (string-remove-prefix "image/" mime))
       name)))
 
-(defun loki-assistant-agent-shell-stream--attachment-json (name data)
-  "把 NAME 和 DATA 打包为附件响应。"
-  (when (and name data (<= (length data) loki-assistant-agent-shell-stream--attachment-limit)
-             (not (string-match-p "[/\\\\[:cntrl:]]" name)))
+(defun loki-assistant-agent-shell-stream--attachment-file-json (name path &optional mime)
+  "返回附件 NAME 的本地真实 PATH 和可选的 MIME。"
+  (when (and (not (string-match-p "[/\\\\[:cntrl:]]" name))
+             (file-regular-p path) (file-readable-p path)
+             (<= (file-attribute-size (file-attributes path))
+                 loki-assistant-agent-shell-stream--attachment-limit))
     (json-encode
      (list (cons 'name name)
-           (cons 'mime (or (loki-assistant-agent-shell-stream--image-mime data)
-                           (loki-assistant-agent-shell-stream--attachment-mime name)))
-           (cons 'data (base64-encode-string data t))))))
+           (cons 'path path)
+           (cons 'mime mime)))))
+
+(defun loki-assistant-agent-shell-stream--temporary-attachment-json (name path &optional mime)
+  "返回临时附件 NAME 的 PATH 和可选 MIME，并在短期内清理。"
+  (run-at-time 60 nil (lambda (file) (ignore-errors (delete-file file))) path)
+  (loki-assistant-agent-shell-stream--attachment-file-json name path mime))
 
 (defun loki-assistant-agent-shell-stream--read-captured-attachment (source)
-  "从当前会话保存的附件版本中读取 SOURCE。"
-  (if-let* ((upload (loki-assistant-agent-shell-stream--upload-get source)))
-      (when-let* (((loki-assistant-agent-shell-stream--upload-referenced upload))
-                  (data (ignore-errors
-                          (loki-assistant-agent-shell-stream--bounded-file-bytes
-                           (loki-assistant-agent-shell-stream--upload-path upload)))))
-        (json-encode
-         (list (cons 'name (loki-assistant-agent-shell-stream--upload-name upload))
-               (cons 'mime (loki-assistant-agent-shell-stream--upload-mime upload))
-               (cons 'data (base64-encode-string data t)))))
-    (when-let* ((loki-assistant-agent-shell-stream--attachment-files)
-                (file (gethash source loki-assistant-agent-shell-stream--attachment-files))
-                (data (ignore-errors (loki-assistant-agent-shell-stream--bounded-file-bytes (cdr file)))))
-      (loki-assistant-agent-shell-stream--attachment-json (car file) data))))
+  "返回当前会话保存的 SOURCE 对应的本地文件信息。"
+  (ignore-errors
+    (if-let* ((upload (loki-assistant-agent-shell-stream--upload-get source)))
+        (when (loki-assistant-agent-shell-stream--upload-referenced upload)
+          (loki-assistant-agent-shell-stream--attachment-file-json
+           (loki-assistant-agent-shell-stream--upload-name upload)
+           (loki-assistant-agent-shell-stream--upload-path upload)
+           (loki-assistant-agent-shell-stream--upload-mime upload)))
+      (when-let* ((loki-assistant-agent-shell-stream--attachment-files)
+                  (file (gethash source loki-assistant-agent-shell-stream--attachment-files)))
+        (loki-assistant-agent-shell-stream--attachment-file-json (car file) (cdr file))))))
 
 (defun loki-assistant-agent-shell-read-attachment (session-id source)
-  "读取 SESSION-ID 已提交内容中 SOURCE 指向的附件。"
+  "返回 SESSION-ID 已提交内容中 SOURCE 指向的本地附件文件信息。"
   (when-let* ((buffer (get-buffer session-id))
               ((memq buffer (agent-shell-buffers))))
     (with-current-buffer buffer
@@ -1245,13 +1244,20 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
           (ignore-errors
             (if (string-match-p "\\`https?://" source)
                 (when-let* ((data (loki-assistant-agent-shell-stream--fetch-image source))
-                            (mime (loki-assistant-agent-shell-stream--image-mime data)))
-                  (loki-assistant-agent-shell-stream--attachment-json
-                   (loki-assistant-agent-shell-stream--remote-image-name source mime) data))
-              (when-let* ((file (loki-assistant-agent-shell-stream--local-attachment-path source)))
-                (loki-assistant-agent-shell-stream--attachment-json
-                 (file-name-nondirectory file)
-                 (loki-assistant-agent-shell-stream--local-attachment-bytes file)))))))))))
+                            ((<= (length data) loki-assistant-agent-shell-stream--attachment-limit))
+                            (mime (loki-assistant-agent-shell-stream--image-mime data))
+                            (name (loki-assistant-agent-shell-stream--remote-image-name source mime))
+                            (coding-system-for-write 'no-conversion)
+                            (path (make-temp-file "loki-agent-image-" nil nil data)))
+                  (loki-assistant-agent-shell-stream--temporary-attachment-json name path mime))
+              (when-let* ((file (loki-assistant-agent-shell-stream--local-attachment-path source))
+                          (name (file-name-nondirectory file))
+                          (path (file-truename file)))
+                (if (<= (file-attribute-size (file-attributes path))
+                        loki-assistant-agent-shell-stream--attachment-limit)
+                    (loki-assistant-agent-shell-stream--attachment-file-json name path)
+                  (when-let* ((preview (loki-assistant-agent-shell-stream--resize-attachment file)))
+                    (loki-assistant-agent-shell-stream--temporary-attachment-json name preview))))))))))))
 
 (provide 'loki-assistant-agent-shell-stream)
 ;;; loki-assistant-agent-shell-stream.el ends here

@@ -1299,7 +1299,7 @@ Emacs 接收消息后返回 HTTP 202，响应为 ~{"api_version":"1","accepted":
 | 503 | ~emacs-unavailable~ | Emacs 或会话输入暂不可用。 |
 | 504 | ~emacs-timeout~ | Emacs 网关超时。 |
 
-本机和已绑定设备通过 ~GET /agent-shell/sessions/{session_id}/attachment?source=...~ 下载会话中引用的文件和图片。查询参数 ~source~ 取自对应会话已提交内容里的链接目标，按 UTF-8 计算最多 4096 字节。services 将引用交给 Emacs 的 ~loki-assistant-agent-shell-read-attachment~ ，由 Emacs 核对引用后读取本地常规文件。相对路径以会话工作目录为基准。公网 HTTP 和 HTTPS 地址可用于下载经过图片签名验证的 PNG、JPEG、GIF 和 WebP。
+本机和已绑定设备通过 ~GET /agent-shell/sessions/{session_id}/attachment?source=...~ 下载会话中引用的文件和图片。查询参数 ~source~ 取自对应会话已提交内容里的链接目标，按 UTF-8 计算最多 4096 字节。services 将引用交给 Emacs 的 ~loki-assistant-agent-shell-read-attachment~ 。Emacs 核对引用，并返回文件名、绝对路径及可选的 MIME 类型。services 从该路径直接读取常规文件并生成 HTTP 响应。相对路径以会话工作目录为基准。公网 HTTP 和 HTTPS 地址可用于下载经过图片签名验证的 PNG、JPEG、GIF 和 WebP。
 
 HTTP 200 响应包含 ~api_version~ 、文件基本名称 ~name~ 、 ~mime~ 以及使用标准 Base64 编码的 ~data~ ，并带 ~Cache-Control: no-store~ 。每次最多传输 2 MiB 原始数据，超限的本地 PNG 和 JPEG 在支持时缩放后传输。Org 文件使用 ~text/org~ ，未知类型使用 ~application/octet-stream~ 。引用参数无效返回 400 ~invalid-request~ ，未提交、找不到或超限的附件返回 404 ~agent-shell-attachment-not-found~ ，网关错误使用上表中的 502、503 或 504。
 

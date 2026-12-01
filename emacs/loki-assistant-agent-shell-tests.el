@@ -751,8 +751,10 @@
                     (should (equal (alist-get 'kind row) "user"))
                     (should (string-prefix-p "请查看\n\n![图片](file:./.loki-attachments/" text))
                     (should (equal (alist-get 'name attachment) (file-name-nondirectory image)))
-                    (should (equal (alist-get 'mime attachment) "image/png"))
-                    (should (equal (base64-decode-string (alist-get 'data attachment)) png))))))))
+                    (should-not (assq 'data attachment))
+                    (should (equal (loki-assistant-agent-shell-stream--bounded-file-bytes
+                                    (alist-get 'path attachment))
+                                   png))))))))
       (delete-file image))))
 
 (ert-deftest loki-assistant-agent-shell-stream-downloads-only-linked-local-attachments ()
@@ -782,9 +784,11 @@
                                   'agent-shell-ui-section 'body))
               (let* ((attachment (json-parse-string (loki-assistant-agent-shell-read-attachment (buffer-name) source)
                                                     :object-type 'alist))
-                     (bytes (base64-decode-string (alist-get 'data attachment))))
+                     (path (alist-get 'path attachment))
+                     (bytes (loki-assistant-agent-shell-stream--bounded-file-bytes path)))
                 (should (equal (alist-get 'name attachment) file))
-                (should (equal (alist-get 'mime attachment) "text/org"))
+                (should (file-name-absolute-p path))
+                (should-not (assq 'data attachment))
                 (should (equal (decode-coding-string bytes 'utf-8) content))
                 (should (loki-assistant-agent-shell-read-attachment
                          (buffer-name) (concat "./" (url-hexify-string "报告.org"))))
@@ -837,7 +841,8 @@
                     (should (equal name (alist-get 'name attachment)))
                     (should (equal (cdr case)
                                    (decode-coding-string
-                                    (base64-decode-string (alist-get 'data attachment)) 'utf-8)))))
+                                    (loki-assistant-agent-shell-stream--bounded-file-bytes
+                                     (alist-get 'path attachment)) 'utf-8)))))
                 (should (equal rows (loki-assistant-agent-shell-stream--blocks)))
                 (loki-assistant-agent-shell-stream--clear-attachments)
                 (should-not (file-exists-p snapshot-dir))
@@ -958,11 +963,12 @@
                 (should (string-match-p (regexp-quote path) submitted))
                 (should (string-match-p (regexp-quote source)
                                         (loki-assistant-agent-shell-stream--version-links "msg" submitted)))
-                (should (equal (alist-get 'data
-                                          (json-parse-string
-                                           (loki-assistant-agent-shell-read-attachment session source)
-                                           :object-type 'alist))
-                               base64))
+                (let ((attachment (json-parse-string
+                                   (loki-assistant-agent-shell-read-attachment session source)
+                                   :object-type 'alist)))
+                  (should (equal (alist-get 'path attachment) path))
+                  (should (equal (alist-get 'mime attachment) "application/octet-stream"))
+                  (should-not (assq 'data attachment)))
                 (should (equal (loki-assistant-agent-shell-release-upload session "phone-a" id)
                                "{\"kind\":\"referenced\"}"))
                 (loki-assistant-agent-shell-stream--clear-attachments)

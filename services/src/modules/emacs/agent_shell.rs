@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use tokio::{
+    fs::OpenOptions,
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
@@ -1511,11 +1512,18 @@ struct AttachmentQuery {
     source: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct ConversationAttachment {
     name: String,
     mime: String,
     data: String,
+}
+
+#[derive(Deserialize)]
+struct EmacsAttachmentFile {
+    name: String,
+    path: String,
+    mime: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1816,7 +1824,7 @@ async fn release_upload(
     path = "/agent-shell/sessions/{session_id}/attachment",
     access = "paired",
     summary = "下载 Agent Shell 会话附件",
-    description = "由 Emacs 读取已提交会话引用的附件，返回文件名、MIME 类型和 Base64 数据。"
+    description = "由 Emacs 核对已提交会话的附件引用，services 读取对应文件并返回文件名、MIME 类型和 Base64 数据。"
 )]
 async fn read_attachment(
     State(emacs): State<Arc<EmacsService>>,
@@ -1905,16 +1913,65 @@ async fn conversation_attachment(
     .await
     .and_then(|reply| reply.ok_or(ReadError::Unavailable))
     .and_then(|reply| {
-        serde_json::from_slice::<Option<ConversationAttachment>>(&reply)
+        serde_json::from_slice::<Option<EmacsAttachmentFile>>(&reply)
             .map_err(|_| ReadError::InvalidResponse)
     })
     .map_err(ReadError::into_response)?;
-    if reply.as_ref().is_some_and(|attachment| {
-        attachment_bytes(&attachment.name, &attachment.mime, &attachment.data).is_none()
-    }) {
-        return Err(ReadError::InvalidResponse.into_response());
+    let Some(reply) = reply else {
+        return Ok(None);
+    };
+    read_attachment_file(reply)
+        .await
+        .map_err(ReadError::into_response)
+}
+
+async fn read_attachment_file(
+    attachment: EmacsAttachmentFile,
+) -> Result<Option<ConversationAttachment>, ReadError> {
+    let path = FsPath::new(&attachment.path);
+    if !valid_attachment_name(&attachment.name)
+        || !path.is_absolute()
+        || attachment.path.chars().any(char::is_control)
+        || attachment
+            .mime
+            .as_deref()
+            .is_some_and(|mime| !valid_attachment_mime(mime))
+    {
+        return Err(ReadError::InvalidResponse);
     }
-    Ok(reply)
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+    else {
+        return Ok(None);
+    };
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|_| ReadError::InvalidResponse)?;
+    if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(ReadError::InvalidResponse);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| ReadError::InvalidResponse)?;
+    let mime = attachment.mime.unwrap_or_else(|| {
+        attachment_image_mime(&bytes)
+            .unwrap_or_else(|| attachment_name_mime(&attachment.name))
+            .to_owned()
+    });
+    if !valid_attachment_content(&mime, &bytes) {
+        return Err(ReadError::InvalidResponse);
+    }
+    Ok(Some(ConversationAttachment {
+        name: attachment.name,
+        mime,
+        data: STANDARD.encode(bytes),
+    }))
 }
 
 fn valid_attachment_name(name: &str) -> bool {
@@ -1946,18 +2003,42 @@ fn attachment_bytes(name: &str, mime: &str, data: &str) -> Option<Vec<u8>> {
         return None;
     }
     let bytes = STANDARD.decode(data).ok()?;
-    (bytes.len() <= MAX_ATTACHMENT_BYTES
-        && (!mime.starts_with("image/")
-            || image::guess_format(&bytes).is_ok_and(|format| {
-                matches!(
-                    format,
-                    image::ImageFormat::Png
-                        | image::ImageFormat::Jpeg
-                        | image::ImageFormat::Gif
-                        | image::ImageFormat::WebP
-                ) && format.to_mime_type() == mime
-            })))
-    .then_some(bytes)
+    valid_attachment_content(mime, &bytes).then_some(bytes)
+}
+
+fn valid_attachment_content(mime: &str, bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_ATTACHMENT_BYTES
+        && (!mime.starts_with("image/") || attachment_image_mime(bytes) == Some(mime))
+}
+
+fn attachment_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    let format = image::guess_format(bytes).ok()?;
+    matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP
+    )
+    .then(|| format.to_mime_type())
+}
+
+fn attachment_name_mime(name: &str) -> &'static str {
+    match FsPath::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("org") => "text/org",
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("tsv") => "text/tab-separated-values",
+        Some("json") => "application/json",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
 }
 
 fn conversation_input_error(message: &'static str) -> Response {

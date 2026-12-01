@@ -583,7 +583,7 @@ Emacs 模块声明 ~paired~ JSON 接口 ~GET /agent-shell/projects~ 、 ~GET /ag
 
 Emacs 模块通过 ~POST /agent-shell/sessions/{session_id}/messages~ 接收会话消息，通过 ~GET /agent-shell/sessions/{session_id}/attachment~ 下载会话引用的文件和图片。旧图片路径 ~GET /agent-shell/sessions/{session_id}/image~ 共用附件下载逻辑。三个接口的访问范围均为 ~paired~ ，会话标识与订阅接口一致。services 通过固定的 Emacs 入口处理。消息接口的 HTTP 202 表示 Emacs 已接收消息，由 Agent Shell 按会话状态提交、引导或排队。 [[file:control-center-services.org::*Agent Shell 消息与附件][Agent Shell 消息与附件协议]]
 
-会话流可为每条消息提供独立的本地附件版本。客户端打开时原样传递该消息链接中的 ~source~ ，由 Emacs 读取对应会话曾保存的文件内容。
+会话流可为每条消息提供独立的本地附件版本。客户端打开时原样传递该消息链接中的 ~source~ 。Emacs 核对引用并将文件名、绝对路径及可选的 MIME 类型交给 services，由 services 直接读取文件。
 
 Emacs 模块声明 ~paired~ 接口 ~POST /agent-shell/sessions/{session_id}/attachments~ 、 ~GET /agent-shell/sessions/{session_id}/attachments?sha256=...~ 和 ~DELETE /agent-shell/sessions/{session_id}/attachments/{upload_id}~ 。上传接口接收最多 2 MiB 原始字节，并返回上传 ~id~ 、电脑端真实路径 ~path~ 和会话流版本引用 ~source~ 。上传和查询按设备、会话和 SHA-256 摘要复用条目。消息接口的可选 ~attachments~ 数组引用同一设备和会话的上传 ~id~ ，Emacs 校验成功后提交消息，补齐正文中缺少的附件链接。释放接口仅处理尚未被已提交消息引用的上传。已引用的上传可使用既有下载接口按 ~source~ 读取，单个附件回读也限制为 2 MiB。 [[file:control-center-services.org::*附件上传与关联发送][附件上传与关联发送协议]]
 

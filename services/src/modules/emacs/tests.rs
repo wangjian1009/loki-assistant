@@ -1262,16 +1262,24 @@ async fn agent_shell_set_model_preserves_business_errors_and_times_out_without_r
 }
 
 #[tokio::test]
-async fn agent_shell_images_forward_source_and_validate_bridge_data() {
+async fn agent_shell_images_forward_source_and_validate_file_data() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
-    let png = STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("image");
+    let invalid = directory.path().join("invalid");
+    let note = directory.path().join("note");
+    let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\r";
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&invalid, b"invalid").unwrap();
+    std::fs::write(&note, b"").unwrap();
+    let png = STANDARD.encode(bytes);
     let (emacs, runner, _) = service(vec![
-        conversation_reply(json!({"name": "图 片.png", "mime": "image/png", "data": png})),
+        conversation_reply(json!({"name": "图 片.png", "path": path})),
         conversation_reply(Value::Null),
-        conversation_reply(json!({"name": "图 片.png", "mime": "image/jpeg", "data": png})),
-        conversation_reply(json!({"name": "图 片.png", "mime": "image/png", "data": "invalid"})),
-        conversation_reply(json!({"name": "笔记.org", "mime": "text/org", "data": ""})),
+        conversation_reply(json!({"name": "图 片.png", "mime": "image/jpeg", "path": path})),
+        conversation_reply(json!({"name": "图 片.png", "mime": "image/png", "path": invalid})),
+        conversation_reply(json!({"name": "笔记.org", "mime": null, "path": note})),
         Ok(wire(json!({"result": "nil"}))),
     ]);
     let route = "/agent-shell/sessions/session/image";
@@ -1317,13 +1325,29 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     let source = "file:本周 记录.org";
-    let data = STANDARD.encode(vec![b'x'; 2 * 1024 * 1024]);
-    let oversize = STANDARD.encode(vec![b'x'; 2 * 1024 * 1024 + 1]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("file");
+    let oversize = directory.path().join("oversize");
+    let missing = directory.path().join("missing");
+    let symlink = directory.path().join("symlink");
+    let bytes = vec![b'x'; 2 * 1024 * 1024];
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::File::create(&oversize)
+        .unwrap()
+        .set_len(bytes.len() as u64 + 1)
+        .unwrap();
+    std::os::unix::fs::symlink(&path, &symlink).unwrap();
+    let data = STANDARD.encode(bytes);
     let (emacs, runner, _) = service(vec![
-        conversation_reply(json!({"name": "本周 记录.org", "mime": "text/org", "data": data})),
+        conversation_reply(json!({"name": "本周 记录.org", "path": path})),
+        conversation_reply(json!({"name": "本周 记录.org", "mime": "text/plain", "path": path})),
         conversation_reply(Value::Null),
-        conversation_reply(json!({"name": "../secret.org", "mime": "text/org", "data": "eA=="})),
-        conversation_reply(json!({"name": "本周 记录.org", "mime": "text/org", "data": oversize})),
+        conversation_reply(json!({"name": "../secret.org", "path": path})),
+        conversation_reply(json!({"name": "本周 记录.org", "path": "file"})),
+        conversation_reply(json!({"name": "本周 记录.org", "path": directory.path()})),
+        conversation_reply(json!({"name": "本周 记录.org", "path": oversize})),
+        conversation_reply(json!({"name": "本周 记录.org", "path": missing})),
+        conversation_reply(json!({"name": "本周 记录.org", "path": symlink})),
     ]);
     let route = "/agent-shell/sessions/session/attachment";
     let (status, reply) = request(emacs.clone(), "GET", route, Value::Null).await;
@@ -1335,16 +1359,22 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
         .append_pair("source", source)
         .finish();
     let route = format!("{route}?{query}");
-    let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        reply,
-        json!({"api_version": "1", "name": "本周 记录.org", "mime": "text/org", "data": data})
-    );
+    for mime in ["text/org", "text/plain"] {
+        let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            reply,
+            json!({"api_version": "1", "name": "本周 记录.org", "mime": mime, "data": data})
+        );
+    }
     for (expected, code) in [
         (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
         (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
         (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
+        (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
+        (StatusCode::BAD_GATEWAY, "invalid-emacs-response"),
+        (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
+        (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
     ] {
         let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
         assert_eq!(status, expected);
