@@ -1160,8 +1160,9 @@ struct AgentViewer {
   private readAttachment(source: string, session: string = this.selected): Promise<ViewerAttachment> {
     const directory = AppStorage.get<string>('lokiAgentAttachmentCache')
     const shell = this.shell
-    if (!directory || !shell || !session || !this.deviceOnline()) {
-      return Promise.reject(new Error('电脑未连接'))
+    const endpoint = AppStorage.get<AgentViewerHost>('lokiAgentViewerHost')?.selectedEndpointId()
+    if (!directory || !shell || !session || !endpoint || endpoint !== this.endpointId) {
+      return Promise.reject(new Error('无法读取当前会话的附件'))
     }
     return shell.cacheAttachment(directory, session, source)
   }

@@ -24,6 +24,7 @@
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell--current-shell "agent-shell")
 (declare-function agent-shell--display-buffer "agent-shell")
+(declare-function agent-shell--get-files-context "agent-shell")
 (declare-function agent-shell--parse-file-mentions "agent-shell")
 (declare-function agent-shell--permission-title "agent-shell")
 (declare-function agent-shell--prompt-input-start "agent-shell-prompt")
@@ -34,6 +35,7 @@
 (declare-function agent-shell-viewport--buffer "agent-shell-viewport")
 (declare-function agent-shell-viewport--prompt "agent-shell-viewport")
 (declare-function loki-assistant-status-trigger-sync "loki-assistant-monitor")
+(declare-function loki-assistant-agent-shell--copy-to-data-dir "loki-assistant-agent-shell")
 
 (defvar agent-shell--state)
 (defvar agent-shell-prefer-viewport-interaction)
@@ -126,6 +128,25 @@
   "查找当前会话上传表中的 KEY。"
   (when loki-assistant-agent-shell-stream--uploads
     (gethash key loki-assistant-agent-shell-stream--uploads)))
+
+(defun loki-assistant-agent-shell-stream--upload-image-p (upload)
+  "判断 UPLOAD 是否应使用 Agent Shell 的图片上下文。"
+  (string-prefix-p "image/" (loki-assistant-agent-shell-stream--upload-mime upload)))
+
+(defun loki-assistant-agent-shell-stream--upload-image-key (upload)
+  "返回 UPLOAD 在上传表中的项目图片路径键。"
+  (cons :image (loki-assistant-agent-shell-stream--upload-id upload)))
+
+(defun loki-assistant-agent-shell-stream--saved-upload-image (upload)
+  "返回仍与 UPLOAD 原图摘要一致的项目图片路径。"
+  (ignore-errors
+    (when-let* ((path (loki-assistant-agent-shell-stream--upload-get
+                       (loki-assistant-agent-shell-stream--upload-image-key upload)))
+                ((file-regular-p path))
+                (data (loki-assistant-agent-shell-stream--bounded-file-bytes path))
+                ((equal (secure-hash 'sha256 data)
+                        (loki-assistant-agent-shell-stream--upload-sha256 upload))))
+      path)))
 
 (defun loki-assistant-agent-shell-stream--upload-keys (upload)
   "返回 UPLOAD 在当前会话中的查询键。"
@@ -323,13 +344,17 @@
                                           (throw 'known t)))
                                       loki-assistant-agent-shell-stream--attachment-versions))))
                (file (and source (not known) (ignore-errors
-                                              (loki-assistant-agent-shell-stream--local-attachment-path source)))))
+                                              (loki-assistant-agent-shell-stream--local-attachment-path source))))
+               (upload (and file (loki-assistant-agent-shell-stream--upload-get file))))
           (when (or known file)
             ;; Agent Shell 的起始位置有时包含 @ 前的一个字符。
             (unless (eq (aref text start) ?@)
               (setq start (1+ start)))
             (push (substring text position start) parts)
-            (push (format "[%s](%s)"
+            (push (format "%s[%s](%s)"
+                          (if (and upload (loki-assistant-agent-shell-stream--upload-referenced upload)
+                                   (loki-assistant-agent-shell-stream--upload-image-p upload))
+                              "!" "")
                           (replace-regexp-in-string "[][\\\\]" (lambda (match) (concat "\\" match))
                                                     (file-name-nondirectory (or file path)) nil t)
                           source)
@@ -897,30 +922,73 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                    "\n\n")
       text)))
 
+(defun loki-assistant-agent-shell-stream--strip-upload-image-links (text uploads)
+  "从 TEXT 去除旧手机客户端为 UPLOADS 附加的暂存图片链接。"
+  (let ((paths (mapcar #'loki-assistant-agent-shell-stream--upload-path uploads))
+        (pattern (rx "![" (* (or (seq "\\" nonl) (not (any "\\]\n"))))
+                     "](<" (group (+ (not (any ">\n")))) ">)"))
+        (position 0) (offset 0) parts)
+    (while (string-match pattern text position)
+      (setq position (match-end 0))
+      (when (member (loki-assistant-agent-shell-stream--decode-attachment-source
+                     (match-string 1 text)) paths)
+        (let ((start (match-beginning 0)))
+          (when (and (>= (- start offset) 2)
+                     (equal (substring text (- start 2) start) "\n\n"))
+            (setq start (- start 2)))
+          (push (substring text offset start) parts)
+          (setq offset position))))
+    (apply #'concat (nreverse (cons (substring text offset) parts)))))
+
 (defun loki-assistant-agent-shell-stream--submit-message (buffer text uploads)
   "向 BUFFER 提交含 UPLOADS 的 TEXT，失败时恢复原引用状态。"
   (let ((pending (cl-remove-if #'loki-assistant-agent-shell-stream--upload-referenced uploads))
-        (body (if uploads
-                  (loki-assistant-agent-shell-stream--append-upload-links text uploads)
-                text))
-        accepted)
+        (images (seq-filter #'loki-assistant-agent-shell-stream--upload-image-p uploads))
+        (files (cl-remove-if #'loki-assistant-agent-shell-stream--upload-image-p uploads))
+        archived accepted)
     (unwind-protect
         (progn
-          (dolist (upload pending)
-            (setf (loki-assistant-agent-shell-stream--upload-referenced upload) t))
-          (cond
-           ((not (if (fboundp 'agent-shell-initialized-p)
-                     (agent-shell-initialized-p)
-                   (agent-shell-session-id)))
-            (loki-assistant-agent-shell-stream--queue-during-init body))
-           ((eq (agent-shell-status) 'ready)
-            (loki-assistant-agent-shell-stream--submit-with-draft
-             (lambda () (agent-shell-insert :text body :submit t :no-focus t :shell-buffer buffer))))
-           (t (agent-shell-busy-submit-steer body)))
-          (setq accepted "accepted"))
+          (let* ((body (if images
+                           (loki-assistant-agent-shell-stream--strip-upload-image-links text images)
+                         text))
+                 (image-paths
+                  (mapcar (lambda (upload)
+                            (let* ((key (loki-assistant-agent-shell-stream--upload-image-key upload))
+                                   (saved (loki-assistant-agent-shell-stream--saved-upload-image upload)))
+                              (if saved
+                                  saved
+                                (let ((path (loki-assistant-agent-shell--copy-to-data-dir
+                                             (loki-assistant-agent-shell-stream--upload-path upload)
+                                             (loki-assistant-agent-shell-stream--upload-name upload))))
+                                  (push (cons key path) archived)
+                                  (puthash key path loki-assistant-agent-shell-stream--uploads)
+                                  (puthash path upload loki-assistant-agent-shell-stream--uploads)
+                                  path))))
+                          images)))
+            (when files
+              (setq body (loki-assistant-agent-shell-stream--append-upload-links body files)))
+            (when image-paths
+              (setq body (concat (unless (string-blank-p body) (concat body "\n\n"))
+                                 (agent-shell--get-files-context :files image-paths))))
+            (dolist (upload pending)
+              (setf (loki-assistant-agent-shell-stream--upload-referenced upload) t))
+            (cond
+             ((not (if (fboundp 'agent-shell-initialized-p)
+                       (agent-shell-initialized-p)
+                     (agent-shell-session-id)))
+              (loki-assistant-agent-shell-stream--queue-during-init body))
+             ((eq (agent-shell-status) 'ready)
+              (loki-assistant-agent-shell-stream--submit-with-draft
+               (lambda () (agent-shell-insert :text body :submit t :no-focus t :shell-buffer buffer))))
+             (t (agent-shell-busy-submit-steer body)))
+            (setq accepted "accepted")))
       (unless accepted
         (dolist (upload pending)
-          (setf (loki-assistant-agent-shell-stream--upload-referenced upload) nil))))))
+          (setf (loki-assistant-agent-shell-stream--upload-referenced upload) nil))
+        (dolist (entry archived)
+          (remhash (car entry) loki-assistant-agent-shell-stream--uploads)
+          (remhash (cdr entry) loki-assistant-agent-shell-stream--uploads)
+          (ignore-errors (delete-file (cdr entry))))))))
 
 (defun loki-assistant-agent-shell-send-message (session-id text &optional scope attachments-json)
   "向 SESSION-ID 提交 TEXT 和 SCOPE 的 ATTACHMENTS-JSON。"
@@ -1220,10 +1288,12 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
   (ignore-errors
     (if-let* ((upload (loki-assistant-agent-shell-stream--upload-get source)))
         (when (loki-assistant-agent-shell-stream--upload-referenced upload)
-          (loki-assistant-agent-shell-stream--attachment-file-json
-           (loki-assistant-agent-shell-stream--upload-name upload)
-           (loki-assistant-agent-shell-stream--upload-path upload)
-           (loki-assistant-agent-shell-stream--upload-mime upload)))
+          (let ((name (loki-assistant-agent-shell-stream--upload-name upload))
+                (mime (loki-assistant-agent-shell-stream--upload-mime upload))
+                (path (loki-assistant-agent-shell-stream--upload-path upload)))
+            (or (loki-assistant-agent-shell-stream--attachment-file-json name path mime)
+                (when-let* ((saved (loki-assistant-agent-shell-stream--saved-upload-image upload)))
+                  (loki-assistant-agent-shell-stream--attachment-file-json name saved mime)))))
       (when-let* ((loki-assistant-agent-shell-stream--attachment-files)
                   (file (gethash source loki-assistant-agent-shell-stream--attachment-files)))
         (loki-assistant-agent-shell-stream--attachment-file-json (car file) (cdr file))))))

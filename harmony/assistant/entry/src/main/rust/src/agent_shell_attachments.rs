@@ -165,25 +165,6 @@ fn upload_mime(data: &[u8]) -> &'static str {
     "application/octet-stream"
 }
 
-fn upload_link(upload: &AgentShellUpload) -> String {
-    let mut label = String::new();
-    for character in upload.name.chars() {
-        if matches!(character, '\\' | '[' | ']') {
-            label.push('\\');
-        }
-        label.push(character);
-    }
-    let path = upload
-        .path
-        .replace('%', "%25")
-        .replace('<', "%3C")
-        .replace('>', "%3E")
-        .replace('#', "%23")
-        .replace('?', "%3F")
-        .replace(' ', "%20");
-    format!("![{label}](<{path}>)")
-}
-
 fn cached_attachment(
     directory: &Path,
     blobs: &Path,
@@ -335,17 +316,12 @@ impl AttachmentCache {
             }
             uploads.push((upload, path));
         }
-        let mut body = text;
-        let mut ids = Vec::new();
-        for (upload, _) in &uploads {
-            if !body.trim().is_empty() {
-                body.push_str("\n\n");
-            }
-            body.push_str(&upload_link(upload));
-            ids.push(upload.id.clone());
-        }
+        let ids = uploads
+            .iter()
+            .map(|(upload, _)| upload.id.clone())
+            .collect();
         shell
-            .send_message_with_uploads(generation, &session, body, ids)
+            .send_message_with_uploads(generation, &session, text, ids)
             .await
             .map_err(|error| {
                 if error.outcome() == Outcome::Unknown {
