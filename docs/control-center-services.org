@@ -335,7 +335,7 @@ network 将 iroh 已认证的 Endpoint ID 写入转发请求的 ~x-loki-device~ 
 
 远程请求按整个 JSON 封包计，默认最大 1 MiB，Agent Shell 附件上传的普通 JSON 请求最大 3 MiB。普通 JSON 响应最大 4 MiB。每个手机最多 8 个正在执行的普通 JSON 请求，服务总上限 64，超限返回 429。服务端普通请求处理上限 30 秒。手机请求默认 10 秒，允许 1 至 30 秒，覆盖连接、发送与读取。手机显式取消时终止当前 stream，已执行的写操作依照业务自身的语义完成。
 
-SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现的 ~supports_sse~ 和 ~sse_events~ 描述接口能力和事件数据结构。绑定设备请求一个开放但不支持 SSE 的接口时返回 406 ~sse-not-supported~ 。SSE 使用独立的并发额度，每个手机最多 4 条流，服务总上限 16。 [[file:core-module-interface.org::*模块与 API 元数据][API 元数据]] [[file:service-client.org::*SSE 远程请求][JSON 帧和手机客户端]]
+SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现的 ~supports_sse~ 和 ~sse_events~ 描述接口能力和事件数据结构。绑定设备请求一个开放但不支持 SSE 的接口时返回 406 ~sse-not-supported~ 。SSE 使用独立的并发额度，每个手机最多 8 条流，服务总上限 16。 [[file:core-module-interface.org::*模块与 API 元数据][API 元数据]] [[file:service-client.org::*SSE 远程请求][JSON 帧和手机客户端]]
 
 *** 错误和敏感数据
 

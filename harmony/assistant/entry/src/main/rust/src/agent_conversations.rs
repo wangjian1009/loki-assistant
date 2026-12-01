@@ -18,7 +18,7 @@ use crate::{
     },
     error::{CancelledReason, InvalidRequestReason, ResponsError},
     network::{RequestHandle, SseUpdate},
-    service_proxy::{ServiceProxy, StatusSubscription},
+    service_proxy::{DeviceConnection, ServiceProxy, StatusSubscription},
 };
 
 #[derive(Clone, Default, PartialEq, Serialize)]
@@ -408,6 +408,12 @@ async fn monitor(
     let mut resume_supported = true;
     let mut fresh_snapshot = false;
     while proxy.snapshot().generation == generation {
+        // 让状态流优先占用服务端 SSE 配额，连接恢复在线后再订阅会话。
+        if proxy.snapshot().connection != DeviceConnection::Online {
+            set_phase(&view, ConversationPhase::Reconnecting, None);
+            wait_for_online(&proxy, generation).await;
+            continue;
+        }
         let after = history.connect(resume_supported && !fresh_snapshot);
         fresh_snapshot = false;
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -498,6 +504,25 @@ async fn monitor(
         retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
     }
     false
+}
+
+/// 等待当前目标连接恢复在线；代次变化或订阅关闭时立即返回，由调用方复查代次。
+async fn wait_for_online(proxy: &ServiceProxy, generation: u64) {
+    let (publish, mut ready) = watch::channel(false);
+    let _subscription = proxy.subscribe(
+        move |snapshot| {
+            snapshot.generation != generation || snapshot.connection == DeviceConnection::Online
+        },
+        move |value| {
+            let _ = publish.send(value);
+            true
+        },
+    );
+    while !*ready.borrow_and_update() {
+        if ready.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 fn set_phase(

@@ -339,7 +339,10 @@ pub struct ServiceProxy {
     local_network: watch::Sender<bool>,
     pub(crate) active_playbacks: watch::Sender<usize>,
     cache: Mutex<Cache>,
+    status_refresh: Mutex<Option<(u64, watch::Sender<Option<StatusRefreshResult>>)>>,
 }
+
+type StatusRefreshResult = Result<ServiceSnapshot, ResponsError>;
 
 struct StatusStream {
     request: CancelOnDrop,
@@ -366,6 +369,7 @@ impl ServiceProxy {
             local_network: watch::Sender::new(true),
             active_playbacks: watch::Sender::new(0),
             cache: Mutex::new(Cache::default()),
+            status_refresh: Mutex::new(None),
         });
         let worker = Arc::downgrade(&proxy);
         let targets = proxy.network.target_changes();
@@ -706,14 +710,54 @@ impl ServiceProxy {
         generation: u64,
     ) -> Result<ServiceSnapshot, ResponsError> {
         // 邮件写请求结果未知时读取任务快照，连接状态仍由订阅发布。
-        let response = self
+        // 状态获取全客户端只有一个入口：同一代次的并发刷新合并为单次请求，共享结果。
+        let (leader, mut updates) = {
+            let mut active = self.status_refresh.lock().unwrap();
+            if let Some((_, sender)) = active
+                .as_ref()
+                .filter(|(current, _)| *current == generation)
+            {
+                (false, sender.subscribe())
+            } else {
+                if let Some((_, stale)) = active.take() {
+                    // 目标已切换，旧代次的等待者以取消唤醒。
+                    let _ = stale.send_replace(Some(Err(CancelledReason::ServiceChanged.into())));
+                }
+                let (sender, updates) = watch::channel(None);
+                *active = Some((generation, sender));
+                (true, updates)
+            }
+        };
+        if !leader {
+            loop {
+                if let Some(result) = updates.borrow_and_update().clone() {
+                    return result;
+                }
+                if updates.changed().await.is_err() {
+                    return Err(NetworkReason::ReceiveFailed.into());
+                }
+            }
+        }
+        let result = self
             .request::<StatusResponse>(generation, ServiceRequest::get("/status"))
-            .await?;
-        Ok(ServiceSnapshot {
-            generation,
-            status: Some(response.data.into_status()?),
-            ..ServiceSnapshot::default()
-        })
+            .await
+            .and_then(|response| {
+                Ok(ServiceSnapshot {
+                    generation,
+                    status: Some(response.data.into_status()?),
+                    ..ServiceSnapshot::default()
+                })
+            });
+        let published = self
+            .status_refresh
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(current, _)| *current == generation);
+        if let Some((_, sender)) = published {
+            let _ = sender.send_replace(Some(result.clone()));
+        }
+        result
     }
 
     fn begin_connection(&self, generation: u64) {

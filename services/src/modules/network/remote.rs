@@ -198,7 +198,9 @@ impl Gateway {
                 if let Some(limit) = peers.get(&id).and_then(Weak::upgrade) {
                     return limit;
                 }
-                let limit = Arc::new(RequestLimits::new(8, 4));
+                // SSE 限额与 JSON 一致为 8：SSE 许可在整条订阅流存续期间持有，
+                // 手机端常驻订阅较多，额度太低会挤占其他订阅请求。
+                let limit = Arc::new(RequestLimits::new(8, 8));
                 peers.insert(id, Arc::downgrade(&limit));
                 limit
             })
@@ -666,5 +668,27 @@ impl RequestDispatcher for HttpDispatcher {
             let router = router.layer(middleware::from_fn(authorize_http_route));
             router.oneshot(http).await.unwrap()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 每个手机的 JSON 与 SSE 并发额度均为 8，第 9 个同类许可获取失败，handle_request 据此返回 429。
+    #[tokio::test]
+    async fn peer_limit_allows_eight_json_and_eight_sse_requests() {
+        let gateway = Gateway::new();
+        let limit = gateway
+            .peer_limit(iroh::SecretKey::generate().public())
+            .await;
+        let mut json = Vec::new();
+        let mut sse = Vec::new();
+        for _ in 0..8 {
+            json.push(limit.for_mode(ResponseMode::Json).try_acquire().unwrap());
+            sse.push(limit.for_mode(ResponseMode::Sse).try_acquire().unwrap());
+        }
+        assert!(limit.for_mode(ResponseMode::Json).try_acquire().is_err());
+        assert!(limit.for_mode(ResponseMode::Sse).try_acquire().is_err());
     }
 }
