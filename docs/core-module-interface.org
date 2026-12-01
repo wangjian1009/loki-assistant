@@ -200,7 +200,7 @@ impl SseEvent for SyncEvent {
 
 ** Dy 搜索、缩略图和下载
 
-~dy~ 注册搜索、缩略图和下载发起接口，声明 ~access = "paired"~ 。services 按需读取本机配置并登录 Dy。配对设备通过现有 JSON 通道读取搜索结果和缩略图。 [[file:dy-http-interface.org][Dy 服务协议]]
+~dy~ 注册搜索、缩略图和下载发起接口，声明 ~access = "paired"~ 。services 按需读取本机配置并登录 Dy。搜索结果指向下载发起接口，下载响应包含通用下载标识和经 services 授权的完整视频直连地址。 [[file:dy-http-interface.org][Dy 服务协议]]
 
 ** 通用分块下载
 

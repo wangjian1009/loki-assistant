@@ -4,8 +4,7 @@ import { Router, window } from '@kit.ArkUI'
 export enum PageName {
   Index = 'Index',
   Devices = 'Devices',
-  Settings = 'Settings',
-  Dy = 'Dy'
+  Settings = 'Settings'
 }
 
 interface PageRoute {

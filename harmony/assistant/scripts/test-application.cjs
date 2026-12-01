@@ -290,14 +290,10 @@ test('冷启动只加载末级页面，多级返回按需加载父页并复用�
   assert.equal(await navigator.openPage(PageName.Settings), NavigationResult.Ok);
   assert.equal(launchPath({ parameters: { page: 'Index,Settings,Dy' } }, false), undefined);
   assert.equal(parseNavigationPath('{"pages":[{"url":"Dy"}]}'), undefined);
-  assert.equal(await navigator.openPage(PageName.Dy), NavigationResult.Ok);
-  assert.deepEqual(navigator.snapshot(), { pages: [...settingsPath.pages, { url: PageName.Dy }] });
-  assert.equal(await navigator.back(), NavigationResult.Ok);
-  assert.deepEqual(navigator.snapshot(), settingsPath);
   assert.equal(await navigator.back(), NavigationResult.Ok);
   assert.deepEqual(operations, [
     ['load', 'pages/Index'], ['replace', 'pages/Settings'], ['replace', 'pages/Index'],
-    ['push', 'pages/Settings'], ['push', 'pages/Dy'], ['back'], ['back']
+    ['push', 'pages/Settings'], ['back']
   ]);
   assert.deepEqual(navigator.snapshot(), home);
 
@@ -305,7 +301,7 @@ test('冷启动只加载末级页面，多级返回按需加载父页并复用�
   assert.equal(await navigator.setPath(replacement), NavigationResult.Ok);
   assert.equal(await navigator.setPath(settingsPath), NavigationResult.Ok);
   assert.deepEqual(navigator.snapshot(), settingsPath);
-  assert.deepEqual(operations.slice(7), [['replace', 'pages/Settings']]);
+  assert.deepEqual(operations.slice(5), [['replace', 'pages/Settings']]);
 
   const devicesPath = { pages: [{ url: PageName.Index }, { url: PageName.Devices }] };
   assert.deepEqual(launchPath({ parameters: { page: 'Index,Devices' } }, false), devicesPath);
@@ -314,7 +310,7 @@ test('冷启动只加载末级页面，多级返回按需加载父页并复用�
   assert.deepEqual(navigator.snapshot(), devicesPath);
   assert.equal(await navigator.back(), NavigationResult.Ok);
   assert.deepEqual(navigator.snapshot(), home);
-  assert.deepEqual(operations.slice(8), [['replace', 'pages/Devices'], ['replace', 'pages/Index']]);
+  assert.deepEqual(operations.slice(6), [['replace', 'pages/Devices'], ['replace', 'pages/Index']]);
 });
 
 test('面板和应用布局按注册清单迁移并保留隐藏项目的位置', () => {

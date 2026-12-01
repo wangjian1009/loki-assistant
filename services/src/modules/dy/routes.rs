@@ -165,7 +165,7 @@ async fn thumbnail(
     path = "/dy/download",
     access = "paired",
     summary = "发起完整视频下载",
-    description = "校验当前 Dy 账号权限并返回通用下载标识。"
+    description = "校验当前 Dy 账号权限，返回通用下载标识和完整视频的 HTTPS 地址。"
 )]
 async fn download(
     State(service): State<DyRoutes>,
@@ -180,6 +180,7 @@ async fn download(
         .ok_or_else(invalid_request)?;
     let owner = DownloadOwner::from_extensions(&extensions);
     let url = service.dy.media(video_id).await.map_err(error_response)?;
+    let source_url = url.as_str().to_owned();
     let source = DownloadSource {
         key: format!("dy:{video_id}"),
         filename: format!("{video_id}.mp4"),
@@ -192,7 +193,16 @@ async fn download(
         })
         .await
         .map_err(|error| error.into_response())?;
-    Ok((StatusCode::ACCEPTED, Json(Accepted { download_id }.into())))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            Accepted {
+                download_id,
+                source_url,
+            }
+            .into(),
+        ),
+    ))
 }
 
 fn invalid_request() -> Response {
@@ -252,4 +262,54 @@ fn error_response(error: Error) -> Response {
         ),
     };
     response(status, source, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::modules::config::service::ConfigService;
+
+    #[tokio::test]
+    async fn download_rejects_invalid_ids_and_browser_requests_without_caching() {
+        let service = DyService::new(Arc::new(ConfigService::from_registry()));
+        let router = service.router(DownloadService::new());
+        for (body, browser, status, code) in [
+            (
+                r#"{"id":"0"}"#,
+                false,
+                StatusCode::BAD_REQUEST,
+                "invalid-request",
+            ),
+            (
+                r#"{"id":"1"}"#,
+                true,
+                StatusCode::FORBIDDEN,
+                "dy-local-only",
+            ),
+        ] {
+            let mut request =
+                Request::post("/dy/download").header(header::CONTENT_TYPE, "application/json");
+            if browser {
+                request = request.header(header::ORIGIN, "https://example.com");
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["error"]["code"], code);
+        }
+    }
 }

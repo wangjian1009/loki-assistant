@@ -40,6 +40,7 @@ pub(super) struct Video {
     pub author: Option<String>,
     pub duration_seconds: Option<u64>,
     pub thumbnail_url: Option<String>,
+    pub download_path: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +52,7 @@ pub(super) struct Download {
 #[derive(Serialize)]
 pub(super) struct Accepted {
     pub download_id: Uuid,
+    pub source_url: String,
 }
 
 #[derive(Serialize)]

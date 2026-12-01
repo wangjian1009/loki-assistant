@@ -30,11 +30,13 @@ pub struct Video {
     pub author: Option<String>,
     pub duration_seconds: Option<u64>,
     pub thumbnail_url: Option<String>,
+    pub download_path: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct DownloadTicket {
     pub download_id: Uuid,
+    pub source_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,12 +100,16 @@ impl Dy {
     pub async fn start_download(
         &self,
         endpoint: &str,
+        path: &str,
         id: &str,
     ) -> Result<DownloadTicket, ResponsError> {
+        if path != "/dy/download" {
+            return Err(InvalidRequestReason::InvalidPath.into());
+        }
         let generation = self.proxy.bound_generation(endpoint)?;
         let request = ServiceRequest {
             method: Method::POST,
-            path: "/dy/download".into(),
+            path: path.into(),
             query: vec![],
             body: Some(serde_json::json!({ "id": id })),
         };

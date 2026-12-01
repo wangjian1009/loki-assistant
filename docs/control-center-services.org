@@ -115,7 +115,7 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | GET | ~/xbloom/recipes~ | 本机和已绑定设备可查询 Org 配方库和日记中的配方 |
 | GET | ~/dy/search~ | 按关键词分页搜索视频 |
 | GET | ~/dy/thumbnails/{id}~ | 读取搜索结果缩略图 |
-| POST | ~/dy/download~ | 发起视频下载并返回通用下载标识 |
+| POST | ~/dy/download~ | 发起视频下载，返回通用下载标识和经 Dy 会话授权的完整视频直连地址 |
 | GET | ~/downloads/{download_id}~ | 查询通用下载状态 |
 | POST | ~/downloads/{download_id}/blocks~ | 获取下一块并累计确认已保存的块 |
 | POST | ~/xbloom/recipes~ | 在当天日记中新建配方 |
@@ -777,9 +777,9 @@ services 在 =~/.assistant/xbloom-brews.json= 保存冲煮日志，按 UUID 去�
 
 * dy 模块
 
-~dy~ 通过本机 HTTP 和已配对设备的 Network 通道提供搜索、缩略图和视频下载。services 从本机配置中心读取 ~dy.username~ 和 ~dy.password~ ，按需登录并保留内存会话。密码通过配置中心保存到 ~pass~ 密码库。 [[file:dy-http-interface.org][Dy 路由、字段和错误]]
+~dy~ 通过本机 HTTP 和已配对设备的 Network 通道提供搜索、缩略图和视频下载。services 从本机配置中心读取 ~dy.username~ 和 ~dy.password~ ，按需登录并保留内存会话。两项凭据共用一个 ~pass~ 条目，密码位于首行，用户名位于 ~login~ 字段。 [[file:dy-http-interface.org][Dy 路由、字段和错误]]
 
-搜索结果返回限期有效的缩略图路径。配对设备收到 Base64 JSON，本机 HTTP 收到图片字节。视频由 ~ffmpeg~ 通过管道生成 MP4，发起接口返回通用下载标识。 [[file:download-transfer.org][通用下载模块]]
+搜索结果返回限期有效的缩略图路径和下载发起路径。配对设备收到 Base64 JSON，本机 HTTP 收到图片字节。视频由 ~ffmpeg~ 通过管道生成 MP4，发起接口返回通用下载标识和已授权的完整视频 HTTPS 地址。如果 services 读取媒体源失败，手机可直接连接该地址。Dy 账号凭据和会话保存在 services。 [[file:download-transfer.org][通用下载模块]]
 
 * 通用下载模块
 

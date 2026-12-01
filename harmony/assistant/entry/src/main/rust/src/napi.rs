@@ -19,6 +19,7 @@ use crate::{
     agent_conversations::{ConversationObserver, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
+    dy_local_download::DyLocalDownload,
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
         InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -486,6 +487,19 @@ pub struct Dy {
 }
 
 #[napi]
+pub struct DyLocalDownloadHandle {
+    inner: DyLocalDownload,
+}
+
+#[napi]
+impl DyLocalDownloadHandle {
+    #[napi]
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+#[napi]
 impl Dy {
     #[napi(
         ts_args_type = "endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void"
@@ -543,21 +557,65 @@ impl Dy {
     }
 
     #[napi(
-        ts_args_type = "endpointId: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void"
+        ts_args_type = "endpointId: string, path: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void"
     )]
     pub fn start_download(
         &self,
         endpoint_id: String,
+        path: String,
         video_id: String,
         on_success: Function<'_, Value, ()>,
         on_error: Function<'_, Value, ()>,
     ) -> Result<()> {
         let dy = self.inner.clone();
         forward_request(
-            async move { dy.start_download(&endpoint_id, &video_id).await },
+            async move { dy.start_download(&endpoint_id, &path, &video_id).await },
             on_success,
             on_error,
         )
+    }
+
+    #[napi(
+        ts_args_type = "sourceUrl: string, destination: string, durationSeconds: number, onSuccess: (file: DownloadedFile) => void, onError: (error: DyLocalDownloadError) => void"
+    )]
+    pub fn download_locally(
+        &self,
+        source_url: String,
+        destination: String,
+        duration_seconds: u32,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<DyLocalDownloadHandle> {
+        let on_success = on_success
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let on_error = on_error
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let download = DyLocalDownload::default();
+        let task = download.clone();
+        spawn(async move {
+            match task
+                .download_to_file(source_url, destination.into(), duration_seconds)
+                .await
+            {
+                Ok(file) => {
+                    if let Ok(value) = js_value(file) {
+                        on_success.call(value, NonBlocking);
+                    }
+                }
+                Err(error) => {
+                    if let Ok(value) = js_value(error) {
+                        on_error.call(value, NonBlocking);
+                    }
+                }
+            }
+        });
+        Ok(DyLocalDownloadHandle { inner: download })
     }
 }
 

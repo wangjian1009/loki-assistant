@@ -45,6 +45,10 @@
       "srcPath": "../coffee"
     },
     {
+      "name": "dy",
+      "srcPath": "../dy"
+    },
+    {
       "name": "agent_viewer",
       "srcPath": "../agent-viewer"
     },

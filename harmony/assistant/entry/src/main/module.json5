@@ -77,6 +77,17 @@
         "removeMissionAfterTerminate": true
       },
       {
+        "name": "DyAbility",
+        "srcEntry": "./ets/entryability/DyAbility.ets",
+        "launchType": "singleton",
+        "label": "$string:dy_title",
+        "icon": "$media:app_icon",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": false,
+        "removeMissionAfterTerminate": true
+      },
+      {
         "name": "DraftComposerAbility",
         "srcEntry": "./ets/entryability/DraftComposerAbility.ets",
         "launchType": "standard",

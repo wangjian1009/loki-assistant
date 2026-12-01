@@ -316,6 +316,8 @@ export interface DownloadFileError {
   reason: 'destination_exists' | 'open_failed' | 'write_failed' | 'publish_failed'
 }
 export type DownloadError = ResponsError | DownloadFileError
+export interface DyLocalMediaError { kind: 'local_media'; message: string }
+export type DyLocalDownloadError = DownloadError | DyLocalMediaError
 
 export interface DyVideo {
   id: string
@@ -323,9 +325,10 @@ export interface DyVideo {
   author: string | null
   duration_seconds: number | null
   thumbnail_url: string | null
+  download_path?: string | null
 }
 export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }
-export interface DyDownloadTicket { download_id: string }
+export interface DyDownloadTicket { download_id: string; source_url?: string | null }
 
 export interface DraftUploadFile {
   name: string
@@ -407,7 +410,13 @@ export class Dy {
   private constructor()
   search(endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void): void
   thumbnail(endpointId: string, path: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void): void
-  startDownload(endpointId: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void): void
+  startDownload(endpointId: string, path: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void): void
+  downloadLocally(sourceUrl: string, destination: string, durationSeconds: number, onSuccess: (file: DownloadedFile) => void, onError: (error: DyLocalDownloadError) => void): DyLocalDownloadHandle
+}
+
+export class DyLocalDownloadHandle {
+  private constructor()
+  cancel(): void
 }
 
 export class Mail {

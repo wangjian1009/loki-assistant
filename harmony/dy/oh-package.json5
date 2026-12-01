@@ -1,0 +1,9 @@
+{
+  "name": "dy",
+  "version": "1.0.0",
+  "description": "Dy 搜索、下载和离线视频",
+  "main": "Index.ets",
+  "dependencies": {
+    "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
+  }
+}

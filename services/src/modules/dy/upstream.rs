@@ -327,6 +327,7 @@ fn search_page(data: &Value, page: u32) -> Result<SearchPage, Error> {
                     .map(str::to_owned),
                 duration_seconds: row["duration"].as_u64(),
                 thumbnail_url: cover_url(&row["cover_thumb_url"]).map(|url| url.to_string()),
+                download_path: "/dy/download",
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -471,6 +472,7 @@ mod tests {
         let page = upstream.search(&session, "旅行", 2).await.unwrap();
         assert_eq!(page.page, 2);
         assert_eq!(page.items[0].id, "123");
+        assert_eq!(page.items[0].download_path, "/dy/download");
         assert_eq!(
             page.items[0].thumbnail_url.as_deref(),
             Some("https://new2.qnlycc.cn/360.webp")

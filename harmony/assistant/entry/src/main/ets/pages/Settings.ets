@@ -1,6 +1,6 @@
 import { bundleManager, common } from '@kit.AbilityKit'
 import { Application } from '../app/Application'
-import { NavigatorManager, NavigationResult, PageName } from '../app/NavigatorManager'
+import { NavigatorManager, NavigationResult } from '../app/NavigatorManager'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND,
   PAGE_INSET, PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SURFACE, TOUCH_SIZE,
   setSystemColors } from '../components/AppPage'
@@ -73,8 +73,10 @@ struct Settings {
   }
 
   private async openDy(): Promise<void> {
-    const result = await AppStorage.get<NavigatorManager>('lokiNavigator')?.openPage(PageName.Dy)
-    if (result !== NavigationResult.Ok && result !== NavigationResult.Busy) {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      await context.startAbility({ bundleName: context.abilityInfo.bundleName, abilityName: 'DyAbility' })
+    } catch (_) {
       try { this.getUIContext().getPromptAction().showToast({ message: '无法打开 Dy，请重试' }) }
       catch (_) { console.error('无法显示 Dy 打开失败提示') }
     }
