@@ -26,7 +26,11 @@ struct Health {
 
   onBackPress(): boolean {
     if (this.page === HealthPage.Overview) { return false }
-    this.page = this.page === HealthPage.Authorization ? HealthPage.Sources : HealthPage.Overview
+    if (this.page === HealthPage.Authorization || this.page === HealthPage.BleDebug) {
+      this.page = HealthPage.Sources
+    } else {
+      this.page = HealthPage.Overview
+    }
     return true
   }
 

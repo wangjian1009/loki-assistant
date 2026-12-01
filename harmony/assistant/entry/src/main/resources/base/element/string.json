@@ -31,6 +31,10 @@
     {
       "name": "agent_shell_share_title",
       "value": "Agent Shell"
+    },
+    {
+      "name": "bluetooth_reason",
+      "value": "用于搜索并连接三诺 EA-19 血糖尿酸仪，读取测量数据。"
     }
   ]
 }

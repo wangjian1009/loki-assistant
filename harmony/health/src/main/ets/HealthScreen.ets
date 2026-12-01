@@ -1,6 +1,7 @@
 import { dayLabel, StepDay, StepRecord, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL, HEALTH_MUTED,
   HEALTH_PREVIOUS, HEALTH_TEXT } from './HealthTrend'
+import { Ea19Scanner } from './importers/device/Ea19Scanner'
 
 export { StepRecord } from './HealthSteps'
 
@@ -9,7 +10,8 @@ export enum HealthPage {
   Sources,
   Authorization,
   Steps,
-  Compare
+  Compare,
+  BleDebug
 }
 
 @Component
@@ -229,6 +231,18 @@ export struct HealthScreen {
       if (this.pending > 0) {
         Text(this.pending.toString() + ' 条记录待同步').width('100%').fontSize(13).fontColor(HEALTH_MUTED)
       }
+      Text('测量设备').width('100%').fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
+        .padding({ top: 10 })
+      Column({ space: 10 }) {
+        Text('EA-19 BLE 调试').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+        Text('扫描附近设备、枚举 GATT 服务、捕获蓝牙原始数据。').fontSize(14).fontColor(HEALTH_MUTED)
+        HealthButton({
+          label: '打开 BLE 调试',
+          primary: true,
+          action: () => { this.onNavigate(HealthPage.BleDebug) }
+        })
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
+        .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
     }.width('100%')
   }
 
@@ -338,6 +352,14 @@ export struct HealthScreen {
     }.width('100%')
   }
 
+  @Builder
+  private bleDebug() {
+    Column({ space: 14 }) {
+      this.backHeader('BLE 调试')
+      Ea19Scanner()
+    }.width('100%')
+  }
+
   build() {
     Scroll() {
       Column() {
@@ -349,6 +371,8 @@ export struct HealthScreen {
           this.authorize()
         } else if (this.page === HealthPage.Steps) {
           this.steps()
+        } else if (this.page === HealthPage.BleDebug) {
+          this.bleDebug()
         } else {
           this.compare(stepDays(this.records, 7), stepDays(this.records, 7, 7))
         }
