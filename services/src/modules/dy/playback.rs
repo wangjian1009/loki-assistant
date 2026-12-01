@@ -11,6 +11,7 @@ use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use iroh::EndpointId;
 use reqwest::Url;
 use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
     sync::{Mutex, OnceCell, Semaphore, SemaphorePermit},
     time::{Instant, sleep_until, timeout},
 };
@@ -19,7 +20,7 @@ use zeroize::Zeroizing;
 
 use super::{
     protocol::Error,
-    upstream::{Upstream, media_url},
+    upstream::{MediaTransfer, Upstream, media_url},
 };
 use crate::process::Process;
 
@@ -90,6 +91,50 @@ impl Playback {
             .map_err(|_| Error::PlaybackBusy)
     }
 
+    async fn load_media(
+        &self,
+        upstream: &Upstream,
+        url: &Url,
+        transfer: MediaTransfer,
+    ) -> Result<Media, Error> {
+        let _permit = self.permit().await?;
+        let source = upstream.media_bytes(url, MAX_PLAYLIST, transfer).await?;
+        Media::parse(url, &source)
+    }
+
+    async fn load_segment(&self, upstream: &Upstream, segment: &Segment) -> Result<Vec<u8>, Error> {
+        let _permit = self.permit().await?;
+        timeout(
+            SEGMENT_TIMEOUT,
+            segment.load(upstream, MediaTransfer::Playback),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    pub(super) async fn write_transport(
+        &self,
+        upstream: &Upstream,
+        url: &Url,
+        mut destination: impl AsyncWrite + Unpin,
+    ) -> std::io::Result<()> {
+        let map_error = |error| std::io::Error::other(format!("读取 Dy HLS 数据失败（{error:?}）"));
+        let transfer = MediaTransfer::Download;
+        let media = self
+            .load_media(upstream, url, transfer)
+            .await
+            .map_err(map_error)?;
+        for segment in &media.segments {
+            let data = {
+                let _permit = self.permit().await.map_err(map_error)?;
+                segment.load(upstream, transfer).await
+            }
+            .map_err(map_error)?;
+            destination.write_all(&data).await?;
+        }
+        destination.shutdown().await
+    }
+
     pub(super) async fn start(
         &self,
         upstream: &Upstream,
@@ -98,9 +143,10 @@ impl Playback {
         epoch: u64,
         video_id: u64,
     ) -> Result<String, Error> {
-        let _permit = self.permit().await?;
-        let source = upstream.hls_bytes(&url, MAX_PLAYLIST).await?;
-        let media = Arc::new(Media::parse(&url, &source)?);
+        let media = Arc::new(
+            self.load_media(upstream, &url, MediaTransfer::Playback)
+                .await?,
+        );
         let id = Uuid::new_v4();
         let playlist = media.playlist(video_id, id);
         let expires = Instant::now() + IDLE;
@@ -189,12 +235,7 @@ impl Playback {
             return Ok(cached);
         }
 
-        let _permit = self.permit().await?;
-        let segment = &media.segments[index];
-        let data = timeout(SEGMENT_TIMEOUT, segment.load(upstream))
-            .await
-            .map_err(|_| Error::Timeout)??;
-        let data = Bytes::from(data);
+        let data = Bytes::from(self.load_segment(upstream, &media.segments[index]).await?);
         let cached = data.clone();
         self.registry
             .call(move |state| {
@@ -404,12 +445,13 @@ fn join_media(base: &Url, uri: &str) -> Result<Url, Error> {
 }
 
 impl Segment {
-    async fn load(&self, upstream: &Upstream) -> Result<Vec<u8>, Error> {
+    async fn load(&self, upstream: &Upstream, transfer: MediaTransfer) -> Result<Vec<u8>, Error> {
         let decryption = if let Some(encryption) = &self.encryption {
             let key = encryption
                 .key
                 .get_or_try_init(|| async {
-                    let bytes = Zeroizing::new(upstream.hls_bytes(&encryption.url, 16).await?);
+                    let bytes =
+                        Zeroizing::new(upstream.media_bytes(&encryption.url, 16, transfer).await?);
                     let key: [u8; 16] = bytes.as_slice().try_into().map_err(|_| Error::Upstream)?;
                     Ok(Zeroizing::new(key))
                 })
@@ -418,7 +460,9 @@ impl Segment {
         } else {
             None
         };
-        let mut data = upstream.hls_bytes(&self.url, MAX_SEGMENT).await?;
+        let mut data = upstream
+            .media_bytes(&self.url, MAX_SEGMENT, transfer)
+            .await?;
         if let Some((key, iv)) = decryption {
             decrypt(&mut data, key, iv)?;
         }

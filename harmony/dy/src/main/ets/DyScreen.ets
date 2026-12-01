@@ -1,14 +1,15 @@
 import { common } from '@kit.AbilityKit'
-import { fileUri } from '@kit.CoreFileKit'
+import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { image } from '@kit.ImageKit'
-import { Download, DownloadError, DownloadHandle, DownloadProgress, DownloadedFile, Dy as NativeDy,
-  DyPlayback, DySearchPage, DyVideo, ResponsError } from 'liblokiworkspace.so'
-import { DyLocalVideo, DyPendingVideo, DyStorage, dyStorage } from './DyStorage'
+import { Download, Dy as NativeDy, DyPlayback, DySearchPage, DyVideo, ResponsError } from 'liblokiworkspace.so'
+import { DyLocalVideo, DyStorage, dyStorage } from './DyStorage'
 import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE,
   setSystemColors } from './DyPage'
 import { DyPlayer, exportDyVideo } from './DyPlayer'
 import { DyLibraryScreen } from './DyLibraryScreen'
+import { DyDownloads, DyDownloadTask, dyDownloads } from './DyDownloads'
+import { DyDownloadsScreen } from './DyDownloadsScreen'
 
 export interface DyConnectionState {
   endpointId: string
@@ -30,14 +31,8 @@ interface ResultRow {
   cover?: image.PixelMap
 }
 
-interface SaveState {
-  id: string
-  status: string
-  received: number
-  total?: number
-}
-
 const SEARCH_PAGE_WIDTH: number = PAGE_MAX_WIDTH
+const SEARCH_PAGE_SIZE: number = 15
 
 function formatDuration(seconds: number | null): string {
   if (seconds === null) return ''
@@ -46,26 +41,16 @@ function formatDuration(seconds: number | null): string {
   return minutes + ':' + (remaining < 10 ? '0' : '') + remaining
 }
 
-function formatDownloaded(bytes: number): string {
-  return (bytes / 1048576).toFixed(1) + ' MB'
-}
-
-function downloadError(error: DownloadError): string {
-  if (error.kind !== 'file') return error.message
-  if (error.reason === 'destination_exists') return '视频已保存到手机'
-  if (error.reason === 'open_failed') return '无法在手机上创建视频文件'
-  if (error.reason === 'write_failed') return '写入手机失败，请检查可用空间'
-  return '无法完成手机文件保存'
-}
-
 @Component
 export struct DyScreen {
   @Prop @Watch('visibilityChanged') visible: boolean = false
   @Link @Watch('playingChanged') playing: string
+  @Link downloading: boolean
   connect: () => Promise<DyConnection> = async () => { throw new Error('手机助理尚未初始化') }
   @State private keyword: string = ''
   @State private rows: ResultRow[] = []
-  @State private saves: SaveState[] = []
+  @State private tasks: DyDownloadTask[] = []
+  @State private queueError: string = ''
   @State private page: number = 0
   @State private nextPage: number = 0
   @State private searching: boolean = false
@@ -74,19 +59,19 @@ export struct DyScreen {
   @State private online: boolean = false
   @State private slide: number = 0
   @State private openingPlayback: boolean = false
+  @State private playingTitle: string = ''
   @State private localVideos: DyLocalVideo[] = []
-  private endpoint: string = ''
+  @State private endpoint: string = ''
   private submitted: string = ''
   private searchRevision: number = 0
-  private downloadRevision: number = 0
   private playbackRevision: number = 0
   private pageRevision: number = 0
   private observer?: DySubscription
   private module?: NativeDy
-  private downloader?: Download
+  private downloads?: DyDownloads
   private storage?: DyStorage
   private stopWatchingStorage?: () => void
-  private handles: Map<string, DownloadHandle> = new Map()
+  private stopWatchingDownloads?: () => void
   private playback?: DyPlayback
 
   private visibilityChanged(): void {
@@ -103,6 +88,15 @@ export struct DyScreen {
     setSystemColors(context)
     this.storage = dyStorage(context.filesDir)
     this.stopWatchingStorage ??= this.storage.observe(() => { this.refreshLocalVideos() })
+    try {
+      this.downloads = dyDownloads(context, this.storage)
+      this.stopWatchingDownloads ??= this.downloads.observe(state => {
+        this.tasks = state.tasks
+        this.queueError = state.storageError
+      })
+    } catch (_) {
+      this.queueError = '无法打开下载记录'
+    }
     this.storage.collect()
     this.refreshLocalVideos()
     if (!this.observer) this.watch(++this.pageRevision)
@@ -114,6 +108,9 @@ export struct DyScreen {
     this.observer = undefined
     this.stopWatchingStorage?.()
     this.stopWatchingStorage = undefined
+    this.stopWatchingDownloads?.()
+    this.stopWatchingDownloads = undefined
+    this.downloads?.disconnect()
   }
 
   aboutToDisappear(): void {
@@ -127,13 +124,14 @@ export struct DyScreen {
       const connection = await this.connect()
       if (revision !== this.pageRevision) return
       this.module = connection.module
-      this.downloader = connection.downloader
       const observer = await connection.watch((state: DyConnectionState) => {
         if (revision !== this.pageRevision) return
         const endpoint = state.endpointId
         if (this.endpoint !== endpoint) this.resetTarget()
         this.endpoint = endpoint
         this.online = state.online
+        if (state.online && endpoint) this.downloads?.connect(endpoint, connection.module, connection.downloader)
+        else this.downloads?.disconnect(endpoint)
       }, (message: string) => {
         if (revision === this.pageRevision) this.searchError = message
       })
@@ -146,45 +144,34 @@ export struct DyScreen {
 
   private resetTarget(): void {
     this.searchRevision++
-    this.downloadRevision++
     this.playbackRevision++
     this.openingPlayback = false
     if (this.playback) this.playing = ''
     this.searching = false
     this.rows = []
-    this.saves = []
     this.page = 0
     this.nextPage = 0
     this.submitted = ''
     this.searchError = ''
     this.actionError = ''
-    this.handles.forEach(handle => handle.cancel())
-    this.handles.clear()
   }
 
   private runSearch(page: number = 1): void {
     const q = page === 1 ? this.keyword.trim() : this.submitted
+    if (!q || this.searching) return
     const module = this.module
-    if (!q || !this.online || !module) return
-    const endpoint = this.endpoint
     const revision = ++this.searchRevision
-    this.searching = true
     this.searchError = ''
+    if (!module || !this.online) {
+      this.searchFromCache(q, page, revision)
+      return
+    }
+    const endpoint = this.endpoint
+    this.searching = true
     module.search(endpoint, q, page, (result: DySearchPage) => {
       if (revision !== this.searchRevision) return
-      this.searching = false
-      if (!result.items.length && page > 1) {
-        this.nextPage = 0
-        return
-      }
-      this.submitted = q
-      this.page = result.page
-      this.nextPage = result.next_page ?? 0
-      const rows: ResultRow[] = result.items.map((video: DyVideo): ResultRow => ({ video }))
-      this.rows = rows
-      for (let lane = 0; lane < 3; lane++) {
-        this.fetchCovers(module, endpoint, revision, rows, lane)
-      }
+      this.storage?.cacheSearchResults(result.items)
+      this.showResults(q, result.page, result.next_page ?? 0, result.items, revision, module, endpoint)
     }, (error: ResponsError) => {
       if (revision !== this.searchRevision) return
       this.searching = false
@@ -192,28 +179,84 @@ export struct DyScreen {
     })
   }
 
-  private async fetchCovers(module: NativeDy, endpoint: string, revision: number,
-    rows: ResultRow[], lane: number): Promise<void> {
+  private searchFromCache(keyword: string, page: number, revision: number): void {
+    try {
+      const items = this.storage?.searchCache(keyword) ?? []
+      const end = page * SEARCH_PAGE_SIZE
+      this.showResults(keyword, page, items.length > end ? page + 1 : 0,
+        items.slice(end - SEARCH_PAGE_SIZE, end), revision)
+    } catch (_) {
+      this.searchError = '无法读取搜索缓存'
+    }
+  }
+
+  private showResults(keyword: string, page: number, nextPage: number, videos: DyVideo[], revision: number,
+    module?: NativeDy, endpoint: string = ''): void {
+    this.searching = false
+    if (!videos.length && page > 1) {
+      this.nextPage = 0
+      return
+    }
+    this.submitted = keyword
+    this.page = page
+    this.nextPage = nextPage
+    const rows: ResultRow[] = videos.map((video: DyVideo): ResultRow => ({ video }))
+    this.rows = rows
+    for (let lane = 0; lane < 3; lane++) {
+      this.fetchCovers(revision, rows, lane, module, endpoint)
+    }
+  }
+
+  private async readCachedCover(id: string): Promise<image.PixelMap | undefined> {
+    try {
+      const path = this.storage?.previewThumbnail(id)
+      if (!path) return undefined
+      const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY)
+      try {
+        const source = image.createImageSource(file.fd)
+        try {
+          return await source.createPixelMap()
+        } finally {
+          await source.release()
+        }
+      } finally {
+        fileIo.closeSync(file)
+      }
+    } catch (_) {
+      return undefined
+    }
+  }
+
+  private async fetchCovers(revision: number, rows: ResultRow[], lane: number,
+    module?: NativeDy, endpoint: string = ''): Promise<void> {
     for (let index = lane; index < rows.length && revision === this.searchRevision; index += 3) {
       const id = rows[index].video.id
       try {
-        const bytes = await new Promise<Uint8Array>((resolve, reject) => {
-          module.thumbnail(endpoint, id, resolve, reject)
-        })
-        if (revision !== this.searchRevision) return
-        const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-        const source = image.createImageSource(buffer)
-        try {
-          const cover = await source.createPixelMap()
-          if (revision === this.searchRevision) {
-            const current = this.rows.slice()
-            current[index] = { video: rows[index].video, cover }
-            this.rows = current
-          } else {
-            await cover.release()
+        let cover = await this.readCachedCover(id)
+        if (!cover && module && revision === this.searchRevision) {
+          const bytes = await new Promise<Uint8Array>((resolve, reject) => {
+            module.thumbnail(endpoint, id, resolve, reject)
+          })
+          const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+          const source = image.createImageSource(buffer)
+          try {
+            cover = await source.createPixelMap()
+          } finally {
+            await source.release()
           }
-        } finally {
-          await source.release()
+          try {
+            this.storage?.cacheThumbnail(id, buffer)
+          } catch (_) {
+            // 封面仍可用于当前搜索结果。
+          }
+        }
+        if (!cover) continue
+        if (revision === this.searchRevision) {
+          const current = this.rows.slice()
+          current[index] = { video: rows[index].video, cover }
+          this.rows = current
+        } else {
+          await cover.release()
         }
       } catch (_) {
         // 单张封面失败时保留该条结果的占位图。
@@ -221,85 +264,8 @@ export struct DyScreen {
     }
   }
 
-  private saveState(id: string): SaveState | undefined {
-    return this.saves.find((state: SaveState) => state.id === id)
-  }
-
-  private updateSave(state: SaveState): void {
-    const updated = this.saves.filter((previous: SaveState) => previous.id !== state.id)
-    updated.push(state)
-    this.saves = updated
-  }
-
-  private download(video: DyVideo): void {
-    const module = this.module
-    const downloader = this.downloader
-    const storage = this.storage
-    if (!this.online || !module || !downloader || !storage || !/^\d+$/.test(video.id)) return
-    const current = this.saveState(video.id)?.status
-    if (current === 'starting' || current === 'loading' || current === 'finishing') return
-    const revision = this.downloadRevision
-    const endpoint = this.endpoint
-    this.actionError = ''
-    try {
-      if (storage.find(video.id)) {
-        this.refreshLocalVideos()
-        return
-      }
-    } catch (_) {
-      this.actionError = '无法读取手机下载目录'
-      return
-    }
-    this.updateSave({ id: video.id, status: 'starting', received: 0 })
-    module.startDownload(endpoint, video.download_path ?? '/dy/download', video.id, ticket => {
-      if (revision !== this.downloadRevision || this.saveState(video.id)?.status !== 'starting') return
-      let stage: DyPendingVideo
-      try {
-        stage = storage.begin(video.id)
-      } catch (_) {
-        this.updateSave({ id: video.id, status: 'failed', received: 0 })
-        this.actionError = '无法创建手机下载目录'
-        return
-      }
-      this.updateSave({ id: video.id, status: 'loading', received: 0 })
-      const handle = downloader.downloadToFile(ticket.download_id, stage.path, (progress: DownloadProgress) => {
-        if (revision === this.downloadRevision && this.saveState(video.id)?.status === 'loading') {
-          this.updateSave({ id: video.id, status: 'loading', received: progress.received_bytes, total: progress.total_bytes })
-        }
-      }, (_file: DownloadedFile) => {
-        this.saveCompleted(storage, stage, video, revision)
-      }, error => {
-        storage.discard(stage)
-        this.saveFailed(video.id, revision, error.kind === 'cancelled' ? '' : downloadError(error))
-      })
-      this.handles.set(video.id, handle)
-    }, error => {
-      this.saveFailed(video.id, revision, error.kind === 'cancelled' ? '' : downloadError(error))
-    })
-  }
-
-  private async saveCompleted(storage: DyStorage, stage: DyPendingVideo, video: DyVideo, revision: number): Promise<void> {
-    if (revision === this.downloadRevision) {
-      this.handles.delete(video.id)
-      this.updateSave({ id: video.id, status: 'finishing', received: 0 })
-    }
-    try {
-      const row = this.rows.find(item => item.video.id === video.id)
-      await storage.complete(stage, video, row?.cover)
-      if (revision === this.downloadRevision) {
-        this.saves = this.saves.filter(state => state.id !== video.id)
-        this.refreshLocalVideos()
-      }
-    } catch (_) {
-      this.saveFailed(video.id, revision, '无法保存离线视频')
-    }
-  }
-
-  private saveFailed(id: string, revision: number, message: string): void {
-    if (revision !== this.downloadRevision) return
-    this.handles.delete(id)
-    this.updateSave({ id, status: 'failed', received: 0 })
-    if (message) this.actionError = message
+  private downloadTask(id: string): DyDownloadTask | undefined {
+    return this.tasks.find(task => task.video.id === id)
   }
 
   private refreshLocalVideos(): void {
@@ -326,6 +292,7 @@ export struct DyScreen {
 
   private play(entry: DyLocalVideo): void {
     this.actionError = ''
+    this.playingTitle = entry.video.title
     this.playing = entry.path
   }
 
@@ -348,6 +315,7 @@ export struct DyScreen {
         return
       }
       this.playback = playback
+      this.playingTitle = video.title
       this.playing = playback.url()
     } catch (error) {
       if (revision === this.playbackRevision) this.actionError = (error as Error).message || '无法打开在线视频'
@@ -367,19 +335,17 @@ export struct DyScreen {
   }
 
   @Builder
-  private saveButton(video: DyVideo, state: SaveState | undefined) {
-    if (state?.status === 'loading' || state?.status === 'starting' ||
-      state?.status === 'finishing') {
-      Button(state.status === 'finishing' ? '保存中' :
-        (state.received > 0 ? formatDownloaded(state.received) : '准备中'),
-        { type: ButtonType.Capsule }).fontSize(META_SIZE).fontColor(ACCENT)
-        .backgroundColor(SURFACE).height(TOUCH_SIZE).enabled(state.status === 'loading')
-        .accessibilityDescription('下载中，点击取消')
-        .onClick(() => { this.handles.get(video.id)?.cancel() })
+  private saveButton(row: ResultRow, task: DyDownloadTask | undefined) {
+    if (task && task.status !== 'completed') {
+      Button(task.status === 'queued' ? '已排队' : task.status === 'failed' ? '下载失败' : '下载中',
+        { type: ButtonType.Capsule })
+        .fontSize(META_SIZE).fontColor(task.status === 'failed' ? ERROR_TEXT : ACCENT)
+        .backgroundColor(SURFACE).height(TOUCH_SIZE)
+        .onClick(() => { this.downloading = true })
     } else {
       Button('下载', { type: ButtonType.Capsule }).fontSize(META_SIZE).fontColor(ACCENT)
-        .backgroundColor(SURFACE).height(TOUCH_SIZE).enabled(this.online)
-        .onClick(() => { this.download(video) })
+        .backgroundColor(SURFACE).height(TOUCH_SIZE).enabled(this.online && !!this.downloads)
+        .onClick(() => { this.downloads?.enqueue(row.video, this.endpoint, row.cover) })
     }
   }
 
@@ -407,7 +373,7 @@ export struct DyScreen {
       Row({ space: 4 }) {
         Text(row.video.author || 'ID ' + row.video.id).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        if (!local) this.saveButton(row.video, this.saveState(row.video.id))
+        if (!local) this.saveButton(row, this.downloadTask(row.video.id))
       }.width('100%')
       if (local) {
         Row({ space: 4 }) {
@@ -440,7 +406,7 @@ export struct DyScreen {
           .height(TOUCH_SIZE).enterKeyType(EnterKeyType.Search)
           .onChange((value: string) => { this.keyword = value }).onSubmit(() => { this.runSearch() })
         Button('搜索', { type: ButtonType.Capsule }).height(TOUCH_SIZE).fontSize(BODY_SIZE)
-          .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).enabled(this.online && !!this.keyword.trim())
+          .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).enabled(!!this.keyword.trim() && !this.searching)
           .onClick(() => { this.runSearch() })
       }.width('100%')
       if (this.searchError || this.actionError) {
@@ -458,10 +424,10 @@ export struct DyScreen {
         Row({ space: 4 }) {
           Text('第 ' + this.page + ' 页').layoutWeight(1).fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
           Button('上一页').fontSize(META_SIZE).height(TOUCH_SIZE).backgroundColor(SURFACE).fontColor(ACCENT)
-            .enabled(this.online && !this.searching && this.page > 1)
+            .enabled(!this.searching && this.page > 1)
             .onClick(() => { this.keyword = this.submitted; this.runSearch(this.page - 1) })
           Button('下一页').fontSize(META_SIZE).height(TOUCH_SIZE).backgroundColor(SURFACE).fontColor(ACCENT)
-            .enabled(this.online && !this.searching && this.nextPage > 0)
+            .enabled(!this.searching && this.nextPage > 0)
             .onClick(() => { this.runSearch(this.nextPage) })
         }.width('100%').border({ width: { top: 0.5 }, color: BORDER })
       } else {
@@ -469,11 +435,10 @@ export struct DyScreen {
           if (this.searching) {
             LoadingProgress().width(28).height(28).color(ACCENT)
             Text('正在搜索…').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-          } else if (!this.online) {
-            Text('请在助理中选择一台已配对且在线的电脑').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-              .textAlign(TextAlign.Center)
           } else if (this.page > 0) {
-            Text('未找到相关视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+            Text(this.online ? '未找到相关视频' : '未找到相关的缓存视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+          } else if (!this.online) {
+            Text('离线时可以搜索已缓存的视频').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT).textAlign(TextAlign.Center)
           }
         }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
       }
@@ -483,13 +448,11 @@ export struct DyScreen {
   @Builder
   private screen() {
     Column({ space: CONTENT_GAP }) {
-      if (this.playing) {
-        DyPlayer({ path: this.playing, onClose: () => { this.playing = '' }, onError: () => {
-          const remote = this.playback !== undefined
-          this.playing = ''
-          this.refreshLocalVideos()
-          this.actionError = remote ? '无法播放在线视频' : '无法播放离线视频'
-        } })
+      if (this.downloading) {
+        DyDownloadsScreen({ tasks: this.tasks, localVideos: this.localVideos,
+          endpoint: this.online ? this.endpoint : '', storageError: this.queueError,
+          onRetry: task => { this.downloads?.retry(task) },
+          onCancel: id => { this.downloads?.cancel(id) } })
       } else {
         Swiper() {
           Column() {
@@ -508,12 +471,43 @@ export struct DyScreen {
           .onChange((index: number) => { this.slide = index })
       }
     }.width('100%').constraintSize({ maxWidth: SEARCH_PAGE_WIDTH }).layoutWeight(1)
-      .padding({ left: PAGE_INSET, right: PAGE_INSET, top: PAGE_INSET, bottom: 4 })
+      .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 4 })
+  }
+
+  @Builder
+  private moreMenu() {
+    Menu() {
+      MenuItem({ content: '下载管理' }).onClick(() => { this.downloading = true })
+    }
+  }
+
+  @Builder
+  private actions() {
+    if (this.downloading) {
+      Button('返回', { type: ButtonType.Capsule }).height(TOUCH_SIZE).fontSize(META_SIZE).fontColor(ACCENT)
+        .backgroundColor(Color.Transparent).onClick(() => { this.downloading = false })
+    } else if (!this.playing && !this.openingPlayback) {
+      Button('⋯', { type: ButtonType.Capsule }).width(TOUCH_SIZE).height(TOUCH_SIZE)
+        .fontSize(24).fontColor(ACCENT).backgroundColor(Color.Transparent)
+        .accessibilityText('更多').bindMenu(this.moreMenu())
+    }
   }
 
   build() {
     Stack() {
-      DyPage({ title: this.slide === 0 ? 'Dy' : '本地视频', content: () => { this.screen() } })
+      if (this.playing) {
+        DyPlayer({ path: this.playing, title: this.playingTitle,
+          onClose: () => { this.playing = '' },
+          onError: () => {
+            const remote = this.playback !== undefined
+            this.playing = ''
+            this.refreshLocalVideos()
+            this.actionError = remote ? '无法播放在线视频' : '无法播放离线视频'
+          } })
+      } else {
+        DyPage({ title: this.downloading ? '下载管理' : this.slide === 0 ? 'Dy' : '本地视频',
+          content: () => { this.screen() }, actions: () => { this.actions() } })
+      }
     }.width('100%').height('100%')
   }
 }

@@ -7,6 +7,7 @@ import { Application, ComputerDevice } from '../app/Application'
 struct Dy {
   @State private visible: boolean = false
   @State private playing: string = ''
+  @State private downloading: boolean = false
 
   onPageShow(): void {
     this.visible = true
@@ -17,7 +18,8 @@ struct Dy {
   }
 
   onBackPress(): boolean {
-    if (this.playing) this.playing = ''
+    if (this.downloading) this.downloading = false
+    else if (this.playing) this.playing = ''
     else this.close()
     return true
   }
@@ -45,7 +47,7 @@ struct Dy {
 
   build() {
     Stack() {
-      DyScreen({ visible: this.visible, playing: this.$playing, connect: () => this.connect() })
+      DyScreen({ visible: this.visible, playing: this.$playing, downloading: this.$downloading, connect: () => this.connect() })
     }.width('100%').height('100%')
   }
 }

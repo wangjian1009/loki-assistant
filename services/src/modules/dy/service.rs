@@ -193,6 +193,61 @@ impl DyService {
         self.authorized_media(id).await.map(|(url, _)| url)
     }
 
+    pub(super) async fn produce_mp4(
+        &self,
+        url: Url,
+        mut destination: DuplexStream,
+    ) -> io::Result<()> {
+        let mut child = Command::new("ffmpeg")
+            .env("PATH", ffmpeg_path())
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "pipe",
+                "-f",
+                "mpegts",
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c",
+                "copy",
+                "-bsf:a",
+                "aac_adtstoasc",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("无法写入视频管道"))?;
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("无法读取视频管道"))?;
+        let (_, count) = tokio::try_join!(
+            self.playback.write_transport(&self.upstream, &url, input),
+            tokio::io::copy(&mut output, &mut destination),
+        )?;
+        if !child.wait().await?.success() || count == 0 {
+            return Err(io::Error::other("视频流封装失败"));
+        }
+        Ok(())
+    }
+
     async fn authorized_media(&self, id: u64) -> Result<(Url, u64), Error> {
         self.authorized(|upstream, session| async move { upstream.media(&session, id).await })
             .await
@@ -343,53 +398,6 @@ impl Account {
     }
 }
 
-pub(super) async fn produce_mp4(url: Url, mut destination: DuplexStream) -> io::Result<()> {
-    let mut child = Command::new("ffmpeg")
-        .env("PATH", ffmpeg_path())
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-xerror",
-            "-rw_timeout",
-            "15000000",
-            "-protocol_whitelist",
-            "https,tls,tcp,crypto",
-            "-tls_verify",
-            "1",
-            "-i",
-        ])
-        .arg(url.as_str())
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c",
-            "copy",
-            "-movflags",
-            "+frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("无法读取视频管道"))?;
-    let count = tokio::io::copy(&mut stdout, &mut destination).await?;
-    if !child.wait().await?.success() || count == 0 {
-        return Err(io::Error::other("视频流封装失败"));
-    }
-    Ok(())
-}
-
 fn ffmpeg_path() -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let directories = std::env::split_paths(&path)
@@ -401,6 +409,21 @@ fn ffmpeg_path() -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn download_transport_writes_decrypted_mpeg_ts() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, expected, server) = DyService::playback_fixture(root.path()).await;
+        let url = service.media(123).await.unwrap();
+        let mut output = Vec::new();
+        service
+            .playback
+            .write_transport(&service.upstream, &url, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, expected);
+        server.abort();
+    }
 
     #[test]
     fn thumbnail_references_are_partitioned_and_cleared_after_a_credential_change() {

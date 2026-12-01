@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use futures_util::StreamExt;
 use md5::Md5;
-use reqwest::{Client, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,9 +24,61 @@ const PACKET_IV: &[u8; 16] = b"bleBrccsf7MZLG29";
 const IMAGE_KEY: &[u8; 16] = b"f5d965df75336270";
 const IMAGE_IV: &[u8; 16] = b"97b60394abc2fbe1";
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(8);
+const DOWNLOAD_MEDIA_TIMEOUT: Duration = Duration::from_secs(27);
 const HLS_RETRY_DELAYS: &[u64] = &[100, 200, 300, 450, 600];
 const IMAGE_RETRY_DELAYS: &[u64] = &[200];
 const USER_AGENT: &str = "Dart/3.4 (dart:io)";
+
+#[derive(Clone, Copy)]
+pub(super) enum MediaTransfer {
+    Cover,
+    Playback,
+    Download,
+}
+
+impl MediaTransfer {
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Download => DOWNLOAD_MEDIA_TIMEOUT,
+            _ => MEDIA_TIMEOUT,
+        }
+    }
+}
+
+enum MediaReadError {
+    Network(reqwest::Error),
+    Status(StatusCode),
+    Oversize,
+}
+
+impl MediaReadError {
+    fn error(&self, fallback: Error) -> Error {
+        match self {
+            Self::Network(error) if error.is_timeout() => Error::Timeout,
+            _ => fallback,
+        }
+    }
+
+    fn retryable(&self, cover: bool) -> bool {
+        match self {
+            Self::Network(error) => {
+                error.is_connect()
+                    || error.is_request()
+                    || (!cover && (error.is_timeout() || error.is_body() || error.is_decode()))
+            }
+            Self::Status(status) if !cover => matches!(
+                *status,
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::INTERNAL_SERVER_ERROR
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Upstream {
@@ -149,7 +201,9 @@ impl Upstream {
                 Error::LoginRejected
             });
         }
-        let envelope = load_bytes(response, 4 * 1024 * 1024, Error::Upstream).await?;
+        let envelope = load_bytes(response, 4 * 1024 * 1024)
+            .await
+            .map_err(|error| error.error(Error::Upstream))?;
         decode_packet(&envelope)
     }
 
@@ -239,44 +293,48 @@ impl Upstream {
         data.get_mut("row").map(Value::take).ok_or(Error::Upstream)
     }
 
-    pub(super) async fn hls_bytes(&self, url: &Url, limit: usize) -> Result<Vec<u8>, Error> {
-        self.media_bytes(url, limit, "*/*", Error::Upstream, HLS_RETRY_DELAYS)
-            .await
-    }
-
-    async fn media_bytes(
+    pub(super) async fn media_bytes(
         &self,
         url: &Url,
         limit: usize,
-        accept: &'static str,
-        fallback: Error,
-        retries: &[u64],
+        transfer: MediaTransfer,
     ) -> Result<Vec<u8>, Error> {
         #[cfg(test)]
         let url = &self.fixture_url(url);
+        let cover = matches!(transfer, MediaTransfer::Cover);
+        let (accept, fallback, retries) = if cover {
+            (
+                "image/webp,image/*,*/*;q=0.8",
+                Error::ThumbnailUpstream,
+                IMAGE_RETRY_DELAYS,
+            )
+        } else {
+            ("*/*", Error::Upstream, HLS_RETRY_DELAYS)
+        };
         let client = self.http.as_ref().ok_or(fallback)?;
-        let request = || {
-            client
+        let attempt = || async {
+            let response = client
                 .get(url.clone())
                 .header(reqwest::header::ACCEPT, accept)
+                .timeout(MEDIA_TIMEOUT)
                 .send()
+                .await
+                .map_err(MediaReadError::Network)?;
+            load_bytes(response, limit).await
         };
-        timeout(MEDIA_TIMEOUT, async {
+        timeout(transfer.timeout(), async {
             let mut retries = retries.iter();
-            let response = loop {
-                match request().await {
-                    Ok(response) => break response,
+            loop {
+                match attempt().await {
+                    Ok(bytes) => return Ok(bytes),
                     Err(error) => {
-                        let retryable =
-                            !error.is_timeout() && (error.is_connect() || error.is_request());
-                        let Some(delay) = retries.next().filter(|_| retryable) else {
-                            return Err(map_network(error, fallback));
+                        let Some(delay) = retries.next().filter(|_| error.retryable(cover)) else {
+                            return Err(error.error(fallback));
                         };
                         sleep(Duration::from_millis(*delay)).await;
                     }
                 }
-            };
-            load_bytes(response, limit, fallback).await
+            }
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -316,13 +374,7 @@ impl Upstream {
 
     async fn image(&self, url: &Url) -> Result<(Vec<u8>, &'static str), Error> {
         let mut data = self
-            .media_bytes(
-                url,
-                2 * 1024 * 1024,
-                "image/webp,image/*,*/*;q=0.8",
-                Error::ThumbnailUpstream,
-                IMAGE_RETRY_DELAYS,
-            )
+            .media_bytes(url, 2 * 1024 * 1024, MediaTransfer::Cover)
             .await?;
         if let Some(content_type) = image_type(&data) {
             return Ok((data, content_type));
@@ -355,24 +407,22 @@ fn map_network(error: reqwest::Error, fallback: Error) -> Error {
     }
 }
 
-async fn load_bytes(
-    response: reqwest::Response,
-    limit: usize,
-    invalid: Error,
-) -> Result<Vec<u8>, Error> {
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
+async fn load_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, MediaReadError> {
+    if !response.status().is_success() {
+        return Err(MediaReadError::Status(response.status()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
     {
-        return Err(invalid);
+        return Err(MediaReadError::Oversize);
     }
     let mut data = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| map_network(error, invalid))?;
+        let chunk = chunk.map_err(MediaReadError::Network)?;
         if chunk.len() > limit - data.len() {
-            return Err(invalid);
+            return Err(MediaReadError::Oversize);
         }
         data.extend_from_slice(&chunk);
     }
@@ -540,7 +590,45 @@ pub(super) mod tests {
         });
         let upstream = Upstream::fixture(format!("http://{address}"));
         let url = Url::parse("https://media.tjyyjk.cn/segment.ts").unwrap();
-        assert_eq!(upstream.hls_bytes(&url, 16).await.unwrap(), b"segment");
+        assert_eq!(
+            upstream
+                .media_bytes(&url, 16, MediaTransfer::Download)
+                .await
+                .unwrap(),
+            b"segment"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_restarts_the_current_segment_after_a_transient_status_and_incomplete_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in [
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nseg",
+            ] {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 512];
+                assert!(connection.read(&mut request).await.unwrap() > 0);
+                connection.write_all(response).await.unwrap();
+                connection.shutdown().await.unwrap();
+            }
+            let router = Router::new().route("/segment.ts", get(|| async { "segment" }));
+            axum::serve(listener, router).await.unwrap();
+        });
+        let upstream = Upstream::fixture(format!("http://{address}"));
+        let url = Url::parse("https://media.tjyyjk.cn/segment.ts").unwrap();
+        assert_eq!(
+            upstream
+                .media_bytes(&url, 16, MediaTransfer::Download)
+                .await
+                .unwrap(),
+            b"segment"
+        );
         server.abort();
     }
 

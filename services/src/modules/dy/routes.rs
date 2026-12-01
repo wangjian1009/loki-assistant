@@ -19,7 +19,6 @@ use super::{
         Accepted, Download, EncodedImage, Error, PlaylistReply, Reply, SearchPage, SearchQuery,
         SegmentQuery, SegmentReply, valid_id,
     },
-    service::produce_mp4,
 };
 use crate::{
     http::error::{ErrorSource, response},
@@ -380,10 +379,11 @@ async fn download(
         filename: format!("{video_id}.mp4"),
         content_type: "video/mp4".to_owned(),
     };
+    let dy = service.dy;
     let download_id = service
         .downloads
         .start(owner, source, move |writer| async move {
-            produce_mp4(url, writer).await
+            dy.produce_mp4(url, writer).await
         })
         .await
         .map_err(|error| error.into_response())?;
