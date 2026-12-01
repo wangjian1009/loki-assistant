@@ -216,6 +216,11 @@ impl Workspace {
         self.inner.set_local_network_available(available);
     }
 
+    #[napi]
+    pub fn reconnect(&self) {
+        self.inner.reconnect();
+    }
+
     #[napi(ts_args_type = "changed: (snapshot: StatusSnapshot) => void")]
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe(changed, |changed| self.inner.watch_status(changed))

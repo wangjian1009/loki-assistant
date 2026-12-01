@@ -589,6 +589,30 @@ test('删除后重新添加首台电脑，返回首页立即呈现设备管理�
   device.deactivate();
 });
 
+test('聊天恢复订阅时等待当前连接状态，后续观察者复用已收到的首帧', async () => {
+  const { control, create } = fixture();
+  const { app } = create();
+  await app.addService(JSON.stringify(invitation(1)));
+  assert.equal((await observedDevices(app))[0].status, 'online');
+
+  control.deferInitialStatus = true;
+  const statuses = [];
+  const watch = () => app.watchDevices(devices => statuses.push(devices[0].status), assert.fail, false);
+  const first = await watch();
+  const second = await watch();
+  assert.deepEqual(statuses, []);
+
+  control.connection = 'computer_offline';
+  control.publishStatus();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(statuses, ['computer_offline', 'computer_offline']);
+  const third = await watch();
+  assert.deepEqual(statuses, ['computer_offline', 'computer_offline', 'computer_offline']);
+  first.cancel();
+  second.cancel();
+  third.cancel();
+});
+
 test('一次获取全部开放状态，手动同步复用托盘路径', async () => {
   const { control, create } = fixture();
   const { app, workspace } = create();

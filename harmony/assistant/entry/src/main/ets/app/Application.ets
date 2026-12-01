@@ -55,6 +55,7 @@ export class Application {
   private latestStatus?: StatusSnapshot
   private readonly deviceObservers: Set<DeviceObserver> = new Set()
   private statusSubscription?: NativeStatusSubscription
+  private statusReady: boolean = false
 
   constructor(workspace: Workspace, deviceName: string = 'HarmonyOS 手机') {
     this.workspace = workspace
@@ -153,7 +154,7 @@ export class Application {
           view.detail = '电脑服务可用'
           view.dashboard = snapshot
         } else {
-          view.detail = view.status === 'computer_offline' ? snapshot.error?.message ?? '' : ''
+          view.detail = snapshot.error?.message ?? ''
         }
       }
     }
@@ -162,6 +163,15 @@ export class Application {
   prepare(): Promise<void> {
     return this.run(async (): Promise<void> => {})
   }
+
+  reconnect(endpointId?: string): Promise<void> {
+    return this.run(async () => {
+      if (endpointId && endpointId === this.state.selected_endpoint_id) {
+        (await this.workspace.open()).reconnect()
+      }
+    })
+  }
+
   list(): Promise<ComputerDevice[]> {
     return this.run(async () => { await this.captureService(); return this.views() })
   }
@@ -264,6 +274,10 @@ export class Application {
     const generation = await this.captureService()
     if (snapshot.endpoint_id !== this.state.selected_endpoint_id ||
       (snapshot.endpoint_id !== null && snapshot.generation !== generation)) { return }
+    if (snapshot.error && !snapshot.reconnecting &&
+      (snapshot.connection !== this.latestStatus?.connection || snapshot.error.reason !== this.latestStatus?.error?.reason)) {
+      console.warn(`电脑连接状态：${snapshot.connection}，${snapshot.error.kind}/${snapshot.error.reason}`)
+    }
     const selected = this.state.computers.find((item: ComputerRecord) => item.endpoint_id === snapshot.endpoint_id)
     const computer = snapshot.service
     if (selected && snapshot.connection === 'online' && computer && validName(computer.name) &&
@@ -277,13 +291,16 @@ export class Application {
       }
     }
     this.latestStatus = snapshot
+    this.statusReady = true
     this.publishDevices()
   }
 
-  watchDevices(listener: (computers: ComputerDevice[]) => void, onError: (message: string) => void): Promise<StatusSubscription> {
+  watchDevices(listener: (computers: ComputerDevice[]) => void, onError: (message: string) => void,
+    replayCached: boolean = true): Promise<StatusSubscription> {
     return this.run(async () => {
       await this.captureService()
       if (!this.statusSubscription) {
+        this.statusReady = false
         const workspace = await this.workspace.open()
         const subscription: NativeStatusSubscription = workspace.watchStatus((snapshot: StatusSnapshot) => {
           this.run(async () => {
@@ -298,7 +315,7 @@ export class Application {
       }
       const observer: DeviceObserver = { changed: listener, failed: onError }
       this.deviceObservers.add(observer)
-      listener(this.views())
+      if (replayCached || this.statusReady) listener(this.views())
       return new StatusSubscription(() => {
         this.deviceObservers.delete(observer)
         if (this.deviceObservers.size === 0) {
@@ -310,7 +327,7 @@ export class Application {
   }
 
   selectedEndpointId(): string {
-    return this.latestStatus?.endpoint_id ?? ''
+    return this.state.selected_endpoint_id ?? ''
   }
 
   async stop(): Promise<void> {

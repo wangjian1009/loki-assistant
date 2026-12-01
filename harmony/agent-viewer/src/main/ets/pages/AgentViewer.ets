@@ -11,7 +11,7 @@ import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession,
 import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
 import { DraftStore } from '../DraftStore'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
-  PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE, deviceConnectionAppearance, PopupMenu } from 'app_ui'
+  ComputerConnection, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE, PopupMenu } from 'app_ui'
 
 type SessionAction = 'restart' | 'clear-buffer' | 'close'
 type CreationStep = 1 | 2 | 3
@@ -54,8 +54,9 @@ struct AgentViewer {
   @State private selected: string = ''
   @State private notice: ConversationNotice = { text: '' }
   @State private conversationKey: number = 0
-  @State private deviceStatus: string = 'inactive'
+  @State private deviceStatus: string = 'checking'
   @State private deviceReconnecting: boolean = false
+  @State private deviceDetail: string = ''
   @State private attachmentPreview: ViewerAttachmentPreview | null = null
   @State private pendingAction: SessionAction | '' = ''
   @State private sessionMetadata: AgentShellSessionMetadata | undefined = undefined
@@ -102,6 +103,7 @@ struct AgentViewer {
   private shell?: AgentShell
   private devices?: AgentViewerDeviceSubscription
   private readonly conversations: Map<string, ConversationSubscription> = new Map()
+  private latestConversationViews: ViewerSessionPreview[] = []
   private nextRevision: number = 0
   private openingComposer: boolean = false
 
@@ -177,6 +179,9 @@ struct AgentViewer {
     this.active = shouldWatch
     const lifetime = ++this.lifetime
     if (shouldWatch) {
+      this.deviceStatus = 'checking'
+      this.deviceReconnecting = false
+      this.deviceDetail = ''
       this.watch(lifetime)
     } else {
       this.resetAgentRequest()
@@ -214,19 +219,23 @@ struct AgentViewer {
           this.restoreMetadata()
           this.conversationKey += 1
         }
-        this.deviceStatus = current?.status ?? 'inactive'
+        this.deviceStatus = current?.status ?? 'no_device'
         this.deviceReconnecting = current?.reconnecting ?? false
+        this.deviceDetail = current?.detail ?? ''
         if (!current || !this.deviceOnline()) {
           this.resetAgentRequest()
-          if (!current || !this.selected) {
-            this.notice = { text: current ? deviceConnectionAppearance(current.status).label : '请在设备管理中选择一台电脑' }
-          }
+          if (!current || !this.selected) this.notice = { text: current ? '' : '请在设备管理中选择一台电脑' }
         } else {
           this.loadAgents(endpointId)
           this.updateSessions(current.sessions)
+          this.publishConversationViews()
         }
       }, (message: string) => {
-        if (lifetime === this.lifetime) this.notice = { text: message }
+        if (lifetime === this.lifetime) {
+          this.deviceStatus = 'unavailable'
+          this.deviceReconnecting = false
+          this.deviceDetail = message
+        }
       })
       if (lifetime !== this.lifetime) {
         subscription.cancel()
@@ -234,8 +243,18 @@ struct AgentViewer {
       }
       this.devices = subscription
     } catch (_) {
-      if (lifetime === this.lifetime) this.notice = { text: '无法读取会话状态' }
+      if (lifetime === this.lifetime) {
+        this.deviceStatus = 'unavailable'
+        this.deviceReconnecting = false
+        this.deviceDetail = '无法读取会话状态'
+      }
     }
+  }
+
+  private reconnect(): void {
+    AppStorage.get<AgentViewerHost>('lokiAgentViewerHost')?.reconnect(this.endpointId).catch((error: Error) => {
+      this.notice = { text: error.message }
+    })
   }
 
   private resetAgentRequest(): void {
@@ -291,8 +310,8 @@ struct AgentViewer {
         this.conversations.delete(id)
       }
     })
-    if (this.conversationViews.some(view => !live.has(view.sessionId))) {
-      this.conversationViews = this.conversationViews.filter(view => live.has(view.sessionId))
+    if (this.latestConversationViews.some(view => !live.has(view.sessionId))) {
+      this.latestConversationViews = this.latestConversationViews.filter(view => live.has(view.sessionId))
     }
     if (this.sessions.length === 0) {
       if (this.selected) this.conversationKey += 1
@@ -315,6 +334,7 @@ struct AgentViewer {
   private clearConversations(): void {
     this.conversations.forEach(subscription => subscription.cancel())
     this.conversations.clear()
+    this.latestConversationViews = []
     this.conversationViews = []
   }
 
@@ -925,13 +945,10 @@ struct AgentViewer {
         }.width('100%').padding({ left: 16, right: 16, top: this.creationStep === 1 ? 6 : 0, bottom: 16 })
       }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto)
 
-      if (this.creationStep === 3 || !this.deviceOnline()) {
+      if (this.creationStep === 3 || this.creationError) {
         Column({ space: 8 }) {
           if (this.creationError) {
             Text(this.creationError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT).width('100%')
-          } else if (!this.deviceOnline()) {
-            Text(deviceConnectionAppearance(this.deviceStatus).label).fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-              .width('100%')
           }
           if (this.creationStep === 3) {
             Button(this.creationActionLabel(), { type: ButtonType.Normal }).height(48).width('100%')
@@ -954,8 +971,16 @@ struct AgentViewer {
   }
 
   @Builder
+  private connectionAction() {
+    ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
+      detail: this.deviceDetail, interactive: this.foreground, announceErrors: false,
+      onReconnect: () => { this.reconnect() } })
+  }
+
+  @Builder
   private creationPage() {
-    AppPage({ title: '开启会话', onBack: () => { this.backInCreation() }, content: () => { this.creationContent() } })
+    AppPage({ title: '开启会话', onBack: () => { this.backInCreation() }, titleLeading: () => { this.connectionAction() },
+      content: () => { this.creationContent() } })
   }
 
   @Builder
@@ -1008,7 +1033,8 @@ struct AgentViewer {
 
   @Builder
   private modelPickerPage() {
-    AppPage({ title: '模型', onBack: () => { this.closeModelPicker() }, content: () => { this.modelPickerContent() } })
+    AppPage({ title: '模型', onBack: () => { this.closeModelPicker() }, titleLeading: () => { this.connectionAction() },
+      content: () => { this.modelPickerContent() } })
   }
 
   @Builder
@@ -1061,7 +1087,8 @@ struct AgentViewer {
 
   @Builder
   private modePickerPage() {
-    AppPage({ title: '模式', onBack: () => { this.closeModePicker() }, content: () => { this.modePickerContent() } })
+    AppPage({ title: '模式', onBack: () => { this.closeModePicker() }, titleLeading: () => { this.connectionAction() },
+      content: () => { this.modePickerContent() } })
   }
   private async openDraftComposer(seed: string): Promise<void> {
     if (this.openingComposer) return
@@ -1153,7 +1180,7 @@ struct AgentViewer {
   }
 
   private applyConversationChange(session: string, change: AgentShellConversationChange): void {
-    const previous = this.conversationViews.find(view => view.sessionId === session)
+    const previous = this.latestConversationViews.find(view => view.sessionId === session)
     let blocks = previous?.blocks ?? []
     if (change.splices.length) {
       blocks = blocks.slice()
@@ -1190,8 +1217,15 @@ struct AgentViewer {
       sessionId: session, blocks, notice, revision: change.splices.length ? ++this.nextRevision : previous?.revision ?? 0
     }
     if (previous && previous.revision === view.revision && previous.notice === notice) return
-    this.conversationViews = previous ?
-      this.conversationViews.map(item => item.sessionId === session ? view : item) : [...this.conversationViews, view]
+    this.latestConversationViews = previous ?
+      this.latestConversationViews.map(item => item.sessionId === session ? view : item) :
+      [...this.latestConversationViews, view]
+    this.publishConversationViews()
+  }
+
+  private publishConversationViews(): void {
+    // 连接状态先经 Application 确认。等待期间仍按顺序应用正文增量。
+    if (this.active && this.deviceOnline()) this.conversationViews = this.latestConversationViews
   }
 
   build() {
@@ -1207,9 +1241,11 @@ struct AgentViewer {
         connected: this.deviceOnline(),
         preview: $attachmentPreview,
         sessionActions: () => { this.sessionMenu() },
-        connectionColor: deviceConnectionAppearance(this.deviceStatus).color,
-        connectionLabel: deviceConnectionAppearance(this.deviceStatus).label,
+        connectionStatus: this.deviceStatus,
+        connectionDetail: this.deviceDetail,
+        connectionInteractive: this.foreground && !this.creationOpen && !this.modelPickerOpen && !this.modePickerOpen,
         reconnecting: this.deviceReconnecting,
+        onReconnect: () => { this.reconnect() },
         parseDocument: renderDocument,
         conversationKey: this.conversationKey,
         seed: this.composerSeed,

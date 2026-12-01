@@ -125,14 +125,18 @@ fn status_observers_share_reconnect_and_receive_its_result() {
         (subscription, rx)
     };
     let next = |rx: &std::sync::mpsc::Receiver<Value>, connection: &str, reconnecting: bool| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut seen = Vec::new();
         loop {
             let value = rx
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                .unwrap();
+                .unwrap_or_else(|error| {
+                    panic!("等待 {connection}/{reconnecting} 失败：{error}，已收到 {seen:?}")
+                });
             if value["connection"] == connection && value["reconnecting"] == reconnecting {
                 return value;
             }
+            seen.push(value);
         }
     };
     let (_first, first) = watch();
@@ -141,10 +145,16 @@ fn status_observers_share_reconnect_and_receive_its_result() {
     let started = next(&first, "checking", true);
     let (_joined, joined) = watch();
     assert_eq!(next(&joined, "checking", true), started);
+    workspace.reconnect();
+    workspace.reconnect();
     drop(relay);
     let failure = next(&first, "relay_unavailable", false);
     assert_eq!(next(&joined, "relay_unavailable", false), failure);
-    next(&first, "relay_unavailable", true);
+    assert!(first.recv_timeout(Duration::from_millis(100)).is_err());
+    workspace.reconnect();
+    workspace.reconnect();
+    let restarted = next(&first, "relay_unavailable", true);
+    assert_eq!(next(&joined, "relay_unavailable", true), restarted);
     workspace.set_local_network_available(false);
     next(&first, "local_network_unavailable", false);
     next(&joined, "local_network_unavailable", false);

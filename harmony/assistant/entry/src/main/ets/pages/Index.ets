@@ -3,7 +3,7 @@ import { Application } from '../app/Application'
 import { createCurrentDevicePanels } from '../app/BuiltInPanels'
 import { CurrentDeviceState } from '../app/CurrentDeviceState'
 import { NavigatorManager, NavigationResult, PageName } from '../app/NavigatorManager'
-import { ACCENT, AppPage, BODY_SIZE, CONTENT_GAP, PANEL_RADIUS, TOUCH_SIZE,
+import { ACCENT, AppPage, BODY_SIZE, ComputerConnection, CONTENT_GAP, PANEL_RADIUS, TOUCH_SIZE,
   setSystemColors } from 'app_ui'
 import { CurrentDeviceWidgets } from '../components/CurrentDeviceWidgets'
 import { PopupMenu } from 'app_ui'
@@ -103,6 +103,19 @@ struct Index {
   }
 
   @Builder
+  private connectionAction() {
+    ComputerConnection({ status: this.device.connectionStatus,
+      detail: this.device.current?.detail ?? '',
+      reconnecting: this.device.connectionStatus !== 'unavailable' && (this.device.current?.reconnecting ?? false),
+      interactive: this.device.active,
+      onReconnect: () => {
+        AppStorage.get<Application>('lokiApplication')?.reconnect(this.device.current?.endpoint_id).catch((error: Error) => {
+          console.error('无法重连当前电脑：' + error.message)
+        })
+      } })
+  }
+
+  @Builder
   private headerActions() {
     if (this.editing) {
       Button('完成', { type: ButtonType.Normal }).fontSize(BODY_SIZE).fontColor(ACCENT)
@@ -127,6 +140,7 @@ struct Index {
   @Builder
   private homePage() {
     AppPage({ title: $r('app.string.app_name'), compactHeader: true,
+      titleLeading: () => { this.connectionAction() },
       actions: () => { this.headerActions() }, content: () => { this.pageContent() } })
   }
 

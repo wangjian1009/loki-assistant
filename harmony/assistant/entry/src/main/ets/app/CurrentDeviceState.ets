@@ -8,6 +8,7 @@ import { Workspace } from '../workspace/Workspace'
 @Observed
 export class CurrentDeviceState {
   current?: ComputerDevice
+  connectionStatus: string = 'checking'
   dashboard: StatusSnapshot | null = null
   agentShellSessions: AgentShellSession[] = []
   alerts: AlertSummary[] = []
@@ -109,6 +110,7 @@ export class CurrentDeviceState {
           this.slackStale = false
         }
         this.current = current
+        this.connectionStatus = current?.status ?? 'no_device'
         const snapshot = current?.dashboard
         this.online = current?.status === 'online' && snapshot !== undefined && !snapshot.error
         if (this.online && snapshot) {
@@ -121,6 +123,7 @@ export class CurrentDeviceState {
         this.mailPanel.update(this.workspace, this.dashboard, this.online)
       }, () => {
         if (version !== this.version) { return }
+        this.connectionStatus = 'unavailable'
         this.online = false
         this.mailPanel.update(this.workspace, this.dashboard, false)
       })
@@ -147,6 +150,7 @@ export class CurrentDeviceState {
       }
     } catch (_) {
       if (version === this.version) {
+        this.connectionStatus = 'unavailable'
         this.online = false
         this.mailPanel.update(this.workspace, this.dashboard, false)
         console.error('无法订阅当前设备状态')

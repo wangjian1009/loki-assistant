@@ -413,7 +413,7 @@
               ((symbol-function 'process-live-p) (lambda (_) live))
               ((symbol-function 'agent-shell-initialized-p) (lambda (&rest _) initialized))
               ((symbol-function 'agent-shell-status) (lambda (&rest _) status))
-              ((symbol-function 'loki-assistant-status-trigger-sync) (lambda () (cl-incf syncs))))
+              ((symbol-function 'loki-assistant-status-trigger-sync) (lambda (&optional _urgent) (cl-incf syncs))))
       (let ((collect (lambda ()
                        (loki-assistant-agent-shell--collect-status
                         (lambda (module key value)

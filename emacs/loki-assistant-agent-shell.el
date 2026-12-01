@@ -782,7 +782,7 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
       (pcase (map-elt event :event)
         ((or 'init-started 'session-selected 'input-submitted)
          (setq loki-assistant-agent-shell--outcome nil)
-         (loki-assistant-status-trigger-sync))
+         (loki-assistant-status-trigger-sync t))
         ('turn-complete
          (let* ((stop (map-nested-elt event '(:data :stop-reason)))
                 (reason (if (member stop '("end_turn" "cancelled" "max_tokens" "max_turn_requests" "refusal"))
@@ -792,13 +792,14 @@ Emacs 未聚焦或当前显示其他缓冲区时始终发送通知；该变量�
                          ("cancelled" "cancelled")
                          (_ "failed"))))
            (setq loki-assistant-agent-shell--outcome (cons phase reason))
-           (loki-assistant-status-trigger-sync)))
+           (loki-assistant-status-trigger-sync t)))
         ('error
          (setq loki-assistant-agent-shell--outcome '("failed" . "other"))
-         (loki-assistant-status-trigger-sync))
-        ((or 'init-finished 'prompt-ready 'session-title-changed 'config-option-update
-             'permission-request 'permission-response
+         (loki-assistant-status-trigger-sync t))
+        ((or 'init-finished 'prompt-ready 'permission-request 'permission-response
              'elicitation-request 'elicitation-response 'clean-up)
+         (loki-assistant-status-trigger-sync t))
+        ((or 'session-title-changed 'config-option-update)
          (loki-assistant-status-trigger-sync))))))
 
 (defun loki-assistant-agent-shell--subscribe-status ()

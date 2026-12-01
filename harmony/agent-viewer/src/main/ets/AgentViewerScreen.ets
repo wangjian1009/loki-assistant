@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit'
 import { AnimatorResult } from '@kit.ArkUI'
 import { fileIo, fileUri } from '@kit.CoreFileKit'
 import { filePreview } from '@kit.PreviewKit'
+import { ComputerConnection } from 'app_ui'
 import { AttachmentOpenIssue, OpenAttachment, OrgRenderer } from 'org_renderer'
 import { AgentAvatar } from './AgentAvatar'
 import { AgentShellStatusIcon, agentShellAppearance } from './AgentShellStatusIcon'
@@ -267,8 +268,9 @@ export struct AgentViewerScreen {
   @Prop notice: string = ''
   @Prop connected: boolean = false
   @Prop draftCount: number = 0
-  @Prop connectionColor: string = SECONDARY
-  @Prop connectionLabel: string = '离线'
+  @Prop connectionStatus: string = 'checking'
+  @Prop connectionDetail: string = ''
+  @Prop connectionInteractive: boolean = true
   @Prop reconnecting: boolean = false
   @Link preview: ViewerAttachmentPreview | null
   @BuilderParam sessionActions?: () => void
@@ -280,6 +282,7 @@ export struct AgentViewerScreen {
   onOpenModel: () => void = () => {}
   onOpenMode: () => void = () => {}
   onOpenDraft: (text: string) => void = () => {}
+  onReconnect: () => void = () => {}
   @Prop @Watch('applyComposerSeed') seed: ViewerComposerSeed = { nonce: 0, text: '' }
   readAttachment: (source: string, sessionId?: string) => Promise<ViewerAttachment> =
     () => Promise.reject(new Error('附件不可用'))
@@ -656,6 +659,8 @@ export struct AgentViewerScreen {
     Column({ space: 2 }) {
       Row({ space: 10 }) {
         Row({ space: 6 }) {
+          ComputerConnection({ status: this.connectionStatus, reconnecting: this.reconnecting, detail: this.connectionDetail,
+            interactive: this.connectionInteractive && this.isCurrent(id) && !this.preview, onReconnect: this.onReconnect })
           if (this.selected(id)?.agentId) {
             AgentAvatar({ name: this.agent(id)?.name ??
               this.selected(id)?.agentId ?? '',
@@ -679,16 +684,6 @@ export struct AgentViewerScreen {
       }.width('100%')
       Row({ space: 10 }) {
         Row({ space: 12 }) {
-          Row({ space: 5 }) {
-            if (this.reconnecting) {
-              LoadingProgress().width(12).height(12).color(this.connectionColor).flexShrink(0)
-            } else {
-              Circle().width(6).height(6).fill(this.connectionColor).flexShrink(0)
-            }
-            Text(this.connectionLabel).fontSize(12).fontColor(this.connectionColor)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-          }.flexShrink(1).accessibilityGroup(true)
-            .accessibilityText('电脑，' + this.connectionLabel + (this.reconnecting ? '，正在重新连接' : ''))
           if (this.selected(id)) {
             Row({ space: 5 }) {
               AgentShellStatusIcon({ phase: this.headerPhase(id), iconSize: 12 })

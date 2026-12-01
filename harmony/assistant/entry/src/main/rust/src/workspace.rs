@@ -219,6 +219,10 @@ impl Workspace {
         self.proxy.set_local_network_available(available);
     }
 
+    pub fn reconnect(&self) {
+        self.proxy.request_refresh();
+    }
+
     pub fn xbloom(&self, directory: PathBuf) -> Result<Arc<Xbloom>, String> {
         let mut module = self.xbloom.lock().unwrap();
         if let Some(xbloom) = module.as_ref() {

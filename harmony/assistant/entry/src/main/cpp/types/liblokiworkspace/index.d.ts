@@ -379,6 +379,7 @@ export class Workspace {
   loadState(): ApplicationData
   saveState(state: Object): Promise<void>
   setLocalNetworkAvailable(available: boolean): void
+  reconnect(): void
   watchStatus(changed: (snapshot: StatusSnapshot) => void): StatusSubscription
   registerHttpRoute(path: string, methods: string[], dispatch: HttpDispatch): void
   startHttpServer(port: number): string

@@ -427,8 +427,15 @@ impl Service {
             Err(error) => return error,
         };
         let mut relays = endpoint.home_relay_status();
+        // 发往已知中转的连接可能先于本机中转状态的发布。
         let mut status = relays.get();
-        while status.iter().any(|relay| relay.is_connected()) {
+        let mut connected = false;
+        loop {
+            if status.iter().any(|relay| relay.is_connected()) {
+                connected = true;
+            } else if connected {
+                break;
+            }
             tokio::select! {
                 _ = endpoint.closed() => break,
                 result = relays.updated() => match result {
@@ -812,9 +819,6 @@ impl Network {
         loop {
             if status.iter().any(|relay| relay.is_connected()) {
                 return Ok(());
-            }
-            if status.iter().any(|relay| relay.last_error().is_some()) {
-                return Err(NetworkReason::ConnectFailed.into());
             }
             status = tokio::select! {
                 _ = endpoint.closed() => return Err(NetworkReason::ConnectFailed.into()),

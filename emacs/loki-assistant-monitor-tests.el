@@ -152,5 +152,32 @@
             (should (= requests 1))
             (should-not loki-assistant-monitor--pending-timer)))))))
 
+(ert-deftest loki-assistant-monitor-test-urgent-sync-survives-inflight-and-normal-requests ()
+  (let ((loki-assistant-status-sync-delay 2)
+        callbacks)
+    (cl-letf (((symbol-function 'run-at-time) #'list)
+              ((symbol-function 'cancel-timer) #'ignore)
+              ((symbol-function 'loki-assistant-request)
+               (lambda (_method _path &rest args)
+                 (push (plist-get args :callback) callbacks))))
+      (loki-assistant-monitor-test--isolated
+        (loki-assistant-monitor-mode 1)
+        (loki-assistant-status-sync)
+        (loki-assistant-status-trigger-sync t)
+        (loki-assistant-status-trigger-sync)
+        (loki-assistant-status-sync)
+        (should (= (length callbacks) 1))
+        (should-not loki-assistant-monitor--pending-timer)
+        (funcall (pop callbacks) '(:ok t))
+        (should (equal loki-assistant-monitor--pending-timer
+                       '(0 nil loki-assistant-status-sync)))
+        (let ((urgent loki-assistant-monitor--pending-timer))
+          (loki-assistant-status-trigger-sync)
+          (should (eq urgent loki-assistant-monitor--pending-timer))
+          (funcall (nth 2 urgent)))
+        (should (= (length callbacks) 1))
+        (should-not loki-assistant-monitor--dirty)
+        (funcall (pop callbacks) '(:ok t))))))
+
 (provide 'loki-assistant-monitor-tests)
 ;;; loki-assistant-monitor-tests.el ends here

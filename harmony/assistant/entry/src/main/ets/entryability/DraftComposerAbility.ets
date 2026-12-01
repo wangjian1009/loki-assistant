@@ -61,4 +61,12 @@ export default class DraftComposerAbility extends UIAbility {
       console.error('打开草稿编辑器失败：' + error.message)
     })
   }
+
+  onForeground(): void {
+    AppStorage.setOrCreate('lokiDraftComposerForeground', true)
+  }
+
+  onBackground(): void {
+    AppStorage.setOrCreate('lokiDraftComposerForeground', false)
+  }
 }

@@ -120,19 +120,22 @@ FUNCTION 的第一个参数是当前值，后续参数为 ARGS；可用于 list/
          (value (apply function current args)))
     (loki-assistant-status-set-value app-name key-name value)))
 
-(defun loki-assistant-status-trigger-sync ()
-  "延迟触发 `loki-assistant-status-sync'。
-每次调用都会重新计时；延迟期间的多次调用合并为最后一次同步。若已有请求在途，则在该请求完成后再同步一次。"
+(defun loki-assistant-status-trigger-sync (&optional urgent)
+  "请求同步最新状态。URGENT 非 nil 时在下次事件循环同步。
+普通请求合并上报，紧急请求可缩短等待；已有请求在途时保留紧急程度。"
   (interactive)
-  (setq loki-assistant-monitor--dirty t)
-  (when loki-assistant-monitor--pending-timer
-    (cancel-timer loki-assistant-monitor--pending-timer)
-    (setq loki-assistant-monitor--pending-timer nil))
-  (when (and loki-assistant-monitor-mode
-             (not loki-assistant-monitor--inflight))
-    (setq loki-assistant-monitor--pending-timer
-          (run-at-time loki-assistant-status-sync-delay nil
-                       #'loki-assistant-status-sync))))
+  (unless (and (eq loki-assistant-monitor--dirty 'urgent)
+               loki-assistant-monitor--pending-timer)
+    (let ((urgent (or urgent (eq loki-assistant-monitor--dirty 'urgent))))
+      (setq loki-assistant-monitor--dirty (if urgent 'urgent t))
+      (when loki-assistant-monitor--pending-timer
+        (cancel-timer loki-assistant-monitor--pending-timer)
+        (setq loki-assistant-monitor--pending-timer nil))
+      (when (and loki-assistant-monitor-mode
+                 (not loki-assistant-monitor--inflight))
+        (setq loki-assistant-monitor--pending-timer
+              (run-at-time (if urgent 0 loki-assistant-status-sync-delay) nil
+                           #'loki-assistant-status-sync))))))
 
 (defun loki-assistant-monitor--queue ()
   "兼容旧内部调用，统一转到状态同步触发器。"
@@ -147,7 +150,8 @@ FUNCTION 的第一个参数是当前值，后续参数为 ARGS；可用于 list/
     (setq loki-assistant-monitor--pending-timer nil))
   (when loki-assistant-monitor-mode
     (if loki-assistant-monitor--inflight
-        (setq loki-assistant-monitor--dirty t)
+        (unless loki-assistant-monitor--dirty
+          (setq loki-assistant-monitor--dirty t))
       (loki-assistant-status--set-internal
        "emacs" "runtime"
        `((pid . ,(emacs-pid)) (version . ,emacs-version)

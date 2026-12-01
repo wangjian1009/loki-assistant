@@ -5,7 +5,7 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit'
 import { image } from '@kit.ImageKit'
 import { PAGE_BACKGROUND, SURFACE, BORDER, PRIMARY_TEXT, SECONDARY_TEXT, ACCENT,
   ACCENT_TEXT, TITLE_SIZE, BODY_SIZE, META_SIZE, TOUCH_SIZE, PAGE_INSET,
-  CONTENT_GAP, ERROR_TEXT, PANEL_RADIUS } from 'app_ui'
+  CONTENT_GAP, ERROR_TEXT, PANEL_RADIUS, ComputerConnection } from 'app_ui'
 import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
 import { DraftAttachment, DraftRecord, DraftStore } from '../DraftStore'
 import { AgentShell, AgentShellProject, DraftUploadFile } from 'liblokiworkspace.so'
@@ -136,6 +136,7 @@ async function compressAttachmentImage(fd: number): Promise<CompressedImage> {
 @Component
 struct DraftComposer {
   @LocalStorageProp('lokiDraftComposerParams') private composerParams: string = ''
+  @StorageLink('lokiDraftComposerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @State private text: string = ''
   @State private attachments: AttachmentItem[] = []
   @State private drafts: DraftRecord[] = []
@@ -148,7 +149,9 @@ struct DraftComposer {
   @State private targetSessionTitle: string = ''
   @State private sessions: SessionOption[] = []
   @State private sessionPickerOpen: boolean = false
-  @State private deviceOnline: boolean = false
+  @State private deviceStatus: string = 'checking'
+  @State private deviceReconnecting: boolean = false
+  @State private deviceDetail: string = ''
   @State private sending: boolean = false
   @State private loading: boolean = true
   @State private picking: boolean = false
@@ -164,6 +167,9 @@ struct DraftComposer {
   private sharedImages: boolean = false
   private host?: AgentViewerHost
   private endpointId: string = ''
+  private activeEndpointId: string = ''
+  private visible: boolean = false
+  private watching: boolean = false
   private deviceSubscription?: AgentViewerDeviceSubscription
   private deviceWatchVersion: number = 0
 
@@ -201,7 +207,7 @@ struct DraftComposer {
     try {
       if (!this.composerParams) return false
       const params = JSON.parse(this.composerParams) as ComposerParams
-      this.endpointId = params.endpointId || this.host?.selectedEndpointId() || ''
+      this.endpointId = params.endpointId || ''
       if (params.mode === 'share') {
         this.shareMode = true
         this.sharedUris = Array.isArray(params.shareUris) ? params.shareUris : []
@@ -237,14 +243,22 @@ struct DraftComposer {
   }
 
   private async watchDevice(): Promise<void> {
-    if (!this.host) return
+    if (this.watching) return
+    if (!this.host) {
+      this.deviceStatus = 'unavailable'
+      return
+    }
+    this.watching = true
     const version = ++this.deviceWatchVersion
     try {
       const subscription = await this.host.watchDevice(active => {
         if (version !== this.deviceWatchVersion) return
-        this.deviceOnline = active?.status === 'online' &&
-          (!this.endpointId || active.endpointId === this.endpointId)
-        if (!this.deviceOnline || !active) return
+        this.activeEndpointId = active?.endpointId ?? ''
+        const matchesTarget = !this.endpointId || this.endpointId === this.activeEndpointId
+        this.deviceStatus = !active ? 'no_device' : matchesTarget ? active.status : 'different_device'
+        this.deviceReconnecting = matchesTarget && (active?.reconnecting ?? false)
+        this.deviceDetail = matchesTarget ? active?.detail ?? '' : ''
+        if (this.deviceStatus !== 'online' || !active) return
         this.endpointId = active.endpointId
         const sessions = active.sessions
         if (!sessions) return
@@ -252,8 +266,8 @@ struct DraftComposer {
           id: session.id, title: session.title || '未命名会话'
         }))
         if (!this.targetSessionId && this.sessions.length > 0) this.selectSession(this.sessions[0])
-      }, () => {
-        if (version === this.deviceWatchVersion) this.deviceOnline = false
+      }, (message: string) => {
+        if (version === this.deviceWatchVersion) this.connectionFailed(message)
       })
       if (version === this.deviceWatchVersion) {
         this.deviceSubscription = subscription
@@ -261,19 +275,40 @@ struct DraftComposer {
         subscription.cancel()
       }
     } catch (_) {
-      if (version === this.deviceWatchVersion) this.deviceOnline = false
+      if (version === this.deviceWatchVersion) {
+        this.watching = false
+        this.connectionFailed()
+      }
+    }
+  }
+
+  private connectionFailed(message: string = ''): void {
+    this.deviceStatus = 'unavailable'
+    this.deviceReconnecting = false
+    this.deviceDetail = message
+  }
+
+  private foregroundChanged(): void {
+    if (this.foreground && this.visible) {
+      this.watchDevice()
+    } else {
+      this.deviceWatchVersion += 1
+      this.deviceSubscription?.cancel()
+      this.deviceSubscription = undefined
+      this.watching = false
+      this.deviceStatus = 'checking'
+      this.deviceReconnecting = false
     }
   }
 
   onPageShow(): void {
-    this.watchDevice()
+    this.visible = true
+    this.foregroundChanged()
   }
 
   onPageHide(): void {
-    this.deviceWatchVersion += 1
-    this.deviceSubscription?.cancel()
-    this.deviceSubscription = undefined
-    this.deviceOnline = false
+    this.visible = false
+    this.foregroundChanged()
   }
 
   aboutToDisappear(): void {
@@ -450,7 +485,7 @@ struct DraftComposer {
     const isOtherDraft = draft && draft.id !== this.editId
     const text = isOtherDraft ? draft.text : this.text
     const attachments = isOtherDraft ? draft.attachments : this.attachments
-    return this.deviceOnline && !this.busy() && this.targetSessionId.length > 0 &&
+    return this.deviceStatus === 'online' && !this.busy() && this.targetSessionId.length > 0 &&
       (text.trim().length > 0 || attachments.length > 0)
   }
 
@@ -626,9 +661,15 @@ struct DraftComposer {
       .enabled(!this.busy())
       .onClick(() => { this.handleClose() })
 
+      ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting, detail: this.deviceDetail,
+        interactive: this.foreground && (index < 0 || this.historyIndex === index) && !this.sessionPickerOpen,
+        onReconnect: () => {
+          this.host?.reconnect(this.activeEndpointId).catch((error: Error) => { this.error = error.message })
+        } })
+
       Text(index >= 0 && this.drafts.length > 1 ? `草稿  ${index + 1} / ${this.drafts.length}` : '草稿')
         .fontSize(TITLE_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
-        .layoutWeight(1).margin({ left: 4 })
+        .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
 
       Button({ type: ButtonType.Normal }) {
         SymbolGlyph($r('sys.symbol.trash')).fontSize(18).fontColor([ERROR_TEXT])
@@ -750,10 +791,6 @@ struct DraftComposer {
       }
       if ((!draft || draft.id === this.editId) && this.error) {
         Text(this.error).fontSize(META_SIZE).fontColor(ERROR_TEXT)
-      }
-      if (!this.deviceOnline) {
-        Text('电脑未连接').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-          .width('100%').margin({ bottom: 4 })
       }
       Row({ space: 8 }) {
         Button({ type: ButtonType.Normal }) {

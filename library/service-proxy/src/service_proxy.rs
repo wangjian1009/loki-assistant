@@ -334,7 +334,8 @@ pub struct ServiceProxy {
     network: Arc<Network>,
     runtime: tokio::runtime::Handle,
     state: watch::Sender<ServiceSnapshot>,
-    requested: Arc<Notify>,
+    observer_added: Arc<Notify>,
+    reconnect_requested: Arc<Notify>,
     local_network: watch::Sender<bool>,
     cache: Mutex<Cache>,
 }
@@ -359,7 +360,8 @@ impl ServiceProxy {
             network,
             runtime,
             state: watch::Sender::new(ServiceSnapshot::default()),
-            requested: Arc::new(Notify::new()),
+            observer_added: Arc::new(Notify::new()),
+            reconnect_requested: Arc::new(Notify::new()),
             local_network: watch::Sender::new(true),
             cache: Mutex::new(Cache::default()),
         });
@@ -429,13 +431,14 @@ impl ServiceProxy {
         let idle = self.state.receiver_count() == 0;
         let state = self.state.subscribe();
         if idle {
-            self.request_refresh();
+            self.observer_added.notify_one();
         }
         state
     }
 
     pub fn request_refresh(&self) {
-        self.requested.notify_one();
+        // 只唤醒当前的退避等待。连接进行中没有等待者，也不会为下一轮留下信号。
+        self.reconnect_requested.notify_waiters();
     }
 
     pub fn sync_target(&self) {
@@ -529,7 +532,7 @@ impl ServiceProxy {
                 break;
             }
             let observed = current.state.receiver_count() > 0;
-            let requested = current.requested.clone();
+            let observer_added = current.observer_added.clone();
             let state = current.state.clone();
             let network = current.network.clone();
             drop(current);
@@ -559,7 +562,7 @@ impl ServiceProxy {
                 biased;
                 result = targets.changed() => { if result.is_err() { break; } }
                 result = local_network.changed() => { if result.is_err() { break; } }
-                _ = requested.notified(), if !observed => {}
+                _ = observer_added.notified(), if !observed => {}
                 _ = state.closed(), if observed => {}
                 _ = work, if observed => {}
             }
@@ -582,20 +585,9 @@ impl ServiceProxy {
             current.begin_connection(generation);
             drop(current);
 
-            let relay = tokio::time::timeout(
-                RequestOptions::default().timeout,
-                network.wait_for_relay(generation),
-            )
-            .await
-            .unwrap_or_else(|_| Err(NetworkReason::ConnectTimeout.into()));
-            let (mut error, mut received, reached_relay) = match relay {
-                Ok(()) => {
-                    let (error, received) =
-                        Self::subscribe_status(proxy, network, generation, stream).await;
-                    (error, received, true)
-                }
-                Err(error) => (error, false, false),
-            };
+            // 已保存电脑的中转地址可直接用于拨号，无需等 iroh 探测并选出本机中转。
+            let (mut error, mut received) =
+                Self::subscribe_status(proxy, network, generation, stream).await;
             StatusStream::close(stream).await;
             if matches!(&error, ResponsError::Services(error) if error.code == "sse-not-supported")
             {
@@ -621,7 +613,7 @@ impl ServiceProxy {
                 return;
             }
             let revoked = matches!(error, ResponsError::NotBound(_));
-            let connection = if reached_relay && network.relay_connected(generation).await {
+            let connection = if network.relay_connected(generation).await {
                 DeviceConnection::ComputerOffline
             } else {
                 DeviceConnection::RelayUnavailable
@@ -629,6 +621,8 @@ impl ServiceProxy {
             let Some(current) = proxy.upgrade() else {
                 return;
             };
+            let requested = current.reconnect_requested.clone();
+            let reconnect = requested.notified();
             current.apply_status(generation, Err(error), connection);
             drop(current);
             if revoked {
@@ -637,7 +631,12 @@ impl ServiceProxy {
             if received {
                 retry = Duration::from_secs(1);
             }
-            tokio::time::sleep(retry).await;
+            tokio::select! {
+                _ = reconnect => {}
+                Ok(()) = network.wait_for_relay(generation),
+                    if connection == DeviceConnection::RelayUnavailable => {}
+                _ = tokio::time::sleep(retry) => {}
+            }
             retry = (retry * 2).min(Duration::from_secs(30));
         }
     }
@@ -954,7 +953,7 @@ impl ServiceProxy {
 
 impl Drop for ServiceProxy {
     fn drop(&mut self) {
-        self.requested.notify_one();
+        self.observer_added.notify_one();
     }
 }
 

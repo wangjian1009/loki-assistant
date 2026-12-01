@@ -36,6 +36,7 @@ export struct AppPage {
   @Prop compactHeader: boolean = false
   onBack?: () => void
   @BuilderParam content: () => void
+  @BuilderParam titleLeading?: () => void
   @BuilderParam actions?: () => void
 
   build() {
@@ -47,6 +48,9 @@ export struct AppPage {
           }.width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0)
             .borderRadius(PANEL_RADIUS).backgroundColor(Color.Transparent)
             .accessibilityText('返回').onClick(() => { this.onBack?.() })
+        }
+        if (this.titleLeading) {
+          this.titleLeading()
         }
         Text(this.title).fontSize(TITLE_SIZE).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })

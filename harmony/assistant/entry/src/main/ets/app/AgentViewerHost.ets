@@ -16,14 +16,18 @@ export class ApplicationAgentViewerHost implements AgentViewerHost {
     return this.application.selectedEndpointId()
   }
 
+  reconnect(endpointId: string): Promise<void> {
+    return this.application.reconnect(endpointId)
+  }
+
   watchDevice(changed: (device: AgentViewerDevice | undefined) => void,
     failed: (message: string) => void): Promise<AgentViewerDeviceSubscription> {
     return this.application.watchDevices((devices: ComputerDevice[]) => {
       const active = devices.find(device => device.active)
       changed(active ? {
-        endpointId: active.endpoint_id, status: active.status, reconnecting: active.reconnecting,
+        endpointId: active.endpoint_id, status: active.status, reconnecting: active.reconnecting, detail: active.detail,
         sessions: active.dashboard?.agent_shell_sessions ?? null
       } : undefined)
-    }, failed)
+    }, failed, false)
   }
 }
