@@ -38,6 +38,7 @@ function deviceConnectionAppearance(status: string): DeviceConnectionAppearance 
 }
 
 const ERROR_DISPLAY_MS: number = 2000
+const COMPACT_WIDTH: number = 28
 
 @Component
 export struct ComputerConnection {
@@ -46,6 +47,7 @@ export struct ComputerConnection {
   @Prop detail: string = ''
   @Prop @Watch('connectionChanged') interactive: boolean = true
   @Prop announceErrors: boolean = true
+  @Prop compact: boolean = false
   onReconnect?: () => void
   @State private open: boolean = false
   @State private errorStatus: string = ''
@@ -161,7 +163,9 @@ export struct ComputerConnection {
     if (this.interactive) {
       Button({ type: ButtonType.Normal }) {
         this.icon(false)
-      }.width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0)
+      }.width(this.compact ? COMPACT_WIDTH : TOUCH_SIZE).height(TOUCH_SIZE).padding(0)
+        .responseRegion({ x: this.compact ? (COMPACT_WIDTH - TOUCH_SIZE) / 2 : 0, y: 0,
+          width: TOUCH_SIZE, height: TOUCH_SIZE })
         .backgroundColor(this.open ? SURFACE : Color.Transparent).borderRadius(PANEL_RADIUS)
         .accessibilityText(this.label()).accessibilityDescription('查看电脑连接详情')
         .onClick(() => { this.toggle() })
@@ -171,7 +175,7 @@ export struct ComputerConnection {
     } else {
       Row() {
         this.icon(false)
-      }.width(TOUCH_SIZE).height(TOUCH_SIZE).justifyContent(FlexAlign.Center)
+      }.width(this.compact ? COMPACT_WIDTH : TOUCH_SIZE).height(TOUCH_SIZE).justifyContent(FlexAlign.Center)
         .accessibilityGroup(true).accessibilityText(this.label())
     }
   }

@@ -64,6 +64,8 @@ const GREEN: string = '#9AE2B9'
 const RED: string = '#FFB4B1'
 const AMBER: string = '#F5CF92'
 const DETAIL: string = '#929DB1'
+const PAGE_INSET: number = 16
+const HEADER_INSET: number = 8
 const COMPOSER_GAP: number = 16
 const COMPOSER_HEIGHT: number = 46
 const COMPOSER_RADIUS: number = 14
@@ -657,19 +659,17 @@ export struct AgentViewerScreen {
   @Builder
   private chatHeader(id: string) {
     Column({ space: 2 }) {
-      Row({ space: 10 }) {
-        Row({ space: 6 }) {
-          ComputerConnection({ status: this.connectionStatus, reconnecting: this.reconnecting, detail: this.connectionDetail,
-            interactive: this.connectionInteractive && this.isCurrent(id) && !this.preview, onReconnect: this.onReconnect })
-          if (this.selected(id)?.agentId) {
-            AgentAvatar({ name: this.agent(id)?.name ??
-              this.selected(id)?.agentId ?? '',
-              source: this.agent(id)?.icon ?? '', avatarSize: 20 })
-          }
-          Text(this.selected(id)?.title || this.title)
-            .fontSize(18).fontWeight(FontWeight.Medium)
-            .fontColor(TEXT).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-        }.layoutWeight(1)
+      Row({ space: 4 }) {
+        ComputerConnection({ status: this.connectionStatus, reconnecting: this.reconnecting, detail: this.connectionDetail,
+          compact: true, interactive: this.connectionInteractive && this.isCurrent(id) && !this.preview,
+          onReconnect: this.onReconnect })
+        if (this.selected(id)?.agentId) {
+          AgentAvatar({ name: this.agent(id)?.name ?? this.selected(id)?.agentId ?? '',
+            source: this.agent(id)?.icon ?? '', avatarSize: 20 })
+        }
+        Text(this.selected(id)?.title || this.title)
+          .fontSize(18).fontWeight(FontWeight.Medium).fontColor(TEXT).layoutWeight(1)
+          .maxLines(1).wordBreak(WordBreak.BREAK_ALL).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.sessionActions) {
           if (this.isCurrent(id)) {
             this.sessionActions()
@@ -681,7 +681,7 @@ export struct AgentViewerScreen {
             }.width(44).height(44).justifyContent(FlexAlign.Center)
           }
         }
-      }.width('100%')
+      }.width('100%').padding({ left: HEADER_INSET, right: HEADER_INSET })
       Row({ space: 10 }) {
         Row({ space: 12 }) {
           if (this.selected(id)) {
@@ -697,7 +697,7 @@ export struct AgentViewerScreen {
           this.modelButton(id)
           this.modeButton(id)
         }
-      }.width('100%')
+      }.width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET })
     }.width('100%').padding({ top: 5, bottom: 6 })
   }
 
@@ -779,12 +779,14 @@ export struct AgentViewerScreen {
   private sessionPage(id: string) {
     Column() {
       this.chatHeader(id)
-      Divider().color(BORDER).strokeWidth(0.5)
-      this.chat(id)
-      if (this.noticeFor(id)) {
-        Text(this.noticeFor(id)).width('100%').fontSize(13).fontColor(SECONDARY)
-          .padding({ top: 4, bottom: 4 })
-      }
+      Column() {
+        Divider().color(BORDER).strokeWidth(0.5)
+        this.chat(id)
+        if (this.noticeFor(id)) {
+          Text(this.noticeFor(id)).width('100%').fontSize(13).fontColor(SECONDARY)
+            .padding({ top: 4, bottom: 4 })
+        }
+      }.width('100%').layoutWeight(1).padding({ left: PAGE_INSET, right: PAGE_INSET })
     }.width('100%').height('100%').backgroundColor(BACKGROUND)
       .visibility(this.isCurrent(id) || this.sessionWidth > 0 ? Visibility.Visible : Visibility.Hidden)
       .hitTestBehavior(this.isCurrent(id) ? HitTestMode.Default : HitTestMode.None)
@@ -923,7 +925,7 @@ export struct AgentViewerScreen {
             !this.pendingMessages.includes(this.draft))
           .onClick(() => { this.send() })
       }.width('100%')
-    }.width('100%').padding({ top: 4, bottom: 8 })
+    }.width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: 4, bottom: 8 })
   }
 
   build() {
@@ -944,7 +946,7 @@ export struct AgentViewerScreen {
             .onActionEnd((event: GestureEvent) => { this.swipeSession(event) })
             .onActionCancel(() => { this.resetSessionOffset() }))
         this.composer()
-      }.width('100%').height('100%').padding({ left: 16, right: 16 })
+      }.width('100%').height('100%')
         .accessibilityLevel(this.preview ? 'no-hide-descendants' : 'auto')
 
       if (this.preview) {
