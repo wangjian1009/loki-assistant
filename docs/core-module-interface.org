@@ -144,6 +144,8 @@ impl SseEvent for SyncEvent {
 
 本机 ~POST /mail/index/result/{id}~ 接收 Emacs 报告的 ~running~ 、 ~completed~ 或 ~failed~ 。运行中的计数更新可多次提交，终态仅接收一次。 [[file:control-center-services.org::*邮件模块][Emacs 索引回执]]
 
+文档模块提供 ~GET /doc/daily/blocks~ 和 ~PATCH /doc/daily/{date}/blocks~ 。两个路由声明 ~paired~ ，只使用有限 SSE 响应。查询按可选日期边界和标题条件分批推送，省略两个日期边界时查询所有按日期命名的日记。更新由 Emacs gateway 保存，再推送结果。每个请求独立发送 ~daily~ 事件， ~type~ 区分 ~blocks~ 、 ~block_fragment~ 、 ~done~ 和 ~failed~ 。Block 由 ~title~ 、 ~tags~ 、 ~properties~ 、 ~content~ 组成。请求与业务事件省略版本字段，公共错误及远程通道沿用现有封装。 [[file:control-center-services.org::*Org 日记块接口][Org 日记块 HTTP 协议]]
+
 邮件模块从托盘和 mu4e 共用的收件箱书签获取未读邮件，发布 ~mail/unread_count~ ，并按同一顺序发布主题 ~mail/unread_subjects~ 和 Message-ID ~mail/unread_message_ids~ 。本机与已绑定设备使用 ~GET /mail/message?message_id=...~ 读取邮件原文，并用偏移量和文件版本续读，使用 ~POST /mail/message/action~ 处理邮件。 [[file:control-center-services.org::*查看与处理邮件][查看与处理邮件]]
 
 [[file:../services/src/modules/mail/routes.rs::async fn start_sync][邮件同步路由源码]]

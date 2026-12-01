@@ -344,6 +344,24 @@ fn error_response(error: DocError) -> Response {
                 "read-later-save-failed",
                 "Emacs 无法保存稍后阅读记录，请检查日记模板和文件。",
             ),
+            DailyBlockConflict => (
+                StatusCode::CONFLICT,
+                Business,
+                "daily-block-conflict",
+                "日记文件或块有冲突，请读取最新内容后重试。",
+            ),
+            DailyTemplateUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Emacs,
+                "daily-template-unavailable",
+                "请在 Emacs 中配置指向日记目录的捕获模板。",
+            ),
+            DailySaveFailed => (
+                StatusCode::BAD_GATEWAY,
+                Emacs,
+                "daily-save-failed",
+                "Emacs 无法保存日记，请检查日记模板和文件。",
+            ),
             ReadLaterIndexFailed => (
                 StatusCode::BAD_GATEWAY,
                 Emacs,

@@ -16,6 +16,8 @@
 (autoload 'loki-assistant-read-later-list "loki-assistant-read-later")
 (autoload 'loki-assistant-read-later-mark-read "loki-assistant-read-later")
 (autoload 'loki-assistant-read-later-delete "loki-assistant-read-later")
+(autoload 'loki-assistant-daily-directory "loki-assistant-daily-blocks")
+(autoload 'loki-assistant-daily-patch "loki-assistant-daily-blocks")
 
 (declare-function org-roam-capture- "org-roam-capture")
 (declare-function org-roam-capture--fill-template "org-roam-capture" (template &optional ensure-newline))
@@ -351,7 +353,8 @@
   (let ((reply
          (condition-case nil
              (with-temp-buffer
-               (insert-file-contents file)
+               (let ((coding-system-for-read 'utf-8-unix))
+                 (insert-file-contents file))
                (let ((request (json-parse-buffer :object-type 'plist)))
                  (pcase (plist-get request :operation)
                    ("get" (loki-assistant-doc-get (plist-get request :id)))
@@ -371,6 +374,8 @@
                     (loki-assistant-read-later-mark-read (plist-get request :id)))
                    ("delete_read_later"
                     (loki-assistant-read-later-delete (plist-get request :id)))
+                   ("daily_directory" (loki-assistant-daily-directory))
+                   ("patch_daily_blocks" (loki-assistant-daily-patch request))
                    (_ '((error . "invalid-request"))))))
            (error '((error . "invalid-request"))))))
     (base64-encode-string (encode-coding-string (json-serialize reply) 'utf-8) t)))

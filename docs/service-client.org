@@ -218,6 +218,12 @@ impl Network {
 
 ~open_timeout~ 默认 10 秒，覆盖发起请求到读取首帧。~idle_timeout~ 默认 40 秒，限制两次收到数据的间隔。持续无事件时，电脑每隔 15 秒发送一个零长度帧作为心跳。响应头上限 16 KiB，事件帧上限 1 MiB。电脑通过 FIN 正常结束响应，编码或写入失败时 reset stream。取消或解绑时关闭订阅流并释放额度。慢客户端依赖 QUIC 背压，邮件服务合并缓冲中的最新快照。 [[file:control-center-services.org::*通用 services 请求通道][请求额度与错误]]
 
+** 日记块查询与更新
+
+手机 Rust 通过 ~Workspace::daily()~ 获取 ~Daily~ 。该模块负责构造服务器请求、解码 SSE 和转发回调。日记文件解析、筛选与写入由电脑端文档服务负责。~Daily::query~ 接收电脑 Endpoint ID 和 ~Query~ ， ~Daily::update~ 接收电脑 Endpoint ID、日期和 ~Update~ 。两者均返回可取消的 ~RequestHandle~ ，各请求的回调独立执行。
+
+~received(date, block)~ 按服务端顺序每次交付一个 ~Block~ 及所属日期。超大块的 SSE 分片拼接完成后交付，块中的 Org 正文由调用方交给上层模块解析。~ended~ 在收到 ~done~ 且流正常结束时返回成功，在流失败、取消或提前结束时返回 ~ResponsError~ 。调用方在 ~ended~ 成功后确认收到完整结果。 [[file:control-center-services.org::*Org 日记块接口][日记 SSE 协议]]
+
 ** 邮件同步接入
 
 - 邮件模块声明创建同步的请求、JSON 响应和 SSE 事件类型。~POST /mail/sync~ 可选择 SSE 或普通 JSON。流中首个事件发送任务快照，后续更新及结束语义与本机托盘一致。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]

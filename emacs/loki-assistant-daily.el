@@ -5,6 +5,7 @@
 (require 'org-roam-dailies)
 
 (defvar org-roam-db-update-on-save)
+(declare-function org-roam-dailies--capture "org-roam-dailies" (time &optional goto keys))
 
 (defun loki-assistant-daily-check-buffer (buffer fail)
   "确认 BUFFER 已保存且与磁盘一致，冲突时调用 FAIL。"
@@ -13,10 +14,10 @@
                  (not (verify-visited-file-modtime buffer))))
     (funcall fail 'conflict)))
 
-(defun loki-assistant-daily-capture (key prepare fail)
-  "使用模板 KEY 将条目写入当天日记。
+(defun loki-assistant-daily-capture (key prepare fail &optional time expected-name)
+  "使用模板 KEY 将条目写入 TIME 对应的日记，默认使用当天。
 在占位标题上调用 PREPARE 填充内容，失败时通过 FAIL 报告原因。
-返回已保存的日记路径。"
+EXPECTED-NAME 非空时，目标须为此名称且尚未创建。返回已保存的日记路径。"
   (let* ((template (assoc key org-roam-dailies-capture-templates))
          (target (plist-get (nthcdr 4 template) :target))
          (root (file-name-as-directory
@@ -52,6 +53,11 @@
                            (unless (string-prefix-p root (file-truename path))
                              (funcall fail 'template))
                            (setq visiting (org-find-base-buffer-visiting path))
+                           (when expected-name
+                             (unless (equal (file-name-nondirectory path) expected-name)
+                               (funcall fail 'template))
+                             (when (or visiting (file-exists-p path) (file-symlink-p path))
+                               (funcall fail 'conflict)))
                            (loki-assistant-daily-check-buffer visiting fail)
                            (make-directory (file-name-directory path) t)
                            (setq file path
@@ -59,7 +65,8 @@
                                  change-group (prepare-change-group buffer))
                            (activate-change-group change-group)
                            buffer)))
-                (org-roam-dailies-capture-today nil "l"))
+                (if time (org-roam-dailies--capture time nil "l")
+                  (org-roam-dailies-capture-today nil "l")))
               (with-current-buffer buffer
                 (unless prepared
                   (funcall fail 'save))
