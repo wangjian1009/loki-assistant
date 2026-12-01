@@ -311,15 +311,28 @@
 
 (ert-deftest loki-assistant-test-timeout-cleans-up-and-calls-once ()
   (loki-assistant-test--with-server (lambda (_headers _body) nil)
-    (let ((count 0) request-buffer)
+    ;; 预先建立连接，走 url-http 与复用连接相同的 sentinel 路径。
+    (let ((url-asynchronous nil)
+          (count 0) request-buffer live-process-at-cleanup)
       (let ((response
              (loki-assistant-test--await
               (lambda (callback)
                 (setq request-buffer
                       (loki-assistant-request
                        'get "/slow" :timeout 0.05
-                       :callback (lambda (value) (cl-incf count) (funcall callback value))))))))
+                       :callback (lambda (value) (cl-incf count) (funcall callback value))))
+                (with-current-buffer request-buffer
+                  (add-hook 'kill-buffer-query-functions
+                            (lambda ()
+                              (let ((process (get-buffer-process (current-buffer))))
+                                (when (process-live-p process)
+                                  (setq live-process-at-cleanup t)
+                                  ;; 捕获重连，避免回归时测试停在确认提示。
+                                  (set-process-query-on-exit-flag process nil)))
+                              t)
+                            nil t))))))
         (should (equal (plist-get response :error-code) "timeout"))
+        (should-not live-process-at-cleanup)
         (should-not (buffer-live-p request-buffer))
         (accept-process-output nil 0.1)
         (should (= count 1))))))

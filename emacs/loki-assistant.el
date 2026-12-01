@@ -237,7 +237,10 @@ TIMEOUT 是正数秒，超时结果未知，不会自动重试。回调至多执
              (when (buffer-live-p response-buffer)
                (when (equal (plist-get response :error-code) "timeout")
                  (let ((process (get-buffer-process response-buffer)))
-                   (when process (delete-process process))))
+                   (when process
+                     ;; 关闭连接时，避免 url-http 的 sentinel 在同一 buffer 内重试。
+                     (set-process-sentinel process #'ignore)
+                     (delete-process process))))
                (kill-buffer response-buffer))
              (funcall callback response))))
       (condition-case err
