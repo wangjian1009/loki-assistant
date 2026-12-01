@@ -82,6 +82,8 @@ make stop-service
 
 同一个 ~make install~ 还会构建并安装 ~xbloom~ ，用于导出 xBloom 配方和通过 BLE 控制 Studio 咖啡机。 [[file:docs/xbloom.org][安装路径、用法与共享库]]
 
+~dy~ 使用已登录的账号搜索抖音 MAX 视频，并保存当前会话有权下载的完整视频。 [[file:docs/dy-cli.org][构建、登录与使用]]
+
 跨应用图标的 SVG 母版与设计预览集中在 ~resources/icons/~ ，通过根目录 ~make export-icons~ 同步生成 macOS 的 iconset、ICNS、asset catalog、菜单栏图标、Chrome 插件图标，以及 HarmonyOS 的应用 PNG。各应用构建直接使用已导出的资源，详见 [[file:docs/icon-design.org][图标设计]]。
 
 加载 Emacs 包前，需有正在运行且已启动 ~server-start~ 的 Emacs。从仓库根目录执行：
@@ -105,10 +107,12 @@ make emacs-test
 | make chrome-build | 构建 Chrome 插件 |
 | make chrome-test | 构建并执行 Chrome 插件测试 |
 | make org-daily-build | 构建 Org-roam 日记查询命令行程序 |
-| make install | 构建并安装 org-daily 和 xbloom 命令行程序 |
+| make install | 构建并安装 org-daily、xbloom 和 dy 命令行程序 |
 | make org-daily-test | 执行 Org-roam 日记查询测试 |
 | make xbloom-build | 构建 xBloom 命令行程序 |
 | make xbloom-test | 执行 xBloom 配方导出和设备控制测试 |
+| make dy-build | 构建抖音 MAX 命令行程序 |
+| make dy-test | 执行抖音 MAX 命令行程序测试 |
 | make emacs-config | 打开 Emacs 服务配置管理界面 |
 | make export-icons | 从公共 SVG 母版导出 macOS 和 HarmonyOS 图标 |
 | make services-test | 执行 services workspace 测试 |

@@ -1,0 +1,59 @@
+#+TITLE: 抖音 MAX 命令行工具
+
+* 构建与安装
+
+在 macOS 上执行 ~make dy-build~ 构建 ~dist/dy~ 。 ~make install~ 在 =~/.local/bin/dy= 建立符号链接。下载需要 ~PATH~ 中的 ~ffmpeg~ 。
+
+* 命令
+
+#+begin_src sh
+dy auth login --username '账号'
+dy auth status
+dy search '关键词'
+dy search '关键词' --page 2 --format json
+dy download 123456 -o ~/Downloads/video.mp4
+dy auth logout
+#+end_src
+
+** 搜索
+
+~search KEYWORD [--page N] [--format table|json]~ 每次返回一页视频，默认第 1 页，保留服务端的结果顺序。关键词支持中文和空格。默认表格显示视频 ID、标题、作者和时长，视频 ID 可直接传给 ~download~ 。上游缺失的作者和时长在 JSON 中用 ~null~ 表示。视频 ID 始终为字符串。
+
+#+begin_src json
+{
+  "page": 1,
+  "next_page": 2,
+  "items": [
+    {"id": "123456", "title": "视频标题", "author": "作者", "duration_seconds": 95}
+  ]
+}
+#+end_src
+
+上游的 ~total~ 字段是本页条数。结果不足 15 条时 ~next_page~ 为 ~null~ 。满页时可以继续查下一页，下一页也可能为空。搜索成功但没有匹配时返回空的 ~items~ 数组和退出码 ~0~ 。
+
+** 下载
+
+~download VIDEO_ID [-o FILE]~ 通过视频 ID 获取当前会话有权保存的完整视频。默认输出到当前目录的 ~<VIDEO_ID>.mp4~ 。仅提供试看时返回权限错误。若上游返回 HLS，按原始音视频流封装为 MP4。文件完整写入后再发布到目标路径，目标已存在时返回错误。成功时在标准输出打印最终路径，进度和诊断写入标准错误。
+
+** 登录
+
+~search~ 必须使用已保存的账号会话。 ~download~ 优先使用账号会话，没有会话时按游客权限获取完整视频。需要登录或账号会话过期时返回退出码 ~3~ ，提示运行 ~dy auth login~ ，然后重试原命令。
+
+~auth login [--username ACCOUNT]~ 从终端读取密码并关闭回显。CLI 通过 HTTPS 将封装后的 ~username~ 和 ~password~ 发给 ~/api/users/login~ ，解包响应后读取 ~status~ 、 ~msg~ 和 ~data.token~ 。取得 token 后调用 ~/api/users/base_info~ 验证会话，再将 token 和设备 ID 保存到 macOS Keychain。失败时报告服务端说明。
+
+~auth status~ 查询当前会话并显示 ~guest~ 、 ~authenticated~ 或 ~expired~ 。 ~guest~ 表示本机没有保存的账号会话。 ~auth logout~ 删除本机保存的账号会话。命令输出和错误消息省略会话 token。
+
+* 退出码
+
+| 退出码 | 含义 |
+|--------+------|
+|      0 | 操作成功，包括搜索无结果 |
+|      1 | 网络、上游响应、封装或文件写入失败 |
+|      2 | 参数错误 |
+|      3 | 需要登录、登录失败或账号会话过期 |
+|      4 | 当前会话缺少对应视频的下载权限 |
+
+* 验证范围
+
+- 真实服务端已验证 APK ~3.2.1~ 的请求封装、登录成功与拒绝响应、Keychain 会话读取、登录后的搜索和视频详情响应。搜索接口接受游客请求，CLI 按使用约定要求账号登录。
+- 已用登录会话验证完整视频地址可以取得，HLS 播放列表也可以读取。播放列表引用的密钥 CDN 在 TLS 连接阶段重置连接，完整 MP4 下载仍待验证。仅有试看时返回退出码 ~4~ 。
