@@ -16,7 +16,7 @@ pub(super) fn mbsync_progress(line: &str) -> Option<String> {
     if COUNTS.is_match(line) {
         return Some(line.into());
     }
-    // 不把配置路径、存储名称或邮箱名称从详细输出复制到进度。
+    // 通用阶段文案供已绑定设备使用。
     let status = match line {
         "Synchronizing..." => "正在同步邮件。",
         _ if line.starts_with("Reading configuration file ") => "正在读取同步配置。",
@@ -28,6 +28,25 @@ pub(super) fn mbsync_progress(line: &str) -> Option<String> {
         _ => return mbsync_detail(line),
     };
     Some(status.into())
+}
+
+pub(super) fn mbsync_local_progress(line: &str) -> Option<String> {
+    if let Some(channel) = line
+        .strip_prefix("Channel ")
+        .filter(|name| !name.is_empty())
+    {
+        return Some(format!("{channel} · 正在处理同步通道"));
+    }
+    let (side, mailbox) = line.strip_prefix("Opening ")?.split_once(" side box ")?;
+    let side = match side {
+        "far" | "master" => "远端",
+        "near" | "slave" => "本地",
+        _ => return None,
+    };
+    let mailbox = mailbox
+        .strip_suffix("...")
+        .filter(|name| !name.is_empty())?;
+    Some(format!("{mailbox} · 正在打开{side}邮箱"))
 }
 
 pub(super) fn with_detail(mut message: String, command: &str, stderr: &[u8]) -> String {

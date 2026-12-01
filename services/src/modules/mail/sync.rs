@@ -300,8 +300,18 @@ async fn run(
     let result = time::timeout(deadline, async {
         let (status, _, _) = tokio::try_join!(
             child.wait(),
-            read_output(&mut stdout_pipe, &mut stdout, progress),
-            read_output(&mut stderr_pipe, &mut stderr, progress),
+            read_output(
+                &mut stdout_pipe,
+                &mut stdout,
+                progress,
+                OutputStream::Stdout
+            ),
+            read_output(
+                &mut stderr_pipe,
+                &mut stderr,
+                progress,
+                OutputStream::Stderr
+            ),
         )?;
         Ok::<_, std::io::Error>(status)
     })
@@ -327,10 +337,17 @@ async fn run(
     Err(message)
 }
 
+#[derive(Clone, Copy)]
+enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
 async fn read_output(
     pipe: &mut (impl AsyncRead + Unpin),
     output: &mut Vec<u8>,
     progress: Option<(&SyncProgress, &str)>,
+    stream: OutputStream,
 ) -> std::io::Result<()> {
     let Some((progress, command)) = progress else {
         return pipe.read_to_end(output).await.map(|_| ());
@@ -341,7 +358,7 @@ async fn read_output(
     loop {
         let count = pipe.read(&mut buffer).await?;
         if count == 0 {
-            publish_output(progress, command, &message);
+            publish_output(progress, command, &message, stream);
             return Ok(());
         }
         let bytes = &buffer[..count];
@@ -349,7 +366,7 @@ async fn read_output(
         // 命令的终端进度可以用回车覆盖同一行。
         for byte in bytes {
             if matches!(byte, b'\r' | b'\n') {
-                publish_output(progress, command, &message);
+                publish_output(progress, command, &message, stream);
                 message.clear();
             } else if message.len() < MAX_MESSAGE_BYTES {
                 message.push(*byte);
@@ -358,11 +375,16 @@ async fn read_output(
     }
 }
 
-fn publish_output(progress: &SyncProgress, command: &str, bytes: &[u8]) {
+fn publish_output(progress: &SyncProgress, command: &str, bytes: &[u8], stream: OutputStream) {
     let message = String::from_utf8_lossy(bytes);
     if command == "mbsync" {
-        if let Some(message) = diagnostic::mbsync_progress(message.trim()) {
-            progress.message(format!("mbsync · {message}"));
+        let line = message.trim();
+        if let Some(message) = diagnostic::mbsync_progress(line) {
+            let local = match stream {
+                OutputStream::Stdout => diagnostic::mbsync_local_progress(line),
+                OutputStream::Stderr => None,
+            };
+            progress.message_with_local_detail(format!("mbsync · {message}"), local);
         }
         return;
     }
@@ -459,6 +481,17 @@ pub(super) mod tests {
         serde_json::from_str(data).unwrap()
     }
 
+    async fn next_remote_sync_event(events: &mut BodyDataStream) -> serde_json::Value {
+        let frame = time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        assert_eq!(frame.len() - 4, length);
+        serde_json::from_slice(&frame[4..]).unwrap()
+    }
+
     #[tokio::test]
     async fn start_sync_shares_download_and_index_progress() {
         let service = test_service(Arc::new(ConfigService::from_registry()));
@@ -514,14 +547,10 @@ pub(super) mod tests {
                 .is_some()
         );
         let mut remote_events = remote.into_body().into_data_stream();
-        let first = remote_events.next().await.unwrap().unwrap();
-        let length = u32::from_be_bytes(first[..4].try_into().unwrap()) as usize;
-        assert_eq!(first.len() - 4, length);
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&first[4..]).unwrap(),
+            next_remote_sync_event(&mut remote_events).await,
             json!({"event":"sync","data":initial})
         );
-        drop(remote_events);
 
         let progress = &service.sync_progress;
         progress.begin().await;
@@ -535,24 +564,42 @@ pub(super) mod tests {
         );
 
         let download_messages = [
-            "mbsync · 正在打开邮箱。",
+            "mbsync · 正在读取同步配置。",
+            "qq-inbox · 正在处理同步通道",
+            "mbsync · 正在打开邮件存储。",
+            "INBOX · 正在打开远端邮箱",
+            "QQ/收件箱 · 正在打开本地邮箱",
             "mbsync · IMAP 登录认证失败。",
             "mbsync · Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1 *0 #0 -0",
         ];
+        let remote_download_messages = json!([
+            "mbsync · 正在读取同步配置。",
+            "mbsync · 正在处理同步通道。",
+            "mbsync · 正在打开邮件存储。",
+            "mbsync · 正在打开邮箱。",
+            "mbsync · IMAP 登录认证失败。",
+            download_messages.last().unwrap(),
+        ]);
         let (mut mbsync_writer, mut mbsync_reader) = tokio::io::duplex(512);
         let mut mbsync_output = Vec::new();
         let read = read_output(
             &mut mbsync_reader,
             &mut mbsync_output,
             Some((progress, "mbsync")),
+            OutputStream::Stdout,
         );
         let observe = async {
             mbsync_writer
                 .write_all(
-                    b"Opening far side box PRIVATE-FOLDER...\r\n\
+                    "Reading configuration file /private/config\n\
+                      Channel qq-inbox\n\
+                      Opening far side store private-store...\n\
+                      Opening far side box INBOX...\r\n\
+                      Opening near side box QQ/收件箱...\n\
                       IMAP command 'LOGIN user TOP-SECRET' returned an error\n\
                       unexpected output with another secret\n\
-                      Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1 *0 #0 -0\n",
+                      Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1 *0 #0 -0\n"
+                        .as_bytes(),
                 )
                 .await
                 .unwrap();
@@ -574,11 +621,25 @@ pub(super) mod tests {
                     }
                 }
             }
+            loop {
+                let event = next_remote_sync_event(&mut remote_events).await;
+                assert_eq!(event["event"], "sync");
+                let snapshot = &event["data"]["sync"];
+                assert_eq!(snapshot["id"], *id);
+                assert_eq!(snapshot["phase"], "downloading");
+                let messages = snapshot["messages"].as_array().unwrap();
+                let expected = remote_download_messages.as_array().unwrap();
+                assert_eq!(messages, &expected[..messages.len()]);
+                if messages.len() == expected.len() {
+                    break;
+                }
+            }
             mbsync_writer.shutdown().await.unwrap();
         };
         let (result, ()) = tokio::join!(read, observe);
         result.unwrap();
         drop(other_events);
+        drop(remote_events);
 
         progress.phase(Phase::Indexing);
         assert_eq!(
@@ -642,6 +703,20 @@ pub(super) mod tests {
             final_event["sync"],
             json!({"id":id,"phase":"failed","messages":messages,"error":"索引中断"})
         );
+        let queried = app
+            .oneshot(
+                Request::get(format!("/mail/sync/{}", id.as_str().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queried.status(), StatusCode::OK);
+        let queried = to_bytes(queried.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&queried).unwrap(),
+            final_event
+        );
         assert!(
             time::timeout(Duration::from_secs(2), events.next())
                 .await
@@ -667,7 +742,12 @@ pub(super) mod tests {
 
         let (mut writer, mut reader) = tokio::io::duplex(128);
         let mut output = Vec::new();
-        let read = read_output(&mut reader, &mut output, Some((&progress, "mu index")));
+        let read = read_output(
+            &mut reader,
+            &mut output,
+            Some((&progress, "mu index")),
+            OutputStream::Stdout,
+        );
         let observe = async {
             writer
                 .write_all(b"\\ indexing messages; checked: 2\r")

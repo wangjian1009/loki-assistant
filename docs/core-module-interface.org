@@ -140,7 +140,7 @@ impl SseEvent for SyncEvent {
 )]
 #+end_src
 
-~POST /mail/sync~ 返回 ~202~ 。本机发送 ~Accept: text/event-stream~ ，已绑定设备发送 ~response_mode: "sse"~ ，均收到包含同一数据结构的 ~sync~ 事件。默认 JSON 响应包含任务 ID。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]
+~POST /mail/sync~ 返回 ~202~ 。本机发送 ~Accept: text/event-stream~ ，已绑定设备发送 ~response_mode: "sse"~ ，均收到包含同一数据结构的 ~sync~ 事件。本机事件包含同步通道名和邮箱文件夹名。已绑定设备收到通用阶段说明。默认 JSON 响应包含任务 ID。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]
 
 本机 ~POST /mail/index/result/{id}~ 接收 Emacs 报告的 ~running~ 、 ~completed~ 或 ~failed~ 。运行中的计数更新可多次提交，终态仅接收一次。 [[file:control-center-services.org::*邮件模块][Emacs 索引回执]]
 

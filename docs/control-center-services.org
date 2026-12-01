@@ -1051,7 +1051,7 @@ mu4e 在启动、查看邮件、更新标记、移动或删除邮件完成后，
 
 ~mail/sync_runs~ 发布当前同步和最近八轮任务的 ~id~ 与 ~phase~ 。手机使用 ~GET /status~ 查询该数组，可在仅支持 JSON 的电脑上查看同步阶段，也可在流中断后按任务 ID 恢复进度。
 
-本机 ~GET /mail/sync/{id}~ 返回 ~200~ 和包含 ~api_version~ 、 ~sync~ 的 JSON。~sync~ 包含 ~id~ 、 ~phase~ 、 ~messages~ 和 ~error~ 。~phase~ 依次为 ~queued~ 、 ~downloading~ 、 ~indexing~ 、 ~refreshing~ ，最终为 ~completed~ 或 ~failed~ 。失败时 ~error~ 为诊断文本，其余时候为 ~null~ 。~messages~ 按收到顺序保留最近 64 条下载及索引消息。下载阶段用 ~mbsync -V~ 从 stdout 和 stderr 提取邮箱处理阶段、邮件计数、最终同步统计和已知诊断。配置路径、存储和邮箱名称只映射为通用阶段说明。直接执行 ~mu index~ 时实时显示 stdout 和 stderr 的输出行。复用 ~mu4e~ 时显示索引期间和完成时回报的检查、更新和清理计数。进度条按阶段推进。
+本机 ~GET /mail/sync/{id}~ 返回 ~200~ 和包含 ~api_version~ 、 ~sync~ 的 JSON。~sync~ 包含 ~id~ 、 ~phase~ 、 ~messages~ 和 ~error~ 。~phase~ 依次为 ~queued~ 、 ~downloading~ 、 ~indexing~ 、 ~refreshing~ ，最终为 ~completed~ 或 ~failed~ 。失败时 ~error~ 为诊断文本，其余时候为 ~null~ 。~messages~ 按收到顺序保留最近 64 条下载及索引消息。下载阶段用 ~mbsync -V~ 从 stdout 和 stderr 提取邮箱处理阶段、邮件计数、最终同步统计和已知诊断。本机进度包含 stdout 报告的同步通道名及远端、本地邮箱文件夹名。已绑定设备的进度使用通用阶段说明。配置路径和存储名称均使用通用阶段说明。直接执行 ~mu index~ 时实时显示 stdout 和 stderr 的输出行。复用 ~mu4e~ 时显示索引期间和完成时回报的检查、更新和清理计数。进度条按阶段推进。
 
 services 在内存保留当前轮次和最近八轮结果。托盘仅在点击「立即同步邮件」时前置进度窗口。定时同步及 Loki 发起的 mu4e 索引在后台运行。未知或已清理的任务返回 ~404 mail-sync-not-found~ 。
 

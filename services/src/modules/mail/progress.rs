@@ -34,10 +34,17 @@ pub(super) struct Snapshot {
     pub(super) id: Uuid,
     phase: Phase,
     messages: VecDeque<String>,
+    #[serde(skip)]
+    local_messages: VecDeque<String>,
     error: Option<String>,
 }
 
 impl Snapshot {
+    pub(super) fn with_local_messages(mut self) -> Self {
+        self.messages = std::mem::take(&mut self.local_messages);
+        self
+    }
+
     fn summary(&self) -> serde_json::Value {
         json!({"id": self.id, "phase": self.phase})
     }
@@ -57,6 +64,7 @@ impl Runs {
                 id: Uuid::new_v4(),
                 phase: Phase::Queued,
                 messages: VecDeque::new(),
+                local_messages: VecDeque::new(),
                 error: None,
             })
         })
@@ -72,19 +80,25 @@ impl Runs {
         self.status.post(MODULE_ID, SYNC_RUNS, json!(summaries));
     }
 
-    fn message(&mut self, message: String) {
+    fn message(&mut self, message: String, local: Option<String>) {
         self.active().send_if_modified(|run| {
-            let messages = &mut run.messages;
-            if messages.back() == Some(&message) {
-                return false;
-            }
-            if messages.len() == RECENT_MESSAGES {
-                messages.pop_front();
-            }
-            messages.push_back(message);
-            true
+            let local = local.unwrap_or_else(|| message.clone());
+            let local_changed = append_message(&mut run.local_messages, local);
+            let shared_changed = append_message(&mut run.messages, message);
+            local_changed || shared_changed
         });
     }
+}
+
+fn append_message(messages: &mut VecDeque<String>, message: String) -> bool {
+    if messages.back() == Some(&message) {
+        return false;
+    }
+    if messages.len() == RECENT_MESSAGES {
+        messages.pop_front();
+    }
+    messages.push_back(message);
+    true
 }
 
 #[derive(Debug)]
@@ -143,7 +157,11 @@ impl SyncProgress {
     }
 
     pub(super) fn message(&self, message: String) {
-        self.runs.post(move |runs| runs.message(message));
+        self.message_with_local_detail(message, None);
+    }
+
+    pub(super) fn message_with_local_detail(&self, message: String, local: Option<String>) {
+        self.runs.post(move |runs| runs.message(message, local));
     }
 
     pub(super) async fn finish(&self, error: Option<String>) {
@@ -191,7 +209,7 @@ impl SyncProgress {
                 }
                 let result = match update {
                     IndexUpdate::Running { index } => {
-                        runs.message(index.message());
+                        runs.message(index.message(), None);
                         return true;
                     }
                     IndexUpdate::Completed { database } => Ok(database),

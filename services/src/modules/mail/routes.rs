@@ -95,12 +95,19 @@ async fn start_sync(
 ) -> Response {
     let (initial, updates) = service.sync_progress.request().await;
     let body = if sse::accepts_event_stream(&headers) {
+        let local = remote.is_none();
         let updates = stream::unfold(updates, |mut updates| async {
             updates.changed().await.ok()?;
             let sync = updates.borrow_and_update().clone();
             Some((sync, updates))
         });
-        let events = stream::iter([initial]).chain(updates).map(SyncEvent::new);
+        let events = stream::iter([initial]).chain(updates).map(move |sync| {
+            SyncEvent::new(if local {
+                sync.with_local_messages()
+            } else {
+                sync
+            })
+        });
         sse::response(events, remote.map(|Extension(remote)| remote))
     } else {
         Json(SyncAccepted {
@@ -141,7 +148,11 @@ async fn sync_progress(
             "找不到该邮件同步任务。",
         );
     };
-    ([(CACHE_CONTROL, "no-store")], Json(SyncEvent::new(sync))).into_response()
+    (
+        [(CACHE_CONTROL, "no-store")],
+        Json(SyncEvent::new(sync.with_local_messages())),
+    )
+        .into_response()
 }
 
 #[loki_api(
