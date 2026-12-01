@@ -428,7 +428,7 @@ export class Download {
 
 export class Dy {
   private constructor()
-  openPlayback(endpointId: string, videoId: string): Promise<DyPlayback>
+  openPlayback(endpointId: string, videoId: string, cacheDirectory?: string | undefined | null): Promise<DyPlayback>
   search(endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void): void
   thumbnail(endpointId: string, videoId: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void): void
   startDownload(endpointId: string, path: string, videoId: string, onSuccess: (ticket: DyDownloadTicket) => void, onError: (error: ResponsError) => void): void

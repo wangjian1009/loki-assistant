@@ -108,6 +108,15 @@ export class DyDownloads {
     if (task.status === 'failed') this.enqueue(task.video, task.endpoint)
   }
 
+  delete(id: string): void {
+    const task = this.tasks.find(item => item.video.id === id)
+    if (task && task.status !== 'completed' && task.status !== 'failed' && task.status !== 'queued') return
+    this.storage.deleteDownload(id)
+    this.covers.delete(id)
+    this.tasks = this.tasks.filter(item => item.video.id !== id)
+    this.publish(true)
+  }
+
   cancel(id: string): void {
     if (this.tasks.some(task => task.video.id === id && task.status === 'downloading')) {
       this.handle?.cancel()

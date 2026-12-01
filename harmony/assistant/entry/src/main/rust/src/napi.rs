@@ -534,10 +534,19 @@ impl DyPlayback {
 #[napi]
 impl Dy {
     #[napi]
-    pub async fn open_playback(&self, endpoint_id: String, video_id: String) -> Result<DyPlayback> {
+    pub async fn open_playback(
+        &self,
+        endpoint_id: String,
+        video_id: String,
+        cache_directory: Option<String>,
+    ) -> Result<DyPlayback> {
         let inner = self
             .inner
-            .open_playback(&endpoint_id, &video_id)
+            .open_cached_playback(
+                &endpoint_id,
+                &video_id,
+                cache_directory.as_deref().map(std::path::Path::new),
+            )
             .await
             .map_err(|error| Error::from_reason(error.to_string()))?;
         Ok(DyPlayback { inner })

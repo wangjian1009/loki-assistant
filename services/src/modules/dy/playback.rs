@@ -31,6 +31,7 @@ const MAX_SEGMENTS: usize = 4096;
 const MAX_SEGMENT: usize = 16 * 1024 * 1024;
 const MAX_CACHE: usize = 48 * 1024 * 1024;
 const SEGMENT_TIMEOUT: Duration = Duration::from_secs(12);
+const TS_PACKET_SIZE: usize = 188;
 
 #[derive(Clone, Debug)]
 pub(super) struct Playback {
@@ -466,14 +467,75 @@ impl Segment {
         if let Some((key, iv)) = decryption {
             decrypt(&mut data, key, iv)?;
         }
-        if data.is_empty()
-            || data.len() % 188 != 0
-            || data.chunks_exact(188).any(|packet| packet[0] != 0x47)
-        {
-            return Err(Error::PlaybackUnsupported);
-        }
+        normalize_transport(&mut data, decryption.is_some())?;
         Ok(data)
     }
+}
+
+fn normalize_transport(data: &mut Vec<u8>, encrypted: bool) -> Result<(), Error> {
+    if data.is_empty() || !data.len().is_multiple_of(TS_PACKET_SIZE) {
+        return Err(Error::PlaybackUnsupported);
+    }
+    if !data[TS_PACKET_SIZE..]
+        .chunks_exact(TS_PACKET_SIZE)
+        .all(|packet| packet[0] == 0x47)
+    {
+        return Err(Error::PlaybackUnsupported);
+    }
+    if data[0] == 0x47 {
+        return Ok(());
+    }
+
+    // 某些上游分片的首包在解密后损坏。完整的节目表可作为剩余分片的起点。
+    let remaining = &data[TS_PACKET_SIZE..];
+    if !encrypted || !starts_with_program_tables(remaining) {
+        return Err(Error::PlaybackUnsupported);
+    }
+    data.drain(..TS_PACKET_SIZE);
+    Ok(())
+}
+
+fn starts_with_program_tables(data: &[u8]) -> bool {
+    if data.len() < TS_PACKET_SIZE * 3 {
+        return false;
+    }
+    let Some(pat) = program_section(&data[..TS_PACKET_SIZE], 0, 0) else {
+        return false;
+    };
+    let Some(programs) = pat.get(8..pat.len() - 4) else {
+        return false;
+    };
+    let pmt = &data[TS_PACKET_SIZE..2 * TS_PACKET_SIZE];
+    programs.chunks_exact(4).any(|entry| {
+        let program = u16::from_be_bytes([entry[0], entry[1]]);
+        let pmt_pid = u16::from_be_bytes([entry[2] & 0x1f, entry[3]]);
+        program != 0
+            && program_section(pmt, pmt_pid, 2).is_some_and(|pmt| {
+                pmt.len() >= 16 && u16::from_be_bytes([pmt[3], pmt[4]]) == program
+            })
+    })
+}
+
+fn program_section(packet: &[u8], pid: u16, table_id: u8) -> Option<&[u8]> {
+    let actual_pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+    if packet[0] != 0x47 || packet[1] & 0xc0 != 0x40 || actual_pid != pid {
+        return None;
+    }
+    let start = match packet[3] & 0xf0 {
+        0x10 => 4,
+        0x30 => 5 + usize::from(packet[4]),
+        _ => return None,
+    };
+    let pointer = usize::from(*packet.get(start)?);
+    let table = packet.get(start + 1 + pointer..)?;
+    let [actual_id, high, low, ..] = table else {
+        return None;
+    };
+    let length = usize::from(u16::from_be_bytes([high & 0x0f, *low])) + 3;
+    if *actual_id != table_id || high & 0x80 == 0 || length < 12 {
+        return None;
+    }
+    table.get(..length)
 }
 
 fn decrypt(data: &mut Vec<u8>, key: &[u8; 16], iv: [u8; 16]) -> Result<(), Error> {
@@ -488,6 +550,48 @@ fn decrypt(data: &mut Vec<u8>, key: &[u8; 16], iv: [u8; 16]) -> Result<(), Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_first_encrypted_packet_can_be_omitted_before_program_tables() {
+        use cbc::cipher::BlockEncryptMut;
+
+        let mut pat = [0xff; TS_PACKET_SIZE];
+        pat[..5].copy_from_slice(&[0x47, 0x40, 0, 0x10, 0]);
+        pat[5..21].copy_from_slice(&[0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0, 0, 0, 0, 0]);
+        let mut pmt = [0xff; TS_PACKET_SIZE];
+        pmt[..5].copy_from_slice(&[0x47, 0x50, 0, 0x10, 0]);
+        pmt[5..26].copy_from_slice(&[
+            2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 0, 0xf0, 0, 0x1b, 0xe1, 0, 0xf0, 0, 0, 0, 0, 0,
+        ]);
+        let mut payload = [0; TS_PACKET_SIZE];
+        payload[..4].copy_from_slice(&[0x47, 1, 0, 0x10]);
+        let expected = [pat, pmt, payload].concat();
+        let original = [payload, pat, pmt, payload].concat();
+        let key = [3; 16];
+        let mut segment = cbc::Encryptor::<Aes128>::new((&key).into(), (&[5; 16]).into())
+            .encrypt_padded_vec_mut::<Pkcs7>(&original);
+        decrypt(&mut segment, &key, [0; 16]).unwrap();
+
+        assert_eq!(&segment[TS_PACKET_SIZE..], &expected);
+        assert_eq!(
+            normalize_transport(&mut segment.clone(), false),
+            Err(Error::PlaybackUnsupported)
+        );
+        let mut unrelated = segment.clone();
+        unrelated[2 * TS_PACKET_SIZE + 2] = 1;
+        assert_eq!(
+            normalize_transport(&mut unrelated, true),
+            Err(Error::PlaybackUnsupported)
+        );
+        let mut truncated = segment.clone();
+        truncated.pop();
+        assert_eq!(
+            normalize_transport(&mut truncated, true),
+            Err(Error::PlaybackUnsupported)
+        );
+        normalize_transport(&mut segment, true).unwrap();
+        assert_eq!(segment, expected);
+    }
 
     #[test]
     fn media_sequence_sets_iv_until_key_changes() {

@@ -1,5 +1,4 @@
-import { common } from '@kit.AbilityKit'
-import { fileIo, picker } from '@kit.CoreFileKit'
+import { fileIo } from '@kit.CoreFileKit'
 import { media } from '@kit.MediaKit'
 import { ACCENT, ACCENT_TEXT, META_SIZE, PAGE_INSET, PAGE_MAX_WIDTH, PRIMARY_TEXT,
   SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from './DyPage'
@@ -13,24 +12,6 @@ function playbackTime(milliseconds: number): string {
   const minutes = Math.floor(seconds / 60) % 60
   const remaining = String(seconds % 60).padStart(2, '0')
   return hours ? hours + ':' + String(minutes).padStart(2, '0') + ':' + remaining : minutes + ':' + remaining
-}
-
-export async function exportDyVideo(context: common.Context, path: string, id: string): Promise<void> {
-  const input = await fileIo.open(path, fileIo.OpenMode.READ_ONLY)
-  try {
-    const options = new picker.DocumentSaveOptions()
-    options.newFileNames = [id + '.mp4']
-    const targets = await new picker.DocumentViewPicker(context).save(options)
-    if (!targets.length) return
-    const target = await fileIo.open(targets[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
-    try {
-      await fileIo.copyFile(input.fd, target.fd)
-    } finally {
-      await fileIo.close(target)
-    }
-  } finally {
-    await fileIo.close(input)
-  }
 }
 
 @Component

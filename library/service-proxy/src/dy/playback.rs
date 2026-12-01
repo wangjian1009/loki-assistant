@@ -11,7 +11,11 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use tokio::{
+    fs,
+    io::AsyncReadExt,
     net::TcpListener,
     task::{JoinHandle, JoinSet},
 };
@@ -69,10 +73,20 @@ struct Stream {
     playlist: Bytes,
     remote_segments: String,
     segments: HashSet<usize>,
+    cache: Option<PlaybackCache>,
 }
 
 impl Dy {
     pub async fn open_playback(&self, endpoint: &str, id: &str) -> Result<Playback, ResponsError> {
+        self.open_cached_playback(endpoint, id, None).await
+    }
+
+    pub async fn open_cached_playback(
+        &self,
+        endpoint: &str,
+        id: &str,
+        directory: Option<&Path>,
+    ) -> Result<Playback, ResponsError> {
         let video = parse_video_id(id).ok_or(InvalidRequestReason::InvalidPath)?;
         let generation = self.proxy.bound_generation(endpoint)?;
         let path = format!("/dy/media/{video}");
@@ -83,6 +97,7 @@ impl Dy {
             .await?
             .data;
         let (playlist, remote_segments, segments) = local_manifest(&path, &manifest.playlist)?;
+        let cache = directory.map(|directory| PlaybackCache::new(directory, endpoint, &playlist));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| NetworkReason::ConnectFailed)?;
@@ -98,6 +113,7 @@ impl Dy {
             playlist,
             remote_segments,
             segments,
+            cache,
         });
         let task = tokio::spawn(serve(listener, stream));
         Ok(Playback {
@@ -330,6 +346,33 @@ impl Stream {
         offset: usize,
         length: usize,
     ) -> Result<(usize, Vec<u8>), ResponsError> {
+        let Some(cache) = &self.cache else {
+            return self.remote_chunk(index, offset, length).await;
+        };
+        let base = offset / CHUNK_LIMIT * CHUNK_LIMIT;
+        let (total, bytes) = match cache.read(index, base).await {
+            Some(block) => block,
+            None => {
+                let (total, bytes) = self.remote_chunk(index, base, CHUNK_LIMIT).await?;
+                cache.write(index, base, total, &bytes).await;
+                (total, bytes)
+            }
+        };
+        let start = offset - base;
+        let end = (start + length).min(bytes.len());
+        let part = bytes
+            .get(start..end)
+            .filter(|part| !part.is_empty())
+            .ok_or(NetworkReason::InvalidResponse)?;
+        Ok((total, part.to_vec()))
+    }
+
+    async fn remote_chunk(
+        &self,
+        index: usize,
+        offset: usize,
+        length: usize,
+    ) -> Result<(usize, Vec<u8>), ResponsError> {
         let mut request = ServiceRequest::get(format!("{}/{index}.ts", self.remote_segments));
         request.query = vec![
             QueryParameter {
@@ -359,6 +402,67 @@ impl Stream {
             return Err(NetworkReason::InvalidResponse.into());
         }
         Ok((chunk.total_bytes, bytes))
+    }
+}
+
+struct PlaybackCache {
+    directory: PathBuf,
+    namespace: String,
+}
+
+impl PlaybackCache {
+    fn new(directory: &Path, endpoint: &str, playlist: &[u8]) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(endpoint.as_bytes());
+        digest.update([0]);
+        digest.update(playlist);
+        Self {
+            directory: directory.to_owned(),
+            namespace: digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+
+    fn block_path(&self, index: usize, offset: usize) -> PathBuf {
+        self.directory
+            .join(format!("hls-{}-{index}-{offset}", self.namespace))
+    }
+
+    async fn read(&self, index: usize, offset: usize) -> Option<(usize, Vec<u8>)> {
+        let file = fs::File::open(self.block_path(index, offset)).await.ok()?;
+        let mut block = Vec::new();
+        file.take((CHUNK_LIMIT + 9) as u64)
+            .read_to_end(&mut block)
+            .await
+            .ok()?;
+        let (size, content) = block.split_at_checked(8)?;
+        let total = usize::try_from(u64::from_be_bytes(size.try_into().ok()?)).ok()?;
+        if total <= offset
+            || total > SEGMENT_LIMIT
+            || content.len() != CHUNK_LIMIT.min(total - offset)
+        {
+            return None;
+        }
+        Some((total, content.to_vec()))
+    }
+
+    async fn write(&self, index: usize, offset: usize, total: usize, bytes: &[u8]) {
+        let directory = self.directory.clone();
+        let destination = self.block_path(index, offset);
+        let mut block = Vec::with_capacity(8 + bytes.len());
+        block.extend_from_slice(&(total as u64).to_be_bytes());
+        block.extend_from_slice(bytes);
+        let _ = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+            temp.write_all(&block)?;
+            temp.persist(destination)?;
+            Ok(())
+        })
+        .await;
     }
 }
 
@@ -440,5 +544,33 @@ mod tests {
         assert_eq!(parse("bytes=9-99"), Some((9, 10)));
         assert_eq!(parse("bytes=10-"), None);
         assert_eq!(parse("bytes=0-1,3-4"), None);
+    }
+
+    #[tokio::test]
+    async fn segment_range_crosses_cached_block_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let playlist = Bytes::from_static(b"#EXTM3U\n");
+        let cache = PlaybackCache::new(directory.path(), "endpoint", &playlist);
+        let total = CHUNK_LIMIT + 4;
+        cache.write(0, 0, total, &vec![b'a'; CHUNK_LIMIT]).await;
+        cache.write(0, CHUNK_LIMIT, total, b"bcde").await;
+        let stream = Arc::new(Stream {
+            proxy: ServiceProxy::new(
+                Arc::new(crate::network::Network::new()),
+                tokio::runtime::Handle::current(),
+            ),
+            generation: 0,
+            secret: Uuid::new_v4(),
+            playlist,
+            remote_segments: String::new(),
+            segments: HashSet::from([0]),
+            cache: Some(cache),
+        });
+        let body = stream
+            .segment_body(0, (CHUNK_LIMIT - 2)..(CHUNK_LIMIT + 2), total, None)
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(body.to_bytes(), Bytes::from_static(b"aabc"));
     }
 }

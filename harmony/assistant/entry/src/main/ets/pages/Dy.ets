@@ -8,6 +8,7 @@ struct Dy {
   @State private visible: boolean = false
   @State private playing: string = ''
   @State private downloading: boolean = false
+  @State private collectionOpen: boolean = false
 
   onPageShow(): void {
     this.visible = true
@@ -18,8 +19,9 @@ struct Dy {
   }
 
   onBackPress(): boolean {
-    if (this.downloading) this.downloading = false
-    else if (this.playing) this.playing = ''
+    if (this.playing) this.playing = ''
+    else if (this.downloading) this.downloading = false
+    else if (this.collectionOpen) this.collectionOpen = false
     else this.close()
     return true
   }
@@ -47,7 +49,8 @@ struct Dy {
 
   build() {
     Stack() {
-      DyScreen({ visible: this.visible, playing: this.$playing, downloading: this.$downloading, connect: () => this.connect() })
+      DyScreen({ visible: this.visible, playing: this.$playing, downloading: this.$downloading,
+        collectionOpen: this.$collectionOpen, connect: () => this.connect() })
     }.width('100%').height('100%')
   }
 }

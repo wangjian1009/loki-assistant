@@ -1,8 +1,9 @@
-import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo } from '@kit.CoreFileKit'
 import { image } from '@kit.ImageKit'
 import { media } from '@kit.MediaKit'
 import { DyVideo } from 'liblokiworkspace.so'
+import { dyCollections } from './DyCollections'
+import { stat, writeDyFile } from './DyFiles'
 
 const CACHE_TTL_MS: number = 30 * 60 * 1000
 
@@ -13,6 +14,7 @@ interface DyInfo {
   duration_seconds: number | null
   cached_at?: number
   downloaded_at?: number
+  playback_at?: number
 }
 
 export interface DyLocalVideo {
@@ -20,7 +22,6 @@ export interface DyLocalVideo {
   path: string
   thumbnailPath?: string
   downloadedAt: number
-  kept: boolean
 }
 
 export interface DyPendingVideo {
@@ -29,38 +30,12 @@ export interface DyPendingVideo {
   path: string
 }
 
-function stat(path: string): fileIo.Stat | undefined {
-  try {
-    return fileIo.lstatSync(path)
-  } catch (error) {
-    if ((error as BusinessError).code === 13900002) return undefined
-    throw new Error('无法读取视频文件')
-  }
-}
-
 function removeEntry(directory: string): void {
   if (!stat(directory)?.isDirectory()) return
   for (const name of fileIo.listFileSync(directory)) {
     fileIo.unlinkSync(directory + '/' + name)
   }
   fileIo.rmdirSync(directory)
-}
-
-function writeCacheFile(path: string, content: string | ArrayBuffer): void {
-  const temporary = path + '.tmp'
-  try {
-    const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY
-      | fileIo.OpenMode.TRUNC)
-    try {
-      const written = fileIo.writeSync(file.fd, content)
-      if (typeof content !== 'string' && written !== content.byteLength) throw new Error('封面写入不完整')
-    } finally {
-      fileIo.closeSync(file)
-    }
-    fileIo.renameSync(temporary, path)
-  } finally {
-    if (stat(temporary)) fileIo.unlinkSync(temporary)
-  }
 }
 
 async function writeThumbnail(video: string, destination: string, cover?: image.PixelMap): Promise<void> {
@@ -95,20 +70,105 @@ export class DyStorage {
   private readonly root: string
   private readonly cache: string
   private readonly data: string
+  private readonly playing: Map<string, number> = new Map()
+  private collectionVideos: Set<string> = new Set()
+  private readonly viewedPreviews: Set<string> = new Set()
   private readonly pending: Set<string> = new Set()
   private readonly listeners: Set<() => void> = new Set()
   private nextStage: number = 0
   private timer: number = -1
+  private cleanupAt: number = Infinity
 
   constructor(filesDir: string) {
     this.root = filesDir + '/dy'
     this.cache = this.root + '/cache'
     this.data = this.root + '/data'
+    try {
+      this.collectionVideos = dyCollections(filesDir).videoIds()
+    } catch (_) {
+      // 打开 Dy 时会重新尝试读取集合。
+    }
+    this.recoverDownloads()
+  }
+
+  beginPlayback(video: DyVideo): string {
+    if (!/^\d+$/.test(video.id)) throw new Error('视频 ID 无效')
+    this.collect()
+    const directory = this.cacheDirectory(video.id)
+    const playback = directory + '/playback'
+    if (!stat(playback)) fileIo.mkdirSync(playback)
+    const old = this.readInfo(directory, video.id)
+    const now = Date.now()
+    const info: DyInfo = { id: video.id, title: video.title, author: video.author,
+      duration_seconds: video.duration_seconds, cached_at: old?.cached_at ?? now, playback_at: now }
+    writeDyFile(directory + '/info.json', JSON.stringify(info))
+    this.playing.set(video.id, (this.playing.get(video.id) ?? 0) + 1)
+    return playback
+  }
+
+  endPlayback(id: string): void {
+    const count = this.playing.get(id) ?? 0
+    if (count === 0) return
+    if (count > 1) {
+      this.playing.set(id, count - 1)
+      return
+    }
+    this.playing.delete(id)
+    const directory = this.cache + '/' + id
+    try {
+      const info = this.readInfo(directory, id)
+      if (info) {
+        info.playback_at = Date.now()
+        writeDyFile(directory + '/info.json', JSON.stringify(info))
+      }
+    } finally {
+      this.collect()
+    }
+  }
+
+  deleteDownload(id: string): void {
+    if (!/^\d+$/.test(id)) return
+    const path = this.root + '/' + id + '.mp4'
+    if (stat(path)?.isFile()) fileIo.unlinkSync(path)
+    removeEntry(this.data + '/' + id)
+    this.notify()
+  }
+
+  private recoverDownloads(): void {
+    try {
+      if (stat(this.data)?.isDirectory()) {
+        for (const name of fileIo.listFileSync(this.data)) {
+          if (/^\.pending-\d+-\d+-\d+$/.test(name)) removeEntry(this.data + '/' + name)
+        }
+      }
+      if (!stat(this.cache)?.isDirectory()) return
+      for (const id of fileIo.listFileSync(this.cache)) {
+        if (!/^\d+$/.test(id) || !this.read(this.cache, id)) continue
+        if (!stat(this.data)) fileIo.mkdirSync(this.data, true)
+        if (!stat(this.data + '/' + id)) fileIo.renameSync(this.cache + '/' + id, this.data + '/' + id)
+      }
+    } catch (_) {
+      // 下次启动时仍可重试迁移。
+    }
   }
 
   observe(listener: () => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
+  }
+
+  setCollectionVideos(ids: Set<string>): void {
+    const released = Array.from(this.collectionVideos).some(id => !ids.has(id) && !this.viewedPreviews.has(id))
+    this.collectionVideos = ids
+    if (released) this.collect()
+  }
+
+  retainViewedPreviews(ids: string[]): void {
+    ids.forEach(id => { this.viewedPreviews.add(id) })
+  }
+
+  private retainsPreview(id: string): boolean {
+    return this.collectionVideos.has(id) || this.viewedPreviews.has(id)
   }
 
   cacheSearchResults(videos: DyVideo[]): void {
@@ -117,11 +177,7 @@ export class DyStorage {
     for (const video of videos) {
       if (!/^\d+$/.test(video.id)) continue
       try {
-        const directory = this.cacheDirectory(video.id)
-        const previous = this.readInfo(directory, video.id)
-        const info: DyInfo = { id: video.id, title: video.title, author: video.author,
-          duration_seconds: video.duration_seconds, cached_at: now, downloaded_at: previous?.downloaded_at }
-        writeCacheFile(directory + '/info.json', JSON.stringify(info))
+        this.cacheVideoInfo(video, now)
       } catch (_) {
         // 缓存写入失败时，搜索结果仍可显示。
       }
@@ -129,22 +185,30 @@ export class DyStorage {
     this.collect(now)
   }
 
-  cacheThumbnail(id: string, content: ArrayBuffer): void {
-    if (!/^\d+$/.test(id) || content.byteLength === 0) return
-    const directory = this.cache + '/' + id
-    if (this.readInfo(directory, id)) writeCacheFile(directory + '/thumbnail', content)
+  private cacheVideoInfo(video: DyVideo, now: number): void {
+    const directory = this.cacheDirectory(video.id)
+    const previous = this.readInfo(directory, video.id)
+    const info: DyInfo = { id: video.id, title: video.title, author: video.author,
+      duration_seconds: video.duration_seconds, cached_at: now, playback_at: previous?.playback_at }
+    writeDyFile(directory + '/info.json', JSON.stringify(info))
+  }
+
+  cacheThumbnail(video: DyVideo, content: ArrayBuffer): void {
+    if (!/^\d+$/.test(video.id) || content.byteLength === 0) return
+    const directory = this.cache + '/' + video.id
+    const now = Date.now()
+    if (!this.readInfo(directory, video.id)) this.cacheVideoInfo(video, now)
+    writeDyFile(directory + '/thumbnail', content)
+    if (!this.retainsPreview(video.id)) this.scheduleCleanup(now + CACHE_TTL_MS, now)
   }
 
   previewThumbnail(id: string, now: number = Date.now()): string | undefined {
     if (!/^\d+$/.test(id)) return undefined
-    const saved = this.find(id, now)
-    if (saved?.thumbnailPath) return saved.thumbnailPath
-    const directory = this.cache + '/' + id
-    const info = this.readInfo(directory, id)
-    if (!info || this.infoDate(info) + CACHE_TTL_MS <= now) return undefined
-    const path = directory + '/thumbnail'
+    const path = this.cache + '/' + id + '/thumbnail'
     const entry = stat(path)
-    return entry?.isFile() && entry.size > 0 && entry.mtime * 1000 + CACHE_TTL_MS > now ? path : undefined
+    if (entry?.isFile() && entry.size > 0 &&
+      (this.retainsPreview(id) || entry.mtime * 1000 + CACHE_TTL_MS > now)) return path
+    return this.find(id)?.thumbnailPath
   }
 
   searchCache(keyword: string): DyVideo[] {
@@ -157,7 +221,7 @@ export class DyStorage {
       for (const id of fileIo.listFileSync(parent)) {
         if (!/^\d+$/.test(id) || ids.has(id)) continue
         const info = this.readInfo(parent + '/' + id, id)
-        if (!info || (parent === this.cache && this.infoDate(info) + CACHE_TTL_MS <= now)) continue
+        if (!info || (parent === this.cache && !this.retainsPreview(id) && this.infoDate(info) + CACHE_TTL_MS <= now)) continue
         ids.add(id)
         if (info.title.toLowerCase().includes(query) || info.author?.toLowerCase().includes(query)) results.push(info)
       }
@@ -167,8 +231,8 @@ export class DyStorage {
 
   begin(id: string): DyPendingVideo {
     if (!/^\d+$/.test(id)) throw new Error('视频 ID 无效')
-    if (!stat(this.cache)) fileIo.mkdirSync(this.cache, true)
-    const directory = this.cache + '/.pending-' + id + '-' + Date.now() + '-' + (++this.nextStage)
+    if (!stat(this.data)) fileIo.mkdirSync(this.data, true)
+    const directory = this.data + '/.pending-' + id + '-' + Date.now() + '-' + (++this.nextStage)
     fileIo.mkdirSync(directory)
     this.pending.add(directory)
     return { id, directory, path: directory + '/video.mp4' }
@@ -184,63 +248,42 @@ export class DyStorage {
   }
 
   async complete(stage: DyPendingVideo, video: DyVideo, cover?: image.PixelMap): Promise<void> {
-    const downloadedAt = Date.now()
-    const destination = this.cache + '/' + stage.id
     try {
+      const cached = this.previewThumbnail(stage.id)
       const thumbnail = stage.directory + '/thumbnail.jpg'
       try {
-        if (!this.previewThumbnail(stage.id)) await writeThumbnail(stage.path, thumbnail, cover)
+        if (cached) fileIo.copyFileSync(cached, stage.directory + '/thumbnail')
+        else await writeThumbnail(stage.path, thumbnail, cover)
       } catch (_) {
         if (stat(thumbnail)) fileIo.unlinkSync(thumbnail)
       }
-      if (!this.pending.has(stage.directory)) return
-      this.collect()
-      if (this.find(stage.id)) return
-      const directory = this.cacheDirectory(stage.id)
-      if (stat(thumbnail)?.isFile()) fileIo.renameSync(thumbnail, directory + '/thumbnail.jpg')
-      const previous = this.readInfo(directory, stage.id)
+      if (!this.pending.has(stage.directory) || this.find(stage.id)) return
       const info: DyInfo = { id: stage.id, title: video.title, author: video.author,
-        duration_seconds: video.duration_seconds, cached_at: previous?.cached_at, downloaded_at: downloadedAt }
-      writeCacheFile(directory + '/info.json', JSON.stringify(info))
-      fileIo.renameSync(stage.path, destination + '/video.mp4')
-      this.collect()
+        duration_seconds: video.duration_seconds, downloaded_at: Date.now() }
+      writeDyFile(stage.directory + '/info.json', JSON.stringify(info))
+      fileIo.renameSync(stage.directory, this.data + '/' + stage.id)
       this.notify()
     } finally {
       this.discard(stage)
     }
   }
 
-  keep(id: string): void {
-    const entry = this.find(id)
-    if (!entry) throw new Error('缓存已过期')
-    if (entry.kept) return
-    if (!stat(this.data)) fileIo.mkdirSync(this.data, true)
-    fileIo.renameSync(this.cache + '/' + id, this.data + '/' + id)
-    this.collect()
-    this.notify()
-  }
-
-  find(id: string, now: number = Date.now()): DyLocalVideo | undefined {
+  find(id: string): DyLocalVideo | undefined {
     if (!/^\d+$/.test(id)) return undefined
-    const kept = this.read(this.data, id, true)
-    if (kept) return kept
-    const cached = this.read(this.cache, id, false)
-    if (cached && cached.downloadedAt + CACHE_TTL_MS > now) return cached
-    return this.legacy(id)
+    return this.read(this.data, id) ?? this.legacy(id)
   }
 
-  list(now: number = Date.now()): DyLocalVideo[] {
+  list(): DyLocalVideo[] {
     const ids = new Set<string>()
-    if (stat(this.cache)) {
-      fileIo.listFileSync(this.cache).forEach(name => { if (/^\d+$/.test(name)) ids.add(name) })
+    if (stat(this.data)) {
+      fileIo.listFileSync(this.data).forEach(name => { if (/^\d+$/.test(name)) ids.add(name) })
     }
-    if (stat(this.data)) fileIo.listFileSync(this.data).forEach(name => { if (/^\d+$/.test(name)) ids.add(name) })
     if (stat(this.root)) fileIo.listFileSync(this.root).forEach(name => {
       if (/^\d+\.mp4$/.test(name)) ids.add(name.slice(0, -4))
     })
     const results: DyLocalVideo[] = []
     ids.forEach(id => {
-      const entry = this.find(id, now)
+      const entry = this.find(id)
       if (entry) results.push(entry)
     })
     return results.sort((first, second) => second.downloadedAt - first.downloadedAt)
@@ -249,6 +292,7 @@ export class DyStorage {
   collect(now: number = Date.now()): void {
     if (this.timer >= 0) clearTimeout(this.timer)
     this.timer = -1
+    this.cleanupAt = Infinity
     let next = Infinity
     let removed = false
     try {
@@ -259,9 +303,31 @@ export class DyStorage {
           if (/^\.pending-\d+-\d+-\d+$/.test(name) && !this.pending.has(directory)) {
             removeEntry(directory)
           } else if (/^\d+$/.test(name)) {
+            const retained = this.retainsPreview(name)
+            let previewDeadline = 0
+            if (!retained) {
+              const path = directory + '/thumbnail'
+              const preview = stat(path)
+              if (preview?.isFile()) {
+                previewDeadline = preview.mtime * 1000 + CACHE_TTL_MS
+                if (previewDeadline <= now) fileIo.unlinkSync(path)
+                else next = Math.min(next, previewDeadline)
+              }
+            }
+            if (this.playing.has(name)) continue
             const info = this.readInfo(directory, name)
-            const created = info ? this.infoDate(info) : (stat(directory)?.mtime ?? now / 1000) * 1000
-            const deadline = created + CACHE_TTL_MS
+            const modified = (stat(directory)?.mtime ?? now / 1000) * 1000
+            const playback = directory + '/playback'
+            const blocks = stat(playback)
+            let playbackDeadline = 0
+            if (blocks?.isDirectory()) {
+              playbackDeadline = Math.max(info?.playback_at ?? 0, blocks.mtime * 1000) + CACHE_TTL_MS
+              if (playbackDeadline <= now) removeEntry(playback)
+              else next = Math.min(next, playbackDeadline)
+            }
+            if (retained) continue
+            const metadataDeadline = (info ? this.infoDate(info) : modified) + CACHE_TTL_MS
+            const deadline = Math.max(metadataDeadline, playbackDeadline, previewDeadline)
             if (deadline <= now) {
               removeEntry(directory)
               removed = true
@@ -276,13 +342,18 @@ export class DyStorage {
     } catch (_) {
       next = now + 60_000
     }
-    if (Number.isFinite(next)) {
-      this.timer = setTimeout(() => { this.collect() }, Math.max(1, Math.min(next - now, CACHE_TTL_MS)))
-    }
+    this.scheduleCleanup(next, now)
     if (removed) this.notify()
   }
 
-  private read(parent: string, id: string, kept: boolean): DyLocalVideo | undefined {
+  private scheduleCleanup(deadline: number, now: number): void {
+    if (deadline >= this.cleanupAt) return
+    if (this.timer >= 0) clearTimeout(this.timer)
+    this.cleanupAt = deadline
+    this.timer = setTimeout(() => { this.collect() }, Math.max(1, Math.min(deadline - now, CACHE_TTL_MS)))
+  }
+
+  private read(parent: string, id: string): DyLocalVideo | undefined {
     const directory = parent + '/' + id
     const path = directory + '/video.mp4'
     const video = stat(path)
@@ -293,7 +364,7 @@ export class DyStorage {
     const extracted = directory + '/thumbnail.jpg'
     return { video: this.video(info), path,
       thumbnailPath: stat(thumbnail)?.isFile() ? thumbnail : stat(extracted)?.isFile() ? extracted : undefined,
-      kept, downloadedAt: info.downloaded_at }
+      downloadedAt: info.downloaded_at }
   }
 
   private readInfo(directory: string, id: string): DyInfo | undefined {
@@ -309,7 +380,7 @@ export class DyStorage {
     const downloaded = info.downloaded_at ?? 0
     const cached = info.cached_at ?? 0
     if (Number.isSafeInteger(downloaded) && downloaded > 0) return downloaded
-    return Number.isSafeInteger(cached) ? cached : 0
+    return Math.max(cached, info.playback_at ?? 0)
   }
 
   private video(info: DyInfo): DyVideo {
@@ -327,7 +398,7 @@ export class DyStorage {
     const entry = stat(path)
     if (!entry?.isFile() || entry.size === 0) return undefined
     return { video: { id, title: '', author: null, duration_seconds: null },
-      path, kept: true, downloadedAt: entry.mtime * 1000 }
+      path, downloadedAt: entry.mtime * 1000 }
   }
 
   private notify(): void {
