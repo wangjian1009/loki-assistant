@@ -2653,6 +2653,7 @@ dependencies = [
  "napi-build-ohos",
  "napi-derive-ohos",
  "napi-ohos",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",

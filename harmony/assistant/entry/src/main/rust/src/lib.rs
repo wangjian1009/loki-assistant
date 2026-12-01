@@ -3,6 +3,7 @@ pub use loki_service_proxy::{
 };
 #[cfg(any(target_env = "ohos", test))]
 mod agent_conversations;
+pub mod health;
 #[cfg(any(target_env = "ohos", test))]
 mod mail_preview;
 mod storage;

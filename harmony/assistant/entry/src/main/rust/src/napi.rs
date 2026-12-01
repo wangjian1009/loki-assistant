@@ -20,6 +20,7 @@ use crate::{
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     dy_local_download::DyLocalDownload,
+    health::{Health as RustHealth, HealthStepHistory, HealthStepTotal},
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
         InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -147,6 +148,13 @@ impl Workspace {
             .xbloom(directory.into())
             .map(|inner| Xbloom { inner })
             .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn health(&self) -> Health {
+        Health {
+            inner: self.inner.health(),
+        }
     }
 
     #[napi]
@@ -297,6 +305,26 @@ impl Workspace {
             Ok(())
         })
         .await
+    }
+}
+
+#[napi]
+pub struct Health {
+    inner: RustHealth,
+}
+
+#[napi]
+impl Health {
+    #[napi]
+    pub async fn write(&self, huawei_open_id: String, totals: Vec<HealthStepTotal>) -> Result<u32> {
+        let inner = self.inner.clone();
+        blocking(move || inner.write(&huawei_open_id, totals)).await
+    }
+
+    #[napi]
+    pub async fn step_history(&self) -> Result<HealthStepHistory> {
+        let inner = self.inner.clone();
+        blocking(move || inner.step_history()).await
     }
 }
 

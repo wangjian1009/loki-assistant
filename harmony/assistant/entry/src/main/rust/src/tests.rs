@@ -32,6 +32,52 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn huawei_steps_are_saved_by_source_and_date_without_an_account_store() {
+    use crate::health::HealthStepTotal;
+
+    let fixture = Fixture::new();
+    let health = fixture.workspace().health();
+    let record = |date: &str, steps| HealthStepTotal {
+        date: date.into(),
+        steps,
+    };
+    let date = "2026-12-01";
+
+    assert_eq!(health.write("account-a", vec![record(date, 0)]).unwrap(), 1);
+    assert_eq!(health.write("account-a", vec![record(date, 0)]).unwrap(), 0);
+    assert_eq!(
+        health.write("account-a", vec![record(date, 99)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        health.write("account-b", vec![record(date, 37)]).unwrap(),
+        1
+    );
+    assert!(
+        health
+            .write(
+                "account-a",
+                vec![record("2026-12-02", 8), record("2026-02-30", 10)]
+            )
+            .is_err()
+    );
+
+    let history = fixture.workspace().health().step_history().unwrap();
+    assert_eq!(history.pending, 2);
+    let mut records = history.records;
+    records.sort_by_key(|row| row.steps);
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|row| row.date == date && row.source_id.starts_with("huawei_health:"))
+    );
+    assert_ne!(records[0].source_id, records[1].source_id);
+    assert_eq!([records[0].steps, records[1].steps], [37, 99]);
+}
+
 fn invitation() -> Value {
     json!({"version":1,"pairing_id":uuid::Uuid::new_v4().to_string(),
         "endpoint_id":SecretKey::generate().public().to_string(),"relay_url":"https://relay.example/",

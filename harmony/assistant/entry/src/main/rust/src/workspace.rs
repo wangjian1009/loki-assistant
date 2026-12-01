@@ -1,6 +1,7 @@
 #[cfg(target_env = "ohos")]
 use crate::agent_conversations::ConversationSubscriptions;
 use crate::{
+    health::Health,
     network::{AutoBinding, BindingState, InvalidRequestReason, Network, ResponsError, Service},
     storage,
     xbloom::Xbloom,
@@ -99,6 +100,7 @@ pub struct Workspace {
     network: Arc<Network>,
     proxy: Arc<ServiceProxy>,
     mail: Mail,
+    health: Health,
     xbloom: Mutex<Option<Arc<Xbloom>>>,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
@@ -136,6 +138,7 @@ impl Workspace {
             network,
             proxy,
             mail,
+            health: Health::new(options.directory.join("health-cache.db")),
             xbloom: Mutex::new(None),
             storage: Mutex::new((path, store)),
             executor: runtime.handle().clone(),
@@ -235,6 +238,10 @@ impl Workspace {
 
     pub fn daily(&self) -> Daily {
         Daily::new(self.proxy.clone())
+    }
+
+    pub fn health(&self) -> Health {
+        self.health.clone()
     }
 
     pub fn download(&self) -> Download {

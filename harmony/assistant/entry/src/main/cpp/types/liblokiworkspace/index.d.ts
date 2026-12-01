@@ -330,6 +330,22 @@ export interface DyVideo {
 export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }
 export interface DyDownloadTicket { download_id: string; source_url?: string | null }
 
+export interface HealthStepTotal {
+  date: string
+  steps: number
+}
+
+export interface HealthStepRecord {
+  sourceId: string
+  date: string
+  steps: number
+}
+
+export interface HealthStepHistory {
+  records: Array<HealthStepRecord>
+  pending: number
+}
+
 export interface DraftUploadFile {
   name: string
   path: string
@@ -356,6 +372,7 @@ export class Workspace {
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
   xbloom(directory: string): Xbloom
+  health(): Health
   mail(): Mail
   download(): Download
   dy(): Dy
@@ -375,6 +392,12 @@ export class Workspace {
   service(): ServiceState | null
   parseInvitation(payload: string): Invitation
   shutdown(): Promise<void>
+}
+
+export class Health {
+  private constructor()
+  write(huaweiOpenId: string, totals: Array<HealthStepTotal>): Promise<number>
+  stepHistory(): Promise<HealthStepHistory>
 }
 
 export class Network {
