@@ -16,7 +16,7 @@
 
 * 范围
 
-模块提供配方查询、单向下载和本地咖啡日志。应用上层通过 ~Workspace::open_xbloom(directory)~ 传入应用私有文件目录下的 ~cofee/~ 子目录。模块从 Workspace 取得当前选中的电脑，并在内部管理对应的配方缓存。配方以 Org ID 标识，数据来源为已绑定电脑的 [[file:control-center-services.org::*xBloom 模块][GET /xbloom/recipes]]。
+模块提供配方查询、单向下载和本地咖啡日志。应用上层通过 ~Workspace::xbloom(directory)~ 传入应用私有文件目录下的 ~cofee/~ 子目录。模块从 Workspace 取得当前选中的电脑，并在内部管理对应的配方缓存。配方以 Org ID 标识，数据来源为已绑定电脑的 [[file:control-center-services.org::*xBloom 模块][GET /xbloom/recipes]]。
 
 * 调用接口
 

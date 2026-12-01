@@ -133,7 +133,7 @@ struct Coffee {
       await application.prepare()
       const workspace = await application.workspace.open()
       if (lifetime !== this.lifetime) return
-      this.module = workspace.openXbloom(directory)
+      this.module = workspace.xbloom(directory)
       let initial = true
       const observer = await application.watchDevices((devices: ComputerDevice[]) => {
         if (lifetime !== this.lifetime) return

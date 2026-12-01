@@ -75,7 +75,7 @@ export class CurrentDeviceState {
     const native = await workspace.open()
     if (this.current?.endpoint_id !== endpoint || this.dashboard?.generation !== generation || !this.online) return
     await new Promise<void>((resolve, reject) => {
-      native.openSlack().markRead(endpoint, preview.id, throughTs, () => { resolve() },
+      native.slack().markRead(endpoint, preview.id, throughTs, () => { resolve() },
         (error: ResponsError) => { reject(error) })
     })
   }
@@ -129,12 +129,12 @@ export class CurrentDeviceState {
         try {
           const native = await application.workspace.open()
           if (version !== this.version) return
-          this.slackSubscription = native.openSlack().watchStatus((update: SlackStatusChanged) => {
+          this.slackSubscription = native.slack().watchStatus((update: SlackStatusChanged) => {
             if (version !== this.version) return
             this.latestSlack = update
             this.updateSlack()
           })
-          this.alertSubscription = native.openAlert().watchStatus((update: AlertStatusChanged) => {
+          this.alertSubscription = native.alert().watchStatus((update: AlertStatusChanged) => {
             if (version !== this.version) return
             this.latestAlerts = update
             this.updateAlerts()

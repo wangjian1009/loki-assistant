@@ -148,7 +148,7 @@ export class MailPanelState {
     if (!this.online || endpoint !== this.dashboard?.endpoint_id || generation !== this.dashboard?.generation) {
       throw new Error('电脑连接已切换')
     }
-    return native.openMail()
+    return native.mail()
   }
 
   toggleExpanded(): void {
@@ -168,7 +168,7 @@ export class MailPanelState {
       const native = await workspace.open()
       if (generation !== this.dashboard?.generation) return
       if (!this.online) throw new Error('连接中断，请重新同步')
-      native.openMail().startSync(endpoint)
+      native.mail().startSync(endpoint)
     } catch (error) {
       if (generation !== this.dashboard?.generation) return
       this.submission = undefined

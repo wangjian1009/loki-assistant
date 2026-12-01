@@ -78,13 +78,13 @@ function fixture(initial = {}) {
           loadState() { return invoke(handle, 'load_state'); },
           async saveState(state) { invoke(handle, 'save_state', state); },
           watchStatus(send) { return watchStatus(handle, 'device', send); },
-          openMail() {
+          mail() {
             return {
               watchStatus(send) { return watchStatus(handle, 'mail', send); },
               startSync(endpoint) { invoke(handle, 'start_mail_sync', endpoint); }
             };
           },
-          openSlack() {
+          slack() {
             return {
               watchStatus(send) { return watchStatus(handle, 'slack', send); },
               markRead(endpoint, conversation, through, success, failure) {
@@ -94,7 +94,7 @@ function fixture(initial = {}) {
               }
             };
           },
-          openAlert() { return { watchStatus(send) { return watchStatus(handle, 'alert', send); } }; },
+          alert() { return { watchStatus(send) { return watchStatus(handle, 'alert', send); } }; },
           async shutdown() { invoke(handle, 'stop'); }
         };
       }
@@ -552,11 +552,11 @@ test('一次获取全部开放状态，手动同步复用托盘路径', async ()
   const progress = [];
   const slackUpdates = [];
   const nativeWorkspace = await workspace.open();
-  const mail = nativeWorkspace.openMail();
+  const mail = nativeWorkspace.mail();
   const subscription = mail.watchStatus(update => {
     if (update.activity?.sync) progress.push(update.activity.sync);
   });
-  const slackSubscription = nativeWorkspace.openSlack().watchStatus(update => slackUpdates.push(update.status));
+  const slackSubscription = nativeWorkspace.slack().watchStatus(update => slackUpdates.push(update.status));
   mail.startSync(id(1));
   subscription.cancel();
   slackSubscription.cancel();

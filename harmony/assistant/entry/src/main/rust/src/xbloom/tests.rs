@@ -72,7 +72,7 @@ fn old_cache_preserves_recipe_details_and_search_matches_individual_fields() {
 fn failed_pull_keeps_existing_cache_and_search_works_without_a_connection() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace();
-    let xbloom = workspace.open_xbloom(fixture.0.join("cofee")).unwrap();
+    let xbloom = workspace.xbloom(fixture.0.join("cofee")).unwrap();
     let id = iroh::SecretKey::generate().public();
     let path = xbloom.path(&id.to_string());
     save_json(
@@ -140,7 +140,7 @@ fn manual_brew(title: &str, brewed_at: u64) -> NewBrewLog {
 async fn brew_logs_keep_daily_files_and_independent_snapshots_across_reopening() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace();
-    let xbloom = workspace.open_xbloom(fixture.0.join("cofee")).unwrap();
+    let xbloom = workspace.xbloom(fixture.0.join("cofee")).unwrap();
     let snapshot = Snapshot::parse(json!({"api_version": "1", "recipes": [old_recipe()]})).unwrap();
     let recipe = snapshot.recipes.into_iter().next().unwrap();
     let mut used = recipe.data.parameters.clone();
@@ -191,7 +191,7 @@ async fn brew_logs_keep_daily_files_and_independent_snapshots_across_reopening()
     drop(xbloom);
     drop(workspace);
     let workspace = fixture.workspace();
-    let reopened = workspace.open_xbloom(fixture.0.join("cofee")).unwrap();
+    let reopened = workspace.xbloom(fixture.0.join("cofee")).unwrap();
     let recent = reopened.brew_logs(2).await.unwrap();
     assert_eq!(recent[0].id, latest.id);
     assert_eq!(recent[1].id, first.id);

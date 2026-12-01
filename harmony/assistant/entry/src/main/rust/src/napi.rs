@@ -141,17 +141,17 @@ impl Workspace {
     }
 
     #[napi]
-    pub fn open_xbloom(&self, directory: String) -> Result<Xbloom> {
+    pub fn xbloom(&self, directory: String) -> Result<Xbloom> {
         self.inner
-            .open_xbloom(directory.into())
+            .xbloom(directory.into())
             .map(|inner| Xbloom { inner })
             .map_err(Error::from_reason)
     }
 
     #[napi]
-    pub fn open_mail(&self) -> Mail {
+    pub fn mail(&self) -> Mail {
         Mail {
-            inner: self.inner.open_mail(),
+            inner: self.inner.mail(),
         }
     }
 
@@ -170,25 +170,25 @@ impl Workspace {
     }
 
     #[napi]
-    pub fn open_alert(&self) -> Alert {
+    pub fn alert(&self) -> Alert {
         Alert {
-            inner: self.inner.open_alert(),
+            inner: self.inner.alert(),
         }
     }
 
     #[napi]
-    pub fn open_slack(&self) -> Slack {
+    pub fn slack(&self) -> Slack {
         Slack {
-            inner: self.inner.open_slack(),
+            inner: self.inner.slack(),
         }
     }
 
     #[napi]
-    pub fn open_agent_shell(&self) -> AgentShell {
+    pub fn agent_shell(&self) -> AgentShell {
         AgentShell {
-            inner: Arc::new(self.inner.open_agent_shell()),
+            inner: Arc::new(self.inner.agent_shell()),
             attachments: self.agent_attachments.clone(),
-            conversations: self.inner.open_agent_conversations(),
+            conversations: self.inner.agent_conversations(),
         }
     }
 

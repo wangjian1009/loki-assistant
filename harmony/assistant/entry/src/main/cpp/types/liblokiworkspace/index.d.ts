@@ -352,13 +352,13 @@ export class Workspace {
   private constructor()
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
-  openXbloom(directory: string): Xbloom
-  openMail(): Mail
+  xbloom(directory: string): Xbloom
+  mail(): Mail
   download(): Download
   dy(): Dy
-  openAlert(): Alert
-  openSlack(): Slack
-  openAgentShell(): AgentShell
+  alert(): Alert
+  slack(): Slack
+  agentShell(): AgentShell
   loadState(): ApplicationData
   saveState(state: Object): Promise<void>
   setLocalNetworkAvailable(available: boolean): void

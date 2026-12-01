@@ -197,7 +197,7 @@ struct AgentViewer {
       await application.prepare()
       const workspace = await application.workspace.open()
       if (lifetime !== this.lifetime) return
-      if (!this.shell) this.shell = workspace.openAgentShell()
+      if (!this.shell) this.shell = workspace.agentShell()
       const subscription = await application.watchDevices((devices: ComputerDevice[]) => {
         if (lifetime !== this.lifetime) return
         const current = devices.find(device => device.active)

@@ -216,7 +216,7 @@ impl Workspace {
         self.proxy.set_local_network_available(available);
     }
 
-    pub fn open_xbloom(&self, directory: PathBuf) -> Result<Arc<Xbloom>, String> {
+    pub fn xbloom(&self, directory: PathBuf) -> Result<Arc<Xbloom>, String> {
         let mut module = self.xbloom.lock().unwrap();
         if let Some(xbloom) = module.as_ref() {
             if xbloom.directory() != directory {
@@ -229,7 +229,7 @@ impl Workspace {
         Ok(xbloom)
     }
 
-    pub fn open_mail(&self) -> Mail {
+    pub fn mail(&self) -> Mail {
         self.mail.clone()
     }
 
@@ -245,20 +245,20 @@ impl Workspace {
         Dy::new(self.proxy.clone())
     }
 
-    pub fn open_alert(&self) -> Alert {
+    pub fn alert(&self) -> Alert {
         Alert::new(self.proxy.clone())
     }
 
-    pub fn open_agent_shell(&self) -> AgentShell {
+    pub fn agent_shell(&self) -> AgentShell {
         AgentShell::new(self.proxy.clone())
     }
 
     #[cfg(target_env = "ohos")]
-    pub(crate) fn open_agent_conversations(&self) -> Arc<ConversationSubscriptions> {
+    pub(crate) fn agent_conversations(&self) -> Arc<ConversationSubscriptions> {
         self.agent_conversations.clone()
     }
 
-    pub fn open_slack(&self) -> loki_service_proxy::slack::Slack {
+    pub fn slack(&self) -> loki_service_proxy::slack::Slack {
         loki_service_proxy::slack::Slack::new(self.proxy.clone())
     }
 

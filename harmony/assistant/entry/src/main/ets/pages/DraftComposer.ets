@@ -301,7 +301,7 @@ struct DraftComposer {
       const endpointId = this.application.selectedEndpointId()
       if (!endpointId || (this.endpointId && endpointId !== this.endpointId)) throw new Error('电脑未连接')
       this.endpointId = endpointId
-      const shell = workspace.openAgentShell()
+      const shell = workspace.agentShell()
       if (this.targetSessionId === '__new__') {
         const sessionId = await this.createSession(shell, endpointId)
         this.selectSession({ id: sessionId, title: this.targetSessionTitle })
