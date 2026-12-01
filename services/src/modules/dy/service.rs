@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::body::Bytes;
 use iroh::EndpointId;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use super::{
     config,
+    playback::Playback,
     protocol::{Error, SearchPage},
     upstream::{Session, Upstream},
 };
@@ -23,6 +25,7 @@ use crate::{modules::config::service::ConfigService, process::Process};
 
 const THUMBNAIL_TTL: Duration = Duration::from_secs(30 * 60);
 const THUMBNAIL_LIMIT: usize = 512;
+const PLAYBACK_CREDENTIAL_REFRESH: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub(crate) struct DyService {
@@ -30,11 +33,13 @@ pub(crate) struct DyService {
     account: Process<Account>,
     image_jobs: Arc<Semaphore>,
     upstream: Upstream,
+    playback: Playback,
 }
 
 #[derive(Default)]
 struct Account {
     fingerprint: Option<[u8; 32]>,
+    credentials_checked: Option<Instant>,
     session: Option<Arc<Session>>,
     last_login_failure: Option<(Instant, Error)>,
     epoch: u64,
@@ -42,10 +47,10 @@ struct Account {
 }
 
 struct Thumbnail {
-    id: Uuid,
+    video_id: u64,
     peer: Option<EndpointId>,
     expires: Instant,
-    url: Url,
+    sources: Vec<Url>,
 }
 
 pub(super) struct Image {
@@ -54,12 +59,25 @@ pub(super) struct Image {
 }
 
 impl DyService {
+    #[cfg(test)]
+    pub(crate) async fn playback_fixture(
+        root: &std::path::Path,
+    ) -> (Self, Vec<u8>, tokio::task::JoinHandle<()>) {
+        let mut service = Self::new(Arc::new(config::tests::account_fixture(root)));
+        let (router, expected) = super::upstream::tests::playback_fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        service.upstream = Upstream::fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (service, expected, task)
+    }
+
     pub(crate) fn new(config: Arc<ConfigService>) -> Self {
         Self {
             config,
             account: Process::start(Account::default()),
             image_jobs: Arc::new(Semaphore::new(8)),
             upstream: Upstream::new(),
+            playback: Playback::new(),
         }
     }
 
@@ -158,15 +176,12 @@ impl DyService {
             .account
             .call(move |state| {
                 for item in &mut result.items {
-                    let url = item
-                        .thumbnail_url
-                        .take()
-                        .and_then(|url| Url::parse(&url).ok());
+                    let sources = std::mem::take(&mut item.thumbnail_sources);
                     if state.epoch == epoch
-                        && let Some(url) = url
+                        && !sources.is_empty()
+                        && let Ok(id) = item.id.parse()
                     {
-                        item.thumbnail_url =
-                            Some(format!("/dy/thumbnails/{}", state.insert(peer, url)));
+                        state.insert_thumbnail(peer, id, sources);
                     }
                 }
                 result
@@ -175,37 +190,101 @@ impl DyService {
     }
 
     pub(super) async fn media(&self, id: u64) -> Result<Url, Error> {
+        self.authorized_media(id).await.map(|(url, _)| url)
+    }
+
+    async fn authorized_media(&self, id: u64) -> Result<(Url, u64), Error> {
         self.authorized(|upstream, session| async move { upstream.media(&session, id).await })
             .await
-            .map(|(url, _)| url)
+    }
+
+    pub(super) async fn playlist(
+        &self,
+        peer: Option<EndpointId>,
+        id: u64,
+    ) -> Result<String, Error> {
+        let (url, epoch) = self.authorized_media(id).await?;
+        self.playback
+            .start(&self.upstream, url, peer, epoch, id)
+            .await
+    }
+
+    pub(super) async fn segment(
+        &self,
+        peer: Option<EndpointId>,
+        video_id: u64,
+        session_id: Uuid,
+        index: usize,
+    ) -> Result<Bytes, Error> {
+        let epoch = self
+            .account_lookup(Some(PLAYBACK_CREDENTIAL_REFRESH), |state| state.epoch)
+            .await;
+        self.playback
+            .segment(&self.upstream, peer, epoch, video_id, session_id, index)
+            .await
     }
 
     pub(super) async fn thumbnail(
         &self,
         peer: Option<EndpointId>,
-        id: Uuid,
+        id: u64,
     ) -> Result<Image, Error> {
-        let config = Arc::clone(&self.config);
-        let url = self
-            .account
-            .with(move |state| {
-                Box::pin(async move {
-                    let fingerprint = config::credentials(&config)
-                        .await
-                        .ok()
-                        .map(|(username, password)| credential_fingerprint(&username, &password));
-                    state.update_fingerprint(fingerprint);
-                    state.thumbnail(peer, id)
+        let cached = self
+            .account_lookup(None, move |state| state.thumbnail(peer, id))
+            .await;
+        let sources = if let Some(cached) = cached {
+            cached
+        } else {
+            let (sources, epoch) = self
+                .authorized(
+                    |upstream, session| async move { upstream.thumbnail(&session, id).await },
+                )
+                .await?;
+            let cached = sources.clone();
+            self.account
+                .call(move |state| {
+                    if state.epoch == epoch {
+                        state.insert_thumbnail(peer, id, cached);
+                    }
                 })
-            })
-            .await
-            .ok_or(Error::ThumbnailMissing)?;
+                .await;
+            sources
+        };
         let _permit = timeout(Duration::from_secs(5), self.image_jobs.acquire())
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::ThumbnailUpstream)?;
-        let (data, content_type) = self.upstream.image(url).await?;
+        let (data, content_type) = self.upstream.first_image(&sources).await?;
         Ok(Image { data, content_type })
+    }
+
+    async fn account_lookup<T: Send + 'static>(
+        &self,
+        reuse_for: Option<Duration>,
+        read: impl FnOnce(&mut Account) -> T + Send + 'static,
+    ) -> T {
+        let config = Arc::clone(&self.config);
+        self.account
+            .with(move |state| {
+                Box::pin(async move {
+                    if !reuse_for.is_some_and(|reuse_for| {
+                        state
+                            .credentials_checked
+                            .is_some_and(|checked| checked.elapsed() < reuse_for)
+                    }) {
+                        let fingerprint =
+                            config::credentials(&config)
+                                .await
+                                .ok()
+                                .map(|(username, password)| {
+                                    credential_fingerprint(&username, &password)
+                                });
+                        state.update_fingerprint(fingerprint);
+                    }
+                    read(state)
+                })
+            })
+            .await
     }
 }
 
@@ -219,6 +298,7 @@ fn credential_fingerprint(username: &str, password: &str) -> [u8; 32] {
 
 impl Account {
     fn update_fingerprint(&mut self, fingerprint: Option<[u8; 32]>) {
+        self.credentials_checked = Some(Instant::now());
         if self.fingerprint != fingerprint {
             self.fingerprint = fingerprint;
             self.session = None;
@@ -238,28 +318,28 @@ impl Account {
         }
     }
 
-    fn insert(&mut self, peer: Option<EndpointId>, url: Url) -> Uuid {
+    fn insert_thumbnail(&mut self, peer: Option<EndpointId>, video_id: u64, sources: Vec<Url>) {
         let now = Instant::now();
         self.prune(now);
+        self.thumbnails
+            .retain(|entry| entry.peer != peer || entry.video_id != video_id);
         if self.thumbnails.len() >= THUMBNAIL_LIMIT {
             self.thumbnails.pop_front();
         }
-        let id = Uuid::new_v4();
         self.thumbnails.push_back(Thumbnail {
-            id,
+            video_id,
             peer,
             expires: now + THUMBNAIL_TTL,
-            url,
+            sources,
         });
-        id
     }
 
-    fn thumbnail(&mut self, peer: Option<EndpointId>, id: Uuid) -> Option<Url> {
+    fn thumbnail(&mut self, peer: Option<EndpointId>, id: u64) -> Option<Vec<Url>> {
         self.prune(Instant::now());
         self.thumbnails
             .iter()
-            .find(|entry| entry.id == id && entry.peer == peer)
-            .map(|entry| entry.url.clone())
+            .find(|entry| entry.video_id == id && entry.peer == peer)
+            .map(|entry| entry.sources.clone())
     }
 }
 
@@ -328,8 +408,9 @@ mod tests {
         account.update_fingerprint(Some(credential_fingerprint("test", "first")));
         let peer = iroh::SecretKey::generate().public();
         let url = Url::parse("https://new2.qnlycc.cn/360.webp").unwrap();
-        let id = account.insert(Some(peer), url.clone());
-        assert_eq!(account.thumbnail(Some(peer), id), Some(url));
+        let id = 123;
+        account.insert_thumbnail(Some(peer), id, vec![url.clone()]);
+        assert_eq!(account.thumbnail(Some(peer), id), Some(vec![url]));
         assert!(account.thumbnail(None, id).is_none());
         account.update_fingerprint(Some(credential_fingerprint("test", "second")));
         assert!(account.thumbnail(Some(peer), id).is_none());
@@ -343,7 +424,8 @@ mod tests {
         };
         use tower::ServiceExt;
 
-        let service = DyService::new(Arc::new(ConfigService::from_registry()));
+        let fixture = tempfile::tempdir().unwrap();
+        let service = DyService::new(Arc::new(config::tests::fixture_config(fixture.path())));
         let router = service.router(crate::modules::download::DownloadService::new());
         let response = router
             .oneshot(

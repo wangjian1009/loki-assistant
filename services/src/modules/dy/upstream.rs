@@ -9,6 +9,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -20,6 +21,11 @@ const PAGE_SIZE: usize = 15;
 // APK 3.2.1 协议常量，仅用于上游请求封装。
 const PACKET_KEY: &[u8; 16] = b"tjJHooEeIYLszIUt";
 const PACKET_IV: &[u8; 16] = b"bleBrccsf7MZLG29";
+const IMAGE_KEY: &[u8; 16] = b"f5d965df75336270";
+const IMAGE_IV: &[u8; 16] = b"97b60394abc2fbe1";
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(8);
+const HLS_RETRY_DELAYS: &[u64] = &[100, 200, 300, 450, 600];
+const IMAGE_RETRY_DELAYS: &[u64] = &[200];
 const USER_AGENT: &str = "Dart/3.4 (dart:io)";
 
 #[derive(Clone, Debug)]
@@ -208,7 +214,20 @@ impl Upstream {
     }
 
     pub(super) async fn media(&self, session: &Session, id: u64) -> Result<Url, Error> {
-        let data = self
+        full_video_url(&self.detail(session, id).await?)
+    }
+
+    pub(super) async fn thumbnail(&self, session: &Session, id: u64) -> Result<Vec<Url>, Error> {
+        let row = self.detail(session, id).await?;
+        let sources = cover_urls(&row["cover_thumb_url"]);
+        if sources.is_empty() {
+            return Err(Error::ThumbnailMissing);
+        }
+        Ok(sources)
+    }
+
+    async fn detail(&self, session: &Session, id: u64) -> Result<Value, Error> {
+        let mut data = self
             .call(
                 "/api/mv/detail",
                 &session.device_id,
@@ -217,27 +236,114 @@ impl Upstream {
             )
             .await?
             .authenticated_data()?;
-        full_video_url(data.get("row").ok_or(Error::Upstream)?)
+        data.get_mut("row").map(Value::take).ok_or(Error::Upstream)
     }
 
-    pub(super) async fn image(&self, url: Url) -> Result<(Vec<u8>, &'static str), Error> {
-        let response = self
-            .http
-            .as_ref()
-            .ok_or(Error::ThumbnailUpstream)?
-            .get(url)
-            .send()
+    pub(super) async fn hls_bytes(&self, url: &Url, limit: usize) -> Result<Vec<u8>, Error> {
+        self.media_bytes(url, limit, "*/*", Error::Upstream, HLS_RETRY_DELAYS)
             .await
-            .map_err(|error| map_network(error, Error::ThumbnailUpstream))?;
-        let data = load_bytes(response, 2 * 1024 * 1024, Error::ThumbnailUpstream).await?;
-        let content_type = match image::guess_format(&data) {
-            Ok(image::ImageFormat::WebP) => "image/webp",
-            Ok(image::ImageFormat::Jpeg) => "image/jpeg",
-            Ok(image::ImageFormat::Png) => "image/png",
-            Ok(image::ImageFormat::Gif) => "image/gif",
-            _ => return Err(Error::ThumbnailUpstream),
+    }
+
+    async fn media_bytes(
+        &self,
+        url: &Url,
+        limit: usize,
+        accept: &'static str,
+        fallback: Error,
+        retries: &[u64],
+    ) -> Result<Vec<u8>, Error> {
+        #[cfg(test)]
+        let url = &self.fixture_url(url);
+        let client = self.http.as_ref().ok_or(fallback)?;
+        let request = || {
+            client
+                .get(url.clone())
+                .header(reqwest::header::ACCEPT, accept)
+                .send()
         };
+        timeout(MEDIA_TIMEOUT, async {
+            let mut retries = retries.iter();
+            let response = loop {
+                match request().await {
+                    Ok(response) => break response,
+                    Err(error) => {
+                        let retryable =
+                            !error.is_timeout() && (error.is_connect() || error.is_request());
+                        let Some(delay) = retries.next().filter(|_| retryable) else {
+                            return Err(map_network(error, fallback));
+                        };
+                        sleep(Duration::from_millis(*delay)).await;
+                    }
+                }
+            };
+            load_bytes(response, limit, fallback).await
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(base_url: String) -> Self {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Self {
+            http: Some(Client::new()),
+            base_url: Some(base_url),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixture_url(&self, url: &Url) -> Url {
+        self.base_url.as_ref().map_or_else(
+            || url.clone(),
+            |base| Url::parse(&format!("{base}{}", url.path())).unwrap(),
+        )
+    }
+
+    pub(super) async fn first_image(&self, urls: &[Url]) -> Result<(Vec<u8>, &'static str), Error> {
+        timeout(MEDIA_TIMEOUT, async {
+            let mut error = Error::ThumbnailMissing;
+            for url in urls {
+                match self.image(url).await {
+                    Ok(image) => return Ok(image),
+                    Err(reason) => error = reason,
+                }
+            }
+            Err(error)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn image(&self, url: &Url) -> Result<(Vec<u8>, &'static str), Error> {
+        let mut data = self
+            .media_bytes(
+                url,
+                2 * 1024 * 1024,
+                "image/webp,image/*,*/*;q=0.8",
+                Error::ThumbnailUpstream,
+                IMAGE_RETRY_DELAYS,
+            )
+            .await?;
+        if let Some(content_type) = image_type(&data) {
+            return Ok((data, content_type));
+        }
+        let plain = cbc::Decryptor::<Aes128>::new(IMAGE_KEY.into(), IMAGE_IV.into())
+            .decrypt_padded_mut::<Pkcs7>(&mut data)
+            .map_err(|_| Error::ThumbnailUpstream)?;
+        let content_type = image_type(plain).ok_or(Error::ThumbnailUpstream)?;
+        let length = plain.len();
+        data.truncate(length);
         Ok((data, content_type))
+    }
+}
+
+fn image_type(data: &[u8]) -> Option<&'static str> {
+    match image::guess_format(data).ok()? {
+        image::ImageFormat::WebP => Some("image/webp"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        _ => None,
     }
 }
 
@@ -326,7 +432,7 @@ fn search_page(data: &Value, page: u32) -> Result<SearchPage, Error> {
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned),
                 duration_seconds: row["duration"].as_u64(),
-                thumbnail_url: cover_url(&row["cover_thumb_url"]).map(|url| url.to_string()),
+                thumbnail_sources: cover_urls(&row["cover_thumb_url"]),
                 download_path: "/dy/download",
             })
         })
@@ -343,21 +449,31 @@ fn search_page(data: &Value, page: u32) -> Result<SearchPage, Error> {
     })
 }
 
-fn cover_url(value: &Value) -> Option<Url> {
+fn cover_urls(value: &Value) -> Vec<Url> {
     let decoded;
     let cover = if let Some(value) = value.as_str() {
         if let Some(url) = trusted_url(value, &[".qnlycc.cn"]) {
-            return Some(url);
+            return vec![url];
         }
-        decoded = serde_json::from_str::<Value>(value).ok()?;
+        let Ok(value) = serde_json::from_str::<Value>(value) else {
+            return Vec::new();
+        };
+        decoded = value;
         &decoded
     } else {
         value
     };
-    ["360", "720", "ori"]
-        .into_iter()
-        .filter_map(|size| cover[size].as_str())
-        .find_map(|value| trusted_url(value, &[".qnlycc.cn"]))
+    let mut urls = Vec::new();
+    for size in ["360", "720", "ori"] {
+        if let Some(url) = cover[size]
+            .as_str()
+            .and_then(|value| trusted_url(value, &[".qnlycc.cn"]))
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
 fn full_video_url(row: &Value) -> Result<Url, Error> {
@@ -379,7 +495,11 @@ fn full_video_url(row: &Value) -> Result<Url, Error> {
             && Some(*url) != preview["url_265"].as_str()
     })
     .ok_or(Error::DownloadForbidden)?;
-    trusted_url(complete, &[".tjyyjk.cn", ".qnlycc.cn"]).ok_or(Error::Upstream)
+    media_url(complete).ok_or(Error::Upstream)
+}
+
+pub(super) fn media_url(value: &str) -> Option<Url> {
+    trusted_url(value, &[".tjyyjk.cn", ".qnlycc.cn"])
 }
 
 fn trusted_url(value: &str, domains: &[&str]) -> Option<Url> {
@@ -394,12 +514,78 @@ fn trusted_url(value: &str, domains: &[&str]) -> Option<Url> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::{Json, Router, extract::State, http::Uri, routing::post};
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::Uri,
+        routing::{get, post},
+    };
 
     use super::*;
+
+    #[tokio::test]
+    async fn hls_retries_after_early_connection_failures() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (connection, _) = listener.accept().await.unwrap();
+                drop(connection);
+            }
+            let router = Router::new().route("/segment.ts", get(|| async { "segment" }));
+            axum::serve(listener, router).await.unwrap();
+        });
+        let upstream = Upstream::fixture(format!("http://{address}"));
+        let url = Url::parse("https://media.tjyyjk.cn/segment.ts").unwrap();
+        assert_eq!(upstream.hls_bytes(&url, 16).await.unwrap(), b"segment");
+        server.abort();
+    }
+
+    pub(in crate::modules::dy) fn playback_fixture() -> (Router, Vec<u8>) {
+        async fn api(uri: Uri) -> Json<Value> {
+            let response = match uri.path() {
+                "/api/users/login" => json!({"status":1,"data":{"token":"fixture-token"}}),
+                "/api/search/mv" => json!({"status":1,"isLogin":true,"data":{"list":[{
+                    "id":123,"title":"测试视频",
+                    "cover_thumb_url":{"360":"https://media.qnlycc.cn/cover.gif"}
+                }]}}),
+                _ => json!({"status":1,"isLogin":true,"data":{"row":{
+                    "video_sources":{"url_264":"https://media.tjyyjk.cn/full.m3u8"},
+                    "cover_thumb_url":"https://media.qnlycc.cn/cover.gif"
+                }}}),
+            };
+            let raw = serde_json::to_vec(&response).unwrap();
+            let packet = encode_packet(&raw, 0);
+            let data = packet
+                .split('&')
+                .find_map(|value| value.strip_prefix("data="))
+                .unwrap();
+            Json(json!({"errcode":0,"data":data}))
+        }
+
+        const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:15\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:4.0,\nsegment.ts\n#EXT-X-ENDLIST\n";
+        const KEY: [u8; 16] = [3; 16];
+        let mut packet = [1; 188];
+        packet[0] = 0x47;
+        let expected = packet.repeat(3000);
+        let encrypted =
+            cbc::Encryptor::<Aes128>::new((&KEY).into(), (&15u128.to_be_bytes()).into())
+                .encrypt_padded_vec_mut::<Pkcs7>(&expected);
+        let cover = cbc::Encryptor::<Aes128>::new(IMAGE_KEY.into(), IMAGE_IV.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(b"GIF89a");
+        let router = Router::new()
+            .route("/api/users/login", post(api))
+            .route("/api/search/mv", post(api))
+            .route("/api/mv/detail", post(api))
+            .route("/full.m3u8", get(|| async { PLAYLIST }))
+            .route("/cover.gif", get(move || async move { cover }))
+            .route("/key", get(|| async { KEY.to_vec() }))
+            .route("/segment.ts", get(move || async move { encrypted }));
+        (router, expected)
+    }
 
     #[tokio::test]
     async fn logs_in_and_searches_through_the_authenticated_upstream_protocol() {
@@ -474,8 +660,15 @@ mod tests {
         assert_eq!(page.items[0].id, "123");
         assert_eq!(page.items[0].download_path, "/dy/download");
         assert_eq!(
-            page.items[0].thumbnail_url.as_deref(),
-            Some("https://new2.qnlycc.cn/360.webp")
+            page.items[0]
+                .thumbnail_sources
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "https://new2.qnlycc.cn/360.webp",
+                "https://new2.qnlycc.cn/original.webp"
+            ]
         );
         assert_eq!(
             upstream.media(&session, 123).await.unwrap().path(),
@@ -496,7 +689,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(response.authenticated_data(), Err(Error::AuthRequired));
-        assert!(cover_url(&json!("https://new2.qnlycc.cn.evil.example/a.webp")).is_none());
+        assert!(cover_urls(&json!("https://new2.qnlycc.cn.evil.example/a.webp")).is_empty());
         let preview = "https://media.tjyyjk.cn/preview.m3u8";
         let row = json!({
             "preview_sources":{"url_264":preview},

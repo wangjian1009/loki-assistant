@@ -2,17 +2,20 @@
 
 * 范围
 
-本文定义 HarmonyOS 助理中 Dy 入口使用的 HTTP 契约。手机通过现有 Network 绑定连接调用电脑上的 services。services 持有 Dy 账号会话，直接请求上游搜索和视频详情，并代理封面下载。部署时无需安装 ~dy~ 命令行。本机接口使用 loopback，手机接口声明 ~access = "paired"~ 。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]]
+本文定义 Dy 的 HTTP 契约。手机通过现有 Network 绑定连接调用电脑上的 services。services 持有 Dy 账号会话，直接请求上游搜索、视频详情、封面和 HLS 数据。部署时无需安装 ~dy~ 命令行。本机接口使用 loopback，手机接口声明 ~access = "paired"~ 。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]]
 
-在 HarmonyOS 助理主应用的「设置 → 应用程序」中打开 Dy。用户在电脑配置中心保存账号后，即可在手机搜索和下载。视频先写入手机应用目录，完成后可用系统文件选择器导出。 [[file:../design/harmony/dy.fig][手机界面]]
+在 HarmonyOS 助理主应用的「设置 → 应用程序」中打开 Dy。用户在电脑配置中心保存账号后，即可在手机搜索、播放和下载。下载的视频先写入手机应用目录，完成后可用系统文件选择器导出。 [[file:../design/harmony/dy.fig][手机界面]]
 
 * 路由
 
 | 方法与路径 | 访问范围 | 成功响应 |
 |-----------+----------+----------|
 | ~GET /dy/search?q=旅行&page=1~ | 本机、已配对手机 | ~200~ ，一页视频 |
-| ~GET /dy/thumbnails/{id}~ | 本机、已配对手机 | ~200~ ，缩略图 |
-| ~POST /dy/download~ | 本机、已配对手机 | ~202~ ，返回通用下载任务 ID 和经过授权的完整视频 HTTPS 地址 |
+| ~GET /dy/media/{id}/thumb~ | 本机、已配对手机 | ~200~ ，缩略图 |
+| ~GET /dy/media/{id}/watch~ | 本机 | ~200~ ，播放页 |
+| ~GET /dy/media/{id}/index.m3u8~ | 本机、已配对手机 | ~200~ ，HLS 播放列表 |
+| ~GET /dy/media/{id}/sessions/{session_id}/segments/{index}.ts~ | 本机、已配对手机 | ~200~ 或 ~206~ ，已解密分片 |
+| ~POST /dy/download~ | 本机、已配对手机 | ~202~ ，返回通用下载任务 ID |
 
 有 JSON 响应体的成功响应包含字符串 ~api_version~ ，值为 ~"1"~ 。各接口沿用 services 的版本化错误外壳。
 
@@ -31,20 +34,19 @@
       "title": "视频标题",
       "author": "作者",
       "duration_seconds": 95,
-      "thumbnail_url": "/dy/thumbnails/5a3d6560-a5cf-4efc-b2ea-001c807237bd",
       "download_path": "/dy/download"
     }
   ]
 }
 #+end_src
 
-~id~ 是字符串。缺失的作者、时长或缩略图地址使用 ~null~ 。有封面时， ~thumbnail_url~ 是 services 分配的相对路径。手机从同一台电脑的配对连接发起图片请求，并可在封面失败时保留对应的视频结果。 ~download_path~ 指向下载发起接口，客户端将当前视频的 ~id~ 作为请求参数。
+~id~ 是十进制字符串。缺失的作者或时长使用 ~null~ 。手机通过同一台电脑的配对连接按 ~id~ 请求 ~/dy/media/{id}/thumb~ 。封面获取失败时，可继续显示对应的视频结果。 ~download_path~ 指向下载发起接口，客户端将当前视频的 ~id~ 作为请求参数。
 
 * 缩略图
 
-~GET /dy/thumbnails/{id}~ 接收搜索结果分配的 UUID，使用与搜索相同的访问身份。services 在有限期内保留 UUID 与上游地址的对应关系，优先使用上游 360 像素封面。过期或不存在时返回 ~404~ ，客户端可重新搜索取得新引用。
+~GET /dy/media/{id}/thumb~ 使用与播放相同的视频 ID。services 优先使用同一调用方的搜索封面，缓存缺失或过期时通过已授权的视频详情获取封面。services 先请求 360 像素封面，失败时依次尝试同一视频的 720 像素封面和原图。视频详情缺少有效封面时返回 ~404 dy-thumbnail-not-found~ 。
 
-本机 HTTP 默认返回原始图片字节与实际 ~Content-Type~ 。已配对手机使用现有 JSON 转发，services 返回以下结构，手机解码 ~data_base64~ 后渲染图片。单张图片上限 2 MiB，以便编码后的响应满足 Network 4 MiB 的 JSON 限制。
+上游 CDN 的 ~Content-Type~ 可能和图片实际格式不同。services 解密加密的封面，根据结果中的图片格式设置 MIME。本机 HTTP 返回图片字节和实际 ~Content-Type~ 。已配对手机使用现有 JSON 转发，services 返回以下结构，手机解码 ~data_base64~ 后渲染图片。单张图片上限 2 MiB，以便编码后的响应满足 Network 4 MiB 的 JSON 限制。
 
 #+begin_src json
 {
@@ -58,25 +60,34 @@
 
 配置中心注册模块 ~dy~ 。 ~username~ 和 ~password~ 均使用 ~Password~ 类型，共用 ~pass~ 条目 ~loki-assistant/dy/account.gpg~ 。第一行保存密码，后续的 ~login: xxxx~ 行保存用户名。本机通过现有配置中心界面或 ~/config/password/dy/{key}~ 分别读取和更新两个字段。普通配置查询只显示是否已设置。 [[file:config-module.org::*结构中的密码字段][配置中心密码字段]]
 
-账号设置生效后供下一次业务请求使用。services 启动时只注册模块和配置，收到搜索或需要访问上游的下载任务时才检查会话。首次请求没有会话时，用当前配置直接登录上游。会话过期或被拒绝时，由 services 刷新一次并重试本次上游操作一次。同一组凭据的并发请求共享一次登录。任一凭据变化后，下一次业务请求使用新凭据，并丢弃旧会话及旧会话下的缩略图引用。手机处理搜索、图片和下载响应即可。
+services 启动时注册模块和配置，收到业务请求后按需登录上游。会话过期或被拒绝时，services 刷新一次并重试本次上游操作。同一组凭据的并发请求共享一次登录。搜索、封面、播放列表和下载入口读取当前凭据。分片请求每隔 15 秒重新检查凭据。发现凭据变化时，services 丢弃旧账号及其封面缓存，旧账号创建的播放会话随即失效。
+
+* 视频播放
+
+在同一台电脑上，Safari 可打开 ~http://127.0.0.1:47321/dy/media/123456/watch~ 。VLC 或 IINA 可打开 ~http://127.0.0.1:47321/dy/media/123456/index.m3u8~ 。将示例 ID 替换为搜索结果中的正整数 ~id~ 。播放页使用浏览器原生 HLS，播放 HTTP 路由允许本机地址栏访问和同源加载。
+
+~watch~ 使用 ~/dy/media/{id}/thumb~ 作为播放器封面。 ~index.m3u8~ 选择当前 Dy 账号有权读取的完整视频，与下载接口使用相同的权限校验。播放列表为 MPEG-TS 点播列表，services 处理可选的 AES-128 加密，按列表中的媒体序列或显式 IV 解密。返回的列表包含本服务的分片路径。
+
+本机 ~index.m3u8~ 返回 ~application/vnd.apple.mpegurl~ ，配对通道返回 ~api_version~ 和 ~playlist~ 。本机分片返回 ~video/mp2t~ ，支持单段 HTTP ~Range~ 。配对设备按 ~offset~ 和 ~length~ 请求分片中的字节区间。 ~offset~ 默认为 0， ~length~ 默认为 524288，允许 1 到 524288，最后一块可短于请求长度。
+
+配对分片响应包含 ~api_version~ 、 ~data_base64~ 、 ~total_bytes~ 和 ~offset~ 。 ~total_bytes~ 是整个分片解密后的字节数， ~offset~ 是本次返回的起始位置。HarmonyOS 通过 iroh 配对通道取得列表和分片，以手机 loopback HTTP 将数据交给播放器。
+
+分片路径中的 ~session_id~ 是播放会话 UUID， ~index~ 从 0 开始。会话绑定创建时的视频和访问身份，连续 2 分钟未请求分片时回收。会话失效、访问身份不匹配或分片不存在时返回 ~404 dy-playback-not-found~ 。服务端最多保留 32 个播放会话、4 个并发 HLS 上游请求和 48 MiB 的已解密分片内存缓存。每个上游分片至多 16 MiB。
+
+同一会话顺序读取尚未缓存的上游分片，以复用已建立的 CDN 连接。读取加密分片前先获取密钥。连接建立或请求发送失败时，services 在总超时内重试上游 GET。
 
 * 发起视频下载
 
-~POST /dy/download~ 接收 ~{"id":"123456"}~ 。Dy 用当前账号会话查询视频详情并校验完整视频的下载权限，然后向通用下载模块注册媒体数据源，流式输出 MP4。接受后返回 ~202 Accepted~ 、 ~download_id~ 和当前授权的源地址 ~source_url~ 。同一调用方对同一视频已有活动下载时返回原任务 ID。
+~POST /dy/download~ 接收 ~{"id":"123456"}~ 。Dy 用当前账号会话查询视频详情并校验完整视频的下载权限，然后向通用下载模块注册媒体数据源，流式输出 MP4。接受后返回 ~202 Accepted~ 和 ~download_id~ 。同一调用方对同一视频已有活动下载时返回原任务 ID。
 
 #+begin_src json
 {
   "api_version": "1",
-  "download_id": "5a3d6560-a5cf-4efc-b2ea-001c807237bd",
-  "source_url": "https://media.tjyyjk.cn/full.m3u8"
+  "download_id": "5a3d6560-a5cf-4efc-b2ea-001c807237bd"
 }
 #+end_src
 
 手机 Dy 业务将 ~download_id~ 和本地目标路径交给核心层的 ~workspace.download().downloadToFile(...)~ ，使用回调展示下载进度和结果。核心层逐块取回数据，写入后在请求下一块时确认，电脑上的通用下载模块立即释放已确认块。最终确认成功后，核心层发布本地文件。连续 2 分钟无有效取块请求的任务由服务端清理。 [[file:download-transfer.org::*HarmonyOS 核心下载模块][手机核心下载接口]]
-
-* 手机直连视频源
-
-通用下载返回 ~download-source-failed~ 时，手机可使用本次下载发起响应中的 ~source_url~ 连接媒体源。services 在发起下载时校验完整视频的下载权限和 HTTPS 主机，并设置 ~Cache-Control: no-store~ 。源地址可包含上游签名，客户端仅在本次下载期间保留，不写入日志或持久化。Dy 的登录、会话续期和完整视频权限校验由 services 完成。
 
 * 主要错误
 
@@ -84,12 +95,16 @@
 |------+-----+------|
 | 400 | ~invalid-request~ | 请求参数或 JSON 无效 |
 | 403 | ~dy-download-forbidden~ | 当前会话缺少完整视频下载权限 |
-| 404 | ~dy-thumbnail-not-found~ | 缩略图引用已过期或不可用 |
+| 404 | ~dy-thumbnail-not-found~ | 视频详情无可用封面 |
+| 404 | ~dy-playback-not-found~ | 播放会话或分片不可用 |
+| 416 | ~dy-range-not-satisfiable~ | 请求的数据范围超出分片长度 |
 | 429 | ~download-concurrency-limit~ | 通用下载模块已达到并发任务上限 |
 | 502 | ~dy-login-rejected~ | 上游拒绝配置中的账号凭据 |
 | 502 | ~dy-thumbnail-unavailable~ | 上游图片获取失败或返回格式无效 |
 | 502 | ~dy-upstream-error~ | 上游搜索、账号或媒体响应无效 |
+| 502 | ~dy-playback-unsupported~ | 上游 HLS 格式无法播放 |
 | 503 | ~dy-config-required~ | 电脑上的 Dy 用户名或密码缺失 |
+| 503 | ~dy-playback-busy~ | 播放服务暂时达到会话或并发上限 |
 | 504 | ~dy-timeout~ | 上游操作超时 |
 
 任务建立后的通用下载错误由 ~/downloads~ 返回。 [[file:download-transfer.org][通用下载模块协议]]

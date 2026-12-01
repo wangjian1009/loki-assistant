@@ -17,7 +17,7 @@ fn metadata() -> ConfigModuleMetadata {
     ConfigModuleMetadata {
         id: MODULE.into(),
         name: "Dy".into(),
-        description: "设置电脑服务用于搜索和下载的 Dy 账号。".into(),
+        description: "设置电脑服务用于搜索、播放和下载的 Dy 账号。".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         items: vec![
             item(
@@ -84,7 +84,7 @@ fn map_error(error: ConfigServiceError) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{fs, sync::Arc, time::Duration};
 
     use axum::{
@@ -115,8 +115,10 @@ mod tests {
             Box::pin(async move {
                 let stdout = if args.iter().any(|arg| arg == "--show-only-session-key") {
                     b"[GNUPG:] SESSION_KEY 9:1111\n".to_vec()
+                } else if let Some(input) = input {
+                    input.to_vec()
                 } else {
-                    input.unwrap().to_vec()
+                    fs::read(args.last().unwrap()).unwrap()
                 };
                 Ok(CommandOutput {
                     status: Some(0),
@@ -126,20 +128,31 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn username_and_password_writes_preserve_the_other_lines() {
-        let fixture = tempfile::tempdir().unwrap();
-        let entry = fixture.path().join(ACCOUNT_ENTRY);
-        fs::create_dir_all(entry.parent().unwrap()).unwrap();
-        fs::write(&entry, "old-password\nlogin: old-user\nnotes: keep\n").unwrap();
-        let mut environment = PasswordEnvironment::new("fixture".into(), fixture.path().into());
+    pub(in crate::modules::dy) fn fixture_config(root: &std::path::Path) -> ConfigService {
+        let mut environment = PasswordEnvironment::new("fixture".into(), root.into());
         environment.recipients = vec!["fixture".into()];
         let passwords = Arc::new(PasswordService::with_fixture_runner(
             Some(environment),
             Arc::new(FixtureRunner),
             Duration::from_secs(1),
         ));
-        let config = ConfigService::from_registry().with_password_service(passwords);
+        ConfigService::from_registry().with_password_service(passwords)
+    }
+
+    pub(in crate::modules::dy) fn account_fixture(root: &std::path::Path) -> ConfigService {
+        let entry = root.join(ACCOUNT_ENTRY);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, "fixture-password\nlogin: fixture-user\n").unwrap();
+        fixture_config(root)
+    }
+
+    #[tokio::test]
+    async fn username_and_password_writes_preserve_the_other_lines() {
+        let fixture = tempfile::tempdir().unwrap();
+        let entry = fixture.path().join(ACCOUNT_ENTRY);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "old-password\nlogin: old-user\nnotes: keep\n").unwrap();
+        let config = fixture_config(fixture.path());
         let app = Module::from_service(config.clone()).router();
         for (key, value) in [(USERNAME, "new-user"), (PASSWORD, "new-password")] {
             let request = Request::put(format!("/config/password/dy/{key}"))

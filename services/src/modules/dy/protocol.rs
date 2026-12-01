@@ -39,7 +39,8 @@ pub(super) struct Video {
     pub title: String,
     pub author: Option<String>,
     pub duration_seconds: Option<u64>,
-    pub thumbnail_url: Option<String>,
+    #[serde(skip)]
+    pub thumbnail_sources: Vec<reqwest::Url>,
     pub download_path: &'static str,
 }
 
@@ -52,13 +53,30 @@ pub(super) struct Download {
 #[derive(Serialize)]
 pub(super) struct Accepted {
     pub download_id: Uuid,
-    pub source_url: String,
 }
 
 #[derive(Serialize)]
 pub(super) struct EncodedImage {
     pub content_type: &'static str,
     pub data_base64: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct PlaylistReply {
+    pub playlist: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SegmentQuery {
+    pub offset: Option<usize>,
+    pub length: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct SegmentReply {
+    pub data_base64: String,
+    pub total_bytes: usize,
+    pub offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +89,9 @@ pub(super) enum Error {
     Upstream,
     ThumbnailMissing,
     ThumbnailUpstream,
+    PlaybackMissing,
+    PlaybackBusy,
+    PlaybackUnsupported,
 }
 
 pub(super) fn valid_id(value: &str) -> bool {

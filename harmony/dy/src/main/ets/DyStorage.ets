@@ -224,8 +224,8 @@ export class DyStorage {
       if (info.id !== id || typeof info.title !== 'string' ||
         !Number.isSafeInteger(info.downloaded_at) || info.downloaded_at <= 0) return undefined
       const thumbnail = directory + '/thumbnail.jpg'
-      return { video: { id, title: info.title, author: info.author, duration_seconds: info.duration_seconds,
-        thumbnail_url: null }, path, thumbnailPath: stat(thumbnail)?.isFile() ? thumbnail : undefined,
+      return { video: { id, title: info.title, author: info.author, duration_seconds: info.duration_seconds },
+        path, thumbnailPath: stat(thumbnail)?.isFile() ? thumbnail : undefined,
         kept, downloadedAt: info.downloaded_at }
     } catch (_) {
       return undefined
@@ -236,7 +236,7 @@ export class DyStorage {
     const path = this.root + '/' + id + '.mp4'
     const entry = stat(path)
     if (!entry?.isFile() || entry.size === 0) return undefined
-    return { video: { id, title: '', author: null, duration_seconds: null, thumbnail_url: null },
+    return { video: { id, title: '', author: null, duration_seconds: null },
       path, kept: true, downloadedAt: entry.mtime * 1000 }
   }
 

@@ -14,8 +14,6 @@ pub use workspace::{Workspace, WorkspaceOptions};
 #[cfg(target_env = "ohos")]
 mod agent_shell_attachments;
 #[cfg(target_env = "ohos")]
-mod dy_local_download;
-#[cfg(target_env = "ohos")]
 mod napi;
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
     download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
-    dy::Dy as RustDy,
+    dy::{Dy as RustDy, Playback as RustDyPlayback},
 };
 use napi_derive_ohos::napi;
 use napi_ohos::{
@@ -19,7 +19,6 @@ use crate::{
     agent_conversations::{ConversationObserver, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
-    dy_local_download::DyLocalDownload,
     health::{Health as RustHealth, HealthStepHistory, HealthStepTotal},
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
@@ -515,20 +514,35 @@ pub struct Dy {
 }
 
 #[napi]
-pub struct DyLocalDownloadHandle {
-    inner: DyLocalDownload,
+pub struct DyPlayback {
+    inner: RustDyPlayback,
 }
 
 #[napi]
-impl DyLocalDownloadHandle {
+impl DyPlayback {
     #[napi]
-    pub fn cancel(&self) {
-        self.inner.cancel();
+    pub fn url(&self) -> String {
+        self.inner.url().to_owned()
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.inner.close();
     }
 }
 
 #[napi]
 impl Dy {
+    #[napi]
+    pub async fn open_playback(&self, endpoint_id: String, video_id: String) -> Result<DyPlayback> {
+        let inner = self
+            .inner
+            .open_playback(&endpoint_id, &video_id)
+            .await
+            .map_err(|error| Error::from_reason(error.to_string()))?;
+        Ok(DyPlayback { inner })
+    }
+
     #[napi(
         ts_args_type = "endpointId: string, query: string, page: number, onSuccess: (page: DySearchPage) => void, onError: (error: ResponsError) => void"
     )]
@@ -549,12 +563,12 @@ impl Dy {
     }
 
     #[napi(
-        ts_args_type = "endpointId: string, path: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void"
+        ts_args_type = "endpointId: string, videoId: string, onSuccess: (image: Uint8Array) => void, onError: (error: ResponsError) => void"
     )]
     pub fn thumbnail(
         &self,
         endpoint_id: String,
-        path: String,
+        video_id: String,
         on_success: Function<'_, Uint8Array, ()>,
         on_error: Function<'_, Value, ()>,
     ) -> Result<()> {
@@ -570,7 +584,7 @@ impl Dy {
             .build()?;
         let dy = self.inner.clone();
         spawn(async move {
-            match dy.thumbnail(&endpoint_id, &path).await {
+            match dy.thumbnail(&endpoint_id, &video_id).await {
                 Ok(bytes) => {
                     on_success.call(Uint8Array::new(bytes), NonBlocking);
                 }
@@ -601,49 +615,6 @@ impl Dy {
             on_success,
             on_error,
         )
-    }
-
-    #[napi(
-        ts_args_type = "sourceUrl: string, destination: string, durationSeconds: number, onSuccess: (file: DownloadedFile) => void, onError: (error: DyLocalDownloadError) => void"
-    )]
-    pub fn download_locally(
-        &self,
-        source_url: String,
-        destination: String,
-        duration_seconds: u32,
-        on_success: Function<'_, Value, ()>,
-        on_error: Function<'_, Value, ()>,
-    ) -> Result<DyLocalDownloadHandle> {
-        let on_success = on_success
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .weak::<true>()
-            .build()?;
-        let on_error = on_error
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .weak::<true>()
-            .build()?;
-        let download = DyLocalDownload::default();
-        let task = download.clone();
-        spawn(async move {
-            match task
-                .download_to_file(source_url, destination.into(), duration_seconds)
-                .await
-            {
-                Ok(file) => {
-                    if let Ok(value) = js_value(file) {
-                        on_success.call(value, NonBlocking);
-                    }
-                }
-                Err(error) => {
-                    if let Ok(value) = js_value(error) {
-                        on_error.call(value, NonBlocking);
-                    }
-                }
-            }
-        });
-        Ok(DyLocalDownloadHandle { inner: download })
     }
 }
 

@@ -1398,6 +1398,7 @@ name = "loki-service-proxy"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",

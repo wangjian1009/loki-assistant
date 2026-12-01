@@ -198,9 +198,9 @@ impl SseEvent for SyncEvent {
 
 ~POST /xbloom/sync~ 属于 ~xbloom~ 模块，声明 ~access = "paired"~ 。手机通过 Network 提交待同步配方和冲煮日志，再用服务返回的快照更新本地副本。Emacs 维护 Org 配方及版本校验，services 维护按 UUID 去重的冲煮日志。 [[file:control-center-services.org::*手机同步][xBloom 同步协议]]
 
-** Dy 搜索、缩略图和下载
+** Dy 搜索、缩略图、播放和下载
 
-~dy~ 注册搜索、缩略图和下载发起接口，声明 ~access = "paired"~ 。services 按需读取本机配置并登录 Dy。搜索结果指向下载发起接口，下载响应包含通用下载标识和经 services 授权的完整视频直连地址。 [[file:dy-http-interface.org][Dy 服务协议]]
+~dy~ 注册搜索、缩略图、HLS 播放列表、分片和下载发起接口，声明 ~access = "paired"~ 。 ~GET /dy/media/{id}/watch~ 提供本机播放页，声明 ~access = "local"~ 。services 按需读取本机配置并登录 Dy。HLS 会话按本机或绑定设备身份隔离，媒体分片由 Dy 解密。本机 HTTP 返回原生媒体响应，配对通道使用 JSON。下载响应包含通用下载标识。 [[file:dy-http-interface.org][Dy 服务协议]]
 
 ** 通用分块下载
 

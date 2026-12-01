@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::Method;
@@ -10,6 +10,9 @@ use crate::{
     network::{QueryParameter, ServiceRequest},
     service_proxy::ServiceProxy,
 };
+
+mod playback;
+pub use playback::Playback;
 
 #[derive(Clone)]
 pub struct Dy {
@@ -29,14 +32,12 @@ pub struct Video {
     pub title: String,
     pub author: Option<String>,
     pub duration_seconds: Option<u64>,
-    pub thumbnail_url: Option<String>,
     pub download_path: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct DownloadTicket {
     pub download_id: Uuid,
-    pub source_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -71,17 +72,14 @@ impl Dy {
         Ok(self.proxy.request(generation, request).await?.data)
     }
 
-    pub async fn thumbnail(&self, endpoint: &str, path: &str) -> Result<Vec<u8>, ResponsError> {
-        let id = path
-            .strip_prefix("/dy/thumbnails/")
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .ok_or(InvalidRequestReason::InvalidPath)?;
+    pub async fn thumbnail(&self, endpoint: &str, id: &str) -> Result<Vec<u8>, ResponsError> {
+        let video = parse_video_id(id).ok_or(InvalidRequestReason::InvalidPath)?;
         let generation = self.proxy.bound_generation(endpoint)?;
         let result = self
             .proxy
             .request::<Thumbnail>(
                 generation,
-                ServiceRequest::get(format!("/dy/thumbnails/{id}")),
+                ServiceRequest::get(format!("/dy/media/{video}/thumb")),
             )
             .await?
             .data;
@@ -115,4 +113,10 @@ impl Dy {
         };
         Ok(self.proxy.request(generation, request).await?.data)
     }
+}
+
+fn parse_video_id(id: &str) -> Option<NonZeroU64> {
+    id.parse::<NonZeroU64>()
+        .ok()
+        .filter(|value| value.to_string() == id)
 }

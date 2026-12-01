@@ -20,7 +20,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 
@@ -28,7 +27,6 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 loki-org-parser = { path = "../../../../../../library/org-parser" }
 napi-ohos = { version = "=1.2.0", features = ["serde-json", "tokio_rt"] }
 napi-derive-ohos = "=1.2.0"
-tempfile = "3"
 
 [build-dependencies]
 napi-build-ohos = "=1.2.0"

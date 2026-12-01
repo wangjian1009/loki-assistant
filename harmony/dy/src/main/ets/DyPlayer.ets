@@ -52,8 +52,12 @@ export struct DyPlayer {
         }
       })
       player.on('error', () => { this.fail() })
-      this.file = fileIo.openSync(this.path, fileIo.OpenMode.READ_ONLY)
-      player.fdSrc = { fd: this.file.fd, offset: 0, length: fileIo.statSync(this.file.fd).size }
+      if (this.path.startsWith('http://127.0.0.1:')) {
+        await player.setMediaSource(media.createMediaSourceWithUrl(this.path))
+      } else {
+        this.file = fileIo.openSync(this.path, fileIo.OpenMode.READ_ONLY)
+        player.fdSrc = { fd: this.file.fd, offset: 0, length: fileIo.statSync(this.file.fd).size }
+      }
     } catch (_) {
       this.fail()
     }

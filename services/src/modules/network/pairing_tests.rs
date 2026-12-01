@@ -431,6 +431,9 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         ),
     );
     let downloads = crate::modules::download::DownloadService::new();
+    let dy_root = tempfile::tempdir().unwrap();
+    let (dy, dy_segment, dy_upstream) =
+        crate::modules::dy::DyService::playback_fixture(dy_root.path()).await;
     let service = Arc::new(NetworkService::new(
         fixture.stored_config(),
         Arc::new(IrohRelayRegistrar::new()),
@@ -471,6 +474,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         .router()
         .merge(crate::modules::discover::Module::new().router())
         .merge(downloads.router())
+        .merge(dy.router(downloads.clone()))
         .merge(fixture.status.router())
         .merge(crate::modules::mail::relay_test_sync_router())
         .merge(crate::modules::password::Module::new(None).router())
@@ -772,6 +776,8 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         &mobile_path,
     )
     .await;
+    check_bound_dy_playback(&workspace, &restored.data, &dy_segment).await;
+    dy_upstream.abort();
     let debug_address = workspace.start_http_server(0).unwrap();
     let (status, body) = mobile_http(debug_address, "/service/network/session").await;
     assert_eq!(status, 200);
@@ -961,6 +967,95 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     service.shutdown().await;
     phone.close().await.unwrap();
     relay.shutdown().await.unwrap();
+}
+
+async fn check_bound_dy_playback(
+    workspace: &loki_mobile_network::Workspace,
+    session: &Value,
+    expected: &[u8],
+) {
+    use loki_mobile_network::network::ServiceRequest;
+
+    let network = workspace.network();
+    let endpoint = session["endpoint_id"].as_str().unwrap();
+    let denied = channel_request(network.clone(), ServiceRequest::get("/dy/media/123/watch")).await;
+    assert!(denied.is_err());
+
+    let mut request = ServiceRequest::get("/dy/search");
+    request
+        .query
+        .push(loki_mobile_network::network::QueryParameter {
+            name: "q".into(),
+            value: "测试".into(),
+        });
+    let search = channel_request(network.clone(), request).await.unwrap();
+    let item = &search.data["items"][0];
+    assert_eq!(item["id"], "123");
+    assert!(item.get("thumbnail_url").is_none());
+    let thumbnail_path = format!("/dy/media/{}/thumb", item["id"].as_str().unwrap());
+    let thumbnail = channel_request(network, ServiceRequest::get(thumbnail_path))
+        .await
+        .unwrap();
+    assert_eq!(thumbnail.data["content_type"], "image/gif");
+    assert_eq!(
+        STANDARD
+            .decode(thumbnail.data["data_base64"].as_str().unwrap())
+            .unwrap(),
+        b"GIF89a"
+    );
+    let video_id = item["id"].as_str().unwrap();
+    let cover = workspace.dy().thumbnail(endpoint, video_id).await.unwrap();
+    assert_eq!(cover, b"GIF89a");
+
+    let playback = workspace
+        .dy()
+        .open_playback(endpoint, video_id)
+        .await
+        .unwrap();
+    let url = url::Url::parse(playback.url()).unwrap();
+    let client = reqwest::Client::new();
+    let playlist = client
+        .get(url.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let segment_path = playlist.lines().find(|line| line.ends_with(".ts")).unwrap();
+    let segment_url = url.join(segment_path).unwrap();
+    let segment = client
+        .get(segment_url.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(segment.as_ref(), expected);
+
+    let start = 37;
+    let end = start + 512 * 1024 + 13;
+    let range = client
+        .get(segment_url)
+        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range.headers()[reqwest::header::CONTENT_RANGE],
+        format!("bytes {start}-{end}/{}", expected.len())
+    );
+    assert_eq!(
+        range.bytes().await.unwrap().as_ref(),
+        &expected[start..=end]
+    );
+    playback.close();
 }
 
 async fn check_bound_download(

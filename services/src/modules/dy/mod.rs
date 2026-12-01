@@ -1,4 +1,5 @@
 mod config;
+mod playback;
 mod protocol;
 mod routes;
 mod service;
@@ -12,6 +13,6 @@ use crate::modules::discover::registry::ModuleRegistration;
 static DY_MODULE: ModuleRegistration = ModuleRegistration {
     id: "dy",
     name: "dy",
-    description: "搜索 Dy 视频、获取缩略图并发起通用下载。",
+    description: "搜索 Dy 视频、获取缩略图、播放 HLS 并发起通用下载。",
     version: env!("CARGO_PKG_VERSION"),
 };

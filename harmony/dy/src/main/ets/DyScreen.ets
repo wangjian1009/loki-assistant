@@ -1,9 +1,8 @@
 import { common } from '@kit.AbilityKit'
-import { preferences } from '@kit.ArkData'
 import { fileUri } from '@kit.CoreFileKit'
 import { image } from '@kit.ImageKit'
-import { Download, DownloadHandle, DownloadProgress, DownloadedFile, Dy as NativeDy, DyLocalDownloadError,
-  DyLocalDownloadHandle, DySearchPage, DyVideo, ResponsError } from 'liblokiworkspace.so'
+import { Download, DownloadError, DownloadHandle, DownloadProgress, DownloadedFile, Dy as NativeDy,
+  DyPlayback, DySearchPage, DyVideo, ResponsError } from 'liblokiworkspace.so'
 import { DyLocalVideo, DyPendingVideo, DyStorage, dyStorage } from './DyStorage'
 import { ACCENT, ACCENT_TEXT, DyPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE,
@@ -51,7 +50,7 @@ function formatDownloaded(bytes: number): string {
   return (bytes / 1048576).toFixed(1) + ' MB'
 }
 
-function downloadError(error: DyLocalDownloadError): string {
+function downloadError(error: DownloadError): string {
   if (error.kind !== 'file') return error.message
   if (error.reason === 'destination_exists') return '视频已保存到手机'
   if (error.reason === 'open_failed') return '无法在手机上创建视频文件'
@@ -62,7 +61,7 @@ function downloadError(error: DyLocalDownloadError): string {
 @Component
 export struct DyScreen {
   @Prop @Watch('visibilityChanged') visible: boolean = false
-  @Link playing: string
+  @Link @Watch('playingChanged') playing: string
   connect: () => Promise<DyConnection> = async () => { throw new Error('手机助理尚未初始化') }
   @State private keyword: string = ''
   @State private rows: ResultRow[] = []
@@ -73,21 +72,22 @@ export struct DyScreen {
   @State private searchError: string = ''
   @State private actionError: string = ''
   @State private online: boolean = false
-  @State private allowLocalDownload: boolean = true
   @State private slide: number = 0
+  @State private openingPlayback: boolean = false
   @State private localVideos: DyLocalVideo[] = []
   private endpoint: string = ''
   private submitted: string = ''
   private searchRevision: number = 0
   private downloadRevision: number = 0
+  private playbackRevision: number = 0
   private pageRevision: number = 0
   private observer?: DySubscription
   private module?: NativeDy
   private downloader?: Download
   private storage?: DyStorage
   private stopWatchingStorage?: () => void
-  private downloadSettings?: preferences.Preferences
-  private handles: Map<string, DownloadHandle | DyLocalDownloadHandle> = new Map()
+  private handles: Map<string, DownloadHandle> = new Map()
+  private playback?: DyPlayback
 
   private visibilityChanged(): void {
     if (this.visible) this.show()
@@ -105,25 +105,7 @@ export struct DyScreen {
     this.stopWatchingStorage ??= this.storage.observe(() => { this.refreshLocalVideos() })
     this.storage.collect()
     this.refreshLocalVideos()
-    if (!this.downloadSettings) {
-      try {
-        this.downloadSettings = preferences.getPreferencesSync(context, { name: 'dy_download' })
-        this.allowLocalDownload = this.downloadSettings.getSync('allow_local', true) !== false
-      } catch (_) {
-        this.actionError = '无法读取手机直连开关'
-      }
-    }
     if (!this.observer) this.watch(++this.pageRevision)
-  }
-
-  private setAllowLocalDownload(enabled: boolean): void {
-    this.allowLocalDownload = enabled
-    try {
-      this.downloadSettings?.putSync('allow_local', enabled)
-      this.downloadSettings?.flushSync()
-    } catch (_) {
-      this.actionError = '无法保存手机直连开关'
-    }
   }
 
   private hide(): void {
@@ -165,6 +147,9 @@ export struct DyScreen {
   private resetTarget(): void {
     this.searchRevision++
     this.downloadRevision++
+    this.playbackRevision++
+    this.openingPlayback = false
+    if (this.playback) this.playing = ''
     this.searching = false
     this.rows = []
     this.saves = []
@@ -210,11 +195,10 @@ export struct DyScreen {
   private async fetchCovers(module: NativeDy, endpoint: string, revision: number,
     rows: ResultRow[], lane: number): Promise<void> {
     for (let index = lane; index < rows.length && revision === this.searchRevision; index += 3) {
-      const path = rows[index].video.thumbnail_url
-      if (!path) continue
+      const id = rows[index].video.id
       try {
         const bytes = await new Promise<Uint8Array>((resolve, reject) => {
-          module.thumbnail(endpoint, path, resolve, reject)
+          module.thumbnail(endpoint, id, resolve, reject)
         })
         if (revision !== this.searchRevision) return
         const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
@@ -253,7 +237,7 @@ export struct DyScreen {
     const storage = this.storage
     if (!this.online || !module || !downloader || !storage || !/^\d+$/.test(video.id)) return
     const current = this.saveState(video.id)?.status
-    if (current === 'starting' || current === 'loading' || current === 'local' || current === 'finishing') return
+    if (current === 'starting' || current === 'loading' || current === 'finishing') return
     const revision = this.downloadRevision
     const endpoint = this.endpoint
     this.actionError = ''
@@ -285,37 +269,13 @@ export struct DyScreen {
       }, (_file: DownloadedFile) => {
         this.saveCompleted(storage, stage, video, revision)
       }, error => {
-        const source = ticket.source_url
-        if (revision === this.downloadRevision && this.allowLocalDownload && source &&
-          error.kind === 'services' && error.code === 'download-source-failed') {
-          this.downloadLocally(module, source, storage, stage, video, revision)
-          return
-        }
         storage.discard(stage)
-        this.saveFailed(video.id, revision, error)
+        this.saveFailed(video.id, revision, error.kind === 'cancelled' ? '' : downloadError(error))
       })
       this.handles.set(video.id, handle)
     }, error => {
-      this.saveFailed(video.id, revision, error)
+      this.saveFailed(video.id, revision, error.kind === 'cancelled' ? '' : downloadError(error))
     })
-  }
-
-  private downloadLocally(module: NativeDy, source: string, storage: DyStorage, stage: DyPendingVideo,
-    video: DyVideo, revision: number): void {
-    const id = video.id
-    this.updateSave({ id, status: 'local', received: 0 })
-    try {
-      const handle = module.downloadLocally(source, stage.path, video.duration_seconds ?? 0, _file => {
-        this.saveCompleted(storage, stage, video, revision)
-      }, error => {
-        storage.discard(stage)
-        this.saveFailed(id, revision, error)
-      })
-      this.handles.set(id, handle)
-    } catch (_) {
-      storage.discard(stage)
-      this.saveFailed(id, revision, { kind: 'local_media', message: '无法启动手机直连下载' })
-    }
   }
 
   private async saveCompleted(storage: DyStorage, stage: DyPendingVideo, video: DyVideo, revision: number): Promise<void> {
@@ -331,15 +291,15 @@ export struct DyScreen {
         this.refreshLocalVideos()
       }
     } catch (_) {
-      this.saveFailed(video.id, revision, { kind: 'local_media', message: '无法保存离线视频' })
+      this.saveFailed(video.id, revision, '无法保存离线视频')
     }
   }
 
-  private saveFailed(id: string, revision: number, error: DyLocalDownloadError): void {
+  private saveFailed(id: string, revision: number, message: string): void {
     if (revision !== this.downloadRevision) return
     this.handles.delete(id)
     this.updateSave({ id, status: 'failed', received: 0 })
-    if (error.kind !== 'cancelled') this.actionError = downloadError(error)
+    if (message) this.actionError = message
   }
 
   private refreshLocalVideos(): void {
@@ -369,6 +329,33 @@ export struct DyScreen {
     this.playing = entry.path
   }
 
+  private playingChanged(): void {
+    if (this.playing) return
+    this.playback?.close()
+    this.playback = undefined
+  }
+
+  private async playRemote(video: DyVideo): Promise<void> {
+    const module = this.module
+    if (!module || !this.online || this.openingPlayback) return
+    const revision = ++this.playbackRevision
+    this.openingPlayback = true
+    this.actionError = ''
+    try {
+      const playback = await module.openPlayback(this.endpoint, video.id)
+      if (revision !== this.playbackRevision) {
+        playback.close()
+        return
+      }
+      this.playback = playback
+      this.playing = playback.url()
+    } catch (error) {
+      if (revision === this.playbackRevision) this.actionError = (error as Error).message || '无法打开在线视频'
+    } finally {
+      if (revision === this.playbackRevision) this.openingPlayback = false
+    }
+  }
+
   private async exportFile(path: string, id: string): Promise<void> {
     try {
       const context = this.getUIContext().getHostContext()
@@ -381,12 +368,12 @@ export struct DyScreen {
 
   @Builder
   private saveButton(video: DyVideo, state: SaveState | undefined) {
-    if (state?.status === 'loading' || state?.status === 'starting' || state?.status === 'local' ||
+    if (state?.status === 'loading' || state?.status === 'starting' ||
       state?.status === 'finishing') {
-      Button(state.status === 'local' ? '手机直连' : state.status === 'finishing' ? '保存中' :
+      Button(state.status === 'finishing' ? '保存中' :
         (state.received > 0 ? formatDownloaded(state.received) : '准备中'),
         { type: ButtonType.Capsule }).fontSize(META_SIZE).fontColor(ACCENT)
-        .backgroundColor(SURFACE).height(TOUCH_SIZE).enabled(state.status === 'loading' || state.status === 'local')
+        .backgroundColor(SURFACE).height(TOUCH_SIZE).enabled(state.status === 'loading')
         .accessibilityDescription('下载中，点击取消')
         .onClick(() => { this.handles.get(video.id)?.cancel() })
     } else {
@@ -436,6 +423,10 @@ export struct DyScreen {
             .padding({ left: 6, right: 6 }).backgroundColor(SURFACE).height(TOUCH_SIZE).layoutWeight(1)
             .onClick(() => { this.exportFile(local.path, row.video.id) })
         }.width('100%')
+      } else {
+        Button('播放', { type: ButtonType.Capsule }).fontSize(META_SIZE).fontColor(ACCENT)
+          .backgroundColor(SURFACE).height(TOUCH_SIZE).width('100%')
+          .enabled(this.online && !this.openingPlayback).onClick(() => { this.playRemote(row.video) })
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -494,9 +485,10 @@ export struct DyScreen {
     Column({ space: CONTENT_GAP }) {
       if (this.playing) {
         DyPlayer({ path: this.playing, onClose: () => { this.playing = '' }, onError: () => {
+          const remote = this.playback !== undefined
           this.playing = ''
           this.refreshLocalVideos()
-          this.actionError = '无法播放离线视频'
+          this.actionError = remote ? '无法播放在线视频' : '无法播放离线视频'
         } })
       } else {
         Swiper() {
@@ -519,20 +511,9 @@ export struct DyScreen {
       .padding({ left: PAGE_INSET, right: PAGE_INSET, top: PAGE_INSET, bottom: 4 })
   }
 
-  @Builder
-  private actions() {
-    Row({ space: CONTENT_GAP }) {
-      Text('手机直连').fontSize(META_SIZE).fontColor(SECONDARY_TEXT)
-      Toggle({ type: ToggleType.Switch, isOn: this.allowLocalDownload })
-        .selectedColor(ACCENT).accessibilityText('服务端下载失败时使用手机网络')
-        .onChange((enabled: boolean) => { this.setAllowLocalDownload(enabled) })
-    }
-  }
-
   build() {
     Stack() {
-      DyPage({ title: this.slide === 0 ? 'Dy' : '本地视频',
-        content: () => { this.screen() }, actions: () => { this.actions() } })
+      DyPage({ title: this.slide === 0 ? 'Dy' : '本地视频', content: () => { this.screen() } })
     }.width('100%').height('100%')
   }
 }

@@ -315,16 +315,13 @@ export interface DownloadFileError {
   reason: 'destination_exists' | 'open_failed' | 'write_failed' | 'publish_failed'
 }
 export type DownloadError = ResponsError | DownloadFileError
-export interface DyLocalMediaError { kind: 'local_media'; message: string }
-export type DyLocalDownloadError = DownloadError | DyLocalMediaError
 
 export interface DyVideo {
   id: string
   title: string
   author: string | null
   duration_seconds: number | null
-  thumbnail_url: string | null
   download_path?: string | null
 }
 export interface DySearchPage { page: number; next_page: number | null; items: DyVideo[] }
-export interface DyDownloadTicket { download_id: string; source_url?: string | null }
+export interface DyDownloadTicket { download_id: string }
