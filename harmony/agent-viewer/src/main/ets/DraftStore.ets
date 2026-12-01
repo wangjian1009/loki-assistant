@@ -29,13 +29,17 @@ function generateId(): string {
 function writeText(path: string, text: string): void {
   const encoder: util.TextEncoder = new util.TextEncoder()
   const data: Uint8Array = encoder.encodeInto(text)
-  const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
   try {
-    if (fileIo.writeSync(file.fd, data.buffer, { length: data.byteLength }) !== data.byteLength) {
-      throw new Error('草稿写入不完整')
+    const file = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
+    try {
+      if (fileIo.writeSync(file.fd, data.buffer, { length: data.byteLength }) !== data.byteLength) {
+        throw new Error('草稿写入不完整')
+      }
+    } finally {
+      fileIo.closeSync(file)
     }
-  } finally {
-    fileIo.closeSync(file)
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : '无法写入草稿文件')
   }
 }
 
@@ -50,9 +54,15 @@ export class DraftStore {
 
   load(): DraftRecord[] {
     const index = this.root + '/index.json'
-    const path = fileIo.accessSync(index) ? index : this.directory + '/drafts.json'
-    if (!fileIo.accessSync(path)) return []
-    const stored: StoredFile = JSON.parse(fileIo.readTextSync(path)) as StoredFile
+    let source: string
+    try {
+      const path = fileIo.accessSync(index) ? index : this.directory + '/drafts.json'
+      if (!fileIo.accessSync(path)) return []
+      source = fileIo.readTextSync(path)
+    } catch (_) {
+      throw new Error('无法读取草稿文件')
+    }
+    const stored: StoredFile = JSON.parse(source) as StoredFile
     if (!stored || !Array.isArray(stored.drafts)) throw new Error('草稿文件格式无效')
     return stored.drafts.filter((d: DraftRecord): boolean =>
       d !== null && typeof d.id === 'string' && d.id.length > 0 &&
@@ -85,11 +95,15 @@ export class DraftStore {
   private writeAll(drafts: DraftRecord[]): void {
     const stored: StoredFile = { drafts: drafts }
     const content: string = JSON.stringify(stored)
-    if (!fileIo.accessSync(this.root)) fileIo.mkdirSync(this.root, true)
     const path = this.root + '/index.json'
     const tmp: string = path + '.tmp'
-    writeText(tmp, content)
-    fileIo.renameSync(tmp, path)
+    try {
+      if (!fileIo.accessSync(this.root)) fileIo.mkdirSync(this.root, true)
+      writeText(tmp, content)
+      fileIo.renameSync(tmp, path)
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : '无法更新草稿索引')
+    }
   }
 
   create(text: string, attachments: DraftAttachment[]): DraftRecord {
@@ -100,7 +114,11 @@ export class DraftStore {
   prepareAttachmentDirectory(id: string): string {
     if (!/^d[a-z0-9]{16}$/.test(id)) throw new Error('草稿目录无效')
     const path = this.root + '/attachments/' + id
-    if (!fileIo.accessSync(path)) fileIo.mkdirSync(path, true)
+    try {
+      if (!fileIo.accessSync(path)) fileIo.mkdirSync(path, true)
+    } catch (_) {
+      throw new Error('无法创建草稿附件目录')
+    }
     return path
   }
 

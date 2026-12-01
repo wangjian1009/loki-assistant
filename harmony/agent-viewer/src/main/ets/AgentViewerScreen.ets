@@ -458,7 +458,11 @@ export struct AgentViewerScreen {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       await context.openLink(url, { appLinkingOnly: false })
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '无法打开网页链接' })
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: '无法打开网页链接' })
+      } catch (_) {
+        console.warn('无法显示打开网页链接的错误提示')
+      }
     }
   }
 
@@ -473,19 +477,27 @@ export struct AgentViewerScreen {
     if (!extension || !canIUse('SystemCapability.FileManagement.FilePreview.Core')) return false
     const context = this.getUIContext().getHostContext()
     if (!context) throw new Error('无法取得应用上下文')
-    const directory = await fileIo.mkdtemp(context.cacheDir + '/loki-preview-XXXXXX')
-    const path = `${directory}/attachment.${extension}`
+    let directory: string | undefined
+    let temporaryFile: string | undefined
     try {
+      directory = await fileIo.mkdtemp(context.cacheDir + '/loki-preview-XXXXXX')
+      const path = `${directory}/attachment.${extension}`
       // 系统只检查实际存在的文件，因此用同后缀的空文件查询。
       const file = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY)
-      try {
-        await fileIo.close(file)
-        return await filePreview.canPreview(context, fileUri.getUriFromPath(path))
-      } finally {
-        await fileIo.unlink(path)
-      }
+      temporaryFile = path
+      await fileIo.close(file)
+      return await filePreview.canPreview(context, fileUri.getUriFromPath(path))
+    } catch (_) {
+      throw new Error('无法检查附件预览格式')
     } finally {
-      await fileIo.rmdir(directory)
+      if (directory) {
+        try {
+          if (temporaryFile) await fileIo.unlink(temporaryFile)
+          await fileIo.rmdir(directory)
+        } catch (_) {
+          console.warn('无法清理附件预览目录')
+        }
+      }
     }
   }
 

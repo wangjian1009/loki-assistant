@@ -1,7 +1,7 @@
 import { util } from '@kit.ArkTS'
 import { fileIo } from '@kit.CoreFileKit'
 import { DyVideo } from 'liblokiworkspace.so'
-import { stat, writeDyFile } from './DyFiles'
+import { ensureDirectory, removeFileIfPresent, stat, writeDyFile } from './DyFiles'
 
 export type DyCollectionKind = 'keyword' | 'author'
 
@@ -86,7 +86,7 @@ export class DyCollections {
   unfavorite(id: string): void {
     if (!this.entries.has(id)) return
     const path = this.directory + '/' + id + '.json'
-    if (stat(path)) fileIo.unlinkSync(path)
+    removeFileIfPresent(path)
     this.entries.delete(id)
   }
 
@@ -125,7 +125,7 @@ export class DyCollections {
   }
 
   private write(entry: DyCollection): void {
-    if (!stat(this.directory)) fileIo.mkdirSync(this.directory, true)
+    ensureDirectory(this.directory)
     writeDyFile(this.directory + '/' + entry.id + '.json', JSON.stringify(entry))
     this.entries.set(entry.id, entry)
   }

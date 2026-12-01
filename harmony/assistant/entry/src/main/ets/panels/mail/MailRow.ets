@@ -1,4 +1,4 @@
-import { ACCENT, BODY_SIZE, CONTENT_GAP, PRIMARY_TEXT, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
+import { ACCENT, BODY_SIZE, CONTENT_GAP, PRIMARY_TEXT, SURFACE, TOUCH_SIZE } from 'app_ui'
 import { SwipeMenu, SwipeMenuAction } from '../../components/SwipeMenu'
 
 export type MailRowAction = 'read' | 'archive' | 'trash'

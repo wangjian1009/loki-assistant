@@ -2,7 +2,7 @@ import { fileIo, picker } from '@kit.CoreFileKit'
 import { MailAttachment, MailContent } from 'liblokiworkspace.so'
 import { OrgRenderer } from 'org_renderer'
 import { ACCENT, AppPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET, PAGE_MAX_WIDTH,
-  PRIMARY_TEXT, SECONDARY_TEXT, TITLE_SIZE, TOUCH_SIZE } from '../../components/AppPage'
+  PRIMARY_TEXT, SECONDARY_TEXT, TITLE_SIZE, TOUCH_SIZE } from 'app_ui'
 
 import { MailReaderData } from '../../app/MailReaderData'
 

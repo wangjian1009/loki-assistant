@@ -4,9 +4,9 @@ import { createCurrentDevicePanels } from '../app/BuiltInPanels'
 import { CurrentDeviceState } from '../app/CurrentDeviceState'
 import { NavigatorManager, NavigationResult, PageName } from '../app/NavigatorManager'
 import { ACCENT, AppPage, BODY_SIZE, CONTENT_GAP, PANEL_RADIUS, TOUCH_SIZE,
-  setSystemColors } from '../components/AppPage'
+  setSystemColors } from 'app_ui'
 import { CurrentDeviceWidgets } from '../components/CurrentDeviceWidgets'
-import { PopupMenu } from '../components/PopupMenu'
+import { PopupMenu } from 'app_ui'
 import { MailPanelState } from '../app/MailPanelState'
 import { MailReader } from '../panels/mail/MailReader'
 

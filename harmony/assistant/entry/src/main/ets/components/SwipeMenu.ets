@@ -1,4 +1,4 @@
-import { ACCENT, ERROR_TEXT, PANEL_RADIUS, SELECTED_SURFACE, TOUCH_SIZE } from './AppPage'
+import { ACCENT, ERROR_TEXT, PANEL_RADIUS, SELECTED_SURFACE, TOUCH_SIZE } from 'app_ui'
 
 export const SWIPE_ACTION_WIDTH: number = TOUCH_SIZE
 export const SWIPE_ACTION_GAP: number = 4

@@ -1,6 +1,8 @@
 import { UIAbility, Want } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { PAGE_BACKGROUND, setSystemColors } from '../components/AppPage'
+import { PAGE_BACKGROUND, setSystemColors } from 'app_ui'
+import 'agent_viewer/src/main/ets/pages/AgentViewer'
+import { ApplicationAgentViewerHost } from '../app/AgentViewerHost'
 import { sharedApplication } from '../app/SharedApplication'
 
 export default class AgentViewerAbility extends UIAbility {
@@ -17,8 +19,8 @@ export default class AgentViewerAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     AppStorage.setOrCreate('lokiAgentAttachmentCache', this.context.cacheDir)
-    AppStorage.setOrCreate('lokiApplication', sharedApplication(this.context.filesDir))
-    windowStage.loadContent('pages/AgentViewer').then(() => {
+    AppStorage.setOrCreate('lokiAgentViewerHost', new ApplicationAgentViewerHost(sharedApplication(this.context.filesDir)))
+    windowStage.loadContentByName('AgentViewer').then(() => {
       windowStage.getMainWindowSync().setWindowBackgroundColor(PAGE_BACKGROUND)
       setSystemColors(this.context)
     }).catch((error: Error) => {

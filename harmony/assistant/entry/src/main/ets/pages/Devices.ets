@@ -4,11 +4,11 @@ import { scanBarcode, scanCore } from '@kit.ScanKit'
 import { Application, ComputerDevice } from '../app/Application'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 import { NavigatorManager } from '../app/NavigatorManager'
-import { deviceConnectionAppearance } from '../components/DeviceConnection'
+import { deviceConnectionAppearance } from 'app_ui'
 import { SwipeMenuActions } from '../components/SwipeMenu'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SELECTED_SURFACE, SURFACE,
-  TOUCH_SIZE, setSystemColors } from '../components/AppPage'
+  TOUCH_SIZE, setSystemColors } from 'app_ui'
 
 @Entry
 @Component

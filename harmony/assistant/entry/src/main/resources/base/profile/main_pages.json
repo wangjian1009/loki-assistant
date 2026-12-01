@@ -2,11 +2,6 @@
   "src": [
     "pages/Index",
     "pages/Devices",
-    "pages/Settings",
-    "pages/Health",
-    "pages/Coffee",
-    "pages/AgentViewer",
-    "pages/DraftComposer",
-    "pages/Dy"
+    "pages/Settings"
   ]
 }

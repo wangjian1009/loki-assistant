@@ -210,7 +210,7 @@ test('独立草稿目录兼容旧草稿，写入失败时保留正文和图片�
   };
   const util = { TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } } };
   const { load } = fixture({}, { '@kit.CoreFileKit': { fileIo }, '@kit.ArkTS': { util } });
-  const { DraftStore } = load(path.join(etsRoot, 'app/DraftStore.ets'));
+  const { DraftStore } = load(path.resolve(__dirname, '../../agent-viewer/src/main/ets/DraftStore.ets'));
   const store = new DraftStore('/private');
   const record = store.create('分析装修风格 🏠', [
     { name: '截图.png', uri: '/private/draft-attachments/image', type: 'image/png' }

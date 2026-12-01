@@ -1,94 +1,60 @@
 import { UIAbility, Want } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { PAGE_BACKGROUND, setSystemColors } from '../components/AppPage'
+import { systemShare } from '@kit.ShareKit'
+import { PAGE_BACKGROUND, setSystemColors } from 'app_ui'
+import 'agent_viewer/src/main/ets/pages/DraftComposer'
+import { ApplicationAgentViewerHost } from '../app/AgentViewerHost'
 import { sharedApplication } from '../app/SharedApplication'
-import { AgentShellSession } from 'liblokiworkspace.so'
-import { Application } from '../app/Application'
 
-interface SessionOption {
-  id: string
-  title: string
-}
-
-interface ComposerParams {
-  mode: string
-  sessionId: string
-  sessionTitle: string
+interface ShareParams {
+  mode: 'share'
   shareUris: string[]
-  sessions: SessionOption[]
-  editId: string
+  shareImages: boolean
 }
 
 export default class DraftComposerAbility extends UIAbility {
+  private params: Promise<string> = Promise.resolve('')
+
   onCreate(want: Want): void {
-    this.processWant(want)
+    this.params = this.composerParams(want)
   }
 
-  onNewWant(want: Want): void {
-    this.processWant(want)
+  private async composerParams(want: Want): Promise<string> {
+    if (want.action === 'ohos.want.action.sendData') {
+      return JSON.stringify(await this.shareParams(want))
+    }
+    const params = want.parameters?.lokiDraftComposerParams
+    return typeof params === 'string' ? params : ''
   }
 
-  private processWant(want: Want): void {
-    const params = want.parameters
-    if (params?.lokiDraftComposerParams) {
-      AppStorage.setOrCreate('lokiDraftComposerParams', params.lokiDraftComposerParams as string)
-      return
-    }
-
-    const action = want.action
-    if (action === 'ohos.want.action.sendData') {
-      this.handleShareWant(want)
-    }
-  }
-
-  private handleShareWant(want: Want): void {
-    const uris: string[] = []
-    const uri = want.uri
-    if (uri) uris.push(uri)
-    const paramUris = want.parameters?.uris
-    if (Array.isArray(paramUris)) {
-      const list: Object[] = paramUris as Object[]
-      for (let i: number = 0; i < list.length; i++) {
-        const item: Object = list[i]
-        if (typeof item === 'string') {
-          const u: string = item as string
-          if (!uris.includes(u)) uris.push(u)
-        }
-      }
-    }
-
-    const application = sharedApplication(this.context.filesDir)
+  private async shareParams(want: Want): Promise<ShareParams> {
+    const uris = new Set<string>()
     try {
-      const sessions: SessionOption[] = application.agentShellSessions().map((s: AgentShellSession): SessionOption => ({
-        id: s.id, title: s.title || '未命名会话'
-      }))
-      const defaultSession: SessionOption = sessions.length > 0 ? sessions[0] : { id: '', title: '' }
-      const params: ComposerParams = {
-        mode: 'share',
-        sessionId: defaultSession.id,
-        sessionTitle: defaultSession.title,
-        shareUris: uris,
-        sessions: sessions,
-        editId: ''
+      const data = await systemShare.getSharedData(want)
+      for (const record of data.getRecords()) {
+        if (record.uri) uris.add(record.uri)
       }
-      AppStorage.setOrCreate('lokiDraftComposerParams', JSON.stringify(params))
+      if (uris.size > 0) return { mode: 'share', shareUris: Array.from(uris), shareImages: true }
     } catch (_) {
-      const params: ComposerParams = {
-        mode: 'share',
-        sessionId: '',
-        sessionTitle: '',
-        shareUris: uris,
-        sessions: [],
-        editId: ''
-      }
-      AppStorage.setOrCreate('lokiDraftComposerParams', JSON.stringify(params))
+      // 兼容直接以 Want 传入文件 URI 的分享入口。
     }
+    if (want.uri) uris.add(want.uri)
+    for (const parameter of [want.parameters?.uris, want.parameters?.['ability.params.stream']]) {
+      if (!Array.isArray(parameter)) continue
+      for (const item of parameter as Object[]) {
+        if (typeof item === 'string') uris.add(item)
+      }
+    }
+    return { mode: 'share', shareUris: Array.from(uris), shareImages: want.type?.startsWith('image/') ?? false }
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
-    AppStorage.setOrCreate('lokiApplication', sharedApplication(this.context.filesDir))
-    AppStorage.setOrCreate('lokiDraftDirectory', this.context.filesDir)
-    windowStage.loadContent('pages/DraftComposer').then(() => {
+    AppStorage.setOrCreate('lokiAgentViewerHost', new ApplicationAgentViewerHost(sharedApplication(this.context.filesDir)))
+    this.params.then(params => {
+      const storage = new LocalStorage()
+      storage.setOrCreate('lokiDraftComposerParams', params)
+      return windowStage.loadContentByName('DraftComposer', storage)
+    }).then(() => {
       windowStage.getMainWindowSync().setWindowBackgroundColor(PAGE_BACKGROUND)
       setSystemColors(this.context)
     }).catch((error: Error) => {

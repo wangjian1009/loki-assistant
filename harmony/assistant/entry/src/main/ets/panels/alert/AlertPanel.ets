@@ -1,7 +1,7 @@
 import { AlertLevel, AlertSummary } from 'liblokiworkspace.so'
 import { CurrentDeviceState } from '../../app/CurrentDeviceState'
 import { BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET, PANEL_RADIUS,
-  PRIMARY_TEXT, SECONDARY_TEXT, SURFACE } from '../../components/AppPage'
+  PRIMARY_TEXT, SECONDARY_TEXT, SURFACE } from 'app_ui'
 
 function levelLabel(level: AlertLevel): string {
   switch (level) {

@@ -109,10 +109,22 @@ export struct DyPlayer {
     player?.off('durationUpdate')
     player?.off('timeUpdate')
     player?.off('error')
-    if (player) {
-      player.release().catch(() => {}).finally(() => { if (file) fileIo.closeSync(file) })
-    } else if (file) {
-      fileIo.closeSync(file)
+    this.releasePlayer(player, file)
+  }
+
+  private async releasePlayer(player: media.AVPlayer | undefined, file: fileIo.File | undefined): Promise<void> {
+    try {
+      await player?.release()
+    } catch (_) {
+      console.warn('无法释放 Dy 播放器')
+    } finally {
+      if (file) {
+        try {
+          fileIo.closeSync(file)
+        } catch (_) {
+          console.warn('无法关闭 Dy 视频文件')
+        }
+      }
     }
   }
 

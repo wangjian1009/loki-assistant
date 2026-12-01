@@ -4,7 +4,7 @@ import { productViewManager } from '@kit.StoreKit'
 import { ItemLayout, moveVisibleItem } from '../../app/CurrentDeviceLayout'
 import { DeviceLayoutStore } from '../../app/DeviceLayoutStore'
 import { ACCENT, BODY_SIZE, CONTENT_GAP, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
-  SELECTED_SURFACE, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
+  SELECTED_SURFACE, SURFACE, TOUCH_SIZE } from 'app_ui'
 import { SWIPE_ACTION_GAP, SWIPE_ACTION_WIDTH, SwipeMenu, SwipeMenuAction,
   SwipeMenuReorder } from '../../components/SwipeMenu'
 import { AppLauncher, AppLauncherRegistry, appWant } from './AppLaunchers'
@@ -119,7 +119,12 @@ export struct AppLauncherPanel {
   }
 
   private actions(app: AppLauncher, editing: boolean): SwipeMenuAction[] {
-    const name = this.getUIContext().getHostContext()?.resourceManager.getStringSync(app.label)
+    let name: string | undefined
+    try {
+      name = this.getUIContext().getHostContext()?.resourceManager.getStringByNameSync(app.labelResource)
+    } catch (_) {
+      console.warn('无法读取应用入口名称：' + app.id)
+    }
     const items: SwipeMenuAction[] = [{ id: 'desktop', label: '添加到桌面', icon: $r('sys.symbol.plus_square'),
       enabled: !this.pinning,
       description: name, action: () => { this.addToDesktop(app) } }]

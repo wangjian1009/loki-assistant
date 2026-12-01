@@ -1,9 +1,22 @@
 import { common } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { CoffeeCard, CoffeeListItem, CoffeeScreen } from 'coffee'
 import { RecipeSummary, Xbloom, XbloomRecipe } from 'liblokiworkspace.so'
-import { Application, ComputerDevice } from '../app/Application'
-import { StatusSubscription } from '../workspace/ServiceStatus'
+import { CoffeeCard, CoffeeListItem, CoffeeScreen } from '../CoffeeScreen'
+
+export interface CoffeeDevice {
+  endpointId: string
+  online: boolean
+}
+
+export interface CoffeeSubscription {
+  cancel(): void
+}
+
+export interface CoffeeHost {
+  openXbloom(directory: string): Promise<Xbloom>
+  watchDevice(changed: (device: CoffeeDevice | undefined) => void,
+    failed: (message: string) => void): Promise<CoffeeSubscription>
+}
 
 function quantity(value: number | null, unit: string): string {
   return value === null ? '—' : String(value) + unit
@@ -58,7 +71,7 @@ function recipeCard(recipe: XbloomRecipe): CoffeeCard {
   }
 }
 
-@Entry
+@Entry({ routeName: 'Coffee' })
 @Component
 struct Coffee {
   @State private recipes: CoffeeListItem[] = []
@@ -69,12 +82,12 @@ struct Coffee {
   @State private notice: string = ''
   @State private syncing: boolean = false
   @State private canSync: boolean = false
-  private computer: ComputerDevice | undefined = undefined
+  private computer: CoffeeDevice | undefined = undefined
   @State private query: string = ''
   private searchRequest: number = 0
   private detailRequest: number = 0
   private homeRequest: number = 0
-  private observer?: StatusSubscription
+  private observer?: CoffeeSubscription
   private module?: Xbloom
   private lifetime: number = 0
   private selection: number = 0
@@ -123,21 +136,20 @@ struct Coffee {
   }
 
   private async watch(lifetime: number): Promise<void> {
-    const application = AppStorage.get<Application>('lokiApplication')
-    const directory = AppStorage.get<string>('lokiXbloomDirectory')
-    if (!application || !directory) {
+    const context = this.getUIContext().getHostContext()
+    const host = this.getUIContext().getSharedLocalStorage()?.get<CoffeeHost>('coffeeHost')
+    if (!host || !context) {
       this.notice = '无法打开本地配方'
       return
     }
     try {
-      await application.prepare()
-      const workspace = await application.workspace.open()
+      const module = await host.openXbloom(context.filesDir + '/cofee')
       if (lifetime !== this.lifetime) return
-      this.module = workspace.xbloom(directory)
+      this.module = module
       let initial = true
-      const observer = await application.watchDevices((devices: ComputerDevice[]) => {
+      const observer = await host.watchDevice(device => {
         if (lifetime !== this.lifetime) return
-        this.updateComputer(devices.find(device => device.active), initial)
+        this.updateComputer(device, initial)
         initial = false
       }, (message: string) => {
         if (lifetime === this.lifetime) this.notice = message
@@ -149,10 +161,10 @@ struct Coffee {
     }
   }
 
-  private updateComputer(computer: ComputerDevice | undefined, initial: boolean): void {
-    const changed = computer?.endpoint_id !== this.computer?.endpoint_id
+  private updateComputer(computer: CoffeeDevice | undefined, initial: boolean): void {
+    const changed = computer?.endpointId !== this.computer?.endpointId
     this.computer = computer
-    const online = computer?.status === 'online'
+    const online = computer?.online ?? false
     const reconnect = online && (!this.canSync || changed)
     this.canSync = online
     if (changed) {

@@ -1,18 +1,17 @@
 import { common } from "@kit.AbilityKit"
 import { KeyboardAvoidMode } from '@kit.ArkUI'
-import { AgentAvatar, AgentViewerScreen, ViewerAgent, ViewerBlock, ViewerCommandState, ViewerSession,
-  ViewerAttachment, ViewerAttachmentPreview, ViewerSessionPreview, ViewerPermission, ViewerComposerSeed,
-  ViewerPermissionOption } from 'agent_viewer'
+import { AgentAvatar } from '../AgentAvatar'
+import { AgentViewerScreen, ViewerAgent, ViewerCommandState, ViewerSession, ViewerSessionPreview,
+  ViewerComposerSeed } from '../AgentViewerScreen'
+import { ViewerBlock, ViewerPermission, ViewerPermissionOption } from '../ConversationLayout'
+import { ViewerAttachment, ViewerAttachmentPreview } from '../ConversationAttachmentPreview'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationChange,
   AgentShellSessionMetadata, AgentShellSessionOption, AgentShellPermission, AgentShellPermissionOption,
   ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
-import { Application, ComputerDevice } from '../app/Application'
-import { DraftStore } from '../app/DraftStore'
+import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
+import { DraftStore } from '../DraftStore'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
-  PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from '../components/AppPage'
-import { deviceConnectionAppearance } from '../components/DeviceConnection'
-import { PopupMenu } from '../components/PopupMenu'
-import { StatusSubscription as DeviceSubscription } from '../workspace/ServiceStatus'
+  PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE, deviceConnectionAppearance, PopupMenu } from 'app_ui'
 
 type SessionAction = 'restart' | 'clear-buffer' | 'close'
 type CreationStep = 1 | 2 | 3
@@ -41,7 +40,7 @@ function viewerBlock(block: AgentShellBlock): ViewerBlock {
     permission: viewerPermission(block.permission) }
 }
 
-@Entry
+@Entry({ routeName: 'AgentViewer' })
 @Component
 struct AgentViewer {
   @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
@@ -101,7 +100,7 @@ struct AgentViewer {
   private agentsRequested: boolean = false
   private endpointId: string = ''
   private shell?: AgentShell
-  private devices?: DeviceSubscription
+  private devices?: AgentViewerDeviceSubscription
   private readonly conversations: Map<string, ConversationSubscription> = new Map()
   private nextRevision: number = 0
   private openingComposer: boolean = false
@@ -187,20 +186,18 @@ struct AgentViewer {
   }
 
   private async watch(lifetime: number): Promise<void> {
-    const application = AppStorage.get<Application>('lokiApplication')
-    if (!application) {
+    const host = AppStorage.get<AgentViewerHost>('lokiAgentViewerHost')
+    if (!host) {
       this.notice = { text: '无法读取设备配置' }
       return
     }
     try {
-      await application.prepare()
-      const workspace = await application.workspace.open()
+      const shell = await host.openAgentShell()
       if (lifetime !== this.lifetime) return
-      if (!this.shell) this.shell = workspace.agentShell()
-      const subscription = await application.watchDevices((devices: ComputerDevice[]) => {
+      if (!this.shell) this.shell = shell
+      const subscription = await host.watchDevice(current => {
         if (lifetime !== this.lifetime) return
-        const current = devices.find(device => device.active)
-        const endpointId = current?.endpoint_id ?? ''
+        const endpointId = current?.endpointId ?? ''
         if (endpointId !== this.endpointId) {
           this.resetAgentRequest()
           this.clearConversations()
@@ -226,7 +223,7 @@ struct AgentViewer {
           }
         } else {
           this.loadAgents(endpointId)
-          this.updateSessions(current.dashboard?.agent_shell_sessions ?? null)
+          this.updateSessions(current.sessions)
         }
       }, (message: string) => {
         if (lifetime === this.lifetime) this.notice = { text: message }

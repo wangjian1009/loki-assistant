@@ -1,5 +1,5 @@
 import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, META_SIZE, PAGE_INSET, PANEL_RADIUS, PRIMARY_TEXT,
-  SECONDARY_TEXT, SECTION_SIZE, SURFACE, TOUCH_SIZE } from '../../components/AppPage'
+  SECONDARY_TEXT, SECTION_SIZE, SURFACE, TOUCH_SIZE } from 'app_ui'
 import { SwipeMenu, SwipeMenuAction } from '../../components/SwipeMenu'
 import { SlackPreview } from 'liblokiworkspace.so'
 import { CurrentDeviceState } from '../../app/CurrentDeviceState'

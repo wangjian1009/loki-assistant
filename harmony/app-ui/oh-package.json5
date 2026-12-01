@@ -1,0 +1,6 @@
+{
+  "name": "app_ui",
+  "version": "1.0.0",
+  "description": "手机助手各应用共用的界面组件",
+  "main": "Index.ets"
+}

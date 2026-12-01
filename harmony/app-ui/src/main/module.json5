@@ -1,0 +1,7 @@
+{
+  "module": {
+    "name": "app_ui",
+    "type": "har",
+    "deviceTypes": ["phone"]
+  }
+}

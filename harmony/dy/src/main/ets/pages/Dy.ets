@@ -1,8 +1,11 @@
 import { common } from '@kit.AbilityKit'
-import { DyConnection, DyScreen } from 'dy'
-import { Application, ComputerDevice } from '../app/Application'
+import { DyConnection, DyScreen } from '../DyScreen'
 
-@Entry
+export interface DyHost {
+  connect(): Promise<DyConnection>
+}
+
+@Entry({ routeName: 'Dy' })
 @Component
 struct Dy {
   @State private visible: boolean = false
@@ -34,17 +37,9 @@ struct Dy {
   }
 
   private async connect(): Promise<DyConnection> {
-    const application = AppStorage.get<Application>('lokiApplication')
-    if (!application) throw new Error('手机助理尚未初始化')
-    const workspace = await application.workspace.open()
-    return {
-      module: workspace.dy(),
-      downloader: workspace.download(),
-      watch: (changed, failed) => application.watchDevices((devices: ComputerDevice[]) => {
-        const active = devices.find(device => device.active)
-        changed({ endpointId: active?.endpoint_id ?? '', online: active?.status === 'online' })
-      }, failed)
-    }
+    const host = this.getUIContext().getSharedLocalStorage()?.get<DyHost>('dyHost')
+    if (!host) throw new Error('手机助理尚未初始化')
+    return host.connect()
   }
 
   build() {

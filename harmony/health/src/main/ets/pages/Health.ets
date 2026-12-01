@@ -1,9 +1,14 @@
 import { common } from '@kit.AbilityKit'
-import { HealthPage, HealthScreen, HuaweiSteps, StepRecord } from 'health'
 import { Health as NativeHealth } from 'liblokiworkspace.so'
-import { sharedApplication } from '../app/SharedApplication'
+import { HealthPage, HealthScreen } from '../HealthScreen'
+import { StepRecord } from '../HealthSteps'
+import { HuaweiSteps } from '../importers/huawei/HuaweiSteps'
 
-@Entry
+export interface HealthHost {
+  openHealth(): Promise<NativeHealth>
+}
+
+@Entry({ routeName: 'Health' })
 @Component
 struct Health {
   @State private records: StepRecord[] = []
@@ -30,8 +35,9 @@ struct Health {
   }
 
   private async module(): Promise<NativeHealth> {
-    const workspace = await sharedApplication(this.context().filesDir).workspace.open()
-    return workspace.health()
+    const host = this.getUIContext().getSharedLocalStorage()?.get<HealthHost>('healthHost')
+    if (!host) throw new Error('无法连接健康数据')
+    return host.openHealth()
   }
 
   private async refresh(): Promise<void> {

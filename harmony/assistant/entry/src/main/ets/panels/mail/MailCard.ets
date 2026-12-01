@@ -1,6 +1,6 @@
 import { ACCENT, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_INSET,
   PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SELECTED_SURFACE, SURFACE,
-  TOUCH_SIZE } from '../../components/AppPage'
+  TOUCH_SIZE } from 'app_ui'
 import { MailPanelRow, MailPanelState } from '../../app/MailPanelState'
 import { MailRow, MailRowAction } from './MailRow'
 

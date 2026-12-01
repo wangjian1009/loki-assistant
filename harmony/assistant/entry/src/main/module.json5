@@ -10,6 +10,12 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "metadata": [
+      {
+        "name": "client_id",
+        "value": "2085895900470710848"
+      }
+    ],
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
@@ -91,13 +97,19 @@
         "name": "DraftComposerAbility",
         "srcEntry": "./ets/entryability/DraftComposerAbility.ets",
         "launchType": "standard",
-        "label": "$string:draft_composer_title",
-        "icon": "$media:app_icon",
-        "startWindowIcon": "$media:app_icon",
+        "label": "$string:agent_shell_share_title",
+        "icon": "$media:agent_viewer_icon",
+        "startWindowIcon": "$media:agent_viewer_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "removeMissionAfterTerminate": true,
         "skills": [
+          {
+            "actions": ["ohos.want.action.sendData"],
+            "uris": [
+              { "scheme": "file", "utd": "general.image", "maxFileSupported": 9 }
+            ]
+          },
           {
             "actions": ["ohos.want.action.sendData"],
             "entities": ["entity.system.default"],

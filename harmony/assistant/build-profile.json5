@@ -53,6 +53,10 @@
       "srcPath": "../agent-viewer"
     },
     {
+      "name": "app_ui",
+      "srcPath": "../app-ui"
+    },
+    {
       "name": "org_renderer",
       "srcPath": "../org-renderer"
     }

@@ -3,5 +3,7 @@
   "version": "1.0.0",
   "description": "个人健康",
   "main": "Index.ets",
-  "dependencies": {}
+  "dependencies": {
+    "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
+  }
 }

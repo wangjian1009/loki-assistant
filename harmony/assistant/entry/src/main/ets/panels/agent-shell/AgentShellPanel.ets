@@ -3,7 +3,7 @@ import { common } from '@kit.AbilityKit'
 import { AgentShellStatusIcon } from 'agent_viewer'
 import { CurrentDeviceState } from '../../app/CurrentDeviceState'
 import { BODY_SIZE, BORDER, CONTENT_GAP, PAGE_INSET, PANEL_RADIUS,
-  PRIMARY_TEXT, SECTION_SIZE, SURFACE } from '../../components/AppPage'
+  PRIMARY_TEXT, SECTION_SIZE, SURFACE } from 'app_ui'
 
 @Component
 export struct AgentShellPanel {

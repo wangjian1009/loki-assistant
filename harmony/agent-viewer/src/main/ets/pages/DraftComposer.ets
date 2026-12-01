@@ -5,10 +5,9 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit'
 import { image } from '@kit.ImageKit'
 import { PAGE_BACKGROUND, SURFACE, BORDER, PRIMARY_TEXT, SECONDARY_TEXT, ACCENT,
   ACCENT_TEXT, TITLE_SIZE, BODY_SIZE, META_SIZE, TOUCH_SIZE, PAGE_INSET,
-  CONTENT_GAP, ERROR_TEXT, PANEL_RADIUS } from '../components/AppPage'
-import { Application, ComputerDevice } from '../app/Application'
-import { DraftAttachment, DraftRecord, DraftStore } from '../app/DraftStore'
-import { StatusSubscription } from '../workspace/ServiceStatus'
+  CONTENT_GAP, ERROR_TEXT, PANEL_RADIUS } from 'app_ui'
+import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
+import { DraftAttachment, DraftRecord, DraftStore } from '../DraftStore'
 import { AgentShell, AgentShellProject, DraftUploadFile } from 'liblokiworkspace.so'
 
 interface SessionOption {
@@ -23,7 +22,7 @@ interface ComposerParams {
   sessionTitle: string
   text: string
   shareUris: string[]
-  sessions: SessionOption[]
+  shareImages: boolean
   editId: string
 }
 
@@ -86,8 +85,9 @@ interface CompressedImage {
 }
 
 async function compressAttachmentImage(fd: number): Promise<CompressedImage> {
-  const source = image.createImageSource(fd)
+  let source: image.ImageSource | undefined
   try {
+    source = image.createImageSource(fd)
     const info = await source.getImageInfo()
     if (await source.getFrameCount() !== 1) {
       throw new Error('动图超过 2 MiB，请压缩后重新添加')
@@ -124,16 +124,18 @@ async function compressAttachmentImage(fd: number): Promise<CompressedImage> {
     } finally {
       await packer.release()
     }
+  } catch (error) {
+    throw new Error((error as Error).message || '无法压缩图片')
   } finally {
-    await source.release()
+    await source?.release()
   }
   throw new Error('图片压缩后仍超过 2 MiB')
 }
 
-@Entry
+@Entry({ routeName: 'DraftComposer', useSharedStorage: true })
 @Component
 struct DraftComposer {
-  @StorageLink('lokiApplication') application: Application | undefined = undefined
+  @LocalStorageProp('lokiDraftComposerParams') private composerParams: string = ''
   @State private text: string = ''
   @State private attachments: AttachmentItem[] = []
   @State private drafts: DraftRecord[] = []
@@ -157,14 +159,19 @@ struct DraftComposer {
   @State private editId: string = ''
   private draftStore?: DraftStore
   private loadedDraft?: DraftRecord
+  private shareMode: boolean = false
   private sharedUris: string[] = []
+  private sharedImages: boolean = false
+  private host?: AgentViewerHost
   private endpointId: string = ''
-  private deviceSubscription?: StatusSubscription
+  private deviceSubscription?: AgentViewerDeviceSubscription
   private deviceWatchVersion: number = 0
 
   async aboutToAppear(): Promise<void> {
+    this.host = AppStorage.get<AgentViewerHost>('lokiAgentViewerHost')
     const fromSession = this.readParams()
-    const directory = AppStorage.get<string>('lokiDraftDirectory')
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined
+    const directory = context?.filesDir
     if (directory) {
       this.draftStore = new DraftStore(directory)
       try {
@@ -184,30 +191,29 @@ struct DraftComposer {
       } catch (_) {
         this.error = '读取草稿失败，请重试'
       }
-      await this.importAttachments(this.sharedUris)
+      await this.importAttachments(this.sharedUris, this.sharedImages)
     }
+    if (this.shareMode && !this.sharedUris.length && !this.error) this.error = '未收到分享的附件'
     this.loading = false
   }
 
   private readParams(): boolean {
     try {
-      const raw = AppStorage.get<string>('lokiDraftComposerParams')
-      if (!raw) return false
-      const params = JSON.parse(raw) as ComposerParams
-      this.endpointId = params.endpointId || this.application?.selectedEndpointId() || ''
+      if (!this.composerParams) return false
+      const params = JSON.parse(this.composerParams) as ComposerParams
+      this.endpointId = params.endpointId || this.host?.selectedEndpointId() || ''
+      if (params.mode === 'share') {
+        this.shareMode = true
+        this.sharedUris = Array.isArray(params.shareUris) ? params.shareUris : []
+        this.sharedImages = params.shareImages
+        return false
+      }
       if (params.sessionId) this.targetSessionId = params.sessionId
       if (params.sessionTitle) this.targetSessionTitle = params.sessionTitle
-      if (params.shareUris && Array.isArray(params.shareUris)) {
-        this.sharedUris = params.shareUris
-      }
-      if (params.sessions && Array.isArray(params.sessions)) {
-        this.sessions = params.sessions
-      }
       if (params.editId) this.editId = params.editId
       this.text = params.text || ''
       const fromSession = params.mode === 'session'
       this.returnText = fromSession && !this.editId && !!this.text.trim()
-      AppStorage.setOrCreate('lokiDraftComposerParams', '')
       return fromSession
     } catch (_) {
       return false
@@ -231,17 +237,16 @@ struct DraftComposer {
   }
 
   private async watchDevice(): Promise<void> {
-    if (!this.application) return
+    if (!this.host) return
     const version = ++this.deviceWatchVersion
     try {
-      const subscription = await this.application.watchDevices((devices: ComputerDevice[]) => {
+      const subscription = await this.host.watchDevice(active => {
         if (version !== this.deviceWatchVersion) return
-        const active = devices.find((device: ComputerDevice): boolean => device.active)
         this.deviceOnline = active?.status === 'online' &&
-          (!this.endpointId || active.endpoint_id === this.endpointId)
+          (!this.endpointId || active.endpointId === this.endpointId)
         if (!this.deviceOnline || !active) return
-        this.endpointId = active.endpoint_id
-        const sessions = active.dashboard?.agent_shell_sessions
+        this.endpointId = active.endpointId
+        const sessions = active.sessions
         if (!sessions) return
         this.sessions = sessions.map((session): SessionOption => ({
           id: session.id, title: session.title || '未命名会话'
@@ -309,15 +314,15 @@ struct DraftComposer {
   }
 
   private async sendMessage(): Promise<void> {
-    if (!this.canSend() || !this.application) return
+    const host = this.host
+    if (!this.canSend() || !host) return
     this.sending = true
     this.error = ''
     try {
-      const workspace = await this.application.workspace.open()
-      const endpointId = this.application.selectedEndpointId()
+      const shell = await host.openAgentShell()
+      const endpointId = host.selectedEndpointId()
       if (!endpointId || (this.endpointId && endpointId !== this.endpointId)) throw new Error('电脑未连接')
       this.endpointId = endpointId
-      const shell = workspace.agentShell()
       if (this.targetSessionId === '__new__') {
         const sessionId = await this.createSession(shell, endpointId)
         this.selectSession({ id: sessionId, title: this.targetSessionTitle })
@@ -354,10 +359,14 @@ struct DraftComposer {
     })
   }
 
-  private closePage(text?: string): Promise<void> {
+  private async closePage(text?: string): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-    if (text === undefined) return context.terminateSelf()
-    return context.terminateSelfWithResult({ resultCode: 0, want: { parameters: { draftText: text } } })
+    try {
+      if (text === undefined) await context.terminateSelf()
+      else await context.terminateSelfWithResult({ resultCode: 0, want: { parameters: { draftText: text } } })
+    } catch (_) {
+      this.error = '无法关闭草稿编辑器'
+    }
   }
 
   private async removeCurrentDraft(): Promise<void> {
@@ -519,8 +528,9 @@ struct DraftComposer {
     let compressed = false
     const storeDirectory = this.draftStore.prepareAttachmentDirectory(id)
     const target = storeDirectory + '/' + util.generateRandomUUID()
-    const source = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY)
+    let source: fileIo.File | undefined
     try {
+      source = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY)
       const stat = fileIo.statSync(source.fd)
       if (!stat.isFile()) throw new Error('附件须为常规文件')
       if (stat.size <= MAX_ATTACHMENT_BYTES) {
@@ -550,9 +560,15 @@ struct DraftComposer {
       } catch (_) {
         // 草稿目录将在关闭时统一清理。
       }
-      throw new Error(error instanceof Error ? error.message : '无法添加附件')
+      throw new Error((error as Error).message || '无法添加附件')
     } finally {
-      fileIo.closeSync(source)
+      if (source) {
+        try {
+          fileIo.closeSync(source)
+        } catch (_) {
+          console.warn('无法关闭草稿附件文件')
+        }
+      }
     }
     const item: AttachmentItem = { name: name, uri: target, type: type }
     const next = this.attachments.slice()
@@ -591,7 +607,7 @@ struct DraftComposer {
       this.navBar(index)
       Divider().color(BORDER).strokeWidth(0.5)
       this.editorArea(draft)
-      this.attachmentArea(draft && draft.id !== this.editId ? draft.attachments : this.attachments)
+      this.attachmentArea(draft)
       Blank()
       this.bottomBar(draft)
     }
@@ -642,12 +658,16 @@ struct DraftComposer {
     .width('100%').padding({ left: PAGE_INSET, right: PAGE_INSET, top: PAGE_INSET })
   }
 
+  private draftAttachments(draft?: DraftRecord): AttachmentItem[] {
+    return draft && draft.id !== this.editId ? draft.attachments : this.attachments
+  }
+
   @Builder
-  private attachmentArea(attachments: AttachmentItem[]) {
+  private attachmentArea(draft?: DraftRecord) {
     Column({ space: CONTENT_GAP }) {
       Scroll() {
         Row({ space: 10 }) {
-          ForEach(attachments.filter((item: AttachmentItem): boolean => isImageType(item.type)),
+          ForEach(this.draftAttachments(draft).filter((item: AttachmentItem): boolean => isImageType(item.type)),
             (item: AttachmentItem) => {
               Stack({ alignContent: Alignment.TopEnd }) {
                 Image(item.uri.startsWith('/') ? fileUri.getUriFromPath(item.uri) : item.uri)
@@ -692,7 +712,7 @@ struct DraftComposer {
           .enabled(!this.busy())
           .onClick(() => { this.pickFiles() })
 
-          ForEach(attachments.filter((item: AttachmentItem): boolean => !isImageType(item.type)),
+          ForEach(this.draftAttachments(draft).filter((item: AttachmentItem): boolean => !isImageType(item.type)),
             (item: AttachmentItem) => {
               Row({ space: 6 }) {
                 SymbolGlyph($r('sys.symbol.doc')).fontSize(16).fontColor([SECONDARY_TEXT])

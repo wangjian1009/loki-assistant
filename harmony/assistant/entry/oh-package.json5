@@ -11,6 +11,7 @@
     "coffee": "file:../../coffee",
     "dy": "file:../../dy",
     "agent_viewer": "file:../../agent-viewer",
+    "app_ui": "file:../../app-ui",
     "org_renderer": "file:../../org-renderer"
   }
 }

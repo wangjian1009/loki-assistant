@@ -6,3 +6,4 @@ export { AgentShellStatusIcon, agentShellAppearance } from './src/main/ets/Agent
 export { AgentAvatar } from './src/main/ets/AgentAvatar'
 export { adjacentSessionIndex } from './src/main/ets/SessionNavigation'
 export { ViewerAttachment, ViewerAttachmentPreview } from './src/main/ets/ConversationAttachmentPreview'
+export { AgentViewerDevice, AgentViewerDeviceSubscription, AgentViewerHost } from './src/main/ets/AgentViewerHost'

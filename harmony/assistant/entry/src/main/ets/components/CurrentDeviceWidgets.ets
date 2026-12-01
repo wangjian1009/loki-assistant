@@ -3,7 +3,7 @@ import { CurrentDevicePanel, CurrentDevicePanelRegistry } from '../app/CurrentDe
 import { CurrentDeviceState } from '../app/CurrentDeviceState'
 import { DeviceLayoutStore } from '../app/DeviceLayoutStore'
 import { ACCENT, BODY_SIZE, CONTENT_GAP, ERROR_TEXT, PAGE_INSET, PAGE_MAX_WIDTH,
-  PANEL_RADIUS, PRIMARY_TEXT, SURFACE, TOUCH_SIZE } from './AppPage'
+  PANEL_RADIUS, PRIMARY_TEXT, SURFACE, TOUCH_SIZE } from 'app_ui'
 import { SwipeMenuActions } from './SwipeMenu'
 
 @Component

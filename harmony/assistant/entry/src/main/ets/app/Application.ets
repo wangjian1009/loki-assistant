@@ -1,5 +1,5 @@
 import { AutoBinding, BindingState, DeviceConnection, ResponsError, StatusSnapshot,
-  StatusSubscription as NativeStatusSubscription, AgentShellSession } from 'liblokiworkspace.so'
+  StatusSubscription as NativeStatusSubscription } from 'liblokiworkspace.so'
 import { DeviceType, Service, Workspace } from '../workspace/Workspace'
 import { StatusSubscription } from '../workspace/ServiceStatus'
 
@@ -307,10 +307,6 @@ export class Application {
         }
       })
     })
-  }
-
-  agentShellSessions(): AgentShellSession[] {
-    return this.latestStatus?.agent_shell_sessions ?? []
   }
 
   selectedEndpointId(): string {
