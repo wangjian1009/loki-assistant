@@ -1,4 +1,10 @@
-use std::{collections::HashSet, convert::Infallible, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream;
@@ -36,12 +42,17 @@ type Body = UnsyncBoxBody<Bytes, ResponsError>;
 
 pub struct Playback {
     url: String,
+    server_errors: Arc<SegmentErrors>,
     task: JoinHandle<()>,
 }
 
 impl Playback {
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn server_error(&self) -> Option<String> {
+        self.server_errors.latest()
     }
 
     pub fn close(&self) {
@@ -83,6 +94,42 @@ struct Chunk {
     data_base64: String,
 }
 
+struct SegmentError {
+    index: usize,
+    offset: usize,
+    message: String,
+}
+
+#[derive(Default)]
+struct SegmentErrors(Mutex<Vec<SegmentError>>);
+
+impl SegmentErrors {
+    fn latest(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .last()
+            .map(|error| error.message.clone())
+    }
+
+    fn update(&self, index: usize, offset: usize, result: Result<(), &ResponsError>) {
+        let message = match result {
+            Ok(()) => None,
+            Err(ResponsError::Services(error)) => Some(error.message.clone()),
+            Err(_) => return,
+        };
+        let mut errors = self.0.lock().unwrap();
+        errors.retain(|error| error.index != index || error.offset != offset);
+        if let Some(message) = message {
+            errors.push(SegmentError {
+                index,
+                offset,
+                message,
+            });
+        }
+    }
+}
+
 struct Stream {
     proxy: Arc<ServiceProxy>,
     generation: u64,
@@ -91,6 +138,7 @@ struct Stream {
     remote_segments: String,
     segments: HashSet<usize>,
     cache: Option<PlaybackCache>,
+    server_errors: Arc<SegmentErrors>,
 }
 
 impl Dy {
@@ -124,6 +172,7 @@ impl Dy {
             .map_err(|_| NetworkReason::ConnectFailed)?
             .port();
         let secret = Uuid::new_v4();
+        let server_errors = Arc::new(SegmentErrors::default());
         let stream = Arc::new(Stream {
             proxy: self.proxy.clone(),
             generation,
@@ -132,6 +181,7 @@ impl Dy {
             remote_segments,
             segments,
             cache,
+            server_errors: server_errors.clone(),
         });
         let task = tokio::spawn(async move {
             let _priority = priority;
@@ -139,6 +189,7 @@ impl Dy {
         });
         Ok(Playback {
             url: format!("http://127.0.0.1:{port}/{secret}/index.m3u8"),
+            server_errors,
             task,
         })
     }
@@ -408,7 +459,8 @@ impl Stream {
         let chunk = self
             .proxy
             .request::<Chunk>(self.generation, request)
-            .await?
+            .await
+            .inspect_err(|error| self.server_errors.update(index, offset, Err(error)))?
             .data;
         if chunk.offset != offset
             || chunk.total_bytes <= offset
@@ -422,6 +474,7 @@ impl Stream {
         if bytes.len() != length.min(chunk.total_bytes - offset) {
             return Err(NetworkReason::InvalidResponse.into());
         }
+        self.server_errors.update(index, offset, Ok(()));
         Ok((chunk.total_bytes, bytes))
     }
 }
@@ -529,6 +582,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playback_keeps_the_latest_unresolved_server_error() {
+        let server_error = |message: &str| {
+            ResponsError::api(
+                &serde_json::json!({
+                    "api_version": "1",
+                    "status": 502,
+                    "error": {"source": "business", "code": "dy-upstream-error", "message": message}
+                }),
+                502,
+            )
+            .unwrap()
+        };
+        let first = server_error("Dy 上游请求失败，请稍后重试。");
+        let second = server_error("视频分片暂不可用。");
+        let network: ResponsError = NetworkReason::ReceiveFailed.into();
+        let errors = SegmentErrors::default();
+
+        errors.update(0, 0, Err(&network));
+        assert_eq!(errors.latest(), None);
+        errors.update(0, 0, Err(&first));
+        errors.update(0, CHUNK_LIMIT, Err(&second));
+        errors.update(1, 0, Ok(()));
+        assert_eq!(errors.latest().as_deref(), Some(second.message()));
+        errors.update(0, CHUNK_LIMIT, Ok(()));
+        assert_eq!(errors.latest().as_deref(), Some(first.message()));
+        errors.update(0, 0, Ok(()));
+        assert_eq!(errors.latest(), None);
+    }
+
+    #[test]
     fn local_playlist_can_only_reference_its_video_session() {
         let session = Uuid::new_v4();
         let path = "/dy/media/18";
@@ -586,6 +669,7 @@ mod tests {
             remote_segments: String::new(),
             segments: HashSet::from([0]),
             cache: Some(cache),
+            server_errors: Arc::new(SegmentErrors::default()),
         });
         let body = stream
             .segment_body(0, (CHUNK_LIMIT - 2)..(CHUNK_LIMIT + 2), total, None)

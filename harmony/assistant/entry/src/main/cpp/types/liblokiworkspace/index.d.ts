@@ -440,6 +440,7 @@ export class Dy {
 export class DyPlayback {
   private constructor()
   url(): string
+  serverError(): string | null
   close(): void
 }
 

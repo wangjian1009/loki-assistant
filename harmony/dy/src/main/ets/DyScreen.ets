@@ -760,7 +760,8 @@ export struct DyScreen {
         DyPlayer({ path: this.playing, title: this.playingTitle,
           onClose: () => { this.playing = '' },
           onStarted: () => { this.setPlaybackError(this.playingVideoId) },
-          onError: message => {
+          onError: () => {
+            const message = this.playback ? this.playback.serverError() ?? '视频播放失败，请重试。' : '无法播放离线视频。'
             this.setPlaybackError(this.playingVideoId, message)
             this.playing = ''
           } })

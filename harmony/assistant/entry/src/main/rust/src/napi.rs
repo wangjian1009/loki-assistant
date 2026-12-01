@@ -531,6 +531,11 @@ impl DyPlayback {
     }
 
     #[napi]
+    pub fn server_error(&self) -> Option<String> {
+        self.inner.server_error()
+    }
+
+    #[napi]
     pub fn close(&self) {
         self.inner.close();
     }
