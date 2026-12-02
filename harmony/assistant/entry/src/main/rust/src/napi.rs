@@ -1,4 +1,8 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
@@ -22,7 +26,12 @@ use crate::{
     agent_conversations::{ConversationObserver, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
-    health::{Health as RustHealth, HealthStepHistory, HealthStepTotal},
+    health::{
+        DeviceRecord, DeviceRegistration, DeviceSession as RustDeviceSession, DeviceTransport,
+        Health as RustHealth, HealthStepHistory, HealthStepTotal, Reading as RustReading,
+        SessionAction as RustSessionAction, detect_device_type as rust_detect_device_type,
+        device_transport as rust_device_transport,
+    },
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
         InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -336,6 +345,148 @@ impl Health {
     pub async fn step_history(&self) -> Result<HealthStepHistory> {
         let inner = self.inner.clone();
         blocking(move || inner.step_history()).await
+    }
+
+    #[napi]
+    pub async fn bind_device(&self, registration: DeviceRegistration) -> Result<DeviceRecord> {
+        let inner = self.inner.clone();
+        blocking(move || inner.bind_device(registration)).await
+    }
+
+    #[napi]
+    pub async fn devices(&self) -> Result<Vec<DeviceRecord>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.devices()).await
+    }
+
+    #[napi]
+    pub async fn start_device_session(&self, device_id: String) -> Result<HealthDeviceSession> {
+        let inner = self.inner.clone();
+        let session = blocking(move || inner.start_device_session(&device_id)).await?;
+        Ok(HealthDeviceSession {
+            inner: Arc::new(Mutex::new(session)),
+        })
+    }
+}
+
+/// 依据广播名识别测量设备类型键，未匹配到已注册协议时返回空串。
+#[napi]
+pub fn detect_device_type(advertised_name: String) -> String {
+    rust_detect_device_type(&advertised_name)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// 按设备类型键取 BLE 传输参数。类型未注册时报错。
+#[napi]
+pub fn device_transport(device_type: String) -> Result<DeviceTransport> {
+    rust_device_transport(&device_type)
+        .ok_or_else(|| Error::from_reason(format!("不支持的设备类型：{device_type}")))
+}
+
+/// 会话下一步动作。`action` 取 `write`、`wait` 或 `done`。
+#[napi(object)]
+pub struct DeviceStep {
+    pub action: String,
+    /// `action` 为 write 时待发送的字节，其余情况为空。
+    pub payload: Vec<u8>,
+}
+
+fn device_step(action: RustSessionAction) -> DeviceStep {
+    match action {
+        RustSessionAction::Write(payload) => DeviceStep {
+            action: "write".to_owned(),
+            payload,
+        },
+        RustSessionAction::Wait => DeviceStep {
+            action: "wait".to_owned(),
+            payload: Vec::new(),
+        },
+        RustSessionAction::Done => DeviceStep {
+            action: "done".to_owned(),
+            payload: Vec::new(),
+        },
+    }
+}
+
+/// 一条已解码的设备读数。`measured_at_ms` 为空表示设备未提供测量时刻。
+#[napi(object)]
+pub struct DeviceReading {
+    pub measurement_id: String,
+    pub metric: String,
+    pub measured_at_ms: Option<i64>,
+    pub value_scaled: i64,
+    pub original_value: String,
+    pub original_unit: String,
+}
+
+fn device_reading(reading: &RustReading) -> DeviceReading {
+    DeviceReading {
+        measurement_id: reading.measurement_id.clone(),
+        metric: reading.metric.as_str().to_owned(),
+        measured_at_ms: reading.measured_at_ms,
+        value_scaled: reading.value_scaled,
+        original_value: reading.original_value.clone(),
+        original_unit: reading.original_unit.clone(),
+    }
+}
+
+const SESSION_LOCK_ERROR: &str = "设备会话已失效";
+
+/// 一次测量设备同步会话。协议时序、帧缓冲与记录归属均在 Rust 侧闭合，
+/// 调用方只按 `step` 收发字节，结束后调用 `commit` 入库。
+#[napi]
+pub struct HealthDeviceSession {
+    inner: Arc<Mutex<RustDeviceSession>>,
+}
+
+#[napi]
+impl HealthDeviceSession {
+    #[napi]
+    pub fn device(&self) -> Result<DeviceRecord> {
+        let session = self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
+        Ok(session.device().clone())
+    }
+
+    #[napi]
+    pub fn step(&self) -> Result<DeviceStep> {
+        let mut session = self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
+        Ok(device_step(session.step()))
+    }
+
+    #[napi]
+    pub fn feed(&self, bytes: Uint8Array) -> Result<Vec<DeviceReading>> {
+        let mut session = self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
+        let readings = session.feed(&bytes).map_err(Error::from_reason)?;
+        Ok(readings.iter().map(device_reading).collect())
+    }
+
+    #[napi]
+    pub fn readings(&self) -> Result<Vec<DeviceReading>> {
+        let session = self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
+        Ok(session.readings().iter().map(device_reading).collect())
+    }
+
+    #[napi]
+    pub async fn commit(&self) -> Result<u32> {
+        let inner = self.inner.clone();
+        blocking(move || {
+            let session = inner.lock().map_err(|_| SESSION_LOCK_ERROR.to_owned())?;
+            session.commit()
+        })
+        .await
     }
 }
 

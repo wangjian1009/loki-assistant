@@ -4,6 +4,14 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
+pub mod device;
+pub mod protocol;
+
+pub use device::{
+    DeviceRecord, DeviceRegistration, DeviceSession, detect_device_type, device_transport,
+};
+pub use protocol::{DeviceTransport, Reading, SessionAction};
+
 // ── NAPI 导出：步数专用（华为导入兼容） ────────────────────────────
 
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
@@ -191,6 +199,7 @@ impl Health {
              );",
             )
             .map_err(|_| STORAGE_ERROR)?;
+        device::ensure_table(&connection)?;
         // 迁移旧表
         self.migrate_steps(&connection)?;
         Ok(connection)

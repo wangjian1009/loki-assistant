@@ -26,7 +26,7 @@ struct Health {
 
   onBackPress(): boolean {
     if (this.page === HealthPage.Overview) { return false }
-    if (this.page === HealthPage.Authorization || this.page === HealthPage.BleDebug) {
+    if (this.page === HealthPage.Authorization || this.page === HealthPage.Devices) {
       this.page = HealthPage.Sources
     } else {
       this.page = HealthPage.Overview
@@ -91,7 +91,8 @@ struct Health {
         onNavigate: (page: HealthPage) => { this.page = page },
         onBack: () => { this.onBackPress() },
         onImport: () => { this.importSteps() },
-        onRetry: () => { this.refresh() }
+        onRetry: () => { this.refresh() },
+        openHealth: () => this.module()
       })
     }.width('100%').height('100%')
   }

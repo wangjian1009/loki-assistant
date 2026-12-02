@@ -1,7 +1,8 @@
+import { Health as NativeHealth } from 'liblokiworkspace.so'
 import { dayLabel, StepDay, StepRecord, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL, HEALTH_MUTED,
   HEALTH_PREVIOUS, HEALTH_TEXT } from './HealthTrend'
-import { Ea19Scanner } from './importers/device/Ea19Scanner'
+import { DeviceSync } from './importers/device/DeviceSync'
 
 export { StepRecord } from './HealthSteps'
 
@@ -11,7 +12,7 @@ export enum HealthPage {
   Authorization,
   Steps,
   Compare,
-  BleDebug
+  Devices
 }
 
 @Component
@@ -52,6 +53,10 @@ export struct HealthScreen {
   onBack: () => void = () => {}
   onImport: () => void = () => {}
   onRetry: () => void = () => {}
+  /** 本机健康数据入口，供测量设备同步使用 */
+  openHealth: () => Promise<NativeHealth> = async () => {
+    throw new Error('无法连接健康数据')
+  }
   @State private search: string = ''
   @State private range: number = 30
   @State private showRecords: boolean = false
@@ -234,12 +239,13 @@ export struct HealthScreen {
       Text('测量设备').width('100%').fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
         .padding({ top: 10 })
       Column({ space: 10 }) {
-        Text('EA-19 BLE 调试').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-        Text('扫描附近设备、枚举 GATT 服务、捕获蓝牙原始数据。').fontSize(14).fontColor(HEALTH_MUTED)
+        Text('添加测量设备').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+        Text('扫描并绑定蓝牙测量设备，把设备上的历史记录读到本机。')
+          .fontSize(14).fontColor(HEALTH_MUTED)
         HealthButton({
-          label: '打开 BLE 调试',
+          label: '扫描设备',
           primary: true,
-          action: () => { this.onNavigate(HealthPage.BleDebug) }
+          action: () => { this.onNavigate(HealthPage.Devices) }
         })
       }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
         .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
@@ -353,10 +359,10 @@ export struct HealthScreen {
   }
 
   @Builder
-  private bleDebug() {
+  private devices() {
     Column({ space: 14 }) {
-      this.backHeader('BLE 调试')
-      Ea19Scanner()
+      this.backHeader('测量设备')
+      DeviceSync({ openHealth: this.openHealth })
     }.width('100%')
   }
 
@@ -371,8 +377,8 @@ export struct HealthScreen {
           this.authorize()
         } else if (this.page === HealthPage.Steps) {
           this.steps()
-        } else if (this.page === HealthPage.BleDebug) {
-          this.bleDebug()
+        } else if (this.page === HealthPage.Devices) {
+          this.devices()
         } else {
           this.compare(stepDays(this.records, 7), stepDays(this.records, 7, 7))
         }

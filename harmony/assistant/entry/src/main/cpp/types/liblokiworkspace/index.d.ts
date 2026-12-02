@@ -376,6 +376,33 @@ export interface DyOfflineLibrary {
   error: string | null
 }
 
+export interface DeviceRecord {
+  /** 蓝牙地址等设备稳定标识。 */
+deviceId: string
+  /** 设备类型键，取值同 `DeviceType::as_str`。 */
+deviceType: string
+  name: string
+  boundAtMs: number
+  /** 最近一次成功同步的时刻（UTC 毫秒），未同步过为 0。 */
+lastSyncMs: number
+}
+
+export interface DeviceRegistration {
+  deviceId: string
+  /** 设备类型键，须为 `DeviceType` 已支持的取值。 */
+deviceType: string
+  name: string
+}
+
+export interface DeviceTransport {
+  /** GATT 服务 UUID 的 16 位短标识，大写十六进制，如 `FFB0`。 */
+serviceUuid: string
+  /** 数据特征值 UUID 的 16 位短标识，收发共用一个特征值。 */
+characteristicUuid: string
+  /** 需协商的 MTU。默认 ATT 载荷 20 字节装不下单帧历史响应。 */
+mtu: number
+}
+
 export interface HealthStepTotal {
   date: string
   steps: number
@@ -445,6 +472,37 @@ export class Health {
   private constructor()
   write(huaweiOpenId: string, totals: Array<HealthStepTotal>): Promise<number>
   stepHistory(): Promise<HealthStepHistory>
+  bindDevice(registration: DeviceRegistration): Promise<DeviceRecord>
+  devices(): Promise<Array<DeviceRecord>>
+  startDeviceSession(deviceId: string): Promise<HealthDeviceSession>
+}
+
+function detectDeviceType(advertisedName: string): string
+
+function deviceTransport(deviceType: string): DeviceTransport
+
+export interface DeviceStep {
+  action: string
+  /** `action` 为 write 时待发送的字节，其余情况为空。 */
+payload: Array<number>
+}
+
+export interface DeviceReading {
+  measurementId: string
+  metric: string
+  measuredAtMs?: number
+  valueScaled: number
+  originalValue: string
+  originalUnit: string
+}
+
+export class HealthDeviceSession {
+  private constructor()
+  device(): DeviceRecord
+  step(): DeviceStep
+  feed(bytes: Uint8Array): Array<DeviceReading>
+  readings(): Array<DeviceReading>
+  commit(): Promise<number>
 }
 
 export class Network {
