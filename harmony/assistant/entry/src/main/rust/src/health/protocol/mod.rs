@@ -64,8 +64,8 @@ pub trait Session: Send {
 pub trait Protocol: Send + Sync {
     fn device_type(&self) -> DeviceType;
 
-    /// 依据广播名判断是否为本协议设备，用于扫描结果分类。
-    fn matches(&self, advertised_name: &str) -> bool;
+    /// 依据广播名和原始广播数据判断是否为本协议设备。
+    fn matches(&self, advertised_name: Option<&str>, data: &[u8]) -> bool;
 
     /// 该协议的 BLE 传输参数。
     fn transport(&self) -> DeviceTransport;
@@ -85,10 +85,18 @@ pub fn lookup(device_type: DeviceType) -> Option<&'static dyn Protocol> {
         .copied()
 }
 
-/// 按广播名匹配协议，用于扫描阶段识别未知设备。
+/// 仅提供广播名时匹配协议。
 pub fn detect(advertised_name: &str) -> Option<&'static dyn Protocol> {
+    detect_advertisement(Some(advertised_name), &[])
+}
+
+/// 从已注册协议中查找匹配的设备协议。
+pub(crate) fn detect_advertisement(
+    advertised_name: Option<&str>,
+    data: &[u8],
+) -> Option<&'static dyn Protocol> {
     PROTOCOLS
         .iter()
-        .find(|protocol| protocol.matches(advertised_name))
+        .find(|protocol| protocol.matches(advertised_name, data))
         .copied()
 }

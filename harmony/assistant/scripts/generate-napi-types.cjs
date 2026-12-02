@@ -13,7 +13,9 @@ const declarations = entries.flatMap(({ kind, name, def }) => {
   if (kind !== 'struct' && kind !== 'interface') throw new Error(`未知 NAPI 声明类型 ${kind}`);
   const body = kind === 'struct' ? implementations.get(name) ?? '' : def;
   const lines = body.split('\\n').map(line => line.trim()).filter(Boolean);
-  if (kind === 'struct') lines.unshift('private constructor()');
+  if (kind === 'struct' && !lines.some(line => line.startsWith('constructor('))) {
+    lines.unshift('private constructor()');
+  }
   return [`export ${kind === 'struct' ? 'class' : kind} ${name} {\n${lines.map(line => `  ${line}`).join('\n')}\n}`];
 });
 const contents = '// 原生方法由 Rust NAPI 宏生成。\n' + fs.readFileSync(models, 'utf8') +

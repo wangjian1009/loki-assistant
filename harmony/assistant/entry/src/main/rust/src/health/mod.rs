@@ -6,11 +6,13 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 pub mod device;
 pub mod protocol;
+pub mod scan;
 
 pub use device::{
     DeviceRecord, DeviceRegistration, DeviceSession, detect_device_type, device_transport,
 };
 pub use protocol::{DeviceTransport, Reading, SessionAction};
+pub use scan::{BleAdvertisement, DeviceScan, DiscoveredDevice};
 
 // ── NAPI 导出：步数专用（华为导入兼容） ────────────────────────────
 
@@ -100,7 +102,9 @@ impl Metric {
     pub fn granularity(&self) -> TimeGranularity {
         match self {
             Metric::Steps | Metric::SleepDuration => TimeGranularity::Day,
-            Metric::BodyWeight | Metric::BloodGlucose | Metric::UricAcid => TimeGranularity::Instant,
+            Metric::BodyWeight | Metric::BloodGlucose | Metric::UricAcid => {
+                TimeGranularity::Instant
+            }
         }
     }
 

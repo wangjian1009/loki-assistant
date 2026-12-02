@@ -23,11 +23,11 @@ use crate::{
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
-        DeviceRecord, DeviceRegistration, DeviceTransport, Health as RustHealth, HealthStepTotal,
-        Metric, MetricRecord, MetricTrend, Reading as RustReading,
-        RecordQuery as RustRecordQuery, SessionAction as RustSessionAction,
-        detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
-        device_transport as rust_device_transport,
+        BleAdvertisement as RustBleAdvertisement, DeviceRecord, DeviceRegistration,
+        DeviceScan as RustDeviceScan, DeviceTransport, Health as RustHealth, HealthStepTotal,
+        Metric, MetricRecord, MetricTrend, Reading as RustReading, RecordQuery as RustRecordQuery,
+        SessionAction as RustSessionAction, detect_device_type as rust_detect_device_type,
+        device::DeviceSessionHandle, device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
@@ -402,6 +402,64 @@ impl Health {
             DeviceSessionHandle::new(session).map(|inner| HealthDeviceSession { inner })
         })
         .await
+    }
+}
+
+/// 平台 BLE 扫描回调收到的一条广播。
+#[napi(object)]
+pub struct BleAdvertisement {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub rssi: i32,
+    pub data: Uint8Array,
+}
+
+/// 本轮扫描发现的设备，设备类型取已注册协议的键。
+#[napi(object)]
+pub struct DiscoveredDevice {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub rssi: i32,
+    pub device_type: Option<String>,
+}
+
+/// 一轮扫描的设备列表。
+#[napi]
+pub struct DeviceScan {
+    inner: RustDeviceScan,
+}
+
+#[napi]
+impl DeviceScan {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: RustDeviceScan::new(),
+        }
+    }
+
+    /// 合并本批广播，按首次发现顺序返回本轮扫描的设备列表。
+    #[napi]
+    pub fn ingest(&mut self, batch: Vec<BleAdvertisement>) -> Vec<DiscoveredDevice> {
+        let batch = batch
+            .into_iter()
+            .map(|advertisement| RustBleAdvertisement {
+                device_id: advertisement.device_id,
+                name: advertisement.name,
+                rssi: advertisement.rssi,
+                data: advertisement.data.to_vec(),
+            })
+            .collect();
+        self.inner
+            .ingest(batch)
+            .into_iter()
+            .map(|device| DiscoveredDevice {
+                device_id: device.device_id,
+                name: device.name,
+                rssi: device.rssi,
+                device_type: device.device_type.map(|kind| kind.as_str().to_owned()),
+            })
+            .collect()
     }
 }
 

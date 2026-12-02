@@ -9,14 +9,18 @@
  */
 import { access, ble } from '@kit.ConnectivityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
+import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit'
+import { hilog } from '@kit.PerformanceAnalysisKit'
 import {
+  BleAdvertisement,
   DeviceReading,
   DeviceRecord,
   DeviceRegistration,
+  DeviceScan,
   DeviceTransport,
+  DiscoveredDevice,
   Health as NativeHealth,
   HealthDeviceSession,
-  detectDeviceType,
   deviceTransport
 } from 'liblokiworkspace.so'
 import {
@@ -27,14 +31,6 @@ import {
   HEALTH_MUTED,
   HEALTH_TEXT
 } from '../../HealthTrend'
-
-interface ScannedDevice {
-  deviceId: string
-  name: string
-  rssi: number
-  /** Rust 识别出的设备类型键，空串表示未注册该协议 */
-  deviceType: string
-}
 
 function metricLabel(metric: string): string {
   if (metric === 'blood_glucose') { return '血糖' }
@@ -47,6 +43,11 @@ function syncLabel(lastSyncMs: number): string {
   const date = new Date(lastSyncMs)
   return '上次同步 ' + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
     date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
+}
+
+function matchesGattUuid(reported: string, shortUuid: string): boolean {
+  const uuid = reported.toUpperCase()
+  return uuid === shortUuid || uuid === `0000${shortUuid}-0000-1000-8000-00805F9B34FB`
 }
 
 @Component
@@ -62,14 +63,17 @@ export struct DeviceSync {
   @State private bleEnabled: boolean = false
   @State private scanning: boolean = false
   @State private hasScanned: boolean = false
-  @State private scanned: ScannedDevice[] = []
+  @State private scanned: DiscoveredDevice[] = []
   @State private bound: DeviceRecord[] = []
   @State private busy: boolean = false
   @State private status: string = ''
   @State private error: string = ''
   @State private readings: DeviceReading[] = []
   @State private saved: string = ''
+  private visible: boolean = false
+  private requestingBluetooth: boolean = false
   private scanTimer: number = -1
+  private scanListener: ((data: ble.ScanResult[]) => void) | null = null
   private client: ble.GattClientDevice | null = null
   private characteristic: ble.BLECharacteristic | null = null
   private session: HealthDeviceSession | null = null
@@ -79,21 +83,24 @@ export struct DeviceSync {
   private feedError: string = ''
 
   aboutToAppear(): void {
+    this.visible = true
     this.checkBluetooth()
     this.loadBound().then(() => {
       const device = this.autoDevice
-      if (device !== null && this.bleEnabled && !this.busy) {
+      if (this.visible && device !== null && this.bleEnabled && !this.busy) {
         this.sync(device.deviceId, device.name, device.deviceType)
       }
     })
     try {
       access.on('stateChange', (data: access.BluetoothState) => {
         this.bleEnabled = data === access.BluetoothState.STATE_ON
+        if (!this.bleEnabled) { this.stopScan() }
       })
     } catch (_) { /* 无蓝牙能力的设备忽略 */ }
   }
 
   aboutToDisappear(): void {
+    this.visible = false
     this.stopScan()
     this.disconnect()
   }
@@ -108,7 +115,37 @@ export struct DeviceSync {
     }
   }
 
-  private enableBluetooth(): void {
+  private async ensureBluetoothPermission(): Promise<boolean> {
+    if (this.requestingBluetooth) { return false }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined
+    if (!context) {
+      this.error = '无法请求蓝牙权限'
+      return false
+    }
+    const permission: Permissions = 'ohos.permission.ACCESS_BLUETOOTH'
+    const manager = abilityAccessCtrl.createAtManager()
+    const granted = abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED
+    this.requestingBluetooth = true
+    try {
+      if (manager.checkAccessTokenSync(context.applicationInfo.accessTokenId, permission) === granted) {
+        return true
+      }
+      const result = await manager.requestPermissionsFromUser(context, [permission])
+      if (result.authResults[0] === granted) { return true }
+      this.error = '请在系统设置中允许健康应用访问蓝牙'
+    } catch (error) {
+      this.error = '无法请求蓝牙权限'
+      const problem = error as BusinessError
+      hilog.error(0, 'HealthBLE', '请求蓝牙权限失败 %{public}d %{public}s', problem.code, problem.message)
+    } finally {
+      this.requestingBluetooth = false
+    }
+    return false
+  }
+
+  private async enableBluetooth(): Promise<void> {
+    this.error = ''
+    if (!await this.ensureBluetoothPermission() || !this.visible) { return }
     try {
       access.enableBluetooth()
       setTimeout(() => { this.checkBluetooth() }, 1000)
@@ -130,41 +167,48 @@ export struct DeviceSync {
 
   // ── 扫描 ─────────────────────────────────────────────────
 
-  private startScan(): void {
-    if (this.scanning) { return }
+  private async startScan(): Promise<void> {
+    if (this.scanning || this.busy || this.requestingBluetooth) { return }
+    this.error = ''
+    if (!await this.ensureBluetoothPermission() || !this.visible) { return }
+    this.checkBluetooth()
     if (!this.bleEnabled) {
       this.error = '请先开启蓝牙'
       return
     }
     this.scanned = []
-    this.error = ''
-    this.scanning = true
     try {
-      ble.on('BLEDeviceFind', (data: Array<ble.ScanResult>) => {
-        const found: ScannedDevice[] = this.scanned.slice()
-        for (const result of data) {
-          const name = result.deviceName ?? ''
-          if (found.some(item => item.deviceId === result.deviceId)) { continue }
-          found.push({
+      const scan = new DeviceScan()
+      const listener = (results: ble.ScanResult[]): void => {
+        if (this.scanListener !== listener) { return }
+        const batch = results.map((result): BleAdvertisement => {
+          return {
             deviceId: result.deviceId,
-            name: name.length > 0 ? name : '(未命名)',
+            name: result.deviceName,
             rssi: result.rssi,
-            // 类型识别交给 Rust 的协议注册表
-            deviceType: detectDeviceType(name)
-          })
+            data: new Uint8Array(result.data)
+          }
+        })
+        try {
+          this.scanned = scan.ingest(batch)
+        } catch (_) {
+          this.stopScan()
+          this.error = '无法处理扫描结果'
         }
-        this.scanned = found
-      })
-      ble.startBLEScan([], {
-        interval: 0,
-        dutyMode: ble.ScanDuty.SCAN_MODE_LOW_POWER,
-        matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE
-      })
+      }
+      this.scanListener = listener
+      ble.on('BLEDeviceFind', listener)
+      // 系统要求无过滤扫描传 null，当前 SDK 的类型声明只接受数组。
+      ble.startBLEScan(null!)
+      this.scanning = true
       this.hasScanned = true
       this.scanTimer = setTimeout(() => { this.stopScan() }, 10000)
-    } catch (_) {
-      this.scanning = false
-      this.error = '扫描启动失败'
+    } catch (error) {
+      this.removeScanListener()
+      const problem = error as BusinessError
+      hilog.error(0, 'HealthBLE', '扫描启动失败 %{public}d %{public}s', problem.code, problem.message)
+      this.error = problem.code === 201 ? '请在系统设置中允许健康应用访问蓝牙' :
+        (problem.code ? `扫描启动失败（${problem.code}）` : '扫描启动失败')
     }
   }
 
@@ -173,10 +217,19 @@ export struct DeviceSync {
     this.scanning = false
     clearTimeout(this.scanTimer)
     this.scanTimer = -1
+    this.removeScanListener()
     try {
       ble.stopBLEScan()
-      ble.off('BLEDeviceFind')
     } catch (_) { /* 已停止时忽略 */ }
+  }
+
+  private removeScanListener(): void {
+    const listener = this.scanListener
+    this.scanListener = null
+    if (listener === null) { return }
+    try {
+      ble.off('BLEDeviceFind', listener)
+    } catch (_) { /* 蓝牙已关闭时忽略 */ }
   }
 
   // ── 同步 ─────────────────────────────────────────────────
@@ -194,21 +247,23 @@ export struct DeviceSync {
     this.feedError = ''
     this.status = '正在连接 ' + name
     try {
+      if (!await this.ensureBluetoothPermission() || !this.visible) {
+        this.status = ''
+        return
+      }
       const health = await this.openHealth()
       const transport = deviceTransport(deviceType)
       const client = ble.createGattClientDevice(deviceId)
       this.client = client
       await this.connect(client)
 
-      // MTU 不足时设备会分片下发，Rust 协议层已能拼接，协商失败不阻断同步
-      try {
-        client.setBLEMtuSize(transport.mtu)
-      } catch (_) { /* 沿用默认 MTU */ }
-
-      this.status = '正在订阅数据通道'
+      this.status = '正在查找数据通道'
       this.characteristic = await this.locate(client, transport)
-      await client.setCharacteristicChangeNotification(this.characteristic, true)
+      // 先等服务发现完成，再协商 MTU，避免蓝牙栈同时处理两条 GATT 命令。
+      await this.negotiateMtu(client, transport.mtu)
+      this.status = '正在订阅数据通道'
       client.on('BLECharacteristicChange', (data: ble.BLECharacteristic) => { this.onNotify(data) })
+      await this.enableNotifications(client, this.characteristic)
 
       this.status = '正在登记设备'
       const registration: DeviceRegistration = {
@@ -238,21 +293,60 @@ export struct DeviceSync {
   /** 按 Rust 给出的传输参数在 GATT 枚举结果中定位数据特征值。 */
   private async locate(client: ble.GattClientDevice,
     transport: DeviceTransport): Promise<ble.BLECharacteristic> {
-    const services = await new Promise<Array<ble.GattService>>((resolve, reject) => {
-      client.getServices((err: BusinessError, list: Array<ble.GattService>) => {
-        if (err) { reject(new Error('读取设备服务失败')) } else { resolve(list) }
-      })
-    })
-    for (const service of services) {
-      // 16 位短标识在标准基础 UUID 中位于第 5–8 位，按子串匹配以兼容不同上报格式
-      if (!service.serviceUuid.toUpperCase().includes(transport.serviceUuid)) { continue }
-      for (const item of service.characteristics) {
-        if (item.characteristicUuid.toUpperCase().includes(transport.characteristicUuid)) {
-          return item
-        }
-      }
+    let services: ble.GattService[]
+    try {
+      services = await client.getServices()
+    } catch (error) {
+      const problem = error as BusinessError
+      hilog.error(0, 'HealthBLE', '读取设备服务失败 %{public}d %{public}s', problem.code, problem.message)
+      throw new Error(`读取设备服务失败（${problem.code}）`)
     }
-    throw new Error('未找到设备的数据通道')
+    if (services.length === 0) { throw new Error('未读到设备的蓝牙服务，请重试') }
+    const service = services.find(item => matchesGattUuid(item.serviceUuid, transport.serviceUuid))
+    if (!service) { throw new Error(`未找到设备的蓝牙服务 ${transport.serviceUuid}`) }
+    const characteristic = service.characteristics.find(item =>
+      matchesGattUuid(item.characteristicUuid, transport.characteristicUuid))
+    if (!characteristic) { throw new Error(`未找到设备的蓝牙特征值 ${transport.characteristicUuid}`) }
+    return characteristic
+  }
+
+  private async negotiateMtu(client: ble.GattClientDevice, mtu: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const finish = (): void => {
+        clearTimeout(timer)
+        try {
+          client.off('BLEMtuChange', finish)
+        } catch (_) { /* 连接已断开时忽略 */ }
+        resolve()
+      }
+      const timer = setTimeout(finish, 2000)
+      try {
+        client.on('BLEMtuChange', finish)
+        client.setBLEMtuSize(mtu)
+      } catch (_) {
+        finish()
+      }
+    })
+  }
+
+  private async enableNotifications(client: ble.GattClientDevice,
+    characteristic: ble.BLECharacteristic): Promise<void> {
+    await client.setCharacteristicChangeNotification(characteristic, true)
+    const configuration = characteristic.descriptors.find(item => matchesGattUuid(item.descriptorUuid, '2902'))
+    if (!configuration) { return }
+
+    // 读回外设的 CCCD，确认通知已开启后再发第一条指令。
+    const descriptor = await client.readDescriptorValue(configuration)
+    const value = new Uint8Array(descriptor.descriptorValue)
+    if (value.length === 2 && (value[0] & 1) !== 0) { return }
+
+    const enabled: ble.BLEDescriptor = {
+      serviceUuid: configuration.serviceUuid,
+      characteristicUuid: configuration.characteristicUuid,
+      descriptorUuid: configuration.descriptorUuid,
+      descriptorValue: new Uint8Array([1, 0]).buffer
+    }
+    await client.writeDescriptorValue(enabled)
   }
 
   private async connect(client: ble.GattClientDevice): Promise<void> {
@@ -364,6 +458,8 @@ export struct DeviceSync {
     if (client === null) { return }
     try {
       client.off('BLECharacteristicChange')
+    } catch (_) { /* 订阅尚未建立时忽略 */ }
+    try {
       client.close()
     } catch (_) { /* 已断开时忽略 */ }
   }
@@ -398,10 +494,11 @@ export struct DeviceSync {
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (this.bleEnabled) {
-        this.action(this.scanning ? '停止' : '扫描设备',
-          !this.scanning && this.readings.length === 0, !this.busy, () => {
-          if (this.scanning) { this.stopScan() } else { this.startScan() }
-        })
+        if (this.scanning) {
+          this.action('停止', false, true, () => { this.stopScan() })
+        } else {
+          this.action('扫描设备', this.readings.length === 0, !this.busy, () => { this.startScan() })
+        }
       } else {
         this.action('开启蓝牙', true, !this.busy, () => { this.enableBluetooth() })
       }
@@ -445,32 +542,36 @@ export struct DeviceSync {
     }.width('100%')
   }
 
-  private unboundScanned(): ScannedDevice[] {
+  private unboundScanned(): DiscoveredDevice[] {
     return this.scanned.filter(device => !this.bound.some(bound => bound.deviceId === device.deviceId))
   }
 
   @Builder
-  private nearbyDevices(devices: ScannedDevice[]) {
+  private nearbyDevices() {
     if (this.hasScanned) {
       Column({ space: 8 }) {
         this.sectionLabel('附近设备')
-        if (devices.length === 0) {
+        if (this.unboundScanned().length === 0) {
           Text(this.scanning ? '等待发现设备…' : '未发现新的设备，可再次扫描。')
             .fontSize(13).fontColor(HEALTH_MUTED).width('100%')
         } else {
           Column() {
-            ForEach(devices, (device: ScannedDevice, index: number) => {
-              if (index > 0) { this.deviceDivider() }
+            Repeat(this.unboundScanned()).each((entry: RepeatItem<DiscoveredDevice>) => {
+              if (entry.index > 0) { this.deviceDivider() }
               Row({ space: 12 }) {
-                this.deviceLabel(device.name,
-                  (device.deviceType.length > 0 ? '可绑定' : '未支持') + ' · ' + device.rssi.toString() + ' dBm')
-                if (device.deviceType.length > 0) {
+                Column({ space: 4 }) {
+                  Text(entry.item.name ?? '(未命名)')
+                    .fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
+                  Text((entry.item.deviceType ? '可绑定' : '未支持') + ' · ' + entry.item.rssi.toString() + ' dBm')
+                    .fontSize(13).fontColor(HEALTH_MUTED).width('100%')
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                if (entry.item.deviceType) {
                   this.action('绑定', false, !this.busy && this.bleEnabled,
-                    () => { this.sync(device.deviceId, device.name, device.deviceType) })
+                    () => { this.sync(entry.item.deviceId, entry.item.name ?? '(未命名)', entry.item.deviceType!) })
                 }
               }.width('100%').constraintSize({ minHeight: 64 })
                 .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-            }, (device: ScannedDevice) => device.deviceId)
+            }).key((device: DiscoveredDevice) => device.deviceId)
           }.width('100%').borderRadius(17).backgroundColor(Color.White)
             .border({ width: 1, color: HEALTH_BORDER })
         }
@@ -525,7 +626,7 @@ export struct DeviceSync {
       }
       if (this.readings.length > 0) { this.readingReview() }
       if (this.bound.length > 0) { this.boundDevices() }
-      this.nearbyDevices(this.unboundScanned())
+      this.nearbyDevices()
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

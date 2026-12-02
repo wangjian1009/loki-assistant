@@ -523,6 +523,26 @@ export interface RecordQuery {
   perMetricLimit?: number
 }
 
+export interface BleAdvertisement {
+  deviceId: string
+  name?: string
+  rssi: number
+  data: Uint8Array
+}
+
+export interface DiscoveredDevice {
+  deviceId: string
+  name?: string
+  rssi: number
+  deviceType?: string
+}
+
+export class DeviceScan {
+  constructor()
+  /** 合并本批广播，按首次发现顺序返回本轮扫描的设备列表。 */
+ ingest(batch: Array<BleAdvertisement>): Array<DiscoveredDevice>
+}
+
 function detectDeviceType(advertisedName: string): string
 
 function deviceTransport(deviceType: string): DeviceTransport

@@ -39,7 +39,9 @@ const HISTORY_ARGS: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
 const RECORD_LEN: usize = 7;
 
 /// 收发数据的 GATT 服务，抓包所见属性为写无响应 + 通知。
-const SERVICE_UUID: &str = "FFB0";
+const SERVICE_UUID: u16 = 0xffb0;
+/// EA-19 真机广播中的厂商数据标识。
+const ADVERTISED_COMPANY_ID: u16 = 0x0504;
 /// 服务内承载协议帧的特征值，写入与通知共用。
 const CHARACTERISTIC_UUID: &str = "FFB2";
 /// 抓包中手机侧协商的 MTU。历史响应单帧 23 字节，超出默认 ATT 载荷。
@@ -151,51 +153,37 @@ fn parse_history(args: &[u8]) -> Result<Vec<Reading>, String> {
             body.len()
         ));
     }
-    Ok((0..count)
+    (0..count)
         .map(|index| decode_record(&body[index * RECORD_LEN..(index + 1) * RECORD_LEN]))
-        .collect())
+        .collect()
 }
 
 /// 解码一条 7 字节记录。
-///
-/// 【待验证】字段划分与数值缩放来自单台设备 2 条记录的抓包，尚无第二次采样佐证。
-/// 抓包样本为 `00 00 04 00 01 00 1d` 与 `00 01 04 00 01 00 35`：只有字节 1 与字节 6
-/// 不同，字节 2–5 两条完全相同（`04 00 01 00`）。设备一次采血同时出血糖与尿酸，
-/// 两条记录同属一次测量，故字节 2–5 很可能是共享的测量时刻（按 `DD HH MM SS`
-/// 解读为「4 日 00:01:00」，格式合法，但 4 字节装不下年份），字节 1 更可能是
-/// 指标类型标识而非记录序号；微信小程序的历史记录显示测量时刻，印证设备侧
-/// 存在时间信息，若时刻不在历史响应内则小程序用了抓包未出现的其他命令。
-/// 当前暂按序号奇偶归类（偶数血糖、奇数尿酸）、缩放 ×10、时刻留空；
-/// 若字节 1 确为类型标识，则归类相反且两条共享同一时刻。
-/// 验证方式：小程序打开历史记录页的同时抓 HCI snoop log，用界面时刻对帧内字节。
-/// 归类、缩放与时刻提取的改动只需调整本函数。
-fn decode_record(record: &[u8]) -> Reading {
-    let index = record[1];
+/// 第 2 字节按已观察到的取值解码指标，第 3–6 字节的时间含义待核对。
+fn decode_record(record: &[u8]) -> Result<Reading, String> {
+    let kind = record[1];
     let raw = i64::from(record[6]);
-    let measurement_id = index.to_string();
-    // 设备侧存在测量时刻（小程序历史记录可见），但历史响应的时刻字段尚未确认，
-    // 暂留空交由存储层按接收时间兜底
-    let measured_at_ms = None;
-    if index % 2 == 0 {
-        Reading {
-            measurement_id,
-            metric: Metric::BloodGlucose,
-            measured_at_ms,
-            // 存储单位为 0.001 mmol/L，设备读数放大 10 倍，故再乘 100
-            value_scaled: raw * 100,
-            original_value: format!("{:.1}", raw as f64 / 10.0),
-            original_unit: "mmol/L".to_owned(),
-        }
-    } else {
-        Reading {
+    let measurement_id = kind.to_string();
+    match kind {
+        0x00 => Ok(Reading {
             measurement_id,
             metric: Metric::UricAcid,
-            measured_at_ms,
-            // 存储单位为 µmol/L，设备读数缩小 10 倍，故乘 10
+            measured_at_ms: None,
+            // 存储单位为 µmol/L，设备原始字节按 10 µmol/L 换算。
             value_scaled: raw * 10,
             original_value: (raw * 10).to_string(),
             original_unit: "µmol/L".to_owned(),
-        }
+        }),
+        0x01 => Ok(Reading {
+            measurement_id,
+            metric: Metric::BloodGlucose,
+            measured_at_ms: None,
+            // 存储单位为 0.001 mmol/L，设备原始字节按 0.1 mmol/L 换算。
+            value_scaled: raw * 100,
+            original_value: format!("{:.1}", raw as f64 / 10.0),
+            original_unit: "mmol/L".to_owned(),
+        }),
+        _ => Err(format!("无法识别设备读数类型 0x{kind:02X}")),
     }
 }
 
@@ -276,12 +264,45 @@ impl Session for SinocareSession {
 
 pub struct SinocareSn;
 
+fn matches_advertisement(mut data: &[u8]) -> bool {
+    let mut has_service = false;
+    let mut has_company = false;
+    while let Some((&length, remainder)) = data.split_first() {
+        if length == 0 {
+            break;
+        }
+        let Some((field, tail)) = remainder.split_at_checked(usize::from(length)) else {
+            return false;
+        };
+        let kind = field[0];
+        let value = &field[1..];
+        match kind {
+            0x02 | 0x03 if value.len().is_multiple_of(2) => {
+                has_service |= value
+                    .chunks_exact(2)
+                    .any(|uuid| uuid == SERVICE_UUID.to_le_bytes());
+            }
+            0xff => has_company |= value.starts_with(&ADVERTISED_COMPANY_ID.to_le_bytes()),
+            _ => {}
+        }
+        data = tail;
+    }
+    has_service && has_company
+}
+
 impl Protocol for SinocareSn {
     fn device_type(&self) -> DeviceType {
         DeviceType::SinocareSn
     }
 
-    fn matches(&self, advertised_name: &str) -> bool {
+    fn matches(&self, advertised_name: Option<&str>, data: &[u8]) -> bool {
+        if !data.is_empty() {
+            return matches_advertisement(data);
+        }
+        // 兼容单独按名称查询协议的调用方。扫描仅提供原始广播数据。
+        let Some(advertised_name) = advertised_name else {
+            return false;
+        };
         let lower = advertised_name.to_lowercase();
         ["ea-19", "ea19", "sinocare", "sannuo"]
             .iter()
@@ -290,7 +311,7 @@ impl Protocol for SinocareSn {
 
     fn transport(&self) -> DeviceTransport {
         DeviceTransport {
-            service_uuid: SERVICE_UUID.to_owned(),
+            service_uuid: format!("{SERVICE_UUID:04X}"),
             characteristic_uuid: CHARACTERISTIC_UUID.to_owned(),
             mtu: MTU,
         }
@@ -305,6 +326,18 @@ impl Protocol for SinocareSn {
 mod tests {
     use super::*;
     use crate::health::device::device_transport;
+
+    #[test]
+    fn 广播同时包含服务和厂商标识时识别设备() {
+        let service = [3, 0x03, 0xb0, 0xff];
+        let company = [9, 0xff, 0x04, 0x05, 1, 2, 3, 4, 5, 6];
+        assert!(!SinocareSn.matches(None, &service));
+        assert!(!SinocareSn.matches(None, &company));
+        let both = [service.as_slice(), company.as_slice()].concat();
+        assert!(SinocareSn.matches(None, &both));
+        assert!(!SinocareSn.matches(None, &both[..both.len() - 1]));
+        assert!(!SinocareSn.matches(Some("EA-19"), &service));
+    }
 
     /// 抓包原始帧，用于锁定帧格式与校验和规则不发生回归。
     const CAPTURED: &[&[u8]] = &[
@@ -392,18 +425,23 @@ mod tests {
         let mut session = SinocareSession::new();
         let readings = session.feed(HISTORY_FRAME).expect("历史帧应可解析");
         assert_eq!(readings.len(), 2);
-        // 序号 0 归血糖、序号 1 归尿酸，缩放同为 ×10；此为待验证假设
-        assert_eq!(readings[0].metric, Metric::BloodGlucose);
+        assert_eq!(readings[0].metric, Metric::UricAcid);
         assert_eq!(readings[0].measurement_id, "0");
-        assert_eq!(readings[0].original_value, "2.9");
-        assert_eq!(readings[0].original_unit, "mmol/L");
-        assert_eq!(readings[0].value_scaled, 2900);
-        assert_eq!(readings[1].metric, Metric::UricAcid);
+        assert_eq!(readings[0].original_value, "290");
+        assert_eq!(readings[0].original_unit, "µmol/L");
+        assert_eq!(readings[0].value_scaled, 290);
+        assert_eq!(readings[1].metric, Metric::BloodGlucose);
         assert_eq!(readings[1].measurement_id, "1");
-        assert_eq!(readings[1].original_value, "530");
-        assert_eq!(readings[1].original_unit, "µmol/L");
-        assert_eq!(readings[1].value_scaled, 530);
+        assert_eq!(readings[1].original_value, "5.3");
+        assert_eq!(readings[1].original_unit, "mmol/L");
+        assert_eq!(readings[1].value_scaled, 5300);
         assert_eq!(session.stage, Stage::Finished);
+    }
+
+    #[test]
+    fn 历史响应拒绝未知指标类型() {
+        let args = [1, 1, 0, 2, 4, 0, 1, 0, 0x1d];
+        assert!(parse_history(&args).is_err());
     }
 
     #[test]
