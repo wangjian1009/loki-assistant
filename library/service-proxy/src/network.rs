@@ -609,8 +609,17 @@ struct Admission {
     cancelled: oneshot::Receiver<ResponsError>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum RequestConnection {
+    #[default]
+    Dial,
+    Existing,
+    Monitor,
+}
+
 #[derive(Default)]
 struct PendingRequest {
+    connection_policy: RequestConnection,
     cancel: Option<oneshot::Sender<ResponsError>>,
     error: Option<ResponsError>,
     connection: Option<Reply<Connection>>,
@@ -628,6 +637,7 @@ enum Command {
     Request {
         id: Uuid,
         expected: Option<u64>,
+        connection_policy: RequestConnection,
         run: RequestJob,
     },
     Acquire(Uuid, Reply<Connection>),
@@ -732,8 +742,16 @@ impl State {
                         },
                     }
                 }
-                Command::Request { id, expected, run } => {
-                    let mut pending = PendingRequest::default();
+                Command::Request {
+                    id,
+                    expected,
+                    connection_policy,
+                    run,
+                } => {
+                    let mut pending = PendingRequest {
+                        connection_policy,
+                        ..Default::default()
+                    };
                     let admission = self.credential(expected).map(|credential| {
                         let (cancel, cancelled) = oneshot::channel();
                         pending.cancel = Some(cancel);
@@ -871,6 +889,8 @@ impl State {
         } else if let Transport::Connected { id, connection, .. } = &self.transport {
             request.link = Some(*id);
             let _ = reply.send(Ok(connection.clone()));
+        } else if !matches!(request.connection_policy, RequestConnection::Dial) {
+            let _ = reply.send(Err(NetworkReason::ConnectionLost.into()));
         } else {
             request.connection = Some(reply);
         }
@@ -1321,10 +1341,16 @@ impl Network {
         OnSuccess: FnOnce(ServiceResponse<T>) + Send + 'static,
         OnError: FnOnce(ResponsError) + Send + 'static,
     {
-        self.request_for(None, request, options, move |result| match result {
-            Ok(response) => on_success(response),
-            Err(error) => on_error(error),
-        })
+        self.request_for(
+            None,
+            request,
+            options,
+            RequestConnection::Dial,
+            move |result| match result {
+                Ok(response) => on_success(response),
+                Err(error) => on_error(error),
+            },
+        )
     }
 
     pub(crate) fn request_for<T: DeserializeOwned + Send + 'static>(
@@ -1332,10 +1358,12 @@ impl Network {
         expected: Option<u64>,
         request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
         options: RequestOptions,
+        connection_policy: RequestConnection,
         on_end: impl FnOnce(Result<ServiceResponse<T>, ResponsError>) + Send + 'static,
     ) -> RequestHandle {
         self.execute(
             expected,
+            connection_policy,
             move |exchange| async move {
                 validate_timeout(options.timeout)?;
                 let id = exchange.id;
@@ -1359,7 +1387,14 @@ impl Network {
         on_update: impl FnMut(SseUpdate<T>) + Send + 'static,
         on_end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> RequestHandle {
-        self.request_sse_for(None, request, options, false, on_update, on_end)
+        self.request_sse_for(
+            None,
+            request,
+            options,
+            RequestConnection::Dial,
+            on_update,
+            on_end,
+        )
     }
 
     pub(crate) fn request_sse_for<T: SseEventType + Send + 'static>(
@@ -1367,11 +1402,12 @@ impl Network {
         expected: Option<u64>,
         request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
         options: SseRequestOptions,
-        watch_link: bool,
+        connection_policy: RequestConnection,
         mut on_update: impl FnMut(SseUpdate<T>) + Send + 'static,
         on_end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> RequestHandle {
-        self.execute(expected, move |exchange| async move {
+        let watch_link = matches!(connection_policy, RequestConnection::Monitor);
+        self.execute(expected, connection_policy, move |exchange| async move {
             validate_timeout(options.open_timeout)?;
             if options.idle_timeout.is_zero() {
                 return Err(InvalidRequestReason::InvalidTimeout.into());
@@ -1426,6 +1462,7 @@ impl Network {
     fn execute<T, Work, Operation>(
         &self,
         expected: Option<u64>,
+        connection_policy: RequestConnection,
         work: Work,
         on_end: impl FnOnce(Result<ServiceResponse<T>, ResponsError>) + Send + 'static,
     ) -> RequestHandle
@@ -1511,7 +1548,12 @@ impl Network {
             finish_closed(run);
             return RequestHandle { id, commands };
         }
-        let command = Command::Request { id, expected, run };
+        let command = Command::Request {
+            id,
+            expected,
+            connection_policy,
+            run,
+        };
         if let Err(mpsc::error::SendError(Command::Request { run, .. })) =
             self.commands.send(command)
         {

@@ -13,8 +13,9 @@ use tokio::{
 
 use crate::network::{
     ApiVersion, BindingState, CancelledReason, ConnectionSnapshot, InvalidRequestReason, Network,
-    NetworkReason, NotBoundReason, NotConfiguredReason, RequestHandle, RequestOptions,
-    ResponsError, ServiceRequest, ServiceResponse, SseEventType, SseRequestOptions, SseUpdate,
+    NetworkReason, NotBoundReason, NotConfiguredReason, RequestConnection, RequestHandle,
+    RequestOptions, ResponsError, ServiceRequest, ServiceResponse, SseEventType, SseRequestOptions,
+    SseUpdate,
 };
 
 type Values = BTreeMap<String, Value>;
@@ -35,6 +36,33 @@ pub struct ServiceSnapshot {
 pub use crate::network::DeviceConnection;
 
 impl ServiceSnapshot {
+    fn with_connection(mut self, connection: &ConnectionSnapshot) -> Self {
+        let target_changed = self.generation != connection.generation;
+        if target_changed {
+            self = Self {
+                generation: connection.generation,
+                endpoint_id: connection.endpoint_id().map(str::to_owned),
+                ..Self::default()
+            };
+        }
+        let binding_error = connection.binding_error();
+        if target_changed
+            || self.connection != connection.connection
+            || self.reconnecting != connection.reconnecting
+            || connection.error.is_some()
+            || binding_error.is_some()
+        {
+            self.error = connection.error.clone().or_else(|| binding_error.cloned());
+        }
+        self.connection = connection.connection;
+        self.reconnecting = connection.reconnecting;
+        if binding_error.is_some() {
+            self.status = None;
+            self.local.clear();
+        }
+        self
+    }
+
     pub fn status<T: DeserializeOwned>(&self, module: &str) -> Option<T> {
         let values = self.status.as_ref()?.get(module)?;
         serde_json::from_value(serde_json::to_value(values).ok()?).ok()
@@ -369,8 +397,10 @@ impl ServiceProxy {
     }
 
     pub fn snapshot(&self) -> ServiceSnapshot {
-        self.update_target();
-        self.state.borrow().clone()
+        self.state
+            .borrow()
+            .clone()
+            .with_connection(&self.network.connection_snapshot())
     }
 
     pub fn subscribe<T, P, F>(&self, project: P, changed: F) -> StatusSubscription
@@ -392,25 +422,24 @@ impl ServiceProxy {
     {
         let mut state = self.status_updates();
         let mut connections = self.network.connection_updates();
-        let network = self.network.clone();
         self.runtime.spawn(async move {
             let mut previous = None;
             loop {
                 let snapshot = state.borrow_and_update().clone();
-                if network.generation() == snapshot.generation {
-                    let value = project(&snapshot);
-                    if previous.as_ref() != Some(&value) {
-                        previous = Some(value.clone());
-                        if !changed(value) {
-                            break;
-                        }
+                let connection = connections.borrow_and_update().clone();
+                if connection.closed {
+                    break;
+                }
+                let value = project(&snapshot.with_connection(&connection));
+                if previous.as_ref() != Some(&value) {
+                    previous = Some(value.clone());
+                    if !changed(value) {
+                        break;
                     }
                 }
                 tokio::select! {
                     result = state.changed() => { if result.is_err() { break; } }
-                    result = connections.changed() => {
-                        if result.is_err() || connections.borrow_and_update().closed { break; }
-                    }
+                    result = connections.changed() => { if result.is_err() { break; } }
                 }
             }
         })
@@ -438,25 +467,7 @@ impl ServiceProxy {
             if state.generation > connection.generation {
                 return false;
             }
-            let mut next = if state.generation == connection.generation {
-                state.clone()
-            } else {
-                ServiceSnapshot {
-                    generation: connection.generation,
-                    endpoint_id: connection.endpoint_id().map(str::to_owned),
-                    ..ServiceSnapshot::default()
-                }
-            };
-            next.connection = connection.connection;
-            next.reconnecting = connection.reconnecting;
-            next.error = connection
-                .error
-                .clone()
-                .or_else(|| connection.binding_error().cloned());
-            if connection.binding_error().is_some() {
-                next.status = None;
-                next.local.clear();
-            }
+            let next = state.clone().with_connection(connection);
             if *state == next {
                 return false;
             }
@@ -594,7 +605,7 @@ impl ServiceProxy {
             Some(generation),
             ServiceRequest::get("/status"),
             SseRequestOptions::default(),
-            true,
+            RequestConnection::Monitor,
             move |update| {
                 if let SseUpdate::Event(StatusEvent::Status { data }) = update {
                     updates.send_replace(Some(data.into_status()));
@@ -675,11 +686,51 @@ impl ServiceProxy {
         generation: u64,
         request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
     ) -> Result<ServiceResponse<T>, ResponsError> {
+        self.request_with(generation, request, RequestConnection::Dial)
+            .await
+    }
+
+    pub(crate) async fn wait_for_connection(&self, generation: u64) -> Result<(), ResponsError> {
+        let mut connections = self.network.connection_updates();
+        let _observer = self.status_updates();
+        loop {
+            {
+                let state = connections.borrow_and_update();
+                if state.closed {
+                    return Err(CancelledReason::NetworkClosed.into());
+                }
+                if state.generation != generation {
+                    return Err(CancelledReason::ServiceChanged.into());
+                }
+                if let Some(error) = state.binding_error() {
+                    return Err(error.clone());
+                }
+                if state.endpoint_id().is_none() {
+                    return Err(NotConfiguredReason::ServiceNotSet.into());
+                }
+                if state.connection == DeviceConnection::Online {
+                    return Ok(());
+                }
+            }
+            connections
+                .changed()
+                .await
+                .map_err(|_| CancelledReason::NetworkClosed)?;
+        }
+    }
+
+    pub(crate) async fn request_with<T: DeserializeOwned + Send + 'static>(
+        &self,
+        generation: u64,
+        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        connection_policy: RequestConnection,
+    ) -> Result<ServiceResponse<T>, ResponsError> {
         let (sender, receiver) = oneshot::channel();
         let handle = self.network.request_for(
             Some(generation),
             request,
             RequestOptions::default(),
+            connection_policy,
             move |result| {
                 let _ = sender.send(result);
             },
@@ -697,11 +748,22 @@ impl ServiceProxy {
         update: impl FnMut(SseUpdate<T>) + Send + 'static,
         end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> RequestHandle {
+        self.request_sse_with(generation, request, RequestConnection::Dial, update, end)
+    }
+
+    pub(crate) fn request_sse_with<T: SseEventType + Send + 'static>(
+        &self,
+        generation: u64,
+        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        connection_policy: RequestConnection,
+        update: impl FnMut(SseUpdate<T>) + Send + 'static,
+        end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
+    ) -> RequestHandle {
         self.network.request_sse_for(
             Some(generation),
             request,
             SseRequestOptions::default(),
-            false,
+            connection_policy,
             update,
             end,
         )
@@ -888,6 +950,58 @@ mod tests {
         assert_eq!(proxy.snapshot().local::<u64>("test", "value"), None);
         network.shutdown().await;
         listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_requiring_an_existing_connection_do_not_dial() {
+        use crate::network::Service;
+        use iroh::SecretKey;
+
+        let network = Arc::new(Network::new());
+        let credential =
+            serde_json::from_value(json!({"token": "b".repeat(64), "bound_at": 1})).unwrap();
+        let service = Service::new(
+            SecretKey::generate(),
+            SecretKey::generate().public(),
+            "http://127.0.0.1:9/".into(),
+            "test-token".into(),
+        )
+        .unwrap()
+        .with_binding(BindingState::Bound { credential });
+        network.set_service(service).unwrap();
+        let proxy = ServiceProxy::new(network.clone(), tokio::runtime::Handle::current());
+        let generation = network.generation();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy.request_with::<Value>(
+                generation,
+                ServiceRequest::get("/status"),
+                RequestConnection::Existing,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.is_connection_lost());
+
+        let (done, result) = oneshot::channel();
+        let _stream = proxy.request_sse_with::<crate::network::SseEvent<Value>>(
+            generation,
+            ServiceRequest::get("/status"),
+            RequestConnection::Existing,
+            |_| panic!("未连接时不得收到事件"),
+            move |result| {
+                let _ = done.send(result);
+            },
+        );
+        let error = tokio::time::timeout(Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_connection_lost());
+        assert!(!network.connection_snapshot().reconnecting);
+        network.shutdown().await;
     }
 
     #[test]

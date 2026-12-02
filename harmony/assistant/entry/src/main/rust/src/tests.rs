@@ -400,6 +400,42 @@ fn cancellation_switch_and_shutdown_preserve_separate_reasons() {
     assert_eq!(error_value(receiver)["reason"], "network_closed");
 }
 
+#[test]
+fn agent_shell_waits_until_connected_and_cancels_when_the_target_changes() {
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace();
+    let network = workspace.network();
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let computer = SecretKey::generate().public();
+    let service = Service::new(
+        SecretKey::generate(),
+        computer,
+        format!("http://{}/", relay.local_addr().unwrap()),
+        "test-token".into(),
+    )
+    .unwrap()
+    .with_binding(bound());
+    workspace.set_local_network_available(false);
+    network.set_service(service).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let shell = workspace.agent_shell();
+            let endpoint = computer.to_string();
+            let request = shell.list_agents(&endpoint);
+            tokio::pin!(request);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut request).await.is_err());
+            // 本机网络可用后，中转仍未完成握手，Agent Shell 继续等待。
+            workspace.set_local_network_available(true);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut request).await.is_err());
+            network.clear_service();
+            let error = tokio::time::timeout(Duration::from_secs(1), request).await.unwrap().err().unwrap();
+            assert!(matches!(error, ResponsError::Cancelled(error) if error.reason == crate::error::CancelledReason::ServiceChanged));
+        });
+}
+
 fn auto_service(key: &SecretKey, qr: &Value) -> Service {
     Service::new(
         key.clone(),

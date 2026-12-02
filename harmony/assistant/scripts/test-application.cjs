@@ -555,7 +555,7 @@ test('面板断线后保留快照，重连刷新，切换电脑后清空旧快�
   device.deactivate();
 });
 
-test('删除后重新添加首台电脑，返回首页立即呈现设备管理收到的状态', async () => {
+test('删除后重新添加首台电脑，返回首页等待 Network 的当前连接状态', async () => {
   const { control, create, load } = fixture();
   const { app } = create();
   const { CurrentDeviceState } = load(path.join(etsRoot, 'app/CurrentDeviceState.ets'));
@@ -582,6 +582,16 @@ test('删除后重新添加首台电脑，返回首页立即呈现设备管理�
 
   manager.cancel();
   device.activate(app);
+  await settle();
+  assert.equal(device.online, false);
+  control.connection = 'computer_offline';
+  control.publishStatus();
+  await settle();
+  assert.equal(device.connectionStatus, 'computer_offline');
+  assert.equal(device.online, false);
+
+  control.connection = 'online';
+  control.publishStatus();
   await settle();
   assert.equal(device.online, true);
   assert.equal(device.current.name, '重新绑定的电脑');

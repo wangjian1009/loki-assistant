@@ -365,7 +365,7 @@ struct AgentViewer {
     const shell = this.shell
     const session = this.selected
     if (!session || (!refresh && (this.metadataCache.has(session) || this.metadataRequests.has(session)))) return
-    if (!shell || !this.deviceOnline()) {
+    if (!shell || (!refresh && !this.deviceOnline())) {
       this.metadataError = '电脑未连接'
       return
     }

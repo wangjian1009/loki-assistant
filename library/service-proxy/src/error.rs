@@ -189,6 +189,10 @@ impl ResponsError {
             Self::InvalidRequest(e) => &e.message,
         }
     }
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(self, Self::Network(error) if error.reason == NetworkReason::ConnectionLost)
+    }
+
     pub fn outcome(&self) -> Outcome {
         match self {
             Self::NotConfigured(e) => e.outcome,

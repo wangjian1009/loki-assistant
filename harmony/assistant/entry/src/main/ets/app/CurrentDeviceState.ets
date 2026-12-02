@@ -112,8 +112,8 @@ export class CurrentDeviceState {
         this.current = current
         this.connectionStatus = current?.status ?? 'no_device'
         const snapshot = current?.dashboard
-        this.online = current?.status === 'online' && snapshot !== undefined && !snapshot.error
-        if (this.online && snapshot) {
+        this.online = current?.status === 'online'
+        if (this.online && snapshot && !snapshot.error) {
           this.dashboard = snapshot
           this.agentShellStale = snapshot.agent_shell_sessions == null && this.agentShellSessions.length > 0
           if (snapshot.agent_shell_sessions != null) this.agentShellSessions = snapshot.agent_shell_sessions

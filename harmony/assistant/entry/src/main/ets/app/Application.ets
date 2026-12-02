@@ -143,7 +143,7 @@ export class Application {
         checked_at: 0, active: active, reconnecting: false, binding_error: bindingError
       }
     })
-    const snapshot = this.latestStatus
+    const snapshot = this.statusReady ? this.latestStatus : undefined
     const view = devices.find((device: ComputerDevice) => device.active && device.endpoint_id === snapshot?.endpoint_id)
     if (view && snapshot) {
       view.checked_at = snapshot.checked_at
@@ -200,6 +200,7 @@ export class Application {
     state.selected_endpoint_id = computer?.endpoint_id ?? null
     await this.save(state)
     this.latestStatus = undefined
+    this.statusReady = false
     if (computer) {
       workspace.setService(this.service(computer))
     } else {
@@ -321,6 +322,7 @@ export class Application {
         if (this.deviceObservers.size === 0) {
           this.statusSubscription?.cancel()
           this.statusSubscription = undefined
+          this.statusReady = false
         }
       })
     })

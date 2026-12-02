@@ -17,8 +17,8 @@ use crate::{
         AgentShellSession,
     },
     error::{CancelledReason, InvalidRequestReason, ResponsError},
-    network::{RequestHandle, SseUpdate},
-    service_proxy::{DeviceConnection, ServiceProxy, StatusSubscription},
+    network::{DeviceConnection, RequestHandle, SseUpdate},
+    service_proxy::{ServiceProxy, StatusSubscription},
 };
 
 #[derive(Clone, Default, PartialEq, Serialize)]
@@ -407,12 +407,18 @@ async fn monitor(
     let mut history = ConversationHistory::default();
     let mut resume_supported = true;
     let mut fresh_snapshot = false;
-    while proxy.snapshot().generation == generation {
-        // 让状态流优先占用服务端 SSE 配额，连接恢复在线后再订阅会话。
+    'connect: loop {
         if proxy.snapshot().connection != DeviceConnection::Online {
             set_phase(&view, ConversationPhase::Reconnecting, None);
-            wait_for_online(&proxy, generation).await;
-            continue;
+        }
+        if let Err(error) = shell.wait_for_connection(generation).await {
+            if !matches!(
+                error,
+                ResponsError::Cancelled(_) | ResponsError::NotConfigured(_)
+            ) {
+                set_phase(&view, ConversationPhase::Error, Some(error.to_string()));
+            }
+            return false;
         }
         let after = history.connect(resume_supported && !fresh_snapshot);
         fresh_snapshot = false;
@@ -469,6 +475,10 @@ async fn monitor(
                     }
                 },
                 StreamMessage::End(result) => match result {
+                    Err(error) if error.is_connection_lost() => {
+                        set_phase(&view, ConversationPhase::Reconnecting, None);
+                        continue 'connect;
+                    }
                     Err(ResponsError::Services(error))
                         if error.status == 404 && error.code == "agent-shell-session-not-found" =>
                     {
@@ -502,26 +512,6 @@ async fn monitor(
         }
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
-    }
-    false
-}
-
-/// 等待当前目标连接恢复在线；代次变化或订阅关闭时立即返回，由调用方复查代次。
-async fn wait_for_online(proxy: &ServiceProxy, generation: u64) {
-    let (publish, mut ready) = watch::channel(false);
-    let _subscription = proxy.subscribe(
-        move |snapshot| {
-            snapshot.generation != generation || snapshot.connection == DeviceConnection::Online
-        },
-        move |value| {
-            let _ = publish.send(value);
-            true
-        },
-    );
-    while !*ready.borrow_and_update() {
-        if ready.changed().await.is_err() {
-            break;
-        }
     }
 }
 

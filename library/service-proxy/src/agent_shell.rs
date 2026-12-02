@@ -1,10 +1,10 @@
 use crate::network::{
-    InvalidRequestReason, QueryParameter, RequestHandle, ResponsError, ServiceRequest, SseEvent,
-    SseUpdate,
+    InvalidRequestReason, Outcome, QueryParameter, RequestConnection, RequestHandle, ResponsError,
+    ServiceRequest, ServiceResponse, SseEvent, SseUpdate,
 };
 use crate::service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription};
 use http::Method;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fmt::Write as _, sync::Arc};
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -158,7 +158,7 @@ pub struct AgentShellUpload {
     pub sha256: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AgentShellUploadRequest {
     pub name: String,
     pub mime: String,
@@ -197,6 +197,32 @@ impl AgentShell {
         Self { proxy }
     }
 
+    pub async fn wait_for_connection(&self, generation: u64) -> Result<(), ResponsError> {
+        self.proxy.wait_for_connection(generation).await
+    }
+
+    async fn request<T: DeserializeOwned + Send + 'static>(
+        &self,
+        generation: u64,
+        request: ServiceRequest<impl Serialize + Clone + Send + Sync + 'static>,
+    ) -> Result<ServiceResponse<T>, ResponsError> {
+        loop {
+            self.wait_for_connection(generation).await?;
+            match self
+                .proxy
+                .request_with(generation, request.clone(), RequestConnection::Existing)
+                .await
+            {
+                // 读取可重试。写请求只有确认未发出时才可重新执行。
+                Err(error)
+                    if error.is_connection_lost()
+                        && (request.method == Method::GET
+                            || error.outcome() == Outcome::NotSent) => {}
+                result => return result,
+            }
+        }
+    }
+
     pub async fn session_metadata(
         &self,
         endpoint: &str,
@@ -204,8 +230,7 @@ impl AgentShell {
     ) -> Result<AgentShellSessionMetadata, ResponsError> {
         let generation = self.proxy.bound_generation(endpoint)?;
         let request = ServiceRequest::get(format!("{}/metadata", Self::session_path(session_id)?));
-        self.proxy
-            .request::<AgentShellSessionMetadata>(generation, request)
+        self.request::<AgentShellSessionMetadata>(generation, request)
             .await
             .map(|response| response.data)
     }
@@ -223,8 +248,7 @@ impl AgentShell {
             query: vec![],
             body: Some(serde_json::json!({ "model_id": model_id })),
         };
-        self.proxy
-            .request::<AgentShellSessionMetadata>(generation, request)
+        self.request::<AgentShellSessionMetadata>(generation, request)
             .await
             .map(|response| response.data)
     }
@@ -242,8 +266,7 @@ impl AgentShell {
             query: vec![],
             body: Some(serde_json::json!({ "mode_id": mode_id })),
         };
-        self.proxy
-            .request::<AgentShellSessionMetadata>(generation, request)
+        self.request::<AgentShellSessionMetadata>(generation, request)
             .await
             .map(|response| response.data)
     }
@@ -251,7 +274,6 @@ impl AgentShell {
     pub async fn list_agents(&self, endpoint: &str) -> Result<Vec<AgentShellAgent>, ResponsError> {
         let generation = self.proxy.bound_generation(endpoint)?;
         Ok(self
-            .proxy
             .request::<AgentShellAgentsResponse>(
                 generation,
                 ServiceRequest::get("/agent-shell/agents"),
@@ -267,7 +289,6 @@ impl AgentShell {
     ) -> Result<Vec<AgentShellProject>, ResponsError> {
         let generation = self.proxy.bound_generation(endpoint)?;
         let response = self
-            .proxy
             .request::<AgentShellProjectsResponse>(
                 generation,
                 ServiceRequest::get("/agent-shell/projects"),
@@ -295,7 +316,6 @@ impl AgentShell {
             body: Some(body),
         };
         let response = self
-            .proxy
             .request::<AgentShellCreatedSession>(generation, request)
             .await?;
         Ok(response.data.session_id)
@@ -320,7 +340,6 @@ impl AgentShell {
             },
         ];
         let response = self
-            .proxy
             .request::<AgentShellHistoryResponse>(generation, request)
             .await?;
         Ok(response.data.sessions)
@@ -398,9 +417,10 @@ impl AgentShell {
         request.query.extend(query);
         Ok(self
             .proxy
-            .request_sse::<SseEvent<AgentShellConversationEvent>>(
+            .request_sse_with::<SseEvent<AgentShellConversationEvent>>(
                 generation,
                 request,
+                RequestConnection::Existing,
                 move |update| match update {
                     SseUpdate::Opened(response) => changed(SseUpdate::Opened(response)),
                     SseUpdate::Event(event)
@@ -437,8 +457,7 @@ impl AgentShell {
             query: vec![],
             body: Some(body),
         };
-        self.proxy
-            .request::<serde_json::Value>(generation, request)
+        self.request::<serde_json::Value>(generation, request)
             .await
             .map(|_| ())
     }
@@ -455,11 +474,7 @@ impl AgentShell {
             name: "sha256".into(),
             value: sha256,
         });
-        match self
-            .proxy
-            .request::<AgentShellUpload>(generation, request)
-            .await
-        {
+        match self.request::<AgentShellUpload>(generation, request).await {
             Ok(response) => Ok(Some(response.data)),
             Err(ResponsError::Services(error))
                 if error.status == 404 && error.code == "agent-shell-upload-not-found" =>
@@ -482,8 +497,7 @@ impl AgentShell {
             query: vec![],
             body: Some(upload),
         };
-        self.proxy
-            .request::<AgentShellUpload>(generation, request)
+        self.request::<AgentShellUpload>(generation, request)
             .await
             .map(|response| response.data)
     }
@@ -505,8 +519,7 @@ impl AgentShell {
             query: vec![],
             body: None,
         };
-        self.proxy
-            .request::<serde_json::Value>(generation, request)
+        self.request::<serde_json::Value>(generation, request)
             .await
             .map(|_| ())
     }
@@ -535,8 +548,7 @@ impl AgentShell {
             query: vec![],
             body: Some(serde_json::json!({ "option_id": option_id })),
         };
-        self.proxy
-            .request::<serde_json::Value>(self.proxy.snapshot().generation, request)
+        self.request::<serde_json::Value>(self.proxy.snapshot().generation, request)
             .await
             .map(|_| ())
     }
@@ -565,8 +577,7 @@ impl AgentShell {
             query: vec![],
             body: None,
         };
-        self.proxy
-            .request::<serde_json::Value>(self.proxy.snapshot().generation, request)
+        self.request::<serde_json::Value>(self.proxy.snapshot().generation, request)
             .await
             .map(|_| ())
     }
@@ -583,8 +594,7 @@ impl AgentShell {
             name: "source".into(),
             value: source,
         });
-        self.proxy
-            .request::<AgentShellAttachment>(generation, request)
+        self.request::<AgentShellAttachment>(generation, request)
             .await
             .map(|response| response.data)
     }
