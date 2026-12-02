@@ -20,3 +20,4 @@ loki-webdav-protocol = { path = "../../library/webdav-protocol" }
 notify = "8"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+xmltree = "0.12"

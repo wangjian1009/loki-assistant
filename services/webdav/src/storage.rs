@@ -1,7 +1,7 @@
 use std::{
     fmt,
     io::{self, SeekFrom},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -15,12 +15,15 @@ use dav_server::{
     },
 };
 use loki_webdav_protocol::{digest, valid_path};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::mpsc,
+};
 
 #[derive(Clone)]
 pub struct Storage {
     pub root: Arc<Dir>,
-    pub staged: Arc<Mutex<Vec<Staged>>>,
+    pub staged: mpsc::UnboundedSender<Staged>,
     pub atomic_put: bool,
     pub empty_delete: bool,
 }
@@ -145,7 +148,7 @@ struct File {
     file: tokio::fs::File,
     metadata: Metadata,
     staged: Option<Staged>,
-    pending: Arc<Mutex<Vec<Staged>>>,
+    pending: mpsc::UnboundedSender<Staged>,
 }
 
 impl fmt::Debug for File {
@@ -189,9 +192,8 @@ impl DavFile for File {
             if let Some(staged) = self.staged.take() {
                 self.file.sync_all().await?;
                 self.pending
-                    .lock()
-                    .map_err(|_| FsError::GeneralFailure)?
-                    .push(staged);
+                    .send(staged)
+                    .map_err(|_| FsError::GeneralFailure)?;
             }
             Ok(())
         })

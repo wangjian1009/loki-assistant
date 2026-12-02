@@ -1,10 +1,4 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -12,6 +6,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
+    actor::Actor,
     network::{
         ApiVersion, CancelledReason, NetworkReason, Outcome, QueryParameter, ResponsError,
         ServiceRequest, SseEventType, SseUpdate,
@@ -183,14 +178,20 @@ pub struct MailStatusChanged {
 #[derive(Clone)]
 pub struct Mail {
     proxy: Arc<ServiceProxy>,
-    active_generation: Arc<AtomicU64>,
+    sync_state: Actor<SyncState>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    generation: u64,
+    active: bool,
 }
 
 impl Mail {
     pub fn new(proxy: Arc<ServiceProxy>) -> Self {
         Self {
             proxy,
-            active_generation: Default::default(),
+            sync_state: Actor::start(SyncState::default(), "loki-mail-sync"),
         }
     }
 
@@ -306,9 +307,17 @@ impl Mail {
 
     pub fn start_sync(&self, endpoint: &str) -> Result<(), ResponsError> {
         let generation = self.proxy.bound_generation(endpoint)?;
-        // 低位保存同步状态，高位保留最近启动的目标代次。
-        let active = (generation << 1) | 1;
-        if self.active_generation.fetch_max(active, Ordering::Relaxed) >= active {
+        let started = self.sync_state.call(move |state| {
+            if state.generation > generation || (state.generation == generation && state.active) {
+                return false;
+            }
+            *state = SyncState {
+                generation,
+                active: true,
+            };
+            true
+        });
+        if !started {
             return Ok(());
         }
         self.publish(generation, None, true, None);
@@ -317,12 +326,11 @@ impl Mail {
             if let Err(error) = mail.sync(generation).await {
                 mail.publish(generation, None, false, Some(error));
             }
-            let _ = mail.active_generation.compare_exchange(
-                active,
-                active - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            mail.sync_state.post(move |state| {
+                if state.generation == generation {
+                    state.active = false;
+                }
+            });
         });
         Ok(())
     }

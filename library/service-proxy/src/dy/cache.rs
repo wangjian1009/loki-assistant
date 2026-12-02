@@ -3,12 +3,13 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+
+use crate::actor::Actor;
 
 use super::{Video, parse_video_id};
 
@@ -87,19 +88,99 @@ struct Retention {
 
 pub(super) struct Cache {
     pub root: PathBuf,
-    retention: Mutex<Retention>,
+    state: Actor<CacheState>,
+}
+
+struct CacheState {
+    root: PathBuf,
+    retention: Retention,
 }
 
 impl Cache {
     pub fn new(root: PathBuf) -> Self {
-        let cache = Self {
-            root,
-            retention: Mutex::default(),
+        let state = CacheState {
+            root: root.clone(),
+            retention: Retention::default(),
         };
-        cache.recover_downloads();
-        cache
+        state.recover_downloads();
+        Self {
+            root,
+            state: Actor::start(state, "loki-dy-cache"),
+        }
     }
 
+    pub fn pin(&self, ids: HashSet<String>) {
+        self.state.call(move |cache| cache.retention.pinned = ids);
+    }
+
+    pub fn view<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
+        let ids: Vec<_> = ids.into_iter().map(str::to_owned).collect();
+        self.state
+            .call(move |cache| cache.retention.viewed.extend(ids));
+    }
+
+    pub fn thumbnail(&self, id: &str) -> Option<PathBuf> {
+        let id = id.to_owned();
+        self.state.call(move |cache| cache.thumbnail(&id))
+    }
+
+    pub fn thumbnails(&self, ids: Vec<String>) -> Vec<Option<PathBuf>> {
+        self.state
+            .call(move |cache| ids.iter().map(|id| cache.thumbnail(id)).collect())
+    }
+
+    pub fn store_thumbnail(&self, video: &Video, bytes: &[u8]) -> io::Result<()> {
+        let video = video.clone();
+        let bytes = bytes.to_vec();
+        self.state
+            .call(move |cache| cache.store_thumbnail(&video, &bytes))
+    }
+
+    pub fn begin(&self, video: &Video) -> io::Result<PlaybackCacheLease> {
+        let id = video.id.clone();
+        let video = video.clone();
+        let path = self.state.call(move |cache| cache.begin(&video))?;
+        Ok(PlaybackCacheLease {
+            state: self.state.clone(),
+            id,
+            path,
+        })
+    }
+
+    pub fn collect(&self) {
+        self.state.call(|cache| cache.collect());
+    }
+
+    pub fn local(&self, id: &str) -> Option<LocalVideo> {
+        let id = id.to_owned();
+        self.state.call(move |cache| cache.local(&id))
+    }
+
+    pub fn downloaded_ids(&self, ids: Vec<String>) -> Vec<String> {
+        self.state.call(move |cache| {
+            ids.into_iter()
+                .filter(|id| cache.local(id).is_some())
+                .collect()
+        })
+    }
+
+    pub fn offline(&self) -> Vec<LocalVideo> {
+        self.state.call(|cache| cache.offline())
+    }
+
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        let id = id.to_owned();
+        self.state.call(move |cache| cache.delete(&id))
+    }
+
+    pub fn complete(&self, stage: &Path, video: &Video) -> io::Result<()> {
+        let stage = stage.to_owned();
+        let video = video.clone();
+        self.state.call(move |cache| cache.complete(&stage, &video))
+    }
+}
+
+impl CacheState {
     fn recover_downloads(&self) {
         let data = self.root.join("data");
         for entry in fs::read_dir(&data).into_iter().flatten().flatten() {
@@ -123,21 +204,9 @@ impl Cache {
         }
     }
 
-    pub fn pin(&self, ids: HashSet<String>) {
-        self.retention.lock().unwrap().pinned = ids;
-    }
-
-    pub fn view<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
-        self.retention
-            .lock()
-            .unwrap()
-            .viewed
-            .extend(ids.into_iter().map(str::to_owned));
-    }
-
-    pub fn thumbnail(&self, id: &str) -> Option<PathBuf> {
+    fn thumbnail(&self, id: &str) -> Option<PathBuf> {
         parse_video_id(id)?;
-        let retention = self.retention.lock().unwrap();
+        let retention = &self.retention;
         let path = self.root.join("cache").join(id).join("thumbnail");
         if file(&path)
             && (retention.pinned.contains(id)
@@ -149,8 +218,7 @@ impl Cache {
         self.local(id).and_then(|video| video.thumbnail_path)
     }
 
-    pub fn store_thumbnail(&self, video: &Video, bytes: &[u8]) -> io::Result<()> {
-        let _guard = self.retention.lock().unwrap();
+    fn store_thumbnail(&self, video: &Video, bytes: &[u8]) -> io::Result<()> {
         parse_video_id(&video.id).ok_or(io::ErrorKind::InvalidInput)?;
         let directory = self.root.join("cache").join(&video.id);
         fs::create_dir_all(&directory)?;
@@ -165,9 +233,8 @@ impl Cache {
         write_atomic(&directory.join("thumbnail"), bytes)
     }
 
-    pub fn begin(self: &Arc<Self>, video: &Video) -> io::Result<PlaybackCacheLease> {
+    fn begin(&mut self, video: &Video) -> io::Result<PathBuf> {
         parse_video_id(&video.id).ok_or(io::ErrorKind::InvalidInput)?;
-        let mut retention = self.retention.lock().unwrap();
         let directory = self.root.join("cache").join(&video.id);
         let path = directory.join("playback");
         fs::create_dir_all(&path)?;
@@ -179,16 +246,12 @@ impl Cache {
             downloaded_at: 0,
         }
         .write(&directory)?;
-        *retention.playing.entry(video.id.clone()).or_default() += 1;
-        Ok(PlaybackCacheLease {
-            cache: self.clone(),
-            id: video.id.clone(),
-            path,
-        })
+        *self.retention.playing.entry(video.id.clone()).or_default() += 1;
+        Ok(path)
     }
 
-    pub fn collect(&self) {
-        let retention = self.retention.lock().unwrap();
+    fn collect(&self) {
+        let retention = &self.retention;
         for entry in fs::read_dir(self.root.join("cache"))
             .into_iter()
             .flatten()
@@ -247,7 +310,7 @@ impl Cache {
         })
     }
 
-    pub fn local(&self, id: &str) -> Option<LocalVideo> {
+    fn local(&self, id: &str) -> Option<LocalVideo> {
         parse_video_id(id)?;
         Self::read_local(&self.root.join("data").join(id), id).or_else(|| {
             let path = self.root.join(format!("{id}.mp4"));
@@ -276,7 +339,7 @@ impl Cache {
         })
     }
 
-    pub fn offline(&self) -> Vec<LocalVideo> {
+    fn offline(&self) -> Vec<LocalVideo> {
         let mut ids = HashSet::new();
         for entry in fs::read_dir(self.root.join("data"))
             .into_iter()
@@ -301,13 +364,13 @@ impl Cache {
         videos
     }
 
-    pub fn delete(&self, id: &str) -> io::Result<()> {
+    fn delete(&self, id: &str) -> io::Result<()> {
         parse_video_id(id).ok_or(io::ErrorKind::InvalidInput)?;
         ignore_missing(fs::remove_dir_all(self.root.join("data").join(id)))?;
         ignore_missing(fs::remove_file(self.root.join(format!("{id}.mp4"))))
     }
 
-    pub fn complete(&self, stage: &Path, video: &Video) -> io::Result<()> {
+    fn complete(&self, stage: &Path, video: &Video) -> io::Result<()> {
         let copied = self
             .thumbnail(&video.id)
             .is_some_and(|path| fs::copy(path, stage.join("thumbnail")).is_ok());
@@ -337,30 +400,32 @@ pub(super) fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 }
 
 pub(super) struct PlaybackCacheLease {
-    cache: Arc<Cache>,
+    state: Actor<CacheState>,
     id: String,
     pub path: PathBuf,
 }
 
 impl Drop for PlaybackCacheLease {
     fn drop(&mut self) {
-        let mut retention = self.cache.retention.lock().unwrap();
-        if let Some(count) = retention.playing.get_mut(&self.id) {
-            *count -= 1;
-            if *count == 0 {
-                let directory = self.cache.root.join("cache").join(&self.id);
-                if let Some(mut info) = Info::read(&directory, &self.id) {
-                    info.playback_at = now_ms();
-                    let _ = info.write(&directory);
-                } else {
-                    let marker = directory.join("playback");
-                    if let Ok(directory) = fs::File::open(marker) {
-                        let _ = directory.set_modified(SystemTime::now());
+        let id = std::mem::take(&mut self.id);
+        self.state.call(move |cache| {
+            if let Some(count) = cache.retention.playing.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    let directory = cache.root.join("cache").join(&id);
+                    if let Some(mut info) = Info::read(&directory, &id) {
+                        info.playback_at = now_ms();
+                        let _ = info.write(&directory);
+                    } else {
+                        let marker = directory.join("playback");
+                        if let Ok(directory) = fs::File::open(marker) {
+                            let _ = directory.set_modified(SystemTime::now());
+                        }
                     }
+                    cache.retention.playing.remove(&id);
                 }
-                retention.playing.remove(&self.id);
             }
-        }
+        });
     }
 }
 
@@ -398,7 +463,7 @@ mod tests {
     #[test]
     fn collection_pins_only_preserve_the_preview_when_playback_cache_expires() {
         let root = tempfile::tempdir().unwrap();
-        let cache = Arc::new(Cache::new(root.path().to_path_buf()));
+        let cache = Cache::new(root.path().to_path_buf());
         let video = Video {
             id: "7".into(),
             title: "示例".into(),

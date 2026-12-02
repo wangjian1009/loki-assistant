@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::mpsc,
     time::{Duration, SystemTime},
 };
 
@@ -20,7 +20,51 @@ use super::{
     store::{Conversation, ReadPositions},
 };
 
-pub(super) type CacheWrites = Arc<Mutex<()>>;
+#[derive(Clone)]
+pub(super) struct CacheWrites(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+
+impl Default for CacheWrites {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("slack-cache".into())
+            .spawn(move || {
+                for write in receiver {
+                    write();
+                }
+            })
+            .expect("无法启动 Slack 缓存任务");
+        Self(sender)
+    }
+}
+
+impl CacheWrites {
+    fn call<T: Send + 'static>(&self, write: impl FnOnce() -> T + Send + 'static) -> T {
+        let (reply, response) = mpsc::sync_channel(1);
+        assert!(
+            self.0
+                .send(Box::new(move || {
+                    let _ = reply.send(write());
+                }))
+                .is_ok(),
+            "Slack 缓存任务已退出"
+        );
+        response.recv().expect("Slack 缓存任务未返回响应")
+    }
+
+    fn remove_if(
+        &self,
+        path: PathBuf,
+        cancelled: impl FnOnce() -> bool + Send + 'static,
+        condition: impl FnOnce(&Path) -> bool + Send + 'static,
+    ) {
+        self.call(move || {
+            if !cancelled() && condition(&path) {
+                let _ = fs::remove_file(path);
+            }
+        });
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct DiskCache(PathBuf, CacheWrites);
@@ -140,43 +184,48 @@ impl DiskCache {
         team: &str,
         user: &str,
         writes: CacheWrites,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl FnOnce() -> bool + Send + 'static,
     ) -> io::Result<Self> {
         private_dir(root)?;
         let cache = Self(root.join(team), writes);
-        let _write = cache.1.lock().expect("缓存写入许可有效");
-        if cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        private_dir(&cache.0)?;
-        let owner = cache.0.join(".owner");
-        match fs::read_to_string(&owner) {
-            Ok(previous) if previous == user => return Ok(cache.clone()),
-            Ok(_) => {
-                let retired = root.join(format!(".retired-{team}-{}", Uuid::new_v4()));
-                fs::rename(&cache.0, &retired)?;
-                if let Err(error) =
-                    private_dir(&cache.0).and_then(|()| atomic_write(&owner, user.as_bytes()))
-                {
-                    let _ = fs::remove_dir(&cache.0);
-                    let _ = fs::rename(&retired, &cache.0);
-                    return Err(error);
-                }
-                drop(_write);
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn_blocking(move || {
-                        let _ = fs::remove_dir_all(retired);
-                    });
-                } else {
-                    let _ = fs::remove_dir_all(retired);
-                }
-                return Ok(cache);
+        let directory = cache.0.clone();
+        let retired = root.join(format!(".retired-{team}-{}", Uuid::new_v4()));
+        let user = user.to_owned();
+        let retired = cache.1.call(move || {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            private_dir(&directory)?;
+            let owner = directory.join(".owner");
+            match fs::read_to_string(&owner) {
+                Ok(previous) if previous == user => Ok(None),
+                Ok(_) => {
+                    fs::rename(&directory, &retired)?;
+                    if let Err(error) =
+                        private_dir(&directory).and_then(|()| atomic_write(&owner, user.as_bytes()))
+                    {
+                        let _ = fs::remove_dir(&directory);
+                        let _ = fs::rename(&retired, &directory);
+                        return Err(error);
+                    }
+                    Ok(Some(retired))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    atomic_write(&owner, user.as_bytes())?;
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        })?;
+        if let Some(retired) = retired {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = fs::remove_dir_all(retired);
+                });
+            } else {
+                let _ = fs::remove_dir_all(retired);
+            }
         }
-        atomic_write(&owner, user.as_bytes())?;
-        drop(_write);
         Ok(cache)
     }
 
@@ -356,11 +405,8 @@ impl DiskCache {
                 value["download_url"] = json!(item.download_url);
             }
         }
-        let _write = self.1.lock().expect("缓存写入许可有效");
-        save_record(
-            &self.message_path(id, message.thread_ts.as_deref(), &message.ts),
-            &value,
-        );
+        let path = self.message_path(id, message.thread_ts.as_deref(), &message.ts);
+        self.1.call(move || save_record(&path, &value));
     }
 
     pub fn remove_message(&self, id: &str, ts: &str, thread: Option<&str>) {
@@ -555,7 +601,7 @@ impl DiskCache {
         retention: Duration,
         active: &HashSet<PathBuf>,
         writes: &CacheWrites,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Clone + Send + 'static,
         partial_done: impl FnOnce(),
         mut original_expired: impl FnMut(PathBuf),
     ) {
@@ -569,13 +615,7 @@ impl DiskCache {
             return;
         }
         let now = SystemTime::now();
-        let expired = |path: &Path| expired_file(path, now, retention);
-        let remove_if = |path: &Path, condition: &dyn Fn() -> bool| {
-            let _write = writes.lock().expect("缓存写入许可有效");
-            if !cancelled() && condition() {
-                let _ = fs::remove_file(path);
-            }
-        };
+        let expired = move |path: &Path| expired_file(path, now, retention);
         let partial = team.join("attachments").join(".partial");
         for path in entries(&partial, false) {
             if cancelled() {
@@ -587,8 +627,8 @@ impl DiskCache {
                 path.clone()
             };
             if !active.contains(&data_path) {
-                remove_if(&path, &|| {
-                    expired(&data_path) || (!regular_file(&data_path) && expired(&path))
+                writes.remove_if(path, cancelled.clone(), move |path| {
+                    expired(&data_path) || (!regular_file(&data_path) && expired(path))
                 });
             }
         }
@@ -609,7 +649,7 @@ impl DiskCache {
                     original_expired(path);
                 }
             } else {
-                remove_if(&path, &|| expired(&path));
+                writes.remove_if(path, cancelled.clone(), expired);
             }
         }
         for room in entries(&team.join("conversations"), true) {
@@ -642,24 +682,25 @@ impl DiskCache {
                     continue;
                 }
 
-                // 有回复写入或根消息更新时保留整个线程。锁内只移走目录。
+                // 有回复写入或根消息更新时保留整个线程。缓存任务只移走目录。
                 let retired = threads.join(format!(".retired-thread-{}", Uuid::new_v4()));
-                let moved = {
-                    let _write = writes.lock().expect("缓存写入许可有效");
+                let destination = retired.clone();
+                let scan_cancelled = cancelled.clone();
+                let moved = writes.call(move || {
                     let unchanged = fs::symlink_metadata(&thread)
                         .and_then(|metadata| metadata.modified())
                         .is_ok_and(|modified| modified == scanned);
-                    if !cancelled()
+                    if !scan_cancelled()
                         && unchanged
-                        && parent_expired()
-                        && fs::rename(&thread, &retired).is_ok()
+                        && (!regular_file(&parent) || expired(&parent))
+                        && fs::rename(&thread, destination).is_ok()
                     {
                         let _ = fs::remove_file(&parent);
                         true
                     } else {
                         false
                     }
-                };
+                });
                 if moved {
                     let _ = fs::remove_dir_all(retired);
                 }
@@ -668,8 +709,9 @@ impl DiskCache {
                 if cancelled() {
                     return;
                 }
-                remove_if(&path, &|| {
-                    expired(&path) && !threads.join(txt_stem(&path).unwrap_or_default()).is_dir()
+                let threads = threads.clone();
+                writes.remove_if(path, cancelled.clone(), move |path| {
+                    expired(path) && !threads.join(txt_stem(path).unwrap_or_default()).is_dir()
                 });
             }
         }
@@ -741,8 +783,13 @@ fn write_atomically(
         if let Some(modified) = modified {
             file.set_modified(modified)?;
         }
-        let _write = writes.map(|writes| writes.lock().expect("缓存写入许可有效"));
-        fs::rename(&temporary, path)
+        if let Some(writes) = writes {
+            let source = temporary.clone();
+            let destination = path.to_owned();
+            writes.call(move || fs::rename(source, destination))
+        } else {
+            fs::rename(&temporary, path)
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -803,16 +850,19 @@ fn read_message(path: &Path, writes: &CacheWrites) -> Option<Message> {
         .is_some_and(|author| author.len() > 1)
         && let Some(current) = &message.author
     {
-        let _write = writes.lock().expect("缓存写入许可有效");
-        if read_record::<Value>(path).as_ref() == Some(&value)
-            && let Ok(modified) =
-                fs::symlink_metadata(path).and_then(|metadata| metadata.modified())
-        {
-            value["author"] = json!(current);
-            if let Ok(text) = encode_record(&value) {
-                let _ = write_atomically(path, text.as_bytes(), Some(modified), None);
+        let path = path.to_owned();
+        let author = json!(current);
+        writes.call(move || {
+            if read_record::<Value>(&path).as_ref() == Some(&value)
+                && let Ok(modified) =
+                    fs::symlink_metadata(&path).and_then(|metadata| metadata.modified())
+            {
+                value["author"] = author;
+                if let Ok(text) = encode_record(&value) {
+                    let _ = write_atomically(&path, text.as_bytes(), Some(modified), None);
+                }
             }
-        }
+        });
     }
     Some(message)
 }

@@ -1,4 +1,6 @@
-use std::{fs, path::Path, sync::Mutex};
+use std::{fs, path::Path};
+
+use crate::actor::Actor;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -46,7 +48,7 @@ pub struct OfflineLibrary {
     error: Option<String>,
 }
 
-pub(super) struct Downloads(Mutex<Queue>);
+pub(super) struct Downloads(Actor<Queue>);
 
 #[derive(Default)]
 struct Queue {
@@ -74,7 +76,7 @@ impl Downloads {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => queue.error = Some("无法读取下载记录".into()),
         }
-        Self(Mutex::new(queue))
+        Self(Actor::start(queue, "loki-dy-downloads"))
     }
 }
 
@@ -117,10 +119,11 @@ impl Queue {
 
 impl DyLibrary {
     pub fn offline_videos(&self) -> OfflineLibrary {
-        let queue = self.inner().downloads.0.lock().unwrap();
-        let endpoint = self.inner().endpoint();
-        OfflineLibrary {
-            videos: self.inner().cache.offline(),
+        let library = self.inner();
+        let endpoint = library.endpoint();
+        let cache = library.cache.clone();
+        library.downloads.0.call(move |queue| OfflineLibrary {
+            videos: cache.offline(),
             tasks: queue
                 .tasks
                 .iter()
@@ -130,24 +133,29 @@ impl DyLibrary {
                 })
                 .collect(),
             error: queue.error.clone(),
-        }
+        })
     }
 
     pub fn import_downloads(&self, contents: &str) -> Result<(), String> {
         let library = self.inner();
-        let mut queue = library.downloads.0.lock().unwrap();
-        if queue.migrated {
-            return Ok(());
+        let cache = library.cache.clone();
+        let contents = contents.to_owned();
+        let imported = library.downloads.0.call(move |queue| {
+            if queue.migrated {
+                return Ok::<_, String>(false);
+            }
+            if cache.root.join(QUEUE_FILE).exists() {
+                return Err("无法读取下载记录".into());
+            }
+            let tasks = serde_json::from_str(&contents).map_err(|_| "无法读取旧下载记录")?;
+            queue.tasks = recover(&cache, tasks);
+            queue.save(&cache.root)?;
+            Ok(true)
+        })?;
+        if imported {
+            library.publish();
+            self.run_downloads();
         }
-        if library.cache.root.join(QUEUE_FILE).exists() {
-            return Err("无法读取下载记录".into());
-        }
-        let tasks = serde_json::from_str(contents).map_err(|_| "无法读取旧下载记录")?;
-        queue.tasks = recover(&library.cache, tasks);
-        queue.save(&library.cache.root)?;
-        drop(queue);
-        library.publish();
-        self.run_downloads();
         Ok(())
     }
 
@@ -162,16 +170,14 @@ impl DyLibrary {
     }
 
     pub fn retry_download(&self, id: &str) -> Result<(), String> {
-        let task = self
-            .inner()
-            .downloads
-            .0
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .find(|task| task.video.id == id && task.status == Status::Failed)
-            .cloned();
+        let id = id.to_owned();
+        let task = self.inner().downloads.0.call(move |queue| {
+            queue
+                .tasks
+                .iter()
+                .find(|task| task.video.id == id && task.status == Status::Failed)
+                .cloned()
+        });
         if let Some(task) = task {
             self.enqueue(task.video, task.endpoint)?;
         }
@@ -180,55 +186,68 @@ impl DyLibrary {
 
     fn enqueue(&self, video: Video, endpoint: String) -> Result<(), String> {
         let library = self.inner();
-        let mut queue = library.downloads.0.lock().unwrap();
-        if queue.tasks.iter().any(|task| {
-            task.video.id == video.id && !matches!(task.status, Status::Completed | Status::Failed)
-        }) {
-            return Ok(());
-        }
-        let previous = queue.tasks.clone();
-        queue.tasks.retain(|task| task.video.id != video.id);
-        queue.tasks.push(Task {
-            video,
-            endpoint,
-            status: Status::Queued,
-            received: 0,
-            total: None,
-            error: None,
+        let root = library.cache.root.clone();
+        let queued = library.downloads.0.call(move |queue| {
+            if queue.tasks.iter().any(|task| {
+                task.video.id == video.id
+                    && !matches!(task.status, Status::Completed | Status::Failed)
+            }) {
+                return Ok(false);
+            }
+            let previous = queue.tasks.clone();
+            queue.tasks.retain(|task| task.video.id != video.id);
+            queue.tasks.push(Task {
+                video,
+                endpoint,
+                status: Status::Queued,
+                received: 0,
+                total: None,
+                error: None,
+            });
+            if let Err(error) = queue.save(&root) {
+                queue.tasks = previous;
+                return Err(error);
+            }
+            Ok(true)
         });
-        if let Err(error) = queue.save(&library.cache.root) {
-            queue.tasks = previous;
+        if !matches!(queued, Ok(false)) {
             library.publish();
-            return Err(error);
         }
-        drop(queue);
-        library.publish();
-        self.run_downloads();
+        if queued? {
+            self.run_downloads();
+        }
         Ok(())
     }
 
     pub fn cancel_download(&self, id: &str) {
-        let mut queue = self.inner().downloads.0.lock().unwrap();
-        if queue.active.as_deref() == Some(id)
-            && let Some(handle) = queue.handle.as_mut()
-        {
-            handle.cancel();
-        }
+        let id = id.to_owned();
+        self.inner().downloads.0.call(move |queue| {
+            if queue.active.as_deref() == Some(&id)
+                && let Some(handle) = queue.handle.as_mut()
+            {
+                handle.cancel();
+            }
+        });
     }
 
     pub fn delete_download(&self, id: &str) -> Result<(), String> {
         let library = self.inner();
-        let mut queue = library.downloads.0.lock().unwrap();
-        if queue.active.as_deref() == Some(id) {
-            return Ok(());
+        let cache = library.cache.clone();
+        let video_id = id.to_owned();
+        let saved = library.downloads.0.call(move |queue| {
+            if queue.active.as_deref() == Some(&video_id) {
+                return Ok::<_, String>(None);
+            }
+            cache.delete(&video_id).map_err(|_| "无法删除本地视频")?;
+            queue.tasks.retain(|task| task.video.id != video_id);
+            Ok(Some(queue.save(&cache.root)))
+        })?;
+        if let Some(saved) = saved {
+            library.update_downloaded(id, false);
+            library.publish();
+            saved?;
         }
-        library.cache.delete(id).map_err(|_| "无法删除本地视频")?;
-        queue.tasks.retain(|task| task.video.id != id);
-        let saved = queue.save(&library.cache.root);
-        drop(queue);
-        library.update_downloaded(id, false);
-        library.publish();
-        saved
+        Ok(())
     }
 
     pub(super) fn run_downloads(&self) {
@@ -236,29 +255,30 @@ impl DyLibrary {
         let Some(endpoint) = library.endpoint() else {
             return;
         };
-        let mut queue = library.downloads.0.lock().unwrap();
-        if queue.active.is_some() || *library.dy.proxy.active_playbacks.borrow() != 0 {
-            return;
-        }
-        let Some(task) = queue
-            .tasks
-            .iter_mut()
-            .find(|task| task.status == Status::Queued && task.endpoint == endpoint)
-        else {
-            return;
-        };
-        task.status = Status::Starting;
-        let task = task.clone();
-        queue.active = Some(task.video.id.clone());
-        let _ = queue.save(&library.cache.root);
-        drop(queue);
+        let playbacks = library.dy.proxy.playback_updates();
+        let root = library.cache.root.clone();
+        let task = library.downloads.0.call(move |queue| {
+            if queue.active.is_some() || *playbacks.borrow() != 0 {
+                return None;
+            }
+            let task = queue
+                .tasks
+                .iter_mut()
+                .find(|task| task.status == Status::Queued && task.endpoint == endpoint)?;
+            task.status = Status::Starting;
+            let task = task.clone();
+            queue.active = Some(task.video.id.clone());
+            let _ = queue.save(&root);
+            Some(task)
+        });
+        let Some(task) = task else { return };
         library.publish();
         let this = self.clone();
         library.dy.proxy.spawn(async move {
             let result = this.run_download(&task).await;
             let library = this.inner();
-            {
-                let mut queue = library.downloads.0.lock().unwrap();
+            let root = library.cache.root.clone();
+            library.downloads.0.call(move |queue| {
                 if let Some(current) = queue
                     .tasks
                     .iter_mut()
@@ -274,8 +294,8 @@ impl DyLibrary {
                 }
                 queue.handle = None;
                 queue.active = None;
-                let _ = queue.save(&library.cache.root);
-            }
+                let _ = queue.save(&root);
+            });
             library.publish();
             this.run_downloads();
         });
@@ -307,15 +327,15 @@ impl DyLibrary {
             .tempdir_in(data)
             .map_err(|_| "无法创建视频下载目录")?;
         let (sender, receiver) = oneshot::channel();
-        let sender = std::sync::Arc::new(Mutex::new(Some(sender)));
-        let failure = sender.clone();
         let this = self.clone();
         let video_id = id.clone();
-        {
-            let mut queue = library.downloads.0.lock().unwrap();
-            let handle = Download::new(library.dy.proxy.clone()).download_to_file(
+        let destination = stage.path().join("video.mp4");
+        let download = Download::new(library.dy.proxy.clone());
+        library.downloads.0.call(move |queue| {
+            let current_id = video_id.clone();
+            let handle = download.download_with_result(
                 ticket.download_id.to_string(),
-                stage.path().join("video.mp4"),
+                destination,
                 move |progress| {
                     this.update_download(
                         &video_id,
@@ -324,26 +344,19 @@ impl DyLibrary {
                         progress.total_bytes,
                     )
                 },
-                move |file| {
-                    if let Some(sender) = sender.lock().unwrap().take() {
-                        let _ = sender.send(Ok(file));
-                    }
-                },
-                move |error| {
-                    if let Some(sender) = failure.lock().unwrap().take() {
-                        let _ = sender.send(Err(error));
-                    }
+                move |result| {
+                    let _ = sender.send(result);
                 },
             );
             queue.handle = Some(handle);
             if let Some(current) = queue
                 .tasks
                 .iter_mut()
-                .find(|current| current.video.id == *id)
+                .find(|current| current.video.id == current_id)
             {
                 current.status = Status::Downloading;
             }
-        }
+        });
         library.publish();
         let file = receiver
             .await
@@ -370,13 +383,14 @@ impl DyLibrary {
 
     fn update_download(&self, id: &str, status: Status, received: u64, total: Option<u64>) {
         let library = self.inner();
-        let mut queue = library.downloads.0.lock().unwrap();
-        if let Some(task) = queue.tasks.iter_mut().find(|task| task.video.id == id) {
-            task.status = status;
-            task.received = received;
-            task.total = total;
-        }
-        drop(queue);
+        let id = id.to_owned();
+        library.downloads.0.call(move |queue| {
+            if let Some(task) = queue.tasks.iter_mut().find(|task| task.video.id == id) {
+                task.status = status;
+                task.received = received;
+                task.total = total;
+            }
+        });
         library.publish();
     }
 }

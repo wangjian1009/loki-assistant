@@ -12,7 +12,7 @@ use std::{
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use uuid::Uuid;
 
 use crate::modules::{
@@ -89,7 +89,7 @@ pub struct SlackService {
     pub(super) picker_changed: Notify,
     pub(super) avatars_changed: Notify,
     pub(super) subscriptions_changed: Notify,
-    pub(super) watch_changes: Semaphore,
+    watch_changes: Process<()>,
     pub(super) project: (String, SlackTeam, Uuid, Arc<ProjectsStatus>),
     pub(super) config: Arc<ConfigService>,
 }
@@ -136,7 +136,7 @@ impl SlackService {
                 picker_changed: Notify::new(),
                 avatars_changed: Notify::new(),
                 subscriptions_changed: Notify::new(),
-                watch_changes: Semaphore::new(1),
+                watch_changes: Process::start(()),
                 downloads,
                 clean_cache: Notify::new(),
                 project: (id, settings, generation, reporter),
@@ -176,32 +176,40 @@ impl SlackService {
         } else {
             None
         };
-        let _change = self
-            .watch_changes
-            .acquire()
+        let config = self.config.clone();
+        let state = self.state.clone();
+        self.watch_changes
+            .run(async move {
+                let key = super::WATCHES.to_owned();
+                if let Some(display_name) = display_name {
+                    let value = json!(SlackWatch {
+                        id: id.clone(),
+                        display_name
+                    });
+                    return match config
+                        .replace_record("slack".into(), key, id, value, true, false)
+                        .await
+                    {
+                        Ok(_) | Err(ConfigServiceError::RecordExists) => Ok(()),
+                        Err(_) => Err(Error::WatchStorage),
+                    };
+                }
+                config
+                    .remove_record("slack".into(), key, id.clone())
+                    .await
+                    .map_err(|_| Error::WatchStorage)?;
+                state
+                    .call(move |state| {
+                        *state.cache.watch_revisions.entry(id.clone()).or_default() += 1;
+                        state
+                            .cache
+                            .notifications
+                            .retain(|_, alert| alert.watch.as_deref() != Some(id.as_str()));
+                    })
+                    .await;
+                Ok(())
+            })
             .await
-            .expect("Slack 关注许可不能关闭");
-        let key = super::WATCHES.to_owned();
-        if let Some(display_name) = display_name {
-            let value = json!(SlackWatch {
-                id: id.clone(),
-                display_name
-            });
-            return match self
-                .config
-                .replace_record("slack".into(), key, id, value, true, false)
-                .await
-            {
-                Ok(_) | Err(ConfigServiceError::RecordExists) => Ok(()),
-                Err(_) => Err(Error::WatchStorage),
-            };
-        }
-        self.config
-            .remove_record("slack".into(), key, id.clone())
-            .await
-            .map_err(|_| Error::WatchStorage)?;
-        self.forget_watch(&id).await;
-        Ok(())
     }
 
     pub(super) async fn watch_conversation_name(&self, id: &str) -> Result<String, Error> {
@@ -276,23 +284,6 @@ impl SlackService {
             })
             .await;
         self.picker_changed.notify_one();
-    }
-
-    pub(super) async fn forget_watch(&self, watch: &str) {
-        let watch = watch.to_owned();
-        self.state
-            .call(move |state| {
-                *state
-                    .cache
-                    .watch_revisions
-                    .entry(watch.clone())
-                    .or_default() += 1;
-                state
-                    .cache
-                    .notifications
-                    .retain(|_, alert| alert.watch.as_deref() != Some(watch.as_str()));
-            })
-            .await;
     }
 
     pub(super) async fn update_cache<T: Send + 'static>(

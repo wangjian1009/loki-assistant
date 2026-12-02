@@ -4,7 +4,7 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,7 +24,7 @@ use super::{
     transcript::Input,
     usage::UsageReader,
 };
-use crate::{http::error::API_VERSION, modules::config::service::ConfigService};
+use crate::{http::error::API_VERSION, modules::config::service::ConfigService, process::Process};
 
 const REQUEST: u8 = 1;
 const RESPONSE: u8 = 2;
@@ -33,7 +33,7 @@ const META: u8 = 3;
 pub(crate) struct Archive {
     directory: PathBuf,
     temporary: bool,
-    active: Mutex<BTreeSet<Uuid>>,
+    active: Process<BTreeSet<Uuid>>,
 }
 
 impl Archive {
@@ -44,7 +44,7 @@ impl Archive {
                 std::env::temp_dir().join(format!("loki-llm-requests-{}", Uuid::new_v4()))
             }),
             temporary,
-            active: Mutex::new(BTreeSet::new()),
+            active: Process::start(BTreeSet::new()),
         })
     }
 
@@ -95,16 +95,17 @@ impl Archive {
         })
         .await
         .map_err(io::Error::other)??;
-        self.active
-            .lock()
-            .expect("请求缓存锁应可用")
-            .insert(request.id);
+        let id = request.id;
         let mut registration = Registration {
-            id: request.id,
+            id,
             archive: self.clone(),
             pending_path: Some(path.with_extension("pending")),
-            valid: false,
         };
+        self.active
+            .call(move |active| {
+                active.insert(id);
+            })
+            .await;
         let pending = registration
             .pending_path
             .as_deref()
@@ -123,11 +124,10 @@ impl Archive {
         write_frame(&mut file, META, &serde_json::to_vec(&start)?).await?;
         tokio::fs::rename(pending, path).await?;
         registration.pending_path = None;
-        registration.valid = true;
-        Ok(Some(Writer(Arc::new(tokio::sync::Mutex::new((
-            registration,
-            file,
-        ))))))
+        Ok(Some(Writer {
+            registration: Arc::new(registration),
+            file: Process::start(Some(file)),
+        }))
     }
 
     fn path(&self, id: Uuid) -> PathBuf {
@@ -154,16 +154,10 @@ impl Archive {
 
     pub(super) async fn detail(self: &Arc<Self>, id: Uuid) -> io::Result<Value> {
         let archive = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let live = archive
-                .active
-                .lock()
-                .expect("请求缓存锁应可用")
-                .contains(&id);
-            load_detail(&archive.path(id), live)
-        })
-        .await
-        .map_err(io::Error::other)?
+        let live = self.active.call(move |active| active.contains(&id)).await;
+        tokio::task::spawn_blocking(move || load_detail(&archive.path(id), live))
+            .await
+            .map_err(io::Error::other)?
     }
 
     pub(super) async fn raw(&self, id: Uuid, response: bool) -> io::Result<Body> {
@@ -207,73 +201,69 @@ impl Archive {
 
     pub(super) async fn cleanup(self: &Arc<Self>, retention: usize) -> io::Result<()> {
         let archive = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let entries = match fs::read_dir(&archive.directory) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(err),
-            };
-            let mut entries_by_time = Vec::new();
-            for entry in entries {
-                let path = entry?.path();
-                let extension = path.extension().and_then(|ext| ext.to_str());
-                if !matches!(extension, Some("log" | "pending")) {
-                    continue;
-                }
-                let Some(id) = path
-                    .file_stem()
-                    .and_then(|id| id.to_str())
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                else {
-                    continue;
-                };
-                let active = archive
-                    .active
-                    .lock()
-                    .expect("请求缓存锁应可用")
-                    .contains(&id);
-                if extension == Some("pending") {
-                    if !active {
-                        match fs::remove_file(path) {
-                            Ok(()) => {}
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    continue;
-                }
-                match open_detail(&path) {
-                    Ok((start, _, _)) => {
-                        let started = start.item["started_at"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned();
-                        entries_by_time.push((started, id, path, active));
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                        ) =>
-                    {
-                        if !active {
-                            fs::remove_file(path)?;
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        self.active
+            .blocking(move |active| {
+                let entries = match fs::read_dir(&archive.directory) {
+                    Ok(entries) => entries,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(err) => return Err(err),
+                };
+                let mut entries_by_time = Vec::new();
+                for entry in entries {
+                    let path = entry?.path();
+                    let extension = path.extension().and_then(|ext| ext.to_str());
+                    if !matches!(extension, Some("log" | "pending")) {
+                        continue;
+                    }
+                    let Some(id) = path
+                        .file_stem()
+                        .and_then(|id| id.to_str())
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                    else {
+                        continue;
+                    };
+                    let active = active.contains(&id);
+                    if extension == Some("pending") {
+                        if !active {
+                            match fs::remove_file(path) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        continue;
+                    }
+                    match open_detail(&path) {
+                        Ok((start, _, _)) => {
+                            let started = start.item["started_at"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            entries_by_time.push((started, id, path, active));
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                            ) =>
+                        {
+                            if !active {
+                                fs::remove_file(path)?;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
                 }
-            }
-            entries_by_time.sort_unstable_by(|a, b| b.cmp(a));
-            for (_, _, path, active) in entries_by_time.into_iter().skip(retention) {
-                if !active {
-                    fs::remove_file(path)?;
+                entries_by_time.sort_unstable_by(|a, b| b.cmp(a));
+                for (_, _, path, active) in entries_by_time.into_iter().skip(retention) {
+                    if !active {
+                        fs::remove_file(path)?;
+                    }
                 }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)?
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -289,7 +279,6 @@ struct Registration {
     id: Uuid,
     archive: Arc<Archive>,
     pending_path: Option<PathBuf>,
-    valid: bool,
 }
 
 impl Drop for Registration {
@@ -297,16 +286,18 @@ impl Drop for Registration {
         if let Some(pending) = &self.pending_path {
             let _ = fs::remove_file(pending);
         }
-        self.archive
-            .active
-            .lock()
-            .expect("请求缓存锁应可用")
-            .remove(&self.id);
+        let id = self.id;
+        self.archive.active.post(move |active| {
+            active.remove(&id);
+        });
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Writer(Arc<tokio::sync::Mutex<(Registration, tokio::fs::File)>>);
+pub(super) struct Writer {
+    registration: Arc<Registration>,
+    file: Process<Option<tokio::fs::File>>,
+}
 
 #[derive(Deserialize, Serialize)]
 struct Start {
@@ -333,29 +324,33 @@ pub(super) enum Update {
 
 impl Writer {
     pub(super) async fn request(&self, bytes: &[u8]) {
-        self.write(REQUEST, bytes).await;
+        self.write(REQUEST, bytes.to_vec()).await;
     }
     pub(super) async fn response(&self, bytes: &[u8]) {
-        self.write(RESPONSE, bytes).await;
+        self.write(RESPONSE, bytes.to_vec()).await;
     }
 
     pub(super) async fn update(&self, event: Update) {
         if let Ok(bytes) = serde_json::to_vec(&event) {
-            self.write(META, &bytes).await;
+            self.write(META, bytes).await;
         }
     }
 
-    async fn write(&self, kind: u8, bytes: &[u8]) {
-        let mut writer = self.0.lock().await;
-        let (registration, file) = &mut *writer;
-        if std::mem::replace(&mut registration.valid, false) {
-            match write_frame(file, kind, bytes).await {
-                Ok(()) => registration.valid = true,
-                Err(err) => {
-                    log::warn!("写入 LLM 请求缓存失败：{err}");
-                }
-            }
-        }
+    async fn write(&self, kind: u8, bytes: Vec<u8>) {
+        let registration = self.registration.clone();
+        self.file
+            .with(move |file| {
+                Box::pin(async move {
+                    if let Some(output) = file
+                        && let Err(err) = write_frame(output, kind, &bytes).await
+                    {
+                        log::warn!("写入 LLM 请求缓存失败：{err}");
+                        *file = None;
+                    }
+                    drop(registration);
+                })
+            })
+            .await;
     }
 }
 

@@ -12,7 +12,7 @@ use iroh::EndpointId;
 use reqwest::Url;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, OnceCell, Semaphore, SemaphorePermit},
+    sync::{OnceCell, Semaphore, SemaphorePermit, oneshot},
     time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
@@ -52,13 +52,13 @@ struct ActiveSession {
     video_id: u64,
     expires: Instant,
     media: Arc<Media>,
+    fill: Process<()>,
 }
 
 struct Media {
     target_duration: u32,
     independent: bool,
     segments: Vec<Segment>,
-    fill: Mutex<()>,
 }
 
 struct Segment {
@@ -165,6 +165,7 @@ impl Playback {
                         video_id,
                         expires,
                         media,
+                        fill: Process::start(()),
                     },
                 );
                 Ok(())
@@ -201,7 +202,7 @@ impl Playback {
         id: Uuid,
         index: usize,
     ) -> Result<Bytes, Error> {
-        let (media, cached) = self
+        let (media, fill, cached) = self
             .registry
             .call(move |state| {
                 state.prune();
@@ -217,7 +218,8 @@ impl Playback {
                     .ok_or(Error::PlaybackMissing)?;
                 session.expires = Instant::now() + IDLE;
                 let media = Arc::clone(&session.media);
-                Ok((media, state.cached((id, index))))
+                let fill = session.fill.clone();
+                Ok((media, fill, state.cached((id, index))))
             })
             .await?;
         if let Some(cached) = cached {
@@ -225,9 +227,34 @@ impl Playback {
         }
 
         // 同一播放会话按顺序填充缓存，让同一 CDN 主机复用已建立的连接。
-        let _segment_job = timeout(SEGMENT_TIMEOUT, media.fill.lock())
+        let (begin, started) = oneshot::channel();
+        let (mut reply, result) = oneshot::channel();
+        let playback = self.clone();
+        let upstream = upstream.clone();
+        fill.post_async(move |()| async move {
+            if begin.send(()).is_ok() {
+                let result = tokio::select! {
+                    _ = reply.closed() => return,
+                    result = playback.fill_segment(&upstream, &media, id, index) => result,
+                };
+                let _ = reply.send(result);
+            }
+        });
+        timeout(SEGMENT_TIMEOUT, started)
             .await
-            .map_err(|_| Error::PlaybackBusy)?;
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(Error::PlaybackBusy)?;
+        result.await.map_err(|_| Error::PlaybackBusy)?
+    }
+
+    async fn fill_segment(
+        &self,
+        upstream: &Upstream,
+        media: &Media,
+        id: Uuid,
+        index: usize,
+    ) -> Result<Bytes, Error> {
         if let Some(cached) = self
             .registry
             .call(move |state| state.cached((id, index)))
@@ -368,7 +395,6 @@ impl Media {
             target_duration: target_duration.ok_or(unsupported)?,
             independent,
             segments,
-            fill: Mutex::new(()),
         })
     }
 
@@ -636,8 +662,8 @@ mod tests {
                     target_duration: 1,
                     independent: false,
                     segments: Vec::new(),
-                    fill: Mutex::new(()),
                 }),
+                fill: Process::start(()),
             },
         );
         let data = Bytes::from(vec![0; MAX_SEGMENT]);

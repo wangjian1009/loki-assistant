@@ -1,6 +1,9 @@
 use crate::{
+    actor::Actor,
     error::{InvalidRequestReason, NetworkReason, ResponsError},
-    network::{Network, QueryParameter, RequestHandle, RequestOptions, ServiceRequest},
+    network::{
+        Network, QueryParameter, RequestConnection, RequestHandle, RequestOptions, ServiceRequest,
+    },
 };
 use http::{Method, Request, Response, StatusCode, header, uri::PathAndQuery};
 use http_body_util::{BodyExt, Full, Limited};
@@ -16,7 +19,7 @@ use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -31,9 +34,16 @@ type HttpResponse = Response<Full<Bytes>>;
 pub type HttpDispatch = dyn Fn(u64, &str, &str) -> bool + Send + Sync;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Default)]
 pub struct HttpRoutes {
-    handlers: Mutex<HashMap<String, Arc<HttpRoute>>>,
+    handlers: Actor<HashMap<String, Arc<HttpRoute>>>,
+}
+
+impl Default for HttpRoutes {
+    fn default() -> Self {
+        Self {
+            handlers: Actor::start(HashMap::new(), "loki-http-routes"),
+        }
+    }
 }
 
 struct HttpRoute {
@@ -80,16 +90,20 @@ impl HttpRoutes {
             allow,
             dispatch,
         });
-        self.handlers.lock().unwrap().insert(path.to_owned(), route);
+        let path = path.to_owned();
+        self.handlers
+            .call(move |handlers| handlers.insert(path, route));
         Ok(())
     }
 
     pub fn clear(&self) {
-        self.handlers.lock().unwrap().clear();
+        self.handlers.call(HashMap::clear);
     }
 
     fn find(&self, path: &str) -> Option<Arc<HttpRoute>> {
-        self.handlers.lock().unwrap().get(path).cloned()
+        let path = path.to_owned();
+        self.handlers
+            .call(move |handlers| handlers.get(&path).cloned())
     }
 }
 
@@ -114,7 +128,7 @@ impl HttpServer {
         let listener = TcpListener::from_std(listener)?;
         let ui = Arc::new(HttpBridge {
             routes,
-            pending: Mutex::new(HashMap::new()),
+            pending: Actor::start(HashMap::new(), "loki-http-pending"),
         });
         let (shutdown, stopped) = oneshot::channel();
         let task = runtime.spawn(serve(listener, network, ui.clone(), stopped));
@@ -131,7 +145,7 @@ impl HttpServer {
     }
 
     pub fn respond(&self, id: u64, status: u16, body: &str) {
-        if let Some(sender) = self.ui.pending.lock().unwrap().remove(&id) {
+        if let Some(sender) = self.ui.pending.call(move |pending| pending.remove(&id)) {
             let status = StatusCode::from_u16(status)
                 .ok()
                 .filter(|status| !status.is_informational() && status.as_u16() < 600);
@@ -273,20 +287,17 @@ async fn read_body(request: Request<Incoming>) -> Result<String, HttpResponse> {
 
 async fn query_service(network: &Network, request: ServiceRequest) -> HttpResponse {
     let (sender, receiver) = oneshot::channel();
-    let sender = Arc::new(Mutex::new(Some(sender)));
-    let success = sender.clone();
-    let _cancel = CancelOnDrop(network.request(
+    let _cancel = CancelOnDrop(network.request_for::<Value>(
+        None,
         request,
         RequestOptions::default(),
-        move |response| {
-            if let Some(sender) = success.lock().unwrap().take() {
-                let _ = sender.send(json_response(response.status, response.data));
-            }
-        },
-        move |failure| {
-            if let Some(sender) = sender.lock().unwrap().take() {
-                let _ = sender.send(request_error(failure));
-            }
+        RequestConnection::Dial,
+        move |result| {
+            let response = match result {
+                Ok(response) => json_response(response.status, response.data),
+                Err(failure) => request_error(failure),
+            };
+            let _ = sender.send(response);
         },
     ));
     receiver.await.unwrap_or_else(|_| {
@@ -332,14 +343,14 @@ impl Drop for CancelOnDrop {
 
 struct HttpBridge {
     routes: Arc<HttpRoutes>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<HttpResponse>>>,
+    pending: Actor<HashMap<u64, oneshot::Sender<HttpResponse>>>,
 }
 
 impl HttpBridge {
     async fn request(&self, route: &HttpRoute, method: &str, body: &str) -> HttpResponse {
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, sender);
+        self.pending.call(move |pending| pending.insert(id, sender));
         let _cleanup = PendingResponse { bridge: self, id };
         if (route.dispatch)(id, method, body) {
             if let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(15), receiver).await
@@ -361,7 +372,10 @@ struct PendingResponse<'a> {
 }
 impl Drop for PendingResponse<'_> {
     fn drop(&mut self) {
-        self.bridge.pending.lock().unwrap().remove(&self.id);
+        let id = self.id;
+        self.bridge.pending.post(move |pending| {
+            pending.remove(&id);
+        });
     }
 }
 

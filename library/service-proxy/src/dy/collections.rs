@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
+use crate::actor::Actor;
 use crate::service_proxy::{DeviceConnection, ServiceProxy, ServiceSnapshot};
 
 use super::{
@@ -142,6 +143,7 @@ struct State {
     groups: HashMap<Uuid, Group>,
     storage_error: Option<String>,
     active: Weak<Opened>,
+    views: HashMap<Uuid, View>,
     previews: HashSet<String>,
 }
 
@@ -152,7 +154,7 @@ pub(super) struct Library {
     pub dy: Dy,
     pub cache: Arc<Cache>,
     pub downloads: Downloads,
-    state: Mutex<State>,
+    state: Actor<State>,
     pub changed: watch::Sender<()>,
 }
 
@@ -162,7 +164,16 @@ pub struct Collection(Arc<Opened>);
 struct Opened {
     library: DyLibrary,
     id: Uuid,
-    view: Mutex<View>,
+    opening: Uuid,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let opening = self.opening;
+        self.library.0.state.post(move |state| {
+            state.views.remove(&opening);
+        });
+    }
 }
 
 pub struct DySubscription(JoinHandle<()>);
@@ -227,18 +238,22 @@ impl DyLibrary {
             dy: Dy::new(proxy.clone()),
             cache,
             downloads,
-            state: Mutex::new(State {
-                groups,
-                storage_error,
-                active: Weak::new(),
-                previews: HashSet::new(),
-            }),
+            state: Actor::start(
+                State {
+                    groups,
+                    storage_error,
+                    active: Weak::new(),
+                    views: HashMap::new(),
+                    previews: HashSet::new(),
+                },
+                "loki-dy-collections",
+            ),
             changed: watch::channel(()).0,
         }));
         this.0.update_pins();
         this.0.cache.collect();
         let weak = Arc::downgrade(&this.0);
-        let mut playbacks = proxy.active_playbacks.subscribe();
+        let mut playbacks = proxy.playback_updates();
         let mut status = proxy.status_updates();
         proxy.spawn(async move {
             let mut clean = tokio::time::interval(Duration::from_secs(30));
@@ -263,7 +278,7 @@ impl DyLibrary {
         this
     }
 
-    pub(super) fn inner(&self) -> &Library {
+    pub(super) fn inner(&self) -> &Arc<Library> {
         &self.0
     }
 
@@ -272,14 +287,15 @@ impl DyLibrary {
     }
 
     pub fn collections(&self) -> CollectionsSnapshot {
-        let state = self.0.state.lock().unwrap();
-        let mut groups: Vec<_> = state.groups.values().collect();
-        groups.sort_unstable_by_key(|group| std::cmp::Reverse(group.data.last_opened()));
-        CollectionsSnapshot {
-            total_count: groups.len(),
-            items: groups.into_iter().map(Group::summary).collect(),
-            error: state.storage_error.clone(),
-        }
+        self.0.state.call(|state| {
+            let mut groups: Vec<_> = state.groups.values().collect();
+            groups.sort_unstable_by_key(|group| std::cmp::Reverse(group.data.last_opened()));
+            CollectionsSnapshot {
+                total_count: groups.len(),
+                items: groups.into_iter().map(Group::summary).collect(),
+                error: state.storage_error.clone(),
+            }
+        })
     }
 
     pub fn open_collection(&self, key: CollectionKey) -> Result<Collection, String> {
@@ -301,118 +317,127 @@ impl DyLibrary {
             }
             key => key,
         };
-        let mut state = self.0.state.lock().unwrap();
-        let last_opened_at = state
-            .groups
-            .values()
-            .map(|group| group.data.last_opened())
-            .max()
-            .unwrap_or_default()
-            .saturating_add(1)
-            .max(now_ms());
-        let mut source = None;
-        let mut author_name = None;
-        if let CollectionKey::Author { author_id } = &key {
-            source = state
+        let library = self.clone();
+        let view = self.0.state.call(move |state| {
+            let last_opened_at = state
                 .groups
                 .values()
-                .flat_map(|group| &group.data.items)
-                .find(|video| video.author_id.as_ref() == Some(author_id) && video.author.is_some())
-                .map(|video| video.id.clone());
-            author_name = source.as_ref().and_then(|id| {
-                state
+                .map(|group| group.data.last_opened())
+                .max()
+                .unwrap_or_default()
+                .saturating_add(1)
+                .max(now_ms());
+            let mut source = None;
+            let mut author_name = None;
+            if let CollectionKey::Author { author_id } = &key {
+                source = state
                     .groups
                     .values()
                     .flat_map(|group| &group.data.items)
-                    .find(|video| &video.id == id)
-                    .and_then(|video| video.author.clone())
-            });
-            if author_name.is_none() {
-                author_name = self
-                    .0
-                    .cache
-                    .offline()
-                    .into_iter()
-                    .find(|video| video.video.author_id.as_ref() == Some(author_id))
-                    .and_then(|video| video.video.author);
-            }
-        }
-        let id = state
-            .groups
-            .values()
-            .find(|group| group.data.key() == key)
-            .map(|group| group.data.id)
-            .or_else(|| {
-                state
-                    .groups
-                    .values()
-                    .find(|group| {
-                        group.data.kind == "author"
-                            && group.data.author_id.is_none()
-                            && Some(&group.data.name) == author_name.as_ref()
-                            && group
-                                .data
-                                .items
-                                .iter()
-                                .any(|video| Some(&video.id) == source.as_ref())
+                    .find(|video| {
+                        video.author_id.as_ref() == Some(author_id) && video.author.is_some()
                     })
-                    .map(|group| group.data.id)
-            })
-            .unwrap_or_else(Uuid::new_v4);
-        let group = state.groups.entry(id).or_insert_with(|| {
-            let (kind, name, author_id) = match &key {
-                CollectionKey::Search { keyword } => ("keyword", keyword.clone(), None),
-                CollectionKey::Author { author_id } => (
-                    "author",
-                    author_name.clone().unwrap_or_else(|| author_id.clone()),
-                    Some(author_id.clone()),
-                ),
-                CollectionKey::LegacyAuthor { name } => ("author", name.clone(), None),
-            };
-            Group {
-                favorite: false,
-                loading: false,
-                error: None,
-                data: StoredCollection {
-                    version: 1,
-                    id,
-                    kind: kind.into(),
-                    name,
-                    author_id,
-                    items: Vec::new(),
-                    downloaded_ids: Vec::new(),
-                    position: None,
-                    next_page: None,
-                    updated_at: now_ms(),
-                    last_opened_at: None,
+                    .map(|video| video.id.clone());
+                author_name = source.as_ref().and_then(|id| {
+                    state
+                        .groups
+                        .values()
+                        .flat_map(|group| &group.data.items)
+                        .find(|video| &video.id == id)
+                        .and_then(|video| video.author.clone())
+                });
+                if author_name.is_none() {
+                    author_name = library
+                        .0
+                        .cache
+                        .offline()
+                        .into_iter()
+                        .find(|video| video.video.author_id.as_ref() == Some(author_id))
+                        .and_then(|video| video.video.author);
+                }
+            }
+            let id = state
+                .groups
+                .values()
+                .find(|group| group.data.key() == key)
+                .map(|group| group.data.id)
+                .or_else(|| {
+                    state
+                        .groups
+                        .values()
+                        .find(|group| {
+                            group.data.kind == "author"
+                                && group.data.author_id.is_none()
+                                && Some(&group.data.name) == author_name.as_ref()
+                                && group
+                                    .data
+                                    .items
+                                    .iter()
+                                    .any(|video| Some(&video.id) == source.as_ref())
+                        })
+                        .map(|group| group.data.id)
+                })
+                .unwrap_or_else(Uuid::new_v4);
+            let group = state.groups.entry(id).or_insert_with(|| {
+                let (kind, name, author_id) = match &key {
+                    CollectionKey::Search { keyword } => ("keyword", keyword.clone(), None),
+                    CollectionKey::Author { author_id } => (
+                        "author",
+                        author_name.clone().unwrap_or_else(|| author_id.clone()),
+                        Some(author_id.clone()),
+                    ),
+                    CollectionKey::LegacyAuthor { name } => ("author", name.clone(), None),
+                };
+                Group {
+                    favorite: false,
+                    loading: false,
+                    error: None,
+                    data: StoredCollection {
+                        version: 1,
+                        id,
+                        kind: kind.into(),
+                        name,
+                        author_id,
+                        items: Vec::new(),
+                        downloaded_ids: Vec::new(),
+                        position: None,
+                        next_page: None,
+                        updated_at: now_ms(),
+                        last_opened_at: None,
+                    },
+                }
+            });
+            if let CollectionKey::Author { author_id } = key {
+                group.data.author_id = Some(author_id);
+                if let Some(name) = author_name {
+                    group.data.name = name;
+                }
+            }
+            group.data.last_opened_at = Some(last_opened_at);
+            let saved = library.0.save(group);
+            let index = position(&group.data);
+            let opening = Uuid::new_v4();
+            state.views.insert(
+                opening,
+                View {
+                    first: index,
+                    last: index,
+                    armed: group.data.items.is_empty(),
+                    enabled: true,
+                    attempted: HashSet::new(),
                 },
+            );
+            let view = Collection(Arc::new(Opened {
+                library,
+                id,
+                opening,
+            }));
+            state.active = Arc::downgrade(&view.0);
+            if let Err(error) = saved {
+                state.storage_error = Some(error);
             }
+            view
         });
-        if let CollectionKey::Author { author_id } = key {
-            group.data.author_id = Some(author_id);
-            if let Some(name) = author_name {
-                group.data.name = name;
-            }
-        }
-        group.data.last_opened_at = Some(last_opened_at);
-        let saved = self.0.save(group);
-        let index = position(&group.data);
-        let view = Collection(Arc::new(Opened {
-            library: self.clone(),
-            id,
-            view: Mutex::new(View {
-                first: index,
-                last: index,
-                armed: group.data.items.is_empty(),
-                enabled: true,
-                attempted: HashSet::new(),
-            }),
-        }));
-        state.active = Arc::downgrade(&view.0);
-        if let Err(error) = saved {
-            state.storage_error = Some(error);
-        }
-        drop(state);
         self.0.publish();
         view.pump(false);
         Ok(view)
@@ -439,25 +464,27 @@ impl DyLibrary {
             )
             .await
             .map_err(|error| error.to_string())?;
-        *playback.cache_lease.lock().unwrap() = lease;
+        playback.set_cache_lease(lease);
         Ok(playback)
     }
 
     pub(super) fn video(&self, id: &str) -> Option<Video> {
+        let search = id.to_owned();
         self.0
             .state
-            .lock()
-            .unwrap()
-            .groups
-            .values()
-            .flat_map(|group| &group.data.items)
-            .find(|video| video.id == id)
-            .cloned()
+            .call(move |state| {
+                state
+                    .groups
+                    .values()
+                    .flat_map(|group| &group.data.items)
+                    .find(|video| video.id == search)
+                    .cloned()
+            })
             .or_else(|| self.0.cache.local(id).map(|video| video.video))
     }
 
     pub(super) fn kick(&self) {
-        let active = self.0.state.lock().unwrap().active.upgrade();
+        let active = self.0.state.call(|state| state.active.upgrade());
         if let Some(active) = active {
             Collection(active).pump(false);
         }
@@ -493,30 +520,35 @@ impl Library {
     }
 
     fn update_pins(&self) {
-        let state = self.state.lock().unwrap();
-        self.cache.pin(
-            state
-                .groups
-                .values()
-                .filter(|group| group.favorite)
-                .flat_map(|group| group.data.items.iter().map(|video| video.id.clone()))
-                .collect(),
-        );
+        let cache = self.cache.clone();
+        self.state.call(move |state| {
+            cache.pin(
+                state
+                    .groups
+                    .values()
+                    .filter(|group| group.favorite)
+                    .flat_map(|group| group.data.items.iter().map(|video| video.id.clone()))
+                    .collect(),
+            );
+        });
     }
 
-    pub(super) fn update_downloaded(&self, id: &str, present: bool) {
-        let mut state = self.state.lock().unwrap();
-        for group in state
-            .groups
-            .values_mut()
-            .filter(|group| group.data.items.iter().any(|video| video.id == id))
-        {
-            group.data.downloaded_ids.retain(|video| video != id);
-            if present {
-                group.data.downloaded_ids.push(id.to_owned());
+    pub(super) fn update_downloaded(self: &Arc<Self>, id: &str, present: bool) {
+        let library = self.clone();
+        let id = id.to_owned();
+        self.state.call(move |state| {
+            for group in state
+                .groups
+                .values_mut()
+                .filter(|group| group.data.items.iter().any(|video| video.id == id))
+            {
+                group.data.downloaded_ids.retain(|video| video != &id);
+                if present {
+                    group.data.downloaded_ids.push(id.clone());
+                }
+                let _ = library.save(group);
             }
-            let _ = self.save(group);
-        }
+        });
     }
 
     pub fn endpoint(&self) -> Option<String> {
@@ -546,32 +578,44 @@ impl Library {
 impl Collection {
     pub fn snapshot(&self) -> CollectionSnapshot {
         let library = &self.0.library.0;
-        let state = library.state.lock().unwrap();
-        let group = &state.groups[&self.0.id];
-        let error = group.error.clone().or_else(|| {
-            (group.data.kind == "author" && group.data.author_id.is_none())
-                .then(|| "缺少博主 ID，请从搜索结果重新打开该博主。".into())
-        });
-        CollectionSnapshot {
-            summary: group.summary(),
-            position: position(&group.data),
-            loading: group.loading,
-            can_retry: error.is_some()
-                && group.data.next_page != Some(0)
-                && !matches!(group.data.key(), CollectionKey::LegacyAuthor { .. }),
-            error,
-            storage_error: state.storage_error.clone(),
-            rows: group
-                .data
-                .items
-                .iter()
-                .map(|video| CollectionRow {
-                    thumbnail_path: library.cache.thumbnail(&video.id),
-                    preview_loading: state.previews.contains(&video.id),
-                    video: video.clone(),
-                })
-                .collect(),
-        }
+        let id = self.0.id;
+        let cache = library.cache.clone();
+        library.state.call(move |state| {
+            let group = &state.groups[&id];
+            let thumbnails = cache.thumbnails(
+                group
+                    .data
+                    .items
+                    .iter()
+                    .map(|video| video.id.clone())
+                    .collect(),
+            );
+            let error = group.error.clone().or_else(|| {
+                (group.data.kind == "author" && group.data.author_id.is_none())
+                    .then(|| "缺少博主 ID，请从搜索结果重新打开该博主。".into())
+            });
+            CollectionSnapshot {
+                summary: group.summary(),
+                position: position(&group.data),
+                loading: group.loading,
+                can_retry: error.is_some()
+                    && group.data.next_page != Some(0)
+                    && !matches!(group.data.key(), CollectionKey::LegacyAuthor { .. }),
+                error,
+                storage_error: state.storage_error.clone(),
+                rows: group
+                    .data
+                    .items
+                    .iter()
+                    .zip(thumbnails)
+                    .map(|(video, thumbnail_path)| CollectionRow {
+                        thumbnail_path,
+                        preview_loading: state.previews.contains(&video.id),
+                        video: video.clone(),
+                    })
+                    .collect(),
+            }
+        })
     }
 
     pub fn subscribe(
@@ -584,42 +628,53 @@ impl Collection {
 
     pub fn set_viewport(&self, viewport: Viewport) {
         let library = &self.0.library.0;
-        {
-            let mut state = library.state.lock().unwrap();
-            let group = state.groups.get_mut(&self.0.id).unwrap();
-            let mut view = self.0.view.lock().unwrap();
+        let cache = library.cache.clone();
+        let id = self.0.id;
+        let opening = self.0.opening;
+        library.state.call(move |state| {
+            let group = state.groups.get_mut(&id).unwrap();
+            let view = state.views.get_mut(&opening).unwrap();
             let count = group.data.items.len();
             if viewport.first < count && viewport.first <= viewport.last {
                 view.first = viewport.first;
                 view.last = viewport.last.min(count - 1);
                 group.data.position = Some(group.data.items[view.first].id.clone());
-                library.cache.view(
+                cache.view(
                     group.data.items[view.first..=view.last]
                         .iter()
                         .map(|video| video.id.as_str()),
                 );
             }
             view.armed |= viewport.forward;
-        }
+        });
         self.pump(false);
     }
 
     pub fn forward_scroll(&self) {
-        let mut view = self.0.view.lock().unwrap();
-        if !view.armed {
-            view.armed = true;
-            drop(view);
+        let opening = self.0.opening;
+        let was_armed = self.0.library.0.state.call(move |state| {
+            std::mem::replace(&mut state.views.get_mut(&opening).unwrap().armed, true)
+        });
+        if !was_armed {
             self.pump(false);
         }
     }
 
     pub fn settle(&self) -> Result<(), String> {
-        let library = &self.0.library.0;
-        library.save(&library.state.lock().unwrap().groups[&self.0.id])
+        let library = self.0.library.0.clone();
+        let id = self.0.id;
+        self.0
+            .library
+            .0
+            .state
+            .call(move |state| library.save(&state.groups[&id]))
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.0.view.lock().unwrap().enabled = enabled;
+        let opening = self.0.opening;
+        self.0.library.0.state.call(move |state| {
+            state.views.get_mut(&opening).unwrap().enabled = enabled;
+        });
         if enabled {
             self.pump(false);
         } else {
@@ -629,17 +684,18 @@ impl Collection {
 
     pub fn set_favorite(&self, favorite: bool) -> Result<(), String> {
         let library = &self.0.library.0;
-        let mut state = library.state.lock().unwrap();
-        let group = state.groups.get_mut(&self.0.id).unwrap();
-        if favorite && !group.favorite {
-            write_json(&library.collection_file(group.data.id), &group.data)
-                .map_err(|_| "无法收藏集合")?;
-        } else if !favorite && group.favorite {
-            super::cache::ignore_missing(fs::remove_file(library.collection_file(group.data.id)))
-                .map_err(|_| "无法取消收藏")?;
-        }
-        group.favorite = favorite;
-        drop(state);
+        let id = self.0.id;
+        let path = library.collection_file(id);
+        library.state.call(move |state| {
+            let group = state.groups.get_mut(&id).unwrap();
+            if favorite && !group.favorite {
+                write_json(&path, &group.data).map_err(|_| "无法收藏集合")?;
+            } else if !favorite && group.favorite {
+                super::cache::ignore_missing(fs::remove_file(path)).map_err(|_| "无法取消收藏")?;
+            }
+            group.favorite = favorite;
+            Ok::<_, String>(())
+        })?;
         library.update_pins();
         library.publish();
         Ok(())
@@ -654,56 +710,64 @@ impl Collection {
         let Some(endpoint) = library.endpoint() else {
             return;
         };
-        let mut state = library.state.lock().unwrap();
-        if !state.active.ptr_eq(&Arc::downgrade(&self.0)) {
-            return;
-        }
-        let mut view = self.0.view.lock().unwrap();
-        if !view.enabled {
-            return;
-        }
-        let group = state.groups.get_mut(&self.0.id).unwrap();
-        let page = group.data.next_page.unwrap_or(1);
-        let page_job = if page != 0
-            && !group.loading
-            && (retry
-                || (view.armed
-                    && group.error.is_none()
-                    && view.last.saturating_add(PREFETCH) >= group.data.items.len()))
-            && !matches!(group.data.key(), CollectionKey::LegacyAuthor { .. })
-        {
-            group.error = None;
-            group.loading = true;
-            Some((group.data.key(), page))
-        } else {
-            None
-        };
-        let wanted: Vec<_> = group
-            .data
-            .items
-            .iter()
-            .skip(view.first)
-            .take(view.last.saturating_sub(view.first) + PREFETCH + 1)
-            .cloned()
-            .collect();
-        let mut thumbnails = Vec::new();
-        if *library.dy.proxy.active_playbacks.borrow() == 0 {
-            for video in wanted {
-                if state.previews.len() == PREVIEWS {
-                    break;
-                }
-                if !view.attempted.contains(&video.id)
-                    && !state.previews.contains(&video.id)
-                    && library.cache.thumbnail(&video.id).is_none()
-                {
-                    view.attempted.insert(video.id.clone());
-                    state.previews.insert(video.id.clone());
-                    thumbnails.push(video);
+        let opened = Arc::downgrade(&self.0);
+        let id = self.0.id;
+        let opening = self.0.opening;
+        let cache = library.cache.clone();
+        let playbacks = library.dy.proxy.playback_updates();
+        let jobs = library.state.call(move |state| {
+            if !state.active.ptr_eq(&opened) {
+                return None;
+            }
+            let view = state.views.get_mut(&opening).unwrap();
+            if !view.enabled {
+                return None;
+            }
+            let group = state.groups.get_mut(&id).unwrap();
+            let page = group.data.next_page.unwrap_or(1);
+            let page_job = if page != 0
+                && !group.loading
+                && (retry
+                    || (view.armed
+                        && group.error.is_none()
+                        && view.last.saturating_add(PREFETCH) >= group.data.items.len()))
+                && !matches!(group.data.key(), CollectionKey::LegacyAuthor { .. })
+            {
+                group.error = None;
+                group.loading = true;
+                Some((group.data.key(), page))
+            } else {
+                None
+            };
+            let wanted: Vec<_> = group
+                .data
+                .items
+                .iter()
+                .skip(view.first)
+                .take(view.last.saturating_sub(view.first) + PREFETCH + 1)
+                .cloned()
+                .collect();
+            let mut thumbnails = Vec::new();
+            if *playbacks.borrow() == 0 {
+                for video in wanted {
+                    if state.previews.len() == PREVIEWS {
+                        break;
+                    }
+                    if !view.attempted.contains(&video.id)
+                        && !state.previews.contains(&video.id)
+                        && cache.thumbnail(&video.id).is_none()
+                    {
+                        view.attempted.insert(video.id.clone());
+                        state.previews.insert(video.id.clone());
+                        thumbnails.push(video);
+                    }
                 }
             }
-        }
-        drop(view);
-        drop(state);
+            Some((page_job, thumbnails))
+        });
+        let Some((page_job, thumbnails)) = jobs else {
+            return;
+        };
         if page_job.is_some() || !thumbnails.is_empty() {
             library.publish();
         }
@@ -722,12 +786,12 @@ impl Collection {
                 let mut response = library.dy.thumbnail(&endpoint, &video.id).await;
                 if matches!(&response, Err(crate::error::ResponsError::Services(error)) if error.code == "too-many-requests") {
                     tokio::time::sleep(Duration::from_millis(350)).await;
-                    let active = library.state.lock().unwrap().active.upgrade();
+                    let active = library.state.call(|state| state.active.upgrade());
                     let wanted = active.is_some_and(|active| Collection(active).wants(&video.id));
                     if wanted { response = library.dy.thumbnail(&endpoint, &video.id).await; }
                 }
                 if let Ok(bytes) = response { let _ = library.cache.store_thumbnail(&video, &bytes); }
-                library.state.lock().unwrap().previews.remove(&video.id);
+                library.state.call(move |state| state.previews.remove(&video.id));
                 library.publish();
                 this.kick();
             });
@@ -735,16 +799,20 @@ impl Collection {
     }
 
     fn wants(&self, id: &str) -> bool {
-        let state = self.0.library.0.state.lock().unwrap();
-        let view = self.0.view.lock().unwrap();
-        view.enabled
-            && state.groups[&self.0.id]
-                .data
-                .items
-                .iter()
-                .skip(view.first)
-                .take(view.last.saturating_sub(view.first) + PREFETCH + 1)
-                .any(|video| video.id == id)
+        let opening = self.0.opening;
+        let group_id = self.0.id;
+        let id = id.to_owned();
+        self.0.library.0.state.call(move |state| {
+            let view = &state.views[&opening];
+            view.enabled
+                && state.groups[&group_id]
+                    .data
+                    .items
+                    .iter()
+                    .skip(view.first)
+                    .take(view.last.saturating_sub(view.first) + PREFETCH + 1)
+                    .any(|video| video.id == id)
+        })
     }
 
     async fn load_page(&self, endpoint: String, key: CollectionKey, page: u32) {
@@ -756,9 +824,10 @@ impl Collection {
             }
             CollectionKey::LegacyAuthor { .. } => return,
         };
-        {
-            let mut state = library.state.lock().unwrap();
-            let group = state.groups.get_mut(&self.0.id).unwrap();
+        let id = self.0.id;
+        let owner = library.clone();
+        library.state.call(move |state| {
+            let group = state.groups.get_mut(&id).unwrap();
             group.loading = false;
             match result {
                 Ok(result) => {
@@ -784,13 +853,10 @@ impl Collection {
                     data.next_page =
                         Some(result.next_page.filter(|next| *next > page).unwrap_or(0));
                     data.updated_at = now_ms();
-                    data.downloaded_ids = data
-                        .items
-                        .iter()
-                        .filter(|video| library.cache.local(&video.id).is_some())
-                        .map(|video| video.id.clone())
-                        .collect();
-                    if let Err(error) = library.save(group) {
+                    data.downloaded_ids = owner
+                        .cache
+                        .downloaded_ids(data.items.iter().map(|video| video.id.clone()).collect());
+                    if let Err(error) = owner.save(group) {
                         state.storage_error = Some(error);
                     }
                 }
@@ -798,7 +864,7 @@ impl Collection {
                     group.error = Some(error.to_string());
                 }
             }
-        }
+        });
         library.update_pins();
         library.publish();
         self.0.library.kick();
@@ -855,14 +921,25 @@ mod tests {
         });
         assert_eq!(opened.snapshot().position, 0);
         opened.settle().unwrap();
+        let same_collection = library.open_collection(key.clone()).unwrap();
+        drop(opened);
+        same_collection.set_viewport(Viewport {
+            first: 0,
+            last: 1,
+            forward: false,
+        });
+        assert_eq!(same_collection.snapshot().position, 0);
         let reopened = DyLibrary::new(proxy, root.path().to_path_buf())
             .open_collection(key)
             .unwrap();
         assert_eq!(reopened.snapshot().position, 0);
         assert_eq!(
-            reopened.0.library.0.state.lock().unwrap().groups[&id]
-                .data
-                .next_page,
+            reopened
+                .0
+                .library
+                .0
+                .state
+                .call(move |state| state.groups[&id].data.next_page),
             Some(3)
         );
         reopened.set_favorite(false).unwrap();

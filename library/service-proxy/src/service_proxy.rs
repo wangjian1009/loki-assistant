@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,6 +11,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+use crate::actor::Actor;
 use crate::network::{
     ApiVersion, BindingState, CancelledReason, ConnectionSnapshot, InvalidRequestReason, Network,
     NetworkReason, NotBoundReason, NotConfiguredReason, RequestConnection, RequestHandle,
@@ -354,8 +355,15 @@ pub struct ServiceProxy {
     runtime: tokio::runtime::Handle,
     state: watch::Sender<ServiceSnapshot>,
     observer_added: Arc<Notify>,
-    pub(crate) active_playbacks: watch::Sender<usize>,
-    cache: Mutex<Cache>,
+    active_playbacks: watch::Sender<usize>,
+    actor: Actor<ProxyState>,
+}
+
+struct ProxyState {
+    network: Arc<Network>,
+    snapshot: watch::Sender<ServiceSnapshot>,
+    playbacks: watch::Sender<usize>,
+    cache: Cache,
 }
 
 struct StatusStream {
@@ -374,13 +382,24 @@ impl StatusStream {
 
 impl ServiceProxy {
     pub fn new(network: Arc<Network>, runtime: tokio::runtime::Handle) -> Arc<Self> {
+        let state = watch::Sender::new(ServiceSnapshot::default());
+        let active_playbacks = watch::Sender::new(0);
+        let actor = Actor::start(
+            ProxyState {
+                network: network.clone(),
+                snapshot: state.clone(),
+                playbacks: active_playbacks.clone(),
+                cache: Cache::default(),
+            },
+            "loki-service-proxy",
+        );
         let proxy = Arc::new(Self {
             network,
             runtime,
-            state: watch::Sender::new(ServiceSnapshot::default()),
+            state,
             observer_added: Arc::new(Notify::new()),
-            active_playbacks: watch::Sender::new(0),
-            cache: Mutex::new(Cache::default()),
+            active_playbacks,
+            actor,
         });
         let worker = Arc::downgrade(&proxy);
         let connections = proxy.network.connection_updates();
@@ -458,22 +477,38 @@ impl ServiceProxy {
     fn update_target(&self) {
         let connection = self.network.connection_snapshot();
         if self.state.borrow().generation < connection.generation {
-            self.apply_connection(&connection);
+            self.apply_connection(connection);
         }
     }
 
-    fn apply_connection(&self, connection: &ConnectionSnapshot) {
-        self.state.send_if_modified(|state| {
-            if state.generation > connection.generation {
-                return false;
-            }
-            let next = state.clone().with_connection(connection);
-            if *state == next {
-                return false;
-            }
-            *state = next;
-            true
+    fn apply_connection(&self, connection: ConnectionSnapshot) {
+        self.actor.call(move |owner| {
+            owner.snapshot.send_if_modified(|state| {
+                if state.generation > connection.generation {
+                    return false;
+                }
+                let next = state.clone().with_connection(&connection);
+                if *state == next {
+                    return false;
+                }
+                *state = next;
+                true
+            });
         });
+    }
+
+    pub(crate) fn playback_updates(&self) -> watch::Receiver<usize> {
+        self.active_playbacks.subscribe()
+    }
+
+    pub(crate) fn start_playback(&self) {
+        self.actor
+            .call(|owner| owner.playbacks.send_modify(|count| *count += 1));
+    }
+
+    pub(crate) fn end_playback(&self) {
+        self.actor
+            .call(|owner| owner.playbacks.send_modify(|count| *count -= 1));
     }
 
     pub(crate) fn publish_local<T: Serialize>(
@@ -487,19 +522,21 @@ impl ServiceProxy {
             return;
         };
         self.update_target();
-        self.network.with_target(|current, _, _| {
-            if current != generation {
+        let module = module.to_owned();
+        let key = key.to_owned();
+        self.actor.call(move |owner| {
+            if owner.network.generation() != generation {
                 return;
             }
-            self.state.send_if_modified(|state| {
+            owner.snapshot.send_if_modified(|state| {
                 if state.generation != generation {
                     return false;
                 }
-                let module = state.local.entry(module.to_owned()).or_default();
-                if module.get(key) == Some(&value) {
+                let module = state.local.entry(module).or_default();
+                if module.get(&key) == Some(&value) {
                     return false;
                 }
-                module.insert(key.to_owned(), value);
+                module.insert(key, value);
                 true
             });
         });
@@ -511,7 +548,7 @@ impl ServiceProxy {
         let mut generation = 0;
         while let Some(current) = proxy.upgrade() {
             let connection = connections.borrow_and_update().clone();
-            current.apply_connection(&connection);
+            current.apply_connection(connection.clone());
             if connection.closed {
                 break;
             }
@@ -660,24 +697,29 @@ impl ServiceProxy {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.state.send_if_modified(|state| {
-            if state.generation != generation || self.network.generation() != generation {
-                return false;
+        self.actor.call(move |owner| {
+            if owner.network.generation() != generation {
+                return;
             }
-            let mut next = state.clone();
-            next.checked_at = checked_at;
-            match result {
-                Ok(status) => {
-                    next.status = Some(status);
-                    next.error = None;
+            owner.snapshot.send_if_modified(|state| {
+                if state.generation != generation {
+                    return false;
                 }
-                Err(error) => next.error = Some(error),
-            }
-            if *state == next {
-                return false;
-            }
-            *state = next;
-            true
+                let mut next = state.clone();
+                next.checked_at = checked_at;
+                match result {
+                    Ok(status) => {
+                        next.status = Some(status);
+                        next.error = None;
+                    }
+                    Err(error) => next.error = Some(error),
+                }
+                if *state == next {
+                    return false;
+                }
+                *state = next;
+                true
+            });
         });
     }
 
@@ -774,7 +816,8 @@ impl ServiceProxy {
         generation: u64,
         module: &str,
     ) -> Result<ApiModuleMetadata, ResponsError> {
-        if let Some(value) = self.cached(generation, |cache| cache.apis.get(module).cloned())? {
+        let key = module.to_owned();
+        if let Some(value) = self.cached(generation, move |cache| cache.apis.get(&key).cloned())? {
             return Ok(value);
         }
         let path = module_path("/discover/modules/", module)?;
@@ -785,8 +828,9 @@ impl ServiceProxy {
         if value.id != module {
             return Err(NetworkReason::InvalidResponse.into());
         }
-        self.cached(generation, |cache| {
-            cache.apis.insert(module.to_owned(), value.clone())
+        let saved = value.clone();
+        self.cached(generation, move |cache| {
+            cache.apis.insert(saved.id.clone(), saved)
         })?;
         Ok(value)
     }
@@ -799,7 +843,8 @@ impl ServiceProxy {
             .request::<ConfigMetadata>(generation, ServiceRequest::get("/meta"))
             .await?
             .data;
-        self.cached(generation, |cache| cache.config_meta = Some(value.clone()))?;
+        let saved = value.clone();
+        self.cached(generation, move |cache| cache.config_meta = Some(saved))?;
         Ok(value)
     }
 
@@ -811,7 +856,8 @@ impl ServiceProxy {
             .request::<StatusMetadata>(generation, ServiceRequest::get("/stats/meta"))
             .await?
             .data;
-        self.cached(generation, |cache| cache.status_meta = Some(value.clone()))?;
+        let saved = value.clone();
+        self.cached(generation, move |cache| cache.status_meta = Some(saved))?;
         Ok(value)
     }
 
@@ -820,7 +866,8 @@ impl ServiceProxy {
         generation: u64,
         module: &str,
     ) -> Result<Option<ModuleConfig>, ResponsError> {
-        self.cached(generation, |cache| cache.config.get(module).cloned())
+        let module = module.to_owned();
+        self.cached(generation, move |cache| cache.config.get(&module).cloned())
     }
 
     pub async fn refresh_config(
@@ -836,26 +883,35 @@ impl ServiceProxy {
         if value.module_id != module {
             return Err(NetworkReason::InvalidResponse.into());
         }
-        self.cached(generation, |cache| {
-            cache.config.insert(module.to_owned(), value.clone())
+        let saved = value.clone();
+        self.cached(generation, move |cache| {
+            cache.config.insert(saved.module_id.clone(), saved)
         })?;
         Ok(value)
     }
 
-    fn cached<T>(
+    fn cached<T: Send + 'static>(
         &self,
         generation: u64,
-        action: impl FnOnce(&mut Cache) -> T,
+        action: impl FnOnce(&mut Cache) -> T + Send + 'static,
     ) -> Result<T, ResponsError> {
-        self.network.with_target(|current, target, closed| {
-            if closed {
-                return Err(CancelledReason::NetworkClosed.into());
-            }
-            if current != generation {
-                return Err(CancelledReason::ServiceChanged.into());
-            }
-            require_bound(target.map(|(_, binding)| binding))?;
-            Ok(self.with_cache(generation, action))
+        self.actor.call(move |owner| {
+            owner.network.with_target(|current, target, closed| {
+                if closed {
+                    return Err(CancelledReason::NetworkClosed.into());
+                }
+                if current != generation {
+                    return Err(CancelledReason::ServiceChanged.into());
+                }
+                require_bound(target.map(|(_, binding)| binding))?;
+                if owner.cache.generation != generation {
+                    owner.cache = Cache {
+                        generation,
+                        ..Cache::default()
+                    };
+                }
+                Ok(action(&mut owner.cache))
+            })
         })
     }
 
@@ -871,17 +927,6 @@ impl ServiceProxy {
             require_bound(Some(binding))?;
             Ok(generation)
         })
-    }
-
-    fn with_cache<T>(&self, generation: u64, action: impl FnOnce(&mut Cache) -> T) -> T {
-        let mut cache = self.cache.lock().unwrap();
-        if cache.generation != generation {
-            *cache = Cache {
-                generation,
-                ..Cache::default()
-            };
-        }
-        action(&mut cache)
     }
 }
 

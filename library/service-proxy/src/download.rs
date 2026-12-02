@@ -204,6 +204,24 @@ impl Download {
         on_success: impl FnOnce(DownloadedFile) + Send + 'static,
         on_error: impl FnOnce(DownloadError) + Send + 'static,
     ) -> DownloadHandle {
+        self.download_with_result(
+            download_id,
+            destination,
+            on_progress,
+            move |result| match result {
+                Ok(file) => on_success(file),
+                Err(error) => on_error(error),
+            },
+        )
+    }
+
+    pub(crate) fn download_with_result(
+        &self,
+        download_id: String,
+        destination: PathBuf,
+        on_progress: impl FnMut(DownloadProgress) + Send + 'static,
+        finished: impl FnOnce(Result<DownloadedFile, DownloadError>) + Send + 'static,
+    ) -> DownloadHandle {
         let (cancel, mut cancelled) = oneshot::channel();
         let download = self.clone();
         let endpoint = self.proxy.snapshot().endpoint_id;
@@ -218,10 +236,7 @@ impl Download {
                 Ok(()) = &mut cancelled => Err(ResponsError::from(CancelledReason::UserRequested).into()),
                 result = file => result,
             };
-            match result {
-                Ok(file) => on_success(file),
-                Err(error) => on_error(error),
-            }
+            finished(result);
         });
         DownloadHandle {
             cancel: Some(cancel),
@@ -267,7 +282,7 @@ impl Download {
         let mut received = 0_u64;
         let mut index = 0_u64;
         let mut last_size = metadata.block_size;
-        let mut active_playbacks = self.proxy.active_playbacks.subscribe();
+        let mut active_playbacks = self.proxy.playback_updates();
         let mut previous_block = TokioInstant::now();
         loop {
             wait_for_download_slot(&mut active_playbacks, previous_block, last_size).await;

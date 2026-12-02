@@ -1,3 +1,4 @@
+mod locks;
 mod storage;
 
 use std::{
@@ -8,10 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,20 +24,22 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_std::fs::Dir;
-use dav_server::{DavHandler, memls::MemLs};
+use dav_server::DavHandler;
+use futures_util::{StreamExt, stream::unfold};
 use iroh::{
     Endpoint, EndpointAddr, RelayUrl, SecretKey,
     endpoint::{Connection, SendStream},
 };
+use locks::Locks;
 use loki_webdav_protocol::{
     ALPN, Announcement, ConnectionInfo, Directory, DirectoryChanged, Node, Request, Response,
     SERVICE_TYPE, controller_key, endpoint, open_dir, read_frame, valid_name, write_frame,
 };
 use notify::{RecursiveMode, Watcher};
-use storage::Storage;
+use storage::{Staged, Storage};
 use tokio::{
     net::TcpListener,
-    sync::{RwLock, Semaphore, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -47,19 +47,45 @@ use tokio::{
 struct Collection {
     root: Arc<Dir>,
     hash: String,
-    locks: Box<MemLs>,
-    writes: Arc<tokio::sync::Mutex<()>>,
-    _watcher: Arc<Mutex<notify::RecommendedWatcher>>,
+    locks: Locks,
+    writes: mpsc::Sender<WriteRequest>,
+    _watcher: Arc<notify::RecommendedWatcher>,
 }
 
-fn queue_change(changes: &watch::Sender<BTreeSet<String>>, name: &str) {
-    changes.send_if_modified(|pending| pending.insert(name.to_owned()));
+enum ChangeRequest {
+    Changed(String),
+    Take(oneshot::Sender<BTreeSet<String>>),
+}
+
+fn queue_change(changes: &mpsc::UnboundedSender<ChangeRequest>, name: &str) {
+    let _ = changes.send(ChangeRequest::Changed(name.to_owned()));
+}
+
+async fn collect_changes(
+    mut requests: mpsc::UnboundedReceiver<ChangeRequest>,
+    changed: watch::Sender<()>,
+) {
+    let mut pending = BTreeSet::new();
+    while let Some(request) = requests.recv().await {
+        match request {
+            ChangeRequest::Changed(name) => {
+                if pending.insert(name) {
+                    changed.send_replace(());
+                }
+            }
+            ChangeRequest::Take(reply) => {
+                if let Err(names) = reply.send(std::mem::take(&mut pending)) {
+                    pending = names;
+                }
+            }
+        }
+    }
 }
 
 fn watch_directory(
     path: &Path,
     name: &str,
-    changed: watch::Sender<BTreeSet<String>>,
+    changed: mpsc::UnboundedSender<ChangeRequest>,
 ) -> Result<notify::RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher({
         let name = name.to_owned();
@@ -95,12 +121,25 @@ fn watch_directory(
 type Collections = BTreeMap<String, Collection>;
 
 struct Server {
+    collections: mpsc::Sender<CollectionRequest>,
+    authentication: Semaphore,
+    ready: watch::Receiver<bool>,
+    changes: mpsc::UnboundedSender<ChangeRequest>,
+    changed: watch::Receiver<()>,
+}
+
+struct Registry {
     root: Arc<Dir>,
     files: PathBuf,
-    collections: RwLock<Collections>,
-    authentication: Semaphore,
-    ready: AtomicBool,
-    changes: watch::Sender<BTreeSet<String>>,
+    collections: Collections,
+    writers: BTreeMap<String, mpsc::WeakSender<WriteRequest>>,
+    changes: mpsc::UnboundedSender<ChangeRequest>,
+}
+
+enum CollectionRequest {
+    Configure(Vec<Directory>, oneshot::Sender<Result<()>>),
+    Update(Directory, bool, oneshot::Sender<Result<Response>>),
+    Lookup(String, oneshot::Sender<Option<Collection>>),
 }
 
 fn password_hash(password: &str) -> Result<String> {
@@ -126,7 +165,8 @@ fn collection(
     files: &Path,
     name: &str,
     hash: String,
-    changes: watch::Sender<BTreeSet<String>>,
+    changes: mpsc::UnboundedSender<ChangeRequest>,
+    writes: Option<mpsc::Sender<WriteRequest>>,
 ) -> Result<Collection> {
     ensure!(valid_name(name), "目录名无效");
     match root.create_dir(name) {
@@ -135,35 +175,58 @@ fn collection(
         Err(error) => return Err(error.into()),
     }
     ensure!(root.symlink_metadata(name)?.is_dir(), "目录类型无效");
+    let watcher = watch_directory(&files.join(name), name, changes)?;
     Ok(Collection {
         root: Arc::new(root.open_dir(name)?),
         hash,
-        locks: MemLs::new(),
-        writes: Arc::new(tokio::sync::Mutex::new(())),
-        _watcher: Arc::new(Mutex::new(watch_directory(
-            &files.join(name),
-            name,
-            changes,
-        )?)),
+        locks: Locks::start(),
+        writes: writes.unwrap_or_else(start_writer),
+        _watcher: Arc::new(watcher),
     })
 }
 
-impl Server {
-    async fn configure(&self, directories: Vec<Directory>) -> Result<()> {
-        ensure!(directories.len() <= 256, "目录数量超过上限");
-        let mut names = std::collections::HashSet::new();
-        for directory in &directories {
-            ensure!(
-                valid_name(&directory.name) && names.insert(&directory.name),
-                "目录名无效或重复"
-            );
-            ensure!(
-                (1..=1024).contains(&directory.password.len()),
-                "目录密码长度无效"
-            );
+fn start_writer() -> mpsc::Sender<WriteRequest> {
+    let (writes, mut requests) = mpsc::channel::<WriteRequest>(32);
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            request.run().await;
         }
-        let mut state = self.collections.write().await;
-        let previous = state.clone();
+    });
+    writes
+}
+
+impl Registry {
+    async fn run(
+        mut self,
+        mut requests: mpsc::Receiver<CollectionRequest>,
+        ready: watch::Sender<bool>,
+    ) {
+        while let Some(request) = requests.recv().await {
+            match request {
+                CollectionRequest::Configure(directories, reply) => {
+                    let result = self.configure(directories).await;
+                    if result.is_ok() {
+                        ready.send_replace(true);
+                    }
+                    let _ = reply.send(result);
+                }
+                CollectionRequest::Update(directory, create, reply) => {
+                    let result = self.update_directory(directory, create).await;
+                    if result.is_ok() {
+                        ready.send_replace(true);
+                    }
+                    let _ = reply.send(result);
+                }
+                CollectionRequest::Lookup(name, reply) => {
+                    let _ = reply.send(self.collections.get(&name).cloned());
+                }
+            }
+        }
+    }
+
+    async fn configure(&mut self, directories: Vec<Directory>) -> Result<()> {
+        let previous = self.collections.clone();
+        let writers = self.writers.clone();
         let next = tokio::task::spawn_blocking({
             let root = self.root.clone();
             let files = self.files.clone();
@@ -186,6 +249,7 @@ impl Server {
                             &name,
                             password_hash(&directory.password)?,
                             changes.clone(),
+                            writers.get(&name).and_then(mpsc::WeakSender::upgrade),
                         )?,
                     };
                     next.insert(name, item);
@@ -194,20 +258,23 @@ impl Server {
             }
         })
         .await??;
-        *state = next;
-        self.ready.store(true, Ordering::Release);
+        self.collections = next;
+        self.writers.retain(|_, writes| writes.strong_count() > 0);
+        self.writers.extend(
+            self.collections
+                .iter()
+                .map(|(name, item)| (name.clone(), item.writes.downgrade())),
+        );
         Ok(())
     }
 
-    async fn update_directory(&self, directory: Directory, create: bool) -> Result<Response> {
-        ensure!(
-            valid_name(&directory.name) && (1..=1024).contains(&directory.password.len()),
-            "目录名或密码长度无效"
-        );
-        let mut state = self.collections.write().await;
-        let existing = state.get(&directory.name).cloned();
+    async fn update_directory(&mut self, directory: Directory, create: bool) -> Result<Response> {
+        let existing = self.collections.get(&directory.name).cloned();
         if create {
-            ensure!(existing.is_some() || state.len() < 256, "目录数量超过上限");
+            ensure!(
+                existing.is_some() || self.collections.len() < 256,
+                "目录数量超过上限"
+            );
         } else {
             ensure!(existing.is_some(), "目录不存在");
         }
@@ -215,6 +282,7 @@ impl Server {
         let files = self.files.clone();
         let changes = self.changes.clone();
         let name = directory.name.clone();
+        let writes = self.writers.get(&name).and_then(mpsc::WeakSender::upgrade);
         let item = tokio::task::spawn_blocking(move || {
             if let Some(mut item) = existing {
                 if create {
@@ -233,21 +301,93 @@ impl Server {
                     &name,
                     password_hash(&directory.password)?,
                     changes,
+                    writes,
                 )
             }
         })
         .await??;
-        state.insert(directory.name, item);
-        self.ready.store(true, Ordering::Release);
+        self.writers.retain(|_, writes| writes.strong_count() > 0);
+        self.writers
+            .insert(directory.name.clone(), item.writes.downgrade());
+        self.collections.insert(directory.name, item);
         Ok(Response::Configured)
+    }
+}
+
+impl Server {
+    fn new(root: Dir, files: PathBuf) -> Self {
+        let (changes, change_requests) = mpsc::unbounded_channel();
+        let (wake, changed) = watch::channel(());
+        tokio::spawn(collect_changes(change_requests, wake));
+
+        let (collections, requests) = mpsc::channel(32);
+        let (publish_ready, ready) = watch::channel(false);
+        let registry = Registry {
+            root: Arc::new(root),
+            files,
+            collections: BTreeMap::new(),
+            writers: BTreeMap::new(),
+            changes: changes.clone(),
+        };
+        tokio::spawn(registry.run(requests, publish_ready));
+        Self {
+            collections,
+            authentication: Semaphore::new(4),
+            ready,
+            changes,
+            changed,
+        }
+    }
+
+    async fn configure(&self, directories: Vec<Directory>) -> Result<()> {
+        ensure!(directories.len() <= 256, "目录数量超过上限");
+        let mut names = BTreeSet::new();
+        for directory in &directories {
+            ensure!(
+                valid_name(&directory.name) && names.insert(&directory.name),
+                "目录名无效或重复"
+            );
+            ensure!(
+                (1..=1024).contains(&directory.password.len()),
+                "目录密码长度无效"
+            );
+        }
+        let (reply, result) = oneshot::channel();
+        self.collections
+            .send(CollectionRequest::Configure(directories, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("目录配置任务已停止"))?;
+        result.await.context("目录配置任务已停止")?
+    }
+
+    async fn update_directory(&self, directory: Directory, create: bool) -> Result<Response> {
+        ensure!(
+            valid_name(&directory.name) && (1..=1024).contains(&directory.password.len()),
+            "目录名或密码长度无效"
+        );
+        let (reply, result) = oneshot::channel();
+        self.collections
+            .send(CollectionRequest::Update(directory, create, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("目录配置任务已停止"))?;
+        result.await.context("目录配置任务已停止")?
+    }
+
+    async fn lookup(&self, name: &str) -> Option<Collection> {
+        let (reply, result) = oneshot::channel();
+        self.collections
+            .send(CollectionRequest::Lookup(name.to_owned(), reply))
+            .await
+            .ok()?;
+        result.await.ok()?
     }
 
     async fn authenticate(&self, name: &str, password: &str) -> Option<Collection> {
-        if !self.ready.load(Ordering::Acquire) || password.is_empty() || password.len() > 1024 {
+        if !*self.ready.borrow() || password.is_empty() || password.len() > 1024 {
             return None;
         }
         let _permit = self.authentication.acquire().await.ok()?;
-        let item = self.collections.read().await.get(name)?.clone();
+        let item = self.lookup(name).await?;
         let candidate = password.to_owned();
         let hash = item.hash.clone();
         let valid = tokio::task::spawn_blocking(move || matches_password(&hash, &candidate))
@@ -260,13 +400,9 @@ impl Server {
     }
 
     async fn current(&self, name: &str, item: &Collection) -> bool {
-        self.collections
-            .read()
-            .await
-            .get(name)
-            .is_some_and(|current| {
-                Arc::ptr_eq(&current.root, &item.root) && current.hash == item.hash
-            })
+        self.lookup(name).await.is_some_and(|current| {
+            Arc::ptr_eq(&current.root, &item.root) && current.hash == item.hash
+        })
     }
 }
 
@@ -286,7 +422,7 @@ async fn http_dav(State(server): State<Arc<Server>>, request: HttpRequest) -> Ht
         return StatusCode::NOT_FOUND.into_response();
     };
     let name = path.split('/').next().unwrap_or_default().to_owned();
-    if !server.ready.load(Ordering::Acquire) {
+    if !*server.ready.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     if !valid_name(&name) {
@@ -312,13 +448,13 @@ async fn http_dav(State(server): State<Arc<Server>>, request: HttpRequest) -> Ht
     let Some(item) = server.authenticate(&name, password).await else {
         return challenge();
     };
-    serve_dav(&server, &name, &item, request).await
+    serve_dav(server, name, item, request).await
 }
 
 async fn serve_dav(
-    server: &Server,
-    name: &str,
-    item: &Collection,
+    server: Arc<Server>,
+    name: String,
+    item: Collection,
     request: HttpRequest,
 ) -> HttpResponse {
     let method = request.method().as_str();
@@ -353,30 +489,131 @@ async fn serve_dav(
     }
     let write = !matches!(method, "OPTIONS" | "PROPFIND" | "GET" | "HEAD");
     let changes_files = matches!(method, "PUT" | "MKCOL" | "DELETE" | "COPY" | "MOVE");
-    let _guard = if write {
-        Some(item.writes.lock().await)
-    } else {
-        None
-    };
-    if !server.current(name, item).await {
-        return challenge();
+    if write {
+        let writes = item.writes.clone();
+        let (reply, response) = oneshot::channel();
+        if writes
+            .send(WriteRequest {
+                server,
+                name,
+                item,
+                request,
+                empty_delete,
+                changes_files,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return response
+            .await
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
+    prepare_dav(&server, &name, &item, request, empty_delete)
+        .await
+        .0
+}
 
-    let staged = Arc::new(Mutex::new(Vec::new()));
+async fn prepare_dav(
+    server: &Server,
+    name: &str,
+    item: &Collection,
+    request: HttpRequest,
+    empty_delete: bool,
+) -> (HttpResponse, mpsc::UnboundedReceiver<Staged>) {
+    let (staged, pending) = mpsc::unbounded_channel();
+    if !server.current(name, item).await {
+        return (challenge(), pending);
+    }
     let handler = DavHandler::builder()
         .strip_prefix(format!("/dav/{name}"))
         .filesystem(Box::new(Storage {
             root: item.root.clone(),
             atomic_put: request.method() == Method::PUT,
             empty_delete,
-            staged: staged.clone(),
+            staged,
         }))
-        .locksystem(item.locks.clone())
+        .locksystem(Box::new(item.locks.clone()))
         .principal(name)
         .build_handler();
-    let mut response = handler.handle(request).await;
-    if response.status().is_success() && write {
-        let pending = std::mem::take(&mut *staged.lock().expect("暂存锁应为可用状态"));
+    (handler.handle(request).await.map(Body::new), pending)
+}
+
+struct WriteRequest {
+    server: Arc<Server>,
+    name: String,
+    item: Collection,
+    request: HttpRequest,
+    empty_delete: bool,
+    changes_files: bool,
+    reply: oneshot::Sender<HttpResponse>,
+}
+
+impl WriteRequest {
+    async fn run(mut self) {
+        let (response, pending) = tokio::select! {
+            biased;
+            _ = self.reply.closed() => return,
+            response = prepare_dav(&self.server, &self.name, &self.item, self.request, self.empty_delete) => response,
+        };
+        if !response.status().is_success() {
+            let _ = self.reply.send(response);
+            return;
+        }
+        let response = commit_upload(response, pending).await;
+        let changed = self.changes_files && response.status().is_success();
+        if response.status() == StatusCode::MULTI_STATUS {
+            // 递归操作会在生成多状态响应体时继续修改文件。
+            send_multistatus(response, self.reply).await;
+            if changed {
+                queue_change(&self.server.changes, &self.name);
+            }
+        } else {
+            if changed {
+                queue_change(&self.server.changes, &self.name);
+            }
+            let _ = self.reply.send(response);
+        }
+    }
+}
+
+async fn send_multistatus(response: HttpResponse, reply: oneshot::Sender<HttpResponse>) {
+    let (head, body) = response.into_parts();
+    let (chunks, received) = mpsc::channel(1);
+    let forwarded = Body::from_stream(unfold(received, |mut received| async {
+        received.recv().await.map(|chunk| (chunk, received))
+    }));
+    if reply
+        .send(HttpResponse::from_parts(head, forwarded))
+        .is_err()
+    {
+        return;
+    }
+    let mut body = body.into_data_stream();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = chunks.closed() => return,
+            chunk = body.next() => chunk,
+        };
+        let Some(chunk) = chunk else { break };
+        if chunks.send(chunk).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn commit_upload(
+    mut response: HttpResponse,
+    mut staged: mpsc::UnboundedReceiver<Staged>,
+) -> HttpResponse {
+    let mut pending = Vec::new();
+    while let Ok(entry) = staged.try_recv() {
+        pending.push(entry);
+    }
+    if !pending.is_empty() {
         let commit = tokio::task::spawn_blocking(move || {
             let mut etag = None;
             for entry in pending {
@@ -397,11 +634,8 @@ async fn serve_dav(
             Ok(Ok(None)) => {}
             _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
-        if changes_files {
-            queue_change(&server.changes, name);
-        }
     }
-    response.map(Body::new)
+    response
 }
 
 async fn stream(
@@ -427,15 +661,15 @@ async fn stream(
 }
 
 async fn report_changes(server: &Server, mut send: SendStream) -> Result<()> {
-    let mut changes = server.changes.subscribe();
+    let mut changes = server.changed.clone();
     loop {
-        let mut pending = BTreeSet::new();
-        server.changes.send_if_modified(|names| {
-            pending = std::mem::take(names);
-            false
-        });
-        for name in pending {
-            if server.collections.read().await.contains_key(&name) {
+        let (reply, pending) = oneshot::channel();
+        server
+            .changes
+            .send(ChangeRequest::Take(reply))
+            .map_err(|_| anyhow::anyhow!("变更通知任务已停止"))?;
+        for name in pending.await? {
+            if server.lookup(&name).await.is_some() {
                 let report = DirectoryChanged { name };
                 timeout(Duration::from_secs(10), write_frame(&mut send, &report)).await??;
             }
@@ -622,14 +856,7 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&files)?;
     let secret = node_identity(&store)?;
     let root = open_dir(&files)?;
-    let server = Arc::new(Server {
-        root: Arc::new(root),
-        files,
-        collections: RwLock::new(BTreeMap::new()),
-        authentication: Semaphore::new(4),
-        ready: AtomicBool::new(false),
-        changes: watch::channel(BTreeSet::new()).0,
-    });
+    let server = Arc::new(Server::new(root, files));
     let endpoint = endpoint(secret, relay, &token, false).await?;
     let listener = TcpListener::bind(address).await?;
     let local_address = listener.local_addr()?;

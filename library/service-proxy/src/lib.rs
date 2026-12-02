@@ -1,3 +1,4 @@
+mod actor;
 pub mod agent_shell;
 pub mod alert;
 pub mod daily;

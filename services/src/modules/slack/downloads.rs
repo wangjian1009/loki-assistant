@@ -79,8 +79,8 @@ impl Registry {
 
 #[derive(Clone)]
 struct TeamWork {
-    directories: Arc<Semaphore>,
-    partial_cleanup: Arc<Semaphore>,
+    directories: Process<()>,
+    partial_cleanup: Process<()>,
     writes: CacheWrites,
     slots: Arc<Semaphore>,
     media_slots: Arc<Semaphore>,
@@ -90,8 +90,8 @@ struct TeamWork {
 impl Default for TeamWork {
     fn default() -> Self {
         Self {
-            directories: Arc::new(Semaphore::new(1)),
-            partial_cleanup: Arc::new(Semaphore::new(1)),
+            directories: Process::start(()),
+            partial_cleanup: Process::start(()),
             writes: CacheWrites::default(),
             slots: Arc::new(Semaphore::new(4)),
             media_slots: Arc::new(Semaphore::new(4)),
@@ -281,15 +281,10 @@ impl Downloads {
         let (reply, response) = oneshot::channel();
         self.registry.post(move |registry| {
             let work = registry.teams.entry(team.clone()).or_default().clone();
-            tokio::spawn(async move {
-                let _directory = work
-                    .directories
-                    .acquire()
-                    .await
-                    .expect("缓存目录许可不能关闭");
+            work.directories.post_async(move |()| async move {
                 let result = tokio::task::spawn_blocking(move || {
                     let disk =
-                        DiskCache::open_with_writes(&root, &team, &user, work.writes, || {
+                        DiskCache::open_with_writes(&root, &team, &user, work.writes, move || {
                             cancelled.load(Ordering::Acquire)
                         })?;
                     Ok(OpenedCache {
@@ -419,22 +414,21 @@ impl Downloads {
                         if let Some(cached) = cached {
                             return Ok(OriginalResult::Cached(cached));
                         }
-                        task.registered.send_replace(Some(Ok(false)));
+                        let registered = task.registered.clone();
+                        downloads.registry.post(move |_| {
+                            registered.send_replace(Some(Ok(false)));
+                        });
                         let _slot = task
                             .wait(async {
                                 work.slots.acquire().await.map_err(|_| Error::Unavailable)
                             })
                             .await?;
                         // 清理对半成品的快照在线程开始写之前完成。
-                        let partial_ready = task
-                            .wait(async {
-                                work.partial_cleanup
-                                    .acquire()
-                                    .await
-                                    .map_err(|_| Error::Unavailable)
-                            })
-                            .await?;
-                        drop(partial_ready);
+                        task.wait(async {
+                            work.partial_cleanup.call(|()| ()).await;
+                            Ok(())
+                        })
+                        .await?;
                         let ready = downloads.transfer(&service, &task, &original).await?;
                         service.check_session(task.session).await?;
                         Ok(OriginalResult::Ready(ready))
@@ -529,12 +523,7 @@ impl Downloads {
         self.registry.post(move |registry| {
             let work = registry.teams.entry(team.clone()).or_default().clone();
             let cancellation = work.generation.subscribe();
-            tokio::spawn(async move {
-                let partial_cleanup = work
-                    .partial_cleanup
-                    .acquire_owned()
-                    .await
-                    .expect("半成品维护许可不能关闭");
+            work.partial_cleanup.post_async(move |()| async move {
                 if cancellation.has_changed().unwrap_or(true) {
                     return;
                 }
@@ -553,7 +542,8 @@ impl Downloads {
                 #[cfg(test)]
                 let test_pause = downloads.pause_cleanup.lock().unwrap().take();
                 let scan_cancellation = cancellation.clone();
-                let originals = tokio::task::spawn_blocking(move || {
+                let (partial_done, partials_cleaned) = oneshot::channel();
+                let scan = tokio::task::spawn_blocking(move || {
                     let mut originals = Vec::new();
                     DiskCache::clean_team_until(
                         &root,
@@ -561,9 +551,9 @@ impl Downloads {
                         retention,
                         &active,
                         &work.writes,
-                        || scan_cancellation.has_changed().unwrap_or(true),
+                        move || scan_cancellation.has_changed().unwrap_or(true),
                         || {
-                            drop(partial_cleanup);
+                            let _ = partial_done.send(());
                             #[cfg(test)]
                             if let Some((entered, release)) = test_pause {
                                 let _ = entered.send(());
@@ -573,23 +563,24 @@ impl Downloads {
                         |path| originals.push(path),
                     );
                     originals
-                })
-                .await
-                .unwrap_or_default();
-                for path in originals {
-                    if cancellation.has_changed().unwrap_or(true) {
-                        break;
+                });
+                tokio::spawn(async move {
+                    for path in scan.await.unwrap_or_default() {
+                        if cancellation.has_changed().unwrap_or(true) {
+                            break;
+                        }
+                        let cancellation = cancellation.clone();
+                        downloads
+                            .registry
+                            .blocking(move |_| {
+                                if !cancellation.has_changed().unwrap_or(true) {
+                                    DiskCache::remove_expired_original(&path, retention);
+                                }
+                            })
+                            .await;
                     }
-                    let cancellation = cancellation.clone();
-                    downloads
-                        .registry
-                        .blocking(move |_| {
-                            if !cancellation.has_changed().unwrap_or(true) {
-                                DiskCache::remove_expired_original(&path, retention);
-                            }
-                        })
-                        .await;
-                }
+                });
+                let _ = partials_cleaned.await;
             });
         });
     }

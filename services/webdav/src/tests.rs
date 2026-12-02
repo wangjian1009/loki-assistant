@@ -3,14 +3,10 @@ use axum::body::to_bytes;
 use loki_webdav_protocol::Client;
 
 fn fixture(directory: &Path) -> Arc<Server> {
-    Arc::new(Server {
-        root: Arc::new(open_dir(directory).unwrap()),
-        files: directory.to_path_buf(),
-        collections: RwLock::new(BTreeMap::new()),
-        authentication: Semaphore::new(4),
-        ready: AtomicBool::new(false),
-        changes: watch::channel(BTreeSet::new()).0,
-    })
+    Arc::new(Server::new(
+        open_dir(directory).unwrap(),
+        directory.to_path_buf(),
+    ))
 }
 
 async fn request(
@@ -162,12 +158,154 @@ async fn runtime_directories_password_rotation_and_conditional_upload() {
         401
     );
     assert!(
-        server.collections.read().await["notes"]
+        server
+            .lookup("notes")
+            .await
+            .unwrap()
             .hash
             .starts_with("$argon2id$")
     );
     assert!(!temp.path().join("directories.json").exists());
     assert!(temp.path().join("work").is_dir());
+}
+
+#[tokio::test]
+async fn queued_writes_recheck_credentials_without_blocking_other_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = fixture(temp.path());
+    server
+        .configure(vec![
+            Directory {
+                name: "notes".into(),
+                password: "one".into(),
+            },
+            Directory {
+                name: "work".into(),
+                password: "two".into(),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let (entered, writing) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        entered.send(()).unwrap();
+        resume.await.unwrap();
+        Ok::<_, io::Error>(bytes::Bytes::from_static(b"one"))
+    }));
+    let upload = |path: &str, body: Body| {
+        HttpRequest::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header(header::CONTENT_LENGTH, "3")
+            .body(body)
+            .unwrap()
+    };
+    let notes = server.lookup("notes").await.unwrap();
+    let first = tokio::spawn(serve_dav(
+        server.clone(),
+        "notes".into(),
+        notes.clone(),
+        upload("/dav/notes/first", body),
+    ));
+    timeout(Duration::from_secs(5), writing)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let queued = serve_dav(
+        server.clone(),
+        "notes".into(),
+        notes,
+        upload("/dav/notes/queued", Body::from("two")),
+    );
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    let work = server.lookup("work").await.unwrap();
+    let independent = serve_dav(
+        server.clone(),
+        "work".into(),
+        work,
+        upload("/dav/work/independent", Body::from("two")),
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), independent)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    server
+        .update_directory(
+            Directory {
+                name: "notes".into(),
+                password: "new".into(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap().status(), StatusCode::CREATED);
+    assert_eq!(queued.await.status(), StatusCode::UNAUTHORIZED);
+    assert!(!temp.path().join("notes/queued").exists());
+}
+
+#[tokio::test]
+async fn dav_locks_are_visible_to_later_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = fixture(temp.path());
+    server
+        .configure(vec![Directory {
+            name: "notes".into(),
+            password: "test".into(),
+        }])
+        .await
+        .unwrap();
+    let path = "/dav/notes/example.txt";
+    assert_eq!(
+        request(&server, "PUT", path, "notes", "test", "first")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let lock = request(
+        &server,
+        "LOCK",
+        path,
+        "notes",
+        "test",
+        "<lockinfo xmlns=\"DAV:\"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>",
+    ).await;
+    assert_eq!(lock.status(), StatusCode::OK);
+    let token = lock.headers().get("lock-token").unwrap();
+    assert_eq!(
+        request(&server, "PUT", path, "notes", "test", "second")
+            .await
+            .status(),
+        StatusCode::LOCKED
+    );
+    let unlock = HttpRequest::builder()
+        .method("UNLOCK")
+        .uri(path)
+        .header(
+            header::AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode("notes:test")),
+        )
+        .header("lock-token", token)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        http_dav(State(server.clone()), unlock).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        request(&server, "PUT", path, "notes", "test", "second")
+            .await
+            .status()
+            .is_success()
+    );
 }
 
 #[tokio::test]
@@ -310,11 +448,17 @@ async fn iroh_configures_node_and_reports_http_and_disk_changes() {
     let notes = temp.path().join("notes");
     fs::create_dir(notes.join("folder")).unwrap();
     fs::write(notes.join("folder/external.txt"), "external").unwrap();
-    let from_disk: DirectoryChanged = timeout(Duration::from_secs(5), read_frame(&mut recv))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(from_disk.name, "notes");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let from_disk: DirectoryChanged = read_frame(&mut recv).await.unwrap();
+            if from_disk.name == "notes" {
+                break;
+            }
+            assert_eq!(from_disk.name, "other");
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         request(
             &server,

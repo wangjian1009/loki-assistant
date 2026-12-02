@@ -1710,6 +1710,7 @@ dependencies = [
  "notify",
  "tempfile",
  "tokio",
+ "xmltree",
 ]
 
 [[package]]

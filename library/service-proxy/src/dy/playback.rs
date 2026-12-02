@@ -1,10 +1,4 @@
-use std::{
-    collections::HashSet,
-    convert::Infallible,
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashSet, convert::Infallible, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream;
@@ -23,12 +17,12 @@ use tokio::{
     fs,
     io::AsyncReadExt,
     net::TcpListener,
-    sync::watch,
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
 
 use crate::{
+    actor::Actor,
     error::{InvalidRequestReason, NetworkReason, ResponsError},
     network::{QueryParameter, ServiceRequest},
     service_proxy::ServiceProxy,
@@ -42,18 +36,16 @@ type Body = UnsyncBoxBody<Bytes, ResponsError>;
 
 pub struct Playback {
     url: String,
-    server_errors: Arc<SegmentErrors>,
+    control: Option<PlaybackControl>,
     task: Option<JoinHandle<()>>,
-    pub(super) cache_lease: Mutex<Option<PlaybackCacheLease>>,
 }
 
 impl Playback {
     pub(super) fn local(path: PathBuf) -> Self {
         Self {
             url: path.to_string_lossy().into_owned(),
-            server_errors: Arc::default(),
+            control: None,
             task: None,
-            cache_lease: Mutex::default(),
         }
     }
 
@@ -62,14 +54,24 @@ impl Playback {
     }
 
     pub fn server_error(&self) -> Option<String> {
-        self.server_errors.latest()
+        self.control
+            .as_ref()
+            .and_then(PlaybackControl::latest_error)
+    }
+
+    pub(super) fn set_cache_lease(&self, lease: Option<PlaybackCacheLease>) {
+        if let Some(control) = &self.control {
+            control.0.call(move |state| state.cache_lease = lease);
+        }
     }
 
     pub fn close(&self) {
         if let Some(task) = &self.task {
             task.abort();
         }
-        self.cache_lease.lock().unwrap().take();
+        if let Some(control) = &self.control {
+            drop(control.0.call(|state| state.cache_lease.take()));
+        }
     }
 }
 
@@ -79,19 +81,18 @@ impl Drop for Playback {
     }
 }
 
-struct PlaybackPriority(watch::Sender<usize>);
+struct PlaybackPriority(Arc<ServiceProxy>);
 
 impl PlaybackPriority {
-    fn start(proxy: &ServiceProxy) -> Self {
-        let active = proxy.active_playbacks.clone();
-        active.send_modify(|count| *count += 1);
-        Self(active)
+    fn start(proxy: &Arc<ServiceProxy>) -> Self {
+        proxy.start_playback();
+        Self(proxy.clone())
     }
 }
 
 impl Drop for PlaybackPriority {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.0.end_playback();
     }
 }
 
@@ -114,15 +115,24 @@ struct SegmentError {
 }
 
 #[derive(Default)]
-struct SegmentErrors(Mutex<Vec<SegmentError>>);
+struct PlaybackState {
+    errors: Vec<SegmentError>,
+    cache_lease: Option<PlaybackCacheLease>,
+}
 
-impl SegmentErrors {
-    fn latest(&self) -> Option<String> {
+#[derive(Clone)]
+struct PlaybackControl(Actor<PlaybackState>);
+
+impl Default for PlaybackControl {
+    fn default() -> Self {
+        Self(Actor::start(PlaybackState::default(), "loki-dy-playback"))
+    }
+}
+
+impl PlaybackControl {
+    fn latest_error(&self) -> Option<String> {
         self.0
-            .lock()
-            .unwrap()
-            .last()
-            .map(|error| error.message.clone())
+            .call(|state| state.errors.last().map(|error| error.message.clone()))
     }
 
     fn update(&self, index: usize, offset: usize, result: Result<(), &ResponsError>) {
@@ -131,15 +141,18 @@ impl SegmentErrors {
             Err(ResponsError::Services(error)) => Some(error.message.clone()),
             Err(_) => return,
         };
-        let mut errors = self.0.lock().unwrap();
-        errors.retain(|error| error.index != index || error.offset != offset);
-        if let Some(message) = message {
-            errors.push(SegmentError {
-                index,
-                offset,
-                message,
-            });
-        }
+        self.0.post(move |state| {
+            state
+                .errors
+                .retain(|error| error.index != index || error.offset != offset);
+            if let Some(message) = message {
+                state.errors.push(SegmentError {
+                    index,
+                    offset,
+                    message,
+                });
+            }
+        });
     }
 }
 
@@ -151,7 +164,7 @@ struct Stream {
     remote_segments: String,
     segments: HashSet<usize>,
     cache: Option<PlaybackCache>,
-    server_errors: Arc<SegmentErrors>,
+    control: PlaybackControl,
 }
 
 impl Dy {
@@ -185,7 +198,7 @@ impl Dy {
             .map_err(|_| NetworkReason::ConnectFailed)?
             .port();
         let secret = Uuid::new_v4();
-        let server_errors = Arc::new(SegmentErrors::default());
+        let control = PlaybackControl::default();
         let stream = Arc::new(Stream {
             proxy: self.proxy.clone(),
             generation,
@@ -194,7 +207,7 @@ impl Dy {
             remote_segments,
             segments,
             cache,
-            server_errors: server_errors.clone(),
+            control: control.clone(),
         });
         let task = tokio::spawn(async move {
             let _priority = priority;
@@ -202,9 +215,8 @@ impl Dy {
         });
         Ok(Playback {
             url: format!("http://127.0.0.1:{port}/{secret}/index.m3u8"),
-            server_errors,
+            control: Some(control),
             task: Some(task),
-            cache_lease: Mutex::default(),
         })
     }
 }
@@ -474,7 +486,7 @@ impl Stream {
             .proxy
             .request::<Chunk>(self.generation, request)
             .await
-            .inspect_err(|error| self.server_errors.update(index, offset, Err(error)))?
+            .inspect_err(|error| self.control.update(index, offset, Err(error)))?
             .data;
         if chunk.offset != offset
             || chunk.total_bytes <= offset
@@ -488,7 +500,7 @@ impl Stream {
         if bytes.len() != length.min(chunk.total_bytes - offset) {
             return Err(NetworkReason::InvalidResponse.into());
         }
-        self.server_errors.update(index, offset, Ok(()));
+        self.control.update(index, offset, Ok(()));
         Ok((chunk.total_bytes, bytes))
     }
 }
@@ -611,18 +623,18 @@ mod tests {
         let first = server_error("Dy 上游请求失败，请稍后重试。");
         let second = server_error("视频分片暂不可用。");
         let network: ResponsError = NetworkReason::ReceiveFailed.into();
-        let errors = SegmentErrors::default();
+        let errors = PlaybackControl::default();
 
         errors.update(0, 0, Err(&network));
-        assert_eq!(errors.latest(), None);
+        assert_eq!(errors.latest_error(), None);
         errors.update(0, 0, Err(&first));
         errors.update(0, CHUNK_LIMIT, Err(&second));
         errors.update(1, 0, Ok(()));
-        assert_eq!(errors.latest().as_deref(), Some(second.message()));
+        assert_eq!(errors.latest_error().as_deref(), Some(second.message()));
         errors.update(0, CHUNK_LIMIT, Ok(()));
-        assert_eq!(errors.latest().as_deref(), Some(first.message()));
+        assert_eq!(errors.latest_error().as_deref(), Some(first.message()));
         errors.update(0, 0, Ok(()));
-        assert_eq!(errors.latest(), None);
+        assert_eq!(errors.latest_error(), None);
     }
 
     #[test]
@@ -683,7 +695,7 @@ mod tests {
             remote_segments: String::new(),
             segments: HashSet::from([0]),
             cache: Some(cache),
-            server_errors: Arc::new(SegmentErrors::default()),
+            control: PlaybackControl::default(),
         });
         let body = stream
             .segment_body(0, (CHUNK_LIMIT - 2)..(CHUNK_LIMIT + 2), total, None)
