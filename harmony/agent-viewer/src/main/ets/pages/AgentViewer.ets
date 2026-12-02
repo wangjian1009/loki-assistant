@@ -46,6 +46,7 @@ struct AgentViewer {
   @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @StorageLink('lokiAgentSessionRequest') @Watch('applySessionRequest') private sessionRequest: string = ''
   @StorageLink('lokiDraftsRevision') @Watch('refreshDraftCount') private draftsRevision: number = 0
+  @StorageLink('lokiAgentCreationMode') @Watch('onCreationModeRequested') private creationMode: string = ''
   @State private draftCount: number = 0
   @State private composerSeed: ViewerComposerSeed = { nonce: 0, text: '' }
   @State private sessions: RemoteViewerSession[] = []
@@ -92,6 +93,7 @@ struct AgentViewer {
   private creationVersion: number = 0
   private historyVersion: number = 0
   private historyRequested: boolean = false
+  private returningCreationResult: boolean = false
   private readonly creationScroller: Scroller = new Scroller()
   private pendingSessionId: string = ''
   private visible: boolean = false
@@ -132,6 +134,18 @@ struct AgentViewer {
     } finally {
       this.sessionRequest = ''
     }
+  }
+
+  private onCreationModeRequested(): void {
+    if (!this.creationMode) return
+    const requested = this.creationMode
+    this.creationMode = ''
+    if (!this.deviceOnline()) {
+      this.notice = { text: '电脑未连接，无法创建会话' }
+      return
+    }
+    this.returningCreationResult = true
+    this.openSessionCreation()
   }
 
   private refreshDraftCount(): void {
@@ -565,6 +579,19 @@ struct AgentViewer {
     this.creationVersion += 1
     this.creationOpen = false
     this.creating = false
+    if (this.returningCreationResult) {
+      this.returningCreationResult = false
+      this.terminateWithCancellation()
+    }
+  }
+
+  private terminateWithCancellation(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      context.terminateSelfWithResult({ resultCode: 1, want: { parameters: {} } })
+    } catch (_) {
+      // 终止失败时保持当前页面。
+    }
   }
 
   private backInCreation(): void {
@@ -667,13 +694,16 @@ struct AgentViewer {
     const agent = this.creationAgents[this.agentIndex]
     if (!shell || !project || !agent || !this.deviceOnline() || this.creating) return
     const version = this.creationVersion
+    const returning = this.returningCreationResult
     this.creating = true
     this.creationError = ''
     try {
       shell.createSession(this.endpointId, project.id, agent.id, historyId, (id: string) => {
         if (version !== this.creationVersion) return
         this.closeSessionCreation()
-        if (this.sessions.some(session => session.id === id)) {
+        if (returning) {
+          this.returnSessionResult(id)
+        } else if (this.sessions.some(session => session.id === id)) {
           this.pendingSessionId = ''
           this.select(id)
         } else {
@@ -687,6 +717,18 @@ struct AgentViewer {
     } catch (_) {
       this.creating = false
       this.creationError = historyId ? '无法提交恢复请求' : '无法提交创建请求'
+    }
+  }
+
+  private async returnSessionResult(sessionId: string): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      await context.terminateSelfWithResult({
+        resultCode: 0,
+        want: { parameters: { sessionId: sessionId, sessionTitle: '新建会话' } }
+      })
+    } catch (_) {
+      this.select(sessionId)
     }
   }
 

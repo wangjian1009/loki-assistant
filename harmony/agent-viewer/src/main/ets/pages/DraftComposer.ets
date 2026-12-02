@@ -149,6 +149,7 @@ struct DraftComposer {
   @State private targetSessionTitle: string = ''
   @State private sessions: SessionOption[] = []
   @State private sessionPickerOpen: boolean = false
+  private wantsNewSession: boolean = false
   @State private deviceStatus: string = 'checking'
   @State private deviceReconnecting: boolean = false
   @State private deviceDetail: string = ''
@@ -235,6 +236,13 @@ struct DraftComposer {
     this.returnText = false
     this.error = ''
     this.importNotice = ''
+    if (draft.targetSessionId === '__new__') {
+      this.targetSessionId = '__new__'
+      this.targetSessionTitle = '新建会话'
+      this.wantsNewSession = true
+    } else if (draft.targetSessionId) {
+      this.targetSessionId = draft.targetSessionId
+    }
   }
 
   private notifyDraftsChanged(): void {
@@ -265,7 +273,7 @@ struct DraftComposer {
         this.sessions = sessions.map((session): SessionOption => ({
           id: session.id, title: session.title || '未命名会话'
         }))
-        if (!this.targetSessionId && this.sessions.length > 0) this.selectSession(this.sessions[0])
+        if (!this.targetSessionId && !this.wantsNewSession && this.sessions.length > 0) this.selectSession(this.sessions[0])
       }, (message: string) => {
         if (version === this.deviceWatchVersion) this.connectionFailed(message)
       })
@@ -339,6 +347,9 @@ struct DraftComposer {
       createdAt: this.loadedDraft && this.loadedDraft.id === id ? this.loadedDraft.createdAt : Date.now(),
       updatedAt: Date.now()
     }
+    if (this.targetSessionId) {
+      record.targetSessionId = this.targetSessionId
+    }
     this.draftStore.save(record)
     if (this.historyIndex >= 0) {
       this.drafts = this.drafts.map((draft: DraftRecord): DraftRecord => draft.id === id ? record : draft)
@@ -351,6 +362,7 @@ struct DraftComposer {
   private async sendMessage(): Promise<void> {
     const host = this.host
     if (!this.canSend() || !host) return
+    const creating = this.wantsNewSession
     this.sending = true
     this.error = ''
     try {
@@ -358,9 +370,12 @@ struct DraftComposer {
       const endpointId = host.selectedEndpointId()
       if (!endpointId || (this.endpointId && endpointId !== this.endpointId)) throw new Error('电脑未连接')
       this.endpointId = endpointId
-      if (this.targetSessionId === '__new__') {
-        const sessionId = await this.createSession(shell, endpointId)
-        this.selectSession({ id: sessionId, title: this.targetSessionTitle })
+      if (creating || this.targetSessionId === '__new__') {
+        const sessionId = await this.requestSessionCreation(host, endpointId)
+        if (!sessionId) {
+          this.sending = false
+          return
+        }
       }
       this.saveDraft()
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
@@ -369,16 +384,51 @@ struct DraftComposer {
         path: item.uri.startsWith('/') ? item.uri : new fileUri.FileUri(item.uri).path
       }))
       await shell.sendDraft(context.cacheDir, endpointId, this.targetSessionId, this.text, files)
+      await this.removeCurrentDraft()
+      if (creating) {
+        await this.goToNewSession(context)
+      } else {
+        await this.closePage(this.returnText || this.clearSourceText ? '' : undefined)
+      }
     } catch (error) {
       this.sending = false
       this.error = error instanceof Error ? error.message : '发送失败，请重试'
-      return
     }
+  }
+
+  private async requestSessionCreation(host: AgentViewerHost, endpointId: string): Promise<string | null> {
     try {
-      await this.removeCurrentDraft()
-    } finally {
-      await this.closePage(this.returnText || this.clearSourceText ? '' : undefined)
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      const result = await context.startAbilityForResult({
+        bundleName: context.abilityInfo.bundleName,
+        moduleName: "entry",
+        abilityName: "AgentViewerAbility",
+        parameters: { "lokiAgentCreationMode": JSON.stringify({ endpointId: endpointId }) }
+      })
+      const sessionId = result.want?.parameters?.sessionId
+      const sessionTitle = result.want?.parameters?.sessionTitle
+      if (typeof sessionId === 'string' && sessionId) {
+        this.selectSession({ id: sessionId, title: typeof sessionTitle === 'string' ? sessionTitle : '新建会话' })
+        return sessionId
+      }
+    } catch (_) {
+      // 用户取消或其他导航错误，留在当前页面。
     }
+    return null
+  }
+
+  private async goToNewSession(context: common.UIAbilityContext): Promise<void> {
+    try {
+      await context.startAbility({
+        bundleName: context.abilityInfo.bundleName,
+        moduleName: "entry",
+        abilityName: "AgentViewerAbility",
+        parameters: { sessionId: this.targetSessionId }
+      })
+    } catch (_) {
+      // 导航失败，直接关闭。
+    }
+    await context.terminateSelf()
   }
 
   private async createSession(shell: AgentShell, endpointId: string): Promise<string> {
@@ -469,12 +519,14 @@ struct DraftComposer {
     this.targetSessionId = session.id
     this.targetSessionTitle = session.title
     this.sessionPickerOpen = false
+    this.wantsNewSession = false
   }
 
   private newSession(): void {
     this.targetSessionId = '__new__'
     this.targetSessionTitle = '新建会话'
     this.sessionPickerOpen = false
+    this.wantsNewSession = true
   }
 
   private busy(): boolean {

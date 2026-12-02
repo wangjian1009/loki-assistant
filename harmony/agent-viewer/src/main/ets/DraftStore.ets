@@ -13,6 +13,7 @@ export interface DraftRecord {
   attachments: DraftAttachment[]
   createdAt: number
   updatedAt: number
+  targetSessionId?: string
 }
 
 interface StoredFile { drafts: DraftRecord[] }

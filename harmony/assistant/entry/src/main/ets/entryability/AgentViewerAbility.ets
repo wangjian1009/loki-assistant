@@ -15,6 +15,10 @@ export default class AgentViewerAbility extends UIAbility {
     if (typeof sessionId === 'string' && sessionId) {
       AppStorage.setOrCreate('lokiAgentSessionRequest', JSON.stringify([sessionId, Date.now()]))
     }
+    const creationMode = want.parameters?.lokiAgentCreationMode
+    if (typeof creationMode === 'string' && creationMode) {
+      AppStorage.setOrCreate('lokiAgentCreationMode', creationMode)
+    }
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
