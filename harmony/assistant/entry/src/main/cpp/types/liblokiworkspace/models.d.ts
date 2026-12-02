@@ -21,7 +21,7 @@ export interface NotBoundError extends Failure {
 }
 export interface NetworkFailure extends Failure {
   kind: 'network'
-  reason: 'connect_failed' | 'connect_timeout' | 'send_failed' | 'receive_failed' |
+  reason: 'connect_failed' | 'connect_timeout' | 'connection_lost' | 'send_failed' | 'receive_failed' |
     'request_timeout' | 'invalid_response' | 'response_too_large'
 }
 export interface CancelledError extends Failure {

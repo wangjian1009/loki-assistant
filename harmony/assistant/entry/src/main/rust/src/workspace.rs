@@ -2,7 +2,10 @@
 use crate::agent_conversations::ConversationSubscriptions;
 use crate::{
     health::Health,
-    network::{AutoBinding, BindingState, InvalidRequestReason, Network, ResponsError, Service},
+    network::{
+        AutoBinding, BindingState, DeviceConnection, InvalidRequestReason, Network, ResponsError,
+        Service,
+    },
     storage,
     xbloom::Xbloom,
 };
@@ -14,9 +17,7 @@ use loki_service_proxy::{
     download::Download,
     dy::{Dy, DyLibrary},
     mail::{Mail, MailActivity, MailStatus},
-    service_proxy::{
-        ComputerStatus, DeviceConnection, ServiceProxy, ServiceSnapshot, StatusSubscription,
-    },
+    service_proxy::{ComputerStatus, ServiceProxy, ServiceSnapshot, StatusSubscription},
     slack::SlackStatus,
 };
 use serde_json::Value;
@@ -198,14 +199,11 @@ impl Workspace {
         if let Some(options) = config.auto_binding {
             service = service.with_auto_binding(options);
         }
-        self.network.set_service(service)?;
-        self.proxy.sync_target();
-        Ok(())
+        self.network.set_service(service)
     }
 
     pub fn clear_service(&self) {
         self.network.clear_service();
-        self.proxy.sync_target();
     }
 
     pub fn service(&self) -> Option<crate::network::ServiceState> {
@@ -220,11 +218,11 @@ impl Workspace {
     }
 
     pub fn set_local_network_available(&self, available: bool) {
-        self.proxy.set_local_network_available(available);
+        self.network.set_local_network_available(available);
     }
 
     pub fn reconnect(&self) {
-        self.proxy.request_refresh();
+        drop(self.network.sync());
     }
 
     pub fn xbloom(&self, directory: PathBuf) -> Result<Arc<Xbloom>, String> {

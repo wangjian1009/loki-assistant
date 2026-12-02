@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -180,7 +183,7 @@ pub struct MailStatusChanged {
 #[derive(Clone)]
 pub struct Mail {
     proxy: Arc<ServiceProxy>,
-    active_generation: Arc<Mutex<Option<u64>>>,
+    active_generation: Arc<AtomicU64>,
 }
 
 impl Mail {
@@ -302,25 +305,24 @@ impl Mail {
     }
 
     pub fn start_sync(&self, endpoint: &str) -> Result<(), ResponsError> {
-        let mut active = self.active_generation.lock().unwrap();
         let generation = self.proxy.bound_generation(endpoint)?;
-        if *active == Some(generation) {
+        // 低位保存同步状态，高位保留最近启动的目标代次。
+        let active = (generation << 1) | 1;
+        if self.active_generation.fetch_max(active, Ordering::Relaxed) >= active {
             return Ok(());
         }
-        *active = Some(generation);
-        self.proxy.sync_target();
         self.publish(generation, None, true, None);
-        drop(active);
         let mail = self.clone();
         self.proxy.spawn(async move {
-            let result = mail.sync(generation).await;
-            let mut active = mail.active_generation.lock().unwrap();
-            if *active == Some(generation) {
-                *active = None;
-                if let Err(error) = result {
-                    mail.publish(generation, None, false, Some(error));
-                }
+            if let Err(error) = mail.sync(generation).await {
+                mail.publish(generation, None, false, Some(error));
             }
+            let _ = mail.active_generation.compare_exchange(
+                active,
+                active - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         });
         Ok(())
     }
@@ -389,7 +391,7 @@ impl Mail {
             .err()
             .is_none_or(|error| error.outcome() == Outcome::Unknown)
         {
-            let snapshot = self.proxy.refresh_status_for(generation).await?;
+            let snapshot = self.proxy.read_status_for(generation).await?;
             if snapshot.error.is_none()
                 && let Some(progress) = MailStatus::from_snapshot(&snapshot).and_then(|status| {
                     status

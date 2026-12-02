@@ -26,6 +26,7 @@ pub enum NotBoundReason {
 pub enum NetworkReason {
     ConnectFailed,
     ConnectTimeout,
+    ConnectionLost,
     SendFailed,
     ReceiveFailed,
     RequestTimeout,
@@ -113,6 +114,7 @@ failures!(NotBoundReason, NotBound, {
 failures!(NetworkReason, Network, {
     ConnectFailed => "暂时无法连接电脑，请确认电脑服务和网络已开启",
     ConnectTimeout => "连接电脑超时，请检查电脑服务和网络",
+    ConnectionLost => "与电脑的连接已断开，正在重新连接",
     SendFailed => "请求发送失败，请检查网络连接",
     ReceiveFailed => "响应读取失败，请检查网络连接",
     RequestTimeout => "请求超时，请检查电脑服务和网络",

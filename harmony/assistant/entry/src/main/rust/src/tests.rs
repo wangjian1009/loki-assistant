@@ -145,11 +145,29 @@ fn status_observers_share_reconnect_and_receive_its_result() {
     let started = next(&first, "checking", true);
     let (_joined, joined) = watch();
     assert_eq!(next(&joined, "checking", true), started);
+    let first_sync = network.sync();
+    let joined_sync = network.sync();
     workspace.reconnect();
     workspace.reconnect();
     drop(relay);
     let failure = next(&first, "relay_unavailable", false);
     assert_eq!(next(&joined, "relay_unavailable", false), failure);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (first, joined) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(first_sync, joined_sync)
+            })
+            .await
+            .unwrap();
+            assert_eq!(first, joined);
+            assert_eq!(
+                serde_json::to_value(first.unwrap_err()).unwrap(),
+                failure["error"]
+            );
+        });
     assert!(first.recv_timeout(Duration::from_millis(100)).is_err());
     workspace.reconnect();
     workspace.reconnect();
@@ -353,6 +371,22 @@ fn cancellation_switch_and_shutdown_preserve_separate_reasons() {
     let error = error_value(receiver);
     assert_eq!(error["kind"], "cancelled");
     assert_eq!(error["reason"], "user_requested");
+    let (_, disconnected) = request(&network, Duration::from_secs(10));
+    let (done, stream) = std::sync::mpsc::channel();
+    let _sse = network.request_sse::<crate::network::SseEvent<Value>>(
+        ServiceRequest::get("/status"),
+        crate::network::SseRequestOptions::default(),
+        |_| panic!("请求不得成功"),
+        move |result| {
+            let _ = done.send(result.unwrap_err());
+        },
+    );
+    workspace.set_local_network_available(false);
+    for failure in [error_value(disconnected), error_value(stream)] {
+        assert_eq!(failure["reason"], "connection_lost");
+        assert_eq!(failure["outcome"], "not_sent");
+    }
+    workspace.set_local_network_available(true);
     let (_, receiver) = request(&network, Duration::from_secs(10));
     network.clear_service();
     assert_eq!(error_value(receiver)["reason"], "service_changed");

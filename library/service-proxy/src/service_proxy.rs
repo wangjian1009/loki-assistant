@@ -12,9 +12,9 @@ use tokio::{
 };
 
 use crate::network::{
-    ApiVersion, BindingState, CancelledReason, InvalidRequestReason, Network, NetworkReason,
-    NotBoundReason, NotConfiguredReason, RequestHandle, RequestOptions, ResponsError,
-    ServiceRequest, ServiceResponse, SseEventType, SseRequestOptions, SseUpdate,
+    ApiVersion, BindingState, CancelledReason, ConnectionSnapshot, InvalidRequestReason, Network,
+    NetworkReason, NotBoundReason, NotConfiguredReason, RequestHandle, RequestOptions,
+    ResponsError, ServiceRequest, ServiceResponse, SseEventType, SseRequestOptions, SseUpdate,
 };
 
 type Values = BTreeMap<String, Value>;
@@ -32,16 +32,7 @@ pub struct ServiceSnapshot {
     local: StatusValues,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceConnection {
-    #[default]
-    Checking,
-    LocalNetworkUnavailable,
-    RelayUnavailable,
-    ComputerOffline,
-    Online,
-}
+pub use crate::network::DeviceConnection;
 
 impl ServiceSnapshot {
     pub fn status<T: DeserializeOwned>(&self, module: &str) -> Option<T> {
@@ -335,14 +326,9 @@ pub struct ServiceProxy {
     runtime: tokio::runtime::Handle,
     state: watch::Sender<ServiceSnapshot>,
     observer_added: Arc<Notify>,
-    reconnect_requested: Arc<Notify>,
-    local_network: watch::Sender<bool>,
     pub(crate) active_playbacks: watch::Sender<usize>,
     cache: Mutex<Cache>,
-    status_refresh: Mutex<Option<(u64, watch::Sender<Option<StatusRefreshResult>>)>>,
 }
-
-type StatusRefreshResult = Result<ServiceSnapshot, ResponsError>;
 
 struct StatusStream {
     request: CancelOnDrop,
@@ -365,18 +351,12 @@ impl ServiceProxy {
             runtime,
             state: watch::Sender::new(ServiceSnapshot::default()),
             observer_added: Arc::new(Notify::new()),
-            reconnect_requested: Arc::new(Notify::new()),
-            local_network: watch::Sender::new(true),
             active_playbacks: watch::Sender::new(0),
             cache: Mutex::new(Cache::default()),
-            status_refresh: Mutex::new(None),
         });
         let worker = Arc::downgrade(&proxy);
-        let targets = proxy.network.target_changes();
-        let local_network = proxy.local_network.subscribe();
-        proxy
-            .runtime
-            .spawn(Self::monitor(worker, targets, local_network));
+        let connections = proxy.network.connection_updates();
+        proxy.runtime.spawn(Self::monitor(worker, connections));
         proxy
     }
 
@@ -389,7 +369,7 @@ impl ServiceProxy {
     }
 
     pub fn snapshot(&self) -> ServiceSnapshot {
-        self.sync_target();
+        self.update_target();
         self.state.borrow().clone()
     }
 
@@ -411,7 +391,7 @@ impl ServiceProxy {
         F: FnMut(T) -> bool + Send + 'static,
     {
         let mut state = self.status_updates();
-        let mut targets = self.network.target_changes();
+        let mut connections = self.network.connection_updates();
         let network = self.network.clone();
         self.runtime.spawn(async move {
             let mut previous = None;
@@ -428,8 +408,8 @@ impl ServiceProxy {
                 }
                 tokio::select! {
                     result = state.changed() => { if result.is_err() { break; } }
-                    _ = targets.changed() => {
-                        if network.with_target(|_, _, closed| closed) { break; }
+                    result = connections.changed() => {
+                        if result.is_err() || connections.borrow_and_update().closed { break; }
                     }
                 }
             }
@@ -437,7 +417,7 @@ impl ServiceProxy {
     }
 
     pub(crate) fn status_updates(&self) -> watch::Receiver<ServiceSnapshot> {
-        self.sync_target();
+        self.update_target();
         let idle = self.state.receiver_count() == 0;
         let state = self.state.subscribe();
         if idle {
@@ -446,30 +426,42 @@ impl ServiceProxy {
         state
     }
 
-    pub fn request_refresh(&self) {
-        // 只唤醒当前的退避等待。连接进行中没有等待者，也不会为下一轮留下信号。
-        self.reconnect_requested.notify_waiters();
+    fn update_target(&self) {
+        let connection = self.network.connection_snapshot();
+        if self.state.borrow().generation < connection.generation {
+            self.apply_connection(&connection);
+        }
     }
 
-    pub fn sync_target(&self) {
-        self.network.with_target(|generation, target, _| {
-            self.state.send_if_modified(|state| {
-                if state.generation == generation {
-                    return false;
-                }
-                *state = ServiceSnapshot {
-                    generation,
-                    endpoint_id: target.map(|(id, _)| id.to_string()),
-                    connection: if *self.local_network.borrow() {
-                        DeviceConnection::Checking
-                    } else {
-                        DeviceConnection::LocalNetworkUnavailable
-                    },
+    fn apply_connection(&self, connection: &ConnectionSnapshot) {
+        self.state.send_if_modified(|state| {
+            if state.generation > connection.generation {
+                return false;
+            }
+            let mut next = if state.generation == connection.generation {
+                state.clone()
+            } else {
+                ServiceSnapshot {
+                    generation: connection.generation,
+                    endpoint_id: connection.endpoint_id().map(str::to_owned),
                     ..ServiceSnapshot::default()
-                };
-                true
-            });
-            self.with_cache(generation, |_| ());
+                }
+            };
+            next.connection = connection.connection;
+            next.reconnecting = connection.reconnecting;
+            next.error = connection
+                .error
+                .clone()
+                .or_else(|| connection.binding_error().cloned());
+            if connection.binding_error().is_some() {
+                next.status = None;
+                next.local.clear();
+            }
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
         });
     }
 
@@ -483,6 +475,7 @@ impl ServiceProxy {
         let Ok(value) = serde_json::to_value(value) else {
             return;
         };
+        self.update_target();
         self.network.with_target(|current, _, _| {
             if current != generation {
                 return;
@@ -501,79 +494,53 @@ impl ServiceProxy {
         });
     }
 
-    pub fn set_local_network_available(&self, available: bool) {
-        self.network.with_target(|generation, _, _| {
-            if !self.local_network.send_if_modified(|value| {
-                let changed = *value != available;
-                *value = available;
-                changed
-            }) {
-                return;
-            }
-            self.state.send_if_modified(|state| {
-                if state.generation != generation {
-                    return false;
-                }
-                state.connection = if available {
-                    DeviceConnection::Checking
-                } else {
-                    DeviceConnection::LocalNetworkUnavailable
-                };
-                state.reconnecting = false;
-                true
-            });
-        });
-    }
-
-    async fn monitor(
-        proxy: Weak<Self>,
-        mut targets: watch::Receiver<u64>,
-        mut local_network: watch::Receiver<bool>,
-    ) {
+    async fn monitor(proxy: Weak<Self>, mut connections: watch::Receiver<ConnectionSnapshot>) {
         let mut stream = None;
+        let mut attempted = false;
+        let mut generation = 0;
         while let Some(current) = proxy.upgrade() {
-            targets.borrow_and_update();
-            let available = *local_network.borrow_and_update();
-            current.sync_target();
-            let (generation, target, closed) = current
-                .network
-                .with_target(|generation, target, closed| (generation, target, closed));
-            if closed {
+            let connection = connections.borrow_and_update().clone();
+            current.apply_connection(&connection);
+            if connection.closed {
                 break;
             }
-            let observed = current.state.receiver_count() > 0;
-            let observer_added = current.observer_added.clone();
+            if generation != connection.generation
+                || connection.connection == DeviceConnection::LocalNetworkUnavailable
+            {
+                generation = connection.generation;
+                attempted = false;
+            }
+            attempted |= connection.reconnecting;
             let state = current.state.clone();
+            let observer_added = current.observer_added.clone();
             let network = current.network.clone();
+            let observed = state.receiver_count() > 0;
             drop(current);
 
             let work = async {
-                match target.as_ref().map(|(_, binding)| binding) {
-                    Some(BindingState::Binding) => {
-                        let _ = network.wait_for_binding(generation).await;
-                    }
-                    Some(BindingState::Bound { .. }) if available => {
-                        Self::watch_status(&proxy, &network, generation, &mut stream).await;
-                    }
-                    Some(BindingState::Failed { error }) => {
-                        if let Some(current) = proxy.upgrade() {
-                            current.apply_status(
-                                generation,
-                                Err(error.clone()),
-                                DeviceConnection::Checking,
-                            );
-                        }
-                        std::future::pending().await
-                    }
-                    _ => std::future::pending().await,
+                if !connection.is_bound()
+                    || connection.connection == DeviceConnection::LocalNetworkUnavailable
+                {
+                    std::future::pending().await
                 }
+                if connection.connection == DeviceConnection::Online {
+                    attempted = true;
+                    Self::watch_status(&proxy, &network, generation, &mut stream).await;
+                } else if !connection.reconnecting {
+                    if attempted {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    attempted = true;
+                    let _ = network.sync_for(Some(generation)).await;
+                }
+                // 连接或绑定变化由 Network 发布，避免失败结果触发立即再次拨号。
+                std::future::pending::<()>().await
             };
             tokio::select! {
                 biased;
-                result = targets.changed() => { if result.is_err() { break; } }
-                result = local_network.changed() => { if result.is_err() { break; } }
+                result = connections.changed() => { if result.is_err() { break; } }
                 _ = observer_added.notified(), if !observed => {}
-                _ = state.closed(), if observed => {}
+                _ = state.closed(), if observed => { attempted = false; }
                 _ = work, if observed => {}
             }
             StatusStream::close(&mut stream).await;
@@ -587,67 +554,31 @@ impl ServiceProxy {
         generation: u64,
         stream: &mut Option<StatusStream>,
     ) {
-        let mut retry = Duration::from_secs(1);
         loop {
-            let Some(current) = proxy.upgrade() else {
-                return;
-            };
-            current.begin_connection(generation);
-            drop(current);
-
-            // 已保存电脑的中转地址可直接用于拨号，无需等 iroh 探测并选出本机中转。
-            let (mut error, mut received) =
-                Self::subscribe_status(proxy, network, generation, stream).await;
+            let error = Self::subscribe_status(proxy, network, generation, stream).await;
             StatusStream::close(stream).await;
             if matches!(&error, ResponsError::Services(error) if error.code == "sse-not-supported")
             {
-                // 旧服务使用单次查询，连接状态仍由网络事件更新。
+                // 旧服务仍可读取一次状态，后续断联由 Network 监视。
                 let Some(current) = proxy.upgrade() else {
                     return;
                 };
-                let result = current
-                    .request::<StatusResponse>(generation, ServiceRequest::get("/status"))
-                    .await
-                    .and_then(|response| response.data.into_status());
-                error = match result {
-                    Ok(status) => {
-                        current.apply_status(generation, Ok(status), DeviceConnection::Online);
-                        received = true;
-                        drop(current);
-                        network.wait_for_link_loss(generation).await
+                match current.read_status_for(generation).await {
+                    Ok(snapshot) => {
+                        if let Some(status) = snapshot.status {
+                            current.apply_status(generation, Ok(status));
+                        }
+                        return;
                     }
-                    Err(failure) => failure,
+                    Err(error) => current.apply_status(generation, Err(error)),
+                }
+            } else if !matches!(error, ResponsError::Cancelled(_)) {
+                let Some(current) = proxy.upgrade() else {
+                    return;
                 };
+                current.apply_status(generation, Err(error));
             }
-            if matches!(error, ResponsError::Cancelled(_)) {
-                return;
-            }
-            let revoked = matches!(error, ResponsError::NotBound(_));
-            let connection = if network.relay_connected(generation).await {
-                DeviceConnection::ComputerOffline
-            } else {
-                DeviceConnection::RelayUnavailable
-            };
-            let Some(current) = proxy.upgrade() else {
-                return;
-            };
-            let requested = current.reconnect_requested.clone();
-            let reconnect = requested.notified();
-            current.apply_status(generation, Err(error), connection);
-            drop(current);
-            if revoked {
-                std::future::pending().await
-            }
-            if received {
-                retry = Duration::from_secs(1);
-            }
-            tokio::select! {
-                _ = reconnect => {}
-                Ok(()) = network.wait_for_relay(generation),
-                    if connection == DeviceConnection::RelayUnavailable => {}
-                _ = tokio::time::sleep(retry) => {}
-            }
-            retry = (retry * 2).min(Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
 
@@ -656,7 +587,7 @@ impl ServiceProxy {
         network: &Network,
         generation: u64,
         stream: &mut Option<StatusStream>,
-    ) -> (ResponsError, bool) {
+    ) -> ResponsError {
         let (updates, mut snapshots) = watch::channel(None);
         let (done, ended) = oneshot::channel();
         let request = CancelOnDrop(network.request_sse_for::<StatusEvent>(
@@ -674,167 +605,68 @@ impl ServiceProxy {
             },
         ));
         let active = stream.insert(StatusStream { request, ended });
-        let first_snapshot_deadline = tokio::time::sleep(RequestOptions::default().timeout);
-        tokio::pin!(first_snapshot_deadline);
-        let mut received = false;
         loop {
             let result = tokio::select! {
                 biased;
                 Ok(()) = snapshots.changed() => {
                     let Some(current) = proxy.upgrade() else {
-                        return (CancelledReason::UserRequested.into(), received);
+                        return CancelledReason::UserRequested.into();
                     };
                     if let Some(result) = snapshots.borrow_and_update().clone() {
                         match result {
-                            Ok(status) => {
-                                current.apply_status(generation, Ok(status), DeviceConnection::Online);
-                                received = true;
-                            }
-                            Err(error) => return (error, received),
+                            Ok(status) => current.apply_status(generation, Ok(status)),
+                            Err(error) => return error,
                         }
                     }
                     continue;
                 }
-                _ = &mut first_snapshot_deadline, if !received => {
-                    return (NetworkReason::RequestTimeout.into(), false);
-                }
                 result = &mut active.ended => result,
             };
             stream.take();
-            let error = result
+            return result
                 .ok()
                 .and_then(Result::err)
-                .unwrap_or_else(|| NetworkReason::ReceiveFailed.into());
-            return (error, received);
+                .unwrap_or_else(|| NetworkReason::ConnectionLost.into());
         }
     }
 
-    pub(crate) async fn refresh_status_for(
+    pub(crate) async fn read_status_for(
         &self,
         generation: u64,
     ) -> Result<ServiceSnapshot, ResponsError> {
-        // 邮件写请求结果未知时读取任务快照，连接状态仍由订阅发布。
-        // 状态获取全客户端只有一个入口：同一代次的并发刷新合并为单次请求，共享结果。
-        let (leader, mut updates) = {
-            let mut active = self.status_refresh.lock().unwrap();
-            if let Some((_, sender)) = active
-                .as_ref()
-                .filter(|(current, _)| *current == generation)
-            {
-                (false, sender.subscribe())
-            } else {
-                if let Some((_, stale)) = active.take() {
-                    // 目标已切换，旧代次的等待者以取消唤醒。
-                    let _ = stale.send_replace(Some(Err(CancelledReason::ServiceChanged.into())));
-                }
-                let (sender, updates) = watch::channel(None);
-                *active = Some((generation, sender));
-                (true, updates)
-            }
-        };
-        if !leader {
-            loop {
-                if let Some(result) = updates.borrow_and_update().clone() {
-                    return result;
-                }
-                if updates.changed().await.is_err() {
-                    return Err(NetworkReason::ReceiveFailed.into());
-                }
-            }
-        }
-        let result = self
+        let response = self
             .request::<StatusResponse>(generation, ServiceRequest::get("/status"))
-            .await
-            .and_then(|response| {
-                Ok(ServiceSnapshot {
-                    generation,
-                    status: Some(response.data.into_status()?),
-                    ..ServiceSnapshot::default()
-                })
-            });
-        let published = self
-            .status_refresh
-            .lock()
-            .unwrap()
-            .take()
-            .filter(|(current, _)| *current == generation);
-        if let Some((_, sender)) = published {
-            let _ = sender.send_replace(Some(result.clone()));
-        }
-        result
+            .await?;
+        Ok(ServiceSnapshot {
+            generation,
+            status: Some(response.data.into_status()?),
+            ..ServiceSnapshot::default()
+        })
     }
 
-    fn begin_connection(&self, generation: u64) {
-        self.network.with_target(|current, _, _| {
-            if current == generation && *self.local_network.borrow() {
-                self.state.send_if_modified(|state| {
-                    if state.generation != generation || state.reconnecting {
-                        return false;
-                    }
-                    state.reconnecting = true;
-                    if state.connection == DeviceConnection::Online {
-                        state.connection = DeviceConnection::Checking;
-                    }
-                    true
-                });
-            }
-        });
-    }
-
-    fn apply_status(
-        &self,
-        generation: u64,
-        result: Result<StatusValues, ResponsError>,
-        connection: DeviceConnection,
-    ) {
+    fn apply_status(&self, generation: u64, result: Result<StatusValues, ResponsError>) {
         let checked_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.network.with_target(|current, _, _| {
-            if current != generation {
-                return;
+        self.state.send_if_modified(|state| {
+            if state.generation != generation || self.network.generation() != generation {
+                return false;
             }
-            let revoked = matches!(result, Err(ResponsError::NotBound(_)));
-            if revoked {
-                self.with_cache(generation, |cache| {
-                    *cache = Cache {
-                        generation,
-                        ..Cache::default()
-                    };
-                });
+            let mut next = state.clone();
+            next.checked_at = checked_at;
+            match result {
+                Ok(status) => {
+                    next.status = Some(status);
+                    next.error = None;
+                }
+                Err(error) => next.error = Some(error),
             }
-            self.state.send_if_modified(|state| {
-                if state.generation != generation {
-                    return false;
-                }
-                let mut next = state.clone();
-                next.checked_at = checked_at;
-                next.reconnecting = false;
-                next.connection = if *self.local_network.borrow() {
-                    connection
-                } else {
-                    DeviceConnection::LocalNetworkUnavailable
-                };
-                match result {
-                    Ok(status) => {
-                        next.status = Some(status);
-                        next.error = None;
-                    }
-                    Err(error) => {
-                        if revoked {
-                            next.status = None;
-                            next.local.clear();
-                        }
-                        next.error = Some(error);
-                    }
-                }
-                if *state == next {
-                    return false;
-                }
-                *state = next;
-                true
-            });
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
         });
     }
 
@@ -844,22 +676,12 @@ impl ServiceProxy {
         request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
     ) -> Result<ServiceResponse<T>, ResponsError> {
         let (sender, receiver) = oneshot::channel();
-        let sender = Mutex::new(Some(sender));
-        let sender = Arc::new(sender);
-        let error = Arc::clone(&sender);
         let handle = self.network.request_for(
             Some(generation),
             request,
             RequestOptions::default(),
-            move |response| {
-                if let Some(sender) = sender.lock().unwrap().take() {
-                    let _ = sender.send(Ok(response));
-                }
-            },
-            move |response| {
-                if let Some(sender) = error.lock().unwrap().take() {
-                    let _ = sender.send(Err(response));
-                }
+            move |result| {
+                let _ = sender.send(result);
             },
         );
         let _request = CancelOnDrop(handle);
@@ -1060,7 +882,7 @@ mod tests {
         assert_eq!(update(&mut receive).await, (0, Some(42)));
         proxy.publish_local(0, "test", "something_else", &true);
         network.clear_service();
-        proxy.sync_target();
+        proxy.update_target();
         proxy.publish_local(0, "test", "value", &100);
         assert_eq!(update(&mut receive).await, (1, None));
         assert_eq!(proxy.snapshot().local::<u64>("test", "value"), None);
