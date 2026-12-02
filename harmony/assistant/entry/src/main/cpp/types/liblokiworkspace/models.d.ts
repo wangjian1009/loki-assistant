@@ -368,6 +368,7 @@ export interface DyDownloadTask {
   waiting_for_connection: boolean
   total: number | null
   error: string | null
+  thumbnail_path: string | null
 }
 export interface DyOfflineLibrary {
   videos: DyLocalVideo[]

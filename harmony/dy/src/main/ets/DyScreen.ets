@@ -282,7 +282,7 @@ export struct DyScreen {
   }
 
   private taskRow(task: DyDownloadTask): DyVideoRow {
-    const row: DyVideoRow = { video: task.video }
+    const row: DyVideoRow = { video: task.video, thumbnailPath: task.thumbnail_path ?? undefined }
     switch (task.status) {
       case 'queued':
         row.state = task.waiting_for_connection ? '等待连接原电脑' : '等待下载'

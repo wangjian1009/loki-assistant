@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::actor::Actor;
 
@@ -39,6 +42,7 @@ struct OfflineTask {
     #[serde(flatten)]
     task: Task,
     waiting_for_connection: bool,
+    thumbnail_path: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -122,17 +126,28 @@ impl DyLibrary {
         let library = self.inner();
         let endpoint = library.endpoint();
         let cache = library.cache.clone();
-        library.downloads.0.call(move |queue| OfflineLibrary {
-            videos: cache.offline(),
-            tasks: queue
-                .tasks
-                .iter()
-                .map(|task| OfflineTask {
-                    task: task.clone(),
-                    waiting_for_connection: endpoint.as_deref() != Some(&task.endpoint),
-                })
-                .collect(),
-            error: queue.error.clone(),
+        library.downloads.0.call(move |queue| {
+            let thumbnails = cache.thumbnails(
+                queue
+                    .tasks
+                    .iter()
+                    .map(|task| task.video.id.clone())
+                    .collect(),
+            );
+            OfflineLibrary {
+                videos: cache.offline(),
+                tasks: queue
+                    .tasks
+                    .iter()
+                    .zip(thumbnails)
+                    .map(|(task, thumbnail_path)| OfflineTask {
+                        task: task.clone(),
+                        waiting_for_connection: endpoint.as_deref() != Some(&task.endpoint),
+                        thumbnail_path,
+                    })
+                    .collect(),
+                error: queue.error.clone(),
+            }
         })
     }
 
@@ -186,7 +201,7 @@ impl DyLibrary {
 
     fn enqueue(&self, video: Video, endpoint: String) -> Result<(), String> {
         let library = self.inner();
-        let root = library.cache.root.clone();
+        let cache = library.cache.clone();
         let queued = library.downloads.0.call(move |queue| {
             if queue.tasks.iter().any(|task| {
                 task.video.id == video.id
@@ -195,6 +210,8 @@ impl DyLibrary {
                 return Ok(false);
             }
             let previous = queue.tasks.clone();
+            // 建立任务时按 id 建目录并移入已缓存的缩略图
+            cache.prepare(&video);
             queue.tasks.retain(|task| task.video.id != video.id);
             queue.tasks.push(Task {
                 video,
@@ -204,7 +221,7 @@ impl DyLibrary {
                 total: None,
                 error: None,
             });
-            if let Err(error) = queue.save(&root) {
+            if let Err(error) = queue.save(&cache.root) {
                 queue.tasks = previous;
                 return Err(error);
             }
@@ -392,5 +409,45 @@ impl DyLibrary {
             }
         });
         library.publish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::service_proxy::ServiceProxy;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_tasks_locate_the_thumbnail_moved_into_the_video_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let proxy = ServiceProxy::new(
+            Arc::new(crate::network::Network::new()),
+            tokio::runtime::Handle::current(),
+        );
+        let library = DyLibrary::new(proxy, root.path().to_path_buf());
+        let video: Video = serde_json::from_value(serde_json::json!({
+            "id": "7", "title": "示例", "author": "博主", "duration_seconds": 24
+        }))
+        .unwrap();
+        let cache = &library.inner().cache;
+        cache.store_thumbnail(&video, b"preview").unwrap();
+        cache.prepare(&video);
+        library
+            .import_downloads(
+                &serde_json::json!([{
+                    "video": video, "endpoint": "peer", "status": "queued",
+                    "received": 0, "total": null, "error": null
+                }])
+                .to_string(),
+            )
+            .unwrap();
+        let offline = library.offline_videos();
+        assert_eq!(offline.tasks.len(), 1);
+        let expected = root.path().join("data").join("7").join("thumbnail");
+        assert_eq!(offline.tasks[0].thumbnail_path, Some(expected.clone()));
+        assert_eq!(fs::read(expected).unwrap(), b"preview");
     }
 }

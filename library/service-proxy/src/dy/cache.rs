@@ -43,6 +43,13 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
+fn directory_thumbnail(directory: &Path) -> Option<PathBuf> {
+    ["thumbnail", "thumbnail.jpg"]
+        .map(|name| directory.join(name))
+        .into_iter()
+        .find(|path| file(path))
+}
+
 fn fresh(time: SystemTime) -> bool {
     time.elapsed().unwrap_or_default() < TTL
 }
@@ -136,6 +143,11 @@ impl Cache {
             .call(move |cache| cache.store_thumbnail(&video, &bytes))
     }
 
+    pub fn prepare(&self, video: &Video) {
+        let video = video.clone();
+        self.state.call(move |cache| cache.prepare(&video));
+    }
+
     pub fn begin(&self, video: &Video) -> io::Result<PlaybackCacheLease> {
         let id = video.id.clone();
         let video = video.clone();
@@ -202,6 +214,45 @@ impl CacheState {
                     .and_then(|()| fs::rename(entry.path(), data.join(id)));
             }
         }
+        // 旧版本平铺在根目录的 {id}.mp4 迁入 data/<id>/ 目录布局
+        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".mp4"))
+                .filter(|id| parse_video_id(id).is_some())
+            else {
+                continue;
+            };
+            let directory = data.join(id);
+            if Self::read_local(&directory, id).is_some() {
+                let _ = fs::remove_file(entry.path());
+                continue;
+            }
+            let downloaded_at = modified(&entry.path())
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or_else(now_ms, |duration| duration.as_millis() as u64);
+            let _ = fs::create_dir_all(&directory)
+                .and_then(|()| fs::rename(entry.path(), directory.join("video.mp4")))
+                .and_then(|()| {
+                    Info {
+                        video: Video {
+                            id: id.to_owned(),
+                            title: String::new(),
+                            author: None,
+                            author_id: None,
+                            duration_seconds: None,
+                            category: None,
+                            play_count: None,
+                            download_path: None,
+                        },
+                        cached_at: 0,
+                        playback_at: 0,
+                        downloaded_at,
+                    }
+                    .write(&directory)
+                });
+        }
     }
 
     fn thumbnail(&self, id: &str) -> Option<PathBuf> {
@@ -215,7 +266,8 @@ impl CacheState {
         {
             return Some(path);
         }
-        self.local(id).and_then(|video| video.thumbnail_path)
+        // 视频目录的固定规则：缩略图与视频同放 data/<id>/ 下，不依赖下载完成。
+        directory_thumbnail(&self.root.join("data").join(id))
     }
 
     fn store_thumbnail(&self, video: &Video, bytes: &[u8]) -> io::Result<()> {
@@ -231,6 +283,19 @@ impl CacheState {
         }
         .write(&directory)?;
         write_atomic(&directory.join("thumbnail"), bytes)
+    }
+
+    /// 建立下载任务时按 id 建目录，并把已缓存的预览缩略图移动进去。
+    fn prepare(&self, video: &Video) {
+        if parse_video_id(&video.id).is_none() {
+            return;
+        }
+        let directory = self.root.join("data").join(&video.id);
+        if fs::create_dir_all(&directory).is_err() || directory_thumbnail(&directory).is_some() {
+            return;
+        }
+        let preview = self.root.join("cache").join(&video.id).join("thumbnail");
+        let _ = fs::rename(preview, directory.join("thumbnail"));
     }
 
     fn begin(&mut self, video: &Video) -> io::Result<PathBuf> {
@@ -303,92 +368,60 @@ impl CacheState {
             video: info.video,
             path,
             downloaded_at: info.downloaded_at,
-            thumbnail_path: ["thumbnail", "thumbnail.jpg"]
-                .map(|name| directory.join(name))
-                .into_iter()
-                .find(|path| file(path)),
+            thumbnail_path: directory_thumbnail(directory),
         })
     }
 
     fn local(&self, id: &str) -> Option<LocalVideo> {
         parse_video_id(id)?;
-        Self::read_local(&self.root.join("data").join(id), id).or_else(|| {
-            let path = self.root.join(format!("{id}.mp4"));
-            if !file(&path) {
-                return None;
-            }
-            let downloaded_at = modified(&path)?
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_millis() as u64;
-            Some(LocalVideo {
-                video: Video {
-                    id: id.to_owned(),
-                    title: String::new(),
-                    author: None,
-                    author_id: None,
-                    duration_seconds: None,
-                    category: None,
-                    play_count: None,
-                    download_path: None,
-                },
-                path,
-                thumbnail_path: None,
-                downloaded_at,
-            })
-        })
+        Self::read_local(&self.root.join("data").join(id), id)
     }
 
     fn offline(&self) -> Vec<LocalVideo> {
-        let mut ids = HashSet::new();
-        for entry in fs::read_dir(self.root.join("data"))
+        let mut videos: Vec<_> = fs::read_dir(self.root.join("data"))
             .into_iter()
             .flatten()
             .flatten()
-        {
-            if let Some(id) = entry.file_name().to_str() {
-                ids.insert(id.to_owned());
-            }
-        }
-        for entry in fs::read_dir(&self.root).into_iter().flatten().flatten() {
-            if let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_suffix(".mp4"))
-            {
-                ids.insert(id.to_owned());
-            }
-        }
-        let mut videos: Vec<_> = ids.iter().filter_map(|id| self.local(id)).collect();
+            .filter_map(|entry| {
+                let id = entry.file_name();
+                Self::read_local(&entry.path(), id.to_str()?)
+            })
+            .collect();
         videos.sort_unstable_by_key(|video| std::cmp::Reverse(video.downloaded_at));
         videos
     }
 
     fn delete(&self, id: &str) -> io::Result<()> {
         parse_video_id(id).ok_or(io::ErrorKind::InvalidInput)?;
-        ignore_missing(fs::remove_dir_all(self.root.join("data").join(id)))?;
-        ignore_missing(fs::remove_file(self.root.join(format!("{id}.mp4"))))
+        ignore_missing(fs::remove_dir_all(self.root.join("data").join(id)))
     }
 
     fn complete(&self, stage: &Path, video: &Video) -> io::Result<()> {
-        let copied = self
-            .thumbnail(&video.id)
-            .is_some_and(|path| fs::copy(path, stage.join("thumbnail")).is_ok());
-        if !copied {
-            #[cfg(target_env = "ohos")]
-            let _ = super::cache_ohos::extract_thumbnail(
-                &stage.join("video.mp4"),
-                &stage.join("thumbnail.jpg"),
-            );
+        parse_video_id(&video.id).ok_or(io::ErrorKind::InvalidInput)?;
+        let directory = self.root.join("data").join(&video.id);
+        fs::create_dir_all(&directory)?;
+        fs::rename(stage.join("video.mp4"), directory.join("video.mp4"))?;
+        if directory_thumbnail(&directory).is_none() {
+            let copied = self
+                .thumbnail(&video.id)
+                .is_some_and(|path| fs::copy(path, directory.join("thumbnail")).is_ok());
+            if !copied {
+                #[cfg(target_env = "ohos")]
+                let _ = super::cache_ohos::extract_thumbnail(
+                    &directory.join("video.mp4"),
+                    &directory.join("thumbnail.jpg"),
+                );
+            }
         }
-        Info {
+        let saved = Info {
             video: video.clone(),
             cached_at: 0,
             playback_at: 0,
             downloaded_at: now_ms(),
         }
-        .write(stage)?;
-        fs::rename(stage, self.root.join("data").join(&video.id))
+        .write(&directory);
+        ignore_missing(fs::remove_dir_all(stage))?;
+        saved
     }
 }
 
@@ -458,6 +491,55 @@ mod tests {
         assert_eq!(fs::read(preview).unwrap(), b"preview");
         reopened.delete(&video.id).unwrap();
         assert!(reopened.local(&video.id).is_none());
+    }
+
+    #[test]
+    fn preparing_a_download_moves_the_preview_into_the_video_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(root.path().to_path_buf());
+        let video: Video = serde_json::from_value(serde_json::json!({
+            "id": "7", "title": "示例", "author": "博主", "duration_seconds": 24
+        }))
+        .unwrap();
+        cache.store_thumbnail(&video, b"preview").unwrap();
+        cache.prepare(&video);
+        assert!(
+            !root
+                .path()
+                .join("cache")
+                .join("7")
+                .join("thumbnail")
+                .exists()
+        );
+        let expected = root.path().join("data").join("7").join("thumbnail");
+        assert_eq!(cache.thumbnail("7"), Some(expected.clone()));
+        assert_eq!(fs::read(&expected).unwrap(), b"preview");
+
+        let stage = root.path().join("data").join(".pending-active");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("video.mp4"), b"video").unwrap();
+        cache.complete(&stage, &video).unwrap();
+        assert!(!stage.exists());
+        let local = cache.local("7").unwrap();
+        assert_eq!(fs::read(local.path).unwrap(), b"video");
+        assert_eq!(local.thumbnail_path, Some(expected));
+        assert_eq!(cache.offline().len(), 1);
+    }
+
+    #[test]
+    fn legacy_flat_videos_migrate_into_id_directories() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("7.mp4"), b"video").unwrap();
+        let cache = Cache::new(root.path().to_path_buf());
+        assert!(!root.path().join("7.mp4").exists());
+        let local = cache.local("7").unwrap();
+        assert_eq!(local.video.id, "7");
+        assert_eq!(fs::read(&local.path).unwrap(), b"video");
+        assert!(local.downloaded_at > 0);
+        assert!(local.thumbnail_path.is_none());
+        assert_eq!(cache.offline().len(), 1);
+        cache.delete("7").unwrap();
+        assert!(cache.local("7").is_none());
     }
 
     #[test]
