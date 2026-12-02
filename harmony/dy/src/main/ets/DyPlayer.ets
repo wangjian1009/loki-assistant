@@ -1,10 +1,15 @@
+import { common } from '@kit.AbilityKit'
+import { window } from '@kit.ArkUI'
 import { fileIo } from '@kit.CoreFileKit'
 import { media } from '@kit.MediaKit'
-import { ACCENT, ACCENT_TEXT, META_SIZE, PAGE_INSET, PAGE_MAX_WIDTH, PRIMARY_TEXT,
+import { ACCENT, META_SIZE, PAGE_INSET, PAGE_MAX_WIDTH, PRIMARY_TEXT,
   SECONDARY_TEXT, SURFACE, TOUCH_SIZE } from './DyPage'
 
 const STAGE_BACKGROUND: string = '#080A0E'
 const TRACK_BACKGROUND: string = '#535C70'
+// 浮层遮罩渐变：贴边 70% 不透明，向内渐隐
+const SCRIM_SOLID: string = '#B3080A0E'
+const SCRIM_CLEAR: string = '#00080A0E'
 
 function playbackTime(milliseconds: number): string {
   const seconds = Math.floor(Math.max(0, milliseconds) / 1000)
@@ -49,6 +54,7 @@ export struct DyPlayer {
           player.prepare().catch(() => { this.fail() })
         } else if (state === 'prepared') {
           this.duration = Math.max(0, player.duration)
+          this.applyOrientation()
           player.play().catch(() => { this.fail() })
         } else if (state === 'playing') {
           this.onStarted()
@@ -80,7 +86,30 @@ export struct DyPlayer {
     this.onError()
   }
 
+  private withMainWindow(action: (mainWindow: window.Window) => void): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined
+    if (!context) return
+    window.getLastWindow(context).then(mainWindow => { action(mainWindow) }).catch(() => {})
+  }
+
+  // 按视频比例固定窗口方向：横向视频横屏，其余竖屏
+  private applyOrientation(): void {
+    const player = this.player
+    if (!player) return
+    const orientation = player.width > player.height ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT
+    this.withMainWindow(mainWindow => {
+      if (!this.closed) mainWindow.setPreferredOrientation(orientation).catch(() => {})
+    })
+  }
+
+  private restoreOrientation(): void {
+    this.withMainWindow(mainWindow => {
+      mainWindow.setPreferredOrientation(window.Orientation.UNSPECIFIED).catch(() => {})
+    })
+  }
+
   private async togglePlayback(): Promise<void> {
+    if (!this.canControl()) return
     try {
       const player = this.player
       if (!player) return
@@ -116,6 +145,7 @@ export struct DyPlayer {
     player?.off('timeUpdate')
     player?.off('error')
     this.releasePlayer(player, file)
+    this.restoreOrientation()
   }
 
   private async releasePlayer(player: media.AVPlayer | undefined, file: fileIo.File | undefined): Promise<void> {
@@ -135,32 +165,7 @@ export struct DyPlayer {
   }
 
   @Builder
-  private controls() {
-    Column() {
-      Slider({ value: Math.min(this.duration, this.adjusting ? this.seekPosition : this.elapsed),
-        min: 0, max: Math.max(1, this.duration), step: 1, style: SliderStyle.OutSet })
-        .width('100%').height(TOUCH_SIZE).trackThickness(3).blockSize({ width: 11, height: 11 })
-        .trackColor(TRACK_BACKGROUND).selectedColor(ACCENT).blockColor(ACCENT)
-        .enabled(this.canControl() && this.duration > 0)
-        .accessibilityText('播放进度').onChange((value, mode) => { this.adjustPosition(value, mode) })
-      Row() {
-        Text(playbackTime(this.adjusting ? this.seekPosition : this.elapsed))
-          .fontSize(META_SIZE).fontColor(PRIMARY_TEXT).layoutWeight(1)
-          .accessibilityDescription('已播放')
-        Button(this.state === 'playing' ? '暂停' : this.state === 'completed' ? '重播' : '播放',
-          { type: ButtonType.Capsule })
-          .height(TOUCH_SIZE).width(84).fontSize(15).fontWeight(FontWeight.Medium)
-          .fontColor(ACCENT_TEXT).backgroundColor(ACCENT).enabled(this.canControl())
-          .onClick(() => { this.togglePlayback() })
-        Text(this.duration > 0 ? playbackTime(this.duration) : '—')
-          .fontSize(META_SIZE).fontColor(SECONDARY_TEXT).layoutWeight(1).textAlign(TextAlign.End)
-          .accessibilityDescription('总时长')
-      }.width('100%')
-    }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH })
-      .padding({ left: 20, right: 20, top: 4, bottom: 12 })
-  }
-
-  build() {
+  private header() {
     Column() {
       Row({ space: PAGE_INSET }) {
         Text(this.title || '视频播放').fontSize(16).fontWeight(FontWeight.Medium).fontColor(PRIMARY_TEXT)
@@ -170,16 +175,51 @@ export struct DyPlayer {
         }.width(TOUCH_SIZE).height(TOUCH_SIZE).padding(0).backgroundColor(SURFACE)
           .accessibilityText('关闭播放').onClick(() => { this.onClose() })
       }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH })
-        .padding({ left: 20, right: PAGE_INSET, top: 4, bottom: 4 })
-      Stack() {
-        XComponent({ id: 'dy-player-surface', type: XComponentType.SURFACE, controller: this.surface })
-          .onLoad(() => { this.load() }).width('100%').height('100%').backgroundColor(STAGE_BACKGROUND)
-        if (this.state === 'idle' || this.state === 'initialized' || this.state === 'prepared') {
-          LoadingProgress().width(28).height(28).color(ACCENT).accessibilityText('正在加载视频')
-        }
-      }.width('100%').layoutWeight(1).backgroundColor(STAGE_BACKGROUND)
-      this.controls()
+        .padding({ left: 20, right: PAGE_INSET, top: 4, bottom: 8 })
+    }.width('100%').linearGradient({ angle: 180, colors: [[SCRIM_SOLID, 0], [SCRIM_CLEAR, 1]] })
+  }
+
+  @Builder
+  private controls() {
+    Column() {
+      Column() {
+        Slider({ value: Math.min(this.duration, this.adjusting ? this.seekPosition : this.elapsed),
+          min: 0, max: Math.max(1, this.duration), step: 1, style: SliderStyle.OutSet })
+          .width('100%').height(TOUCH_SIZE).trackThickness(3).blockSize({ width: 11, height: 11 })
+          .trackColor(TRACK_BACKGROUND).selectedColor(ACCENT).blockColor(ACCENT)
+          .enabled(this.canControl() && this.duration > 0)
+          .accessibilityText('播放进度').onChange((value, mode) => { this.adjustPosition(value, mode) })
+        Row() {
+          Text(playbackTime(this.adjusting ? this.seekPosition : this.elapsed))
+            .fontSize(META_SIZE).fontColor(PRIMARY_TEXT).layoutWeight(1)
+            .accessibilityDescription('已播放')
+          Text(this.duration > 0 ? playbackTime(this.duration) : '—')
+            .fontSize(META_SIZE).fontColor(SECONDARY_TEXT).layoutWeight(1).textAlign(TextAlign.End)
+            .accessibilityDescription('总时长')
+        }.width('100%')
+      }.width('100%').constraintSize({ maxWidth: PAGE_MAX_WIDTH })
+        .padding({ left: 20, right: 20, top: 4, bottom: 12 })
+    }.width('100%').linearGradient({ angle: 180, colors: [[SCRIM_CLEAR, 0], [SCRIM_SOLID, 1]] })
+  }
+
+  build() {
+    Stack() {
+      XComponent({ id: 'dy-player-surface', type: XComponentType.SURFACE, controller: this.surface })
+        .onLoad(() => { this.load() }).width('100%').height('100%')
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      if (this.state === 'idle' || this.state === 'initialized' || this.state === 'prepared') {
+        LoadingProgress().width(28).height(28).color(ACCENT).accessibilityText('正在加载视频')
+      }
+      Column() {
+        this.header()
+        Blank()
+        this.controls()
+      }.width('100%').height('100%')
     }.width('100%').height('100%').backgroundColor(STAGE_BACKGROUND)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+        [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .accessibilityText('视频画面，轻触切换播放或暂停')
+      .onClick(() => { this.togglePlayback() })
   }
 }
