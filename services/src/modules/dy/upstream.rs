@@ -24,8 +24,12 @@ const PACKET_IV: &[u8; 16] = b"bleBrccsf7MZLG29";
 const IMAGE_KEY: &[u8; 16] = b"f5d965df75336270";
 const IMAGE_IV: &[u8; 16] = b"97b60394abc2fbe1";
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(8);
-const DOWNLOAD_MEDIA_TIMEOUT: Duration = Duration::from_secs(27);
+// 上游 CDN 实测只有 200-400KB/s 且波动大；下载分片给足单次时间，避免
+// 8s 超时后从 0 重试反复浪费带宽。
+const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const DOWNLOAD_MEDIA_TIMEOUT: Duration = Duration::from_secs(90);
 const HLS_RETRY_DELAYS: &[u64] = &[100, 200, 300, 450, 600];
+const DOWNLOAD_RETRY_DELAYS: &[u64] = &[500, 1500, 3000];
 const IMAGE_RETRY_DELAYS: &[u64] = &[200];
 const USER_AGENT: &str = "Dart/3.4 (dart:io)";
 
@@ -37,9 +41,18 @@ pub(super) enum MediaTransfer {
 }
 
 impl MediaTransfer {
+    /// 单次媒体拉取的总时间预算（含重试）。
     fn timeout(self) -> Duration {
         match self {
             Self::Download => DOWNLOAD_MEDIA_TIMEOUT,
+            _ => MEDIA_TIMEOUT,
+        }
+    }
+
+    /// 单个 HTTP 请求的限时，覆盖 client 级超时。
+    fn request_timeout(self) -> Duration {
+        match self {
+            Self::Download => DOWNLOAD_REQUEST_TIMEOUT,
             _ => MEDIA_TIMEOUT,
         }
     }
@@ -329,21 +342,21 @@ impl Upstream {
         #[cfg(test)]
         let url = &self.fixture_url(url);
         let cover = matches!(transfer, MediaTransfer::Cover);
-        let (accept, fallback, retries) = if cover {
-            (
+        let (accept, fallback, retries) = match transfer {
+            MediaTransfer::Cover => (
                 "image/webp,image/*,*/*;q=0.8",
                 Error::ThumbnailUpstream,
                 IMAGE_RETRY_DELAYS,
-            )
-        } else {
-            ("*/*", Error::Upstream, HLS_RETRY_DELAYS)
+            ),
+            MediaTransfer::Download => ("*/*", Error::Upstream, DOWNLOAD_RETRY_DELAYS),
+            MediaTransfer::Playback => ("*/*", Error::Upstream, HLS_RETRY_DELAYS),
         };
         let client = self.http.as_ref().ok_or(fallback)?;
         let attempt = || async {
             let response = client
                 .get(url.clone())
                 .header(reqwest::header::ACCEPT, accept)
-                .timeout(MEDIA_TIMEOUT)
+                .timeout(transfer.request_timeout())
                 .send()
                 .await
                 .map_err(MediaReadError::Network)?;
