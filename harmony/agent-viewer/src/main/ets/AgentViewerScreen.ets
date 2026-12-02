@@ -270,6 +270,7 @@ export struct AgentViewerScreen {
   @Prop notice: string = ''
   @Prop connected: boolean = false
   @Prop draftCount: number = 0
+  @Prop showBack: boolean = false
   @Prop connectionStatus: string = 'checking'
   @Prop connectionDetail: string = ''
   @Prop connectionInteractive: boolean = true
@@ -284,6 +285,7 @@ export struct AgentViewerScreen {
   onOpenModel: () => void = () => {}
   onOpenMode: () => void = () => {}
   onOpenDraft: (text: string) => void = () => {}
+  onBack: () => void = () => {}
   onReconnect: () => void = () => {}
   @Prop @Watch('applyComposerSeed') seed: ViewerComposerSeed = { nonce: 0, text: '' }
   readAttachment: (source: string, sessionId?: string) => Promise<ViewerAttachment> =
@@ -663,6 +665,12 @@ export struct AgentViewerScreen {
         ComputerConnection({ status: this.connectionStatus, reconnecting: this.reconnecting, detail: this.connectionDetail,
           compact: true, interactive: this.connectionInteractive && this.isCurrent(id) && !this.preview,
           onReconnect: this.onReconnect })
+        if (this.showBack && this.isCurrent(id)) {
+          Button({ type: ButtonType.Normal }) {
+            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([ACCENT])
+          }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText('返回草稿')
+            .onClick(() => { this.onBack() })
+        }
         if (this.selected(id)?.agentId) {
           AgentAvatar({ name: this.agent(id)?.name ?? this.selected(id)?.agentId ?? '',
             source: this.agent(id)?.icon ?? '', avatarSize: 20 })

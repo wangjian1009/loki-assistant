@@ -8,7 +8,7 @@ import { PAGE_BACKGROUND, SURFACE, BORDER, PRIMARY_TEXT, SECONDARY_TEXT, ACCENT,
   CONTENT_GAP, ERROR_TEXT, PANEL_RADIUS, ComputerConnection } from 'app_ui'
 import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
 import { DraftAttachment, DraftRecord, DraftStore } from '../DraftStore'
-import { AgentShell, AgentShellProject, DraftUploadFile } from 'liblokiworkspace.so'
+import { DraftUploadFile } from 'liblokiworkspace.so'
 
 interface SessionOption {
   id: string
@@ -132,11 +132,15 @@ async function compressAttachmentImage(fd: number): Promise<CompressedImage> {
   throw new Error('图片压缩后仍超过 2 MiB')
 }
 
-@Entry({ routeName: 'DraftComposer', useSharedStorage: true })
 @Component
-struct DraftComposer {
-  @LocalStorageProp('lokiDraftComposerParams') private composerParams: string = ''
-  @StorageLink('lokiDraftComposerForeground') @Watch('foregroundChanged') private foreground: boolean = true
+export struct DraftComposer {
+  composerParams: string = ''
+  onClose: (text?: string) => void = () => {}
+  onCreateSession: (endpointId: string, send: (sessionId: string) => Promise<void>) => boolean = () => false
+  onSentToNewSession: (sessionId: string) => void = () => {}
+  @Prop @Watch('handleBack') backRequest: number = 0
+  @Prop @Watch('foregroundChanged') presented: boolean = true
+  @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @State private text: string = ''
   @State private attachments: AttachmentItem[] = []
   @State private drafts: DraftRecord[] = []
@@ -149,7 +153,9 @@ struct DraftComposer {
   @State private targetSessionTitle: string = ''
   @State private sessions: SessionOption[] = []
   @State private sessionPickerOpen: boolean = false
-  private wantsNewSession: boolean = false
+  private createdSessionId: string = ''
+  private sourceSessionId: string = ''
+  private sourceSessionTitle: string = ''
   @State private deviceStatus: string = 'checking'
   @State private deviceReconnecting: boolean = false
   @State private deviceDetail: string = ''
@@ -169,7 +175,6 @@ struct DraftComposer {
   private host?: AgentViewerHost
   private endpointId: string = ''
   private activeEndpointId: string = ''
-  private visible: boolean = false
   private watching: boolean = false
   private deviceSubscription?: AgentViewerDeviceSubscription
   private deviceWatchVersion: number = 0
@@ -177,6 +182,7 @@ struct DraftComposer {
   async aboutToAppear(): Promise<void> {
     this.host = AppStorage.get<AgentViewerHost>('lokiAgentViewerHost')
     const fromSession = this.readParams()
+    this.foregroundChanged()
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined
     const directory = context?.filesDir
     if (directory) {
@@ -217,6 +223,8 @@ struct DraftComposer {
       }
       if (params.sessionId) this.targetSessionId = params.sessionId
       if (params.sessionTitle) this.targetSessionTitle = params.sessionTitle
+      this.sourceSessionId = this.targetSessionId
+      this.sourceSessionTitle = this.targetSessionTitle
       if (params.editId) this.editId = params.editId
       this.text = params.text || ''
       const fromSession = params.mode === 'session'
@@ -236,13 +244,15 @@ struct DraftComposer {
     this.returnText = false
     this.error = ''
     this.importNotice = ''
-    if (draft.targetSessionId === '__new__') {
-      this.targetSessionId = '__new__'
-      this.targetSessionTitle = '新建会话'
-      this.wantsNewSession = true
-    } else if (draft.targetSessionId) {
-      this.targetSessionId = draft.targetSessionId
-    }
+    this.targetSessionId = draft.targetSessionId || this.sourceSessionId || this.sessions[0]?.id || ''
+    this.createdSessionId = draft.createdSessionId ?? ''
+    this.updateTargetTitle()
+  }
+
+  private updateTargetTitle(): void {
+    this.targetSessionTitle = this.targetSessionId === '__new__' ? '新建会话' :
+      this.sessions.find(session => session.id === this.targetSessionId)?.title ??
+        (this.targetSessionId === this.sourceSessionId ? this.sourceSessionTitle : '目标会话')
   }
 
   private notifyDraftsChanged(): void {
@@ -273,7 +283,8 @@ struct DraftComposer {
         this.sessions = sessions.map((session): SessionOption => ({
           id: session.id, title: session.title || '未命名会话'
         }))
-        if (!this.targetSessionId && !this.wantsNewSession && this.sessions.length > 0) this.selectSession(this.sessions[0])
+        if (!this.targetSessionId && this.sessions.length > 0) this.selectSession(this.sessions[0])
+        else this.updateTargetTitle()
       }, (message: string) => {
         if (version === this.deviceWatchVersion) this.connectionFailed(message)
       })
@@ -297,46 +308,41 @@ struct DraftComposer {
   }
 
   private foregroundChanged(): void {
-    if (this.foreground && this.visible) {
+    if (this.foreground && this.presented) {
       this.watchDevice()
     } else {
-      this.deviceWatchVersion += 1
-      this.deviceSubscription?.cancel()
-      this.deviceSubscription = undefined
-      this.watching = false
-      this.deviceStatus = 'checking'
-      this.deviceReconnecting = false
+      this.stopWatchingDevice()
     }
   }
 
-  onPageShow(): void {
-    this.visible = true
-    this.foregroundChanged()
-  }
-
-  onPageHide(): void {
-    this.visible = false
-    this.foregroundChanged()
+  private stopWatchingDevice(): void {
+    this.deviceWatchVersion += 1
+    this.deviceSubscription?.cancel()
+    this.deviceSubscription = undefined
+    this.watching = false
+    this.deviceStatus = 'checking'
+    this.deviceReconnecting = false
   }
 
   aboutToDisappear(): void {
-    this.onPageHide()
+    this.stopWatchingDevice()
   }
 
-  onBackPress(): boolean {
+  private handleBack(): void {
     if (this.sessionPickerOpen) {
       this.sessionPickerOpen = false
     } else {
       this.handleClose()
     }
-    return true
   }
 
   private saveDraft(): void {
     if (!this.text.trim() && this.attachments.length === 0 && !this.loadedDraft) return
     if (!this.draftStore) throw new Error('草稿目录无效')
     const previous = this.loadedDraft
-    if (previous && previous.text === this.text && previous.attachments.length === this.attachments.length &&
+    if (previous && previous.text === this.text && (previous.targetSessionId ?? '') === this.targetSessionId &&
+      (previous.createdSessionId ?? '') === this.createdSessionId &&
+      previous.attachments.length === this.attachments.length &&
       previous.attachments.every((item: DraftAttachment, index: number): boolean =>
         item.uri === this.attachments[index].uri)) return
     const id = this.ensureDraftId()
@@ -350,6 +356,9 @@ struct DraftComposer {
     if (this.targetSessionId) {
       record.targetSessionId = this.targetSessionId
     }
+    if (this.createdSessionId) {
+      record.createdSessionId = this.createdSessionId
+    }
     this.draftStore.save(record)
     if (this.historyIndex >= 0) {
       this.drafts = this.drafts.map((draft: DraftRecord): DraftRecord => draft.id === id ? record : draft)
@@ -360,97 +369,73 @@ struct DraftComposer {
   }
 
   private async sendMessage(): Promise<void> {
-    const host = this.host
-    if (!this.canSend() || !host) return
-    const creating = this.wantsNewSession
-    this.sending = true
+    if (!this.canSend()) return
     this.error = ''
     try {
-      const shell = await host.openAgentShell()
-      const endpointId = host.selectedEndpointId()
-      if (!endpointId || (this.endpointId && endpointId !== this.endpointId)) throw new Error('电脑未连接')
-      this.endpointId = endpointId
-      if (creating || this.targetSessionId === '__new__') {
-        const sessionId = await this.requestSessionCreation(host, endpointId)
-        if (!sessionId) {
-          this.sending = false
-          return
+      if (this.targetSessionId === '__new__') {
+        if (this.createdSessionId) {
+          await this.sendToNewSession(this.createdSessionId)
+        } else {
+          this.saveDraft()
+          if (!this.onCreateSession(this.endpointId, (id: string): Promise<void> => this.sendToNewSession(id))) {
+            this.error = '电脑未连接，无法创建会话'
+          }
         }
+      } else {
+        await this.deliverDraft(this.targetSessionId)
+        this.onClose(this.returnText || this.clearSourceText ? '' : undefined)
       }
+    } catch (error) {
+      this.error = error instanceof Error ? error.message : '发送失败，请重试'
+    }
+  }
+
+  private async sendToNewSession(sessionId: string): Promise<void> {
+    this.createdSessionId = sessionId
+    const index = this.historyIndex
+    await this.deliverDraft(sessionId)
+    this.clearSourceText = this.clearSourceText || this.returnText
+    if (this.drafts.length > 0) {
+      this.openDraft(this.drafts[Math.min(Math.max(index, 0), this.drafts.length - 1)])
+    } else {
+      this.loadedDraft = undefined
+      this.editId = ''
+      this.historyIndex = -1
+      this.text = ''
+      this.attachments = []
+      this.returnText = false
+      this.createdSessionId = ''
+      this.targetSessionId = sessionId
+      this.updateTargetTitle()
+      this.importNotice = ''
+    }
+    this.onSentToNewSession(sessionId)
+  }
+
+  private async deliverDraft(sessionId: string): Promise<void> {
+    const host = this.host
+    const endpointId = this.endpointId
+    if (!host || !endpointId || host.selectedEndpointId() !== endpointId) throw new Error('电脑已切换，请重新打开草稿')
+    this.sending = true
+    try {
       this.saveDraft()
+      const shell = await host.openAgentShell()
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const files = this.attachments.map((item: AttachmentItem): DraftUploadFile => ({
         name: item.name,
         path: item.uri.startsWith('/') ? item.uri : new fileUri.FileUri(item.uri).path
       }))
-      await shell.sendDraft(context.cacheDir, endpointId, this.targetSessionId, this.text, files)
-      await this.removeCurrentDraft()
-      if (creating) {
-        await this.goToNewSession(context)
-      } else {
-        await this.closePage(this.returnText || this.clearSourceText ? '' : undefined)
+      await shell.sendDraft(context.cacheDir, endpointId, sessionId, this.text, files)
+      try {
+        await this.removeCurrentDraft()
+      } catch (_) {
+        // 发送已经成功，保留其他草稿，并避免把当前状态当成发送失败。
+        this.drafts = this.drafts.filter(draft => draft.id !== this.editId)
+        try { this.getUIContext().getPromptAction().showToast({ message: '已发送，草稿清理失败' }) }
+        catch (_) { console.error('无法显示草稿清理结果') }
       }
-    } catch (error) {
+    } finally {
       this.sending = false
-      this.error = error instanceof Error ? error.message : '发送失败，请重试'
-    }
-  }
-
-  private async requestSessionCreation(host: AgentViewerHost, endpointId: string): Promise<string | null> {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      const result = await context.startAbilityForResult({
-        bundleName: context.abilityInfo.bundleName,
-        moduleName: "entry",
-        abilityName: "AgentViewerAbility",
-        parameters: { "lokiAgentCreationMode": JSON.stringify({ endpointId: endpointId }) }
-      })
-      const sessionId = result.want?.parameters?.sessionId
-      const sessionTitle = result.want?.parameters?.sessionTitle
-      if (typeof sessionId === 'string' && sessionId) {
-        this.selectSession({ id: sessionId, title: typeof sessionTitle === 'string' ? sessionTitle : '新建会话' })
-        return sessionId
-      }
-    } catch (_) {
-      // 用户取消或其他导航错误，留在当前页面。
-    }
-    return null
-  }
-
-  private async goToNewSession(context: common.UIAbilityContext): Promise<void> {
-    try {
-      await context.startAbility({
-        bundleName: context.abilityInfo.bundleName,
-        moduleName: "entry",
-        abilityName: "AgentViewerAbility",
-        parameters: { sessionId: this.targetSessionId }
-      })
-    } catch (_) {
-      // 导航失败，直接关闭。
-    }
-    await context.terminateSelf()
-  }
-
-  private async createSession(shell: AgentShell, endpointId: string): Promise<string> {
-    const projects = await new Promise<AgentShellProject[]>((resolve, reject) => {
-      shell.listProjects(endpointId, resolve, reject)
-    })
-    const agents = await shell.listAgents(endpointId)
-    if (!projects.length || !agents.length) {
-      throw new Error('没有可用的项目或 Agent')
-    }
-    return new Promise<string>((resolve, reject) => {
-      shell.createSession(endpointId, projects[0].id, agents[0].id, null, resolve, reject)
-    })
-  }
-
-  private async closePage(text?: string): Promise<void> {
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-    try {
-      if (text === undefined) await context.terminateSelf()
-      else await context.terminateSelfWithResult({ resultCode: 0, want: { parameters: { draftText: text } } })
-    } catch (_) {
-      this.error = '无法关闭草稿编辑器'
     }
   }
 
@@ -471,10 +456,10 @@ struct DraftComposer {
     try {
       if (this.returnText && this.attachments.length === 0) {
         if (this.editId) await this.removeCurrentDraft()
-        await this.closePage(this.text)
+        this.onClose(this.text)
       } else {
         this.saveDraft()
-        await this.closePage(this.returnText || this.clearSourceText ? '' : undefined)
+        this.onClose(this.returnText || this.clearSourceText ? '' : undefined)
       }
     } catch (_) {
       this.error = '保存草稿失败，请重试'
@@ -484,6 +469,7 @@ struct DraftComposer {
   }
 
   private switchHistory(index: number): void {
+    if (this.busy()) return
     const draft = this.drafts[index]
     if (!draft || index === this.historyIndex) return
     try {
@@ -506,7 +492,7 @@ struct DraftComposer {
       if (this.drafts.length > 0) {
         this.openDraft(this.drafts[Math.min(Math.max(0, currentIndex), this.drafts.length - 1)])
       } else {
-        await this.closePage(this.clearSourceText ? '' : undefined)
+        this.onClose(this.clearSourceText ? '' : undefined)
       }
     } catch (_) {
       this.error = '删除草稿失败，请重试'
@@ -519,14 +505,15 @@ struct DraftComposer {
     this.targetSessionId = session.id
     this.targetSessionTitle = session.title
     this.sessionPickerOpen = false
-    this.wantsNewSession = false
+    this.createdSessionId = ''
   }
 
   private newSession(): void {
+    if (this.targetSessionId !== '__new__') this.createdSessionId = ''
     this.targetSessionId = '__new__'
     this.targetSessionTitle = '新建会话'
     this.sessionPickerOpen = false
-    this.wantsNewSession = true
+    if (this.canSend()) void this.sendMessage()
   }
 
   private busy(): boolean {

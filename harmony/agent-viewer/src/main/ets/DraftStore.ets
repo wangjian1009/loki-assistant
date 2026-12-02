@@ -14,6 +14,7 @@ export interface DraftRecord {
   createdAt: number
   updatedAt: number
   targetSessionId?: string
+  createdSessionId?: string
 }
 
 interface StoredFile { drafts: DraftRecord[] }

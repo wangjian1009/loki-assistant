@@ -10,6 +10,7 @@ import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession,
   ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
 import { DraftStore } from '../DraftStore'
+import { DraftComposer } from './DraftComposer'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
   ComputerConnection, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE, PopupMenu } from 'app_ui'
 
@@ -25,6 +26,13 @@ const RECENT_PROJECT_COUNT: number = 5
 
 interface ConversationNotice {
   text: string
+}
+
+interface DraftComposerPage {
+  id: number
+  params: string
+  endpointId: string
+  sessionId: string
 }
 
 function viewerPermission(permission: AgentShellPermission | null): ViewerPermission | null {
@@ -46,7 +54,10 @@ struct AgentViewer {
   @StorageLink('lokiAgentViewerForeground') @Watch('foregroundChanged') private foreground: boolean = true
   @StorageLink('lokiAgentSessionRequest') @Watch('applySessionRequest') private sessionRequest: string = ''
   @StorageLink('lokiDraftsRevision') @Watch('refreshDraftCount') private draftsRevision: number = 0
-  @StorageLink('lokiAgentCreationMode') @Watch('onCreationModeRequested') private creationMode: string = ''
+  @StorageLink('lokiAgentShareRequests') @Watch('openSharedDraft') private shareRequests: string[] = []
+  @State private draftPages: DraftComposerPage[] = []
+  @State private draftBackRequest: number = 0
+  @State private showingDraftSession: boolean = false
   @State private draftCount: number = 0
   @State private composerSeed: ViewerComposerSeed = { nonce: 0, text: '' }
   @State private sessions: RemoteViewerSession[] = []
@@ -93,7 +104,8 @@ struct AgentViewer {
   private creationVersion: number = 0
   private historyVersion: number = 0
   private historyRequested: boolean = false
-  private returningCreationResult: boolean = false
+  private creationDraftSend?: (sessionId: string) => Promise<void>
+  @State private creationDraftSessionId: string = ''
   private readonly creationScroller: Scroller = new Scroller()
   private pendingSessionId: string = ''
   private visible: boolean = false
@@ -107,7 +119,7 @@ struct AgentViewer {
   private readonly conversations: Map<string, ConversationSubscription> = new Map()
   private latestConversationViews: ViewerSessionPreview[] = []
   private nextRevision: number = 0
-  private openingComposer: boolean = false
+  private draftPageVersion: number = 0
 
   private deviceOnline(): boolean { return this.deviceStatus === 'online' }
 
@@ -117,6 +129,7 @@ struct AgentViewer {
     this.applySessionRequest()
     this.refreshDraftCount()
     this.foregroundChanged()
+    this.openSharedDraft()
   }
 
   private applySessionRequest(): void {
@@ -136,16 +149,14 @@ struct AgentViewer {
     }
   }
 
-  private onCreationModeRequested(): void {
-    if (!this.creationMode) return
-    const requested = this.creationMode
-    this.creationMode = ''
-    if (!this.deviceOnline()) {
-      this.notice = { text: '电脑未连接，无法创建会话' }
-      return
-    }
-    this.returningCreationResult = true
-    this.openSessionCreation()
+  private openSharedDraft(): void {
+    if (!this.visible || this.draftPages.length || this.creating || !this.shareRequests.length) return
+    const params = this.shareRequests[0]
+    if (this.creationOpen) this.closeSessionCreation()
+    this.resetModelPicker()
+    this.resetModePicker()
+    this.openDraftPage(params)
+    this.shareRequests = this.shareRequests.slice(1)
   }
 
   private refreshDraftCount(): void {
@@ -175,9 +186,19 @@ struct AgentViewer {
       this.backInCreation()
       return true
     }
-    if (!this.attachmentPreview) return false
-    this.attachmentPreview = null
-    return true
+    if (this.attachmentPreview) {
+      this.attachmentPreview = null
+      return true
+    }
+    if (this.showingDraftSession) {
+      this.backToDraft()
+      return true
+    }
+    if (this.draftPages.length) {
+      this.draftBackRequest += 1
+      return true
+    }
+    return false
   }
 
   aboutToDisappear(): void {
@@ -319,25 +340,28 @@ struct AgentViewer {
     this.applyConfirmedModel()
     this.applyConfirmedMode()
     this.conversations.forEach((subscription, id) => {
-      if (!live.has(id)) {
+      if (!live.has(id) && id !== this.pendingSessionId) {
         subscription.cancel()
         this.conversations.delete(id)
       }
     })
-    if (this.latestConversationViews.some(view => !live.has(view.sessionId))) {
-      this.latestConversationViews = this.latestConversationViews.filter(view => live.has(view.sessionId))
+    if (this.latestConversationViews.some(view => !live.has(view.sessionId) && view.sessionId !== this.pendingSessionId)) {
+      this.latestConversationViews = this.latestConversationViews.filter(view =>
+        live.has(view.sessionId) || view.sessionId === this.pendingSessionId)
     }
-    if (this.sessions.length === 0) {
+    if (this.pendingSessionId && live.has(this.pendingSessionId)) {
+      const id = this.pendingSessionId
+      this.pendingSessionId = ''
+      this.select(id)
+    } else if (this.showingDraftSession && this.pendingSessionId === this.selected && this.selected) {
+      return
+    } else if (this.sessions.length === 0) {
       if (this.selected) this.conversationKey += 1
       this.selected = ''
       this.resetModelPicker()
       this.resetModePicker()
       this.restoreMetadata()
       this.notice = { text: '电脑上暂无打开的会话' }
-    } else if (this.pendingSessionId && this.sessions.some(session => session.id === this.pendingSessionId)) {
-      const id = this.pendingSessionId
-      this.pendingSessionId = ''
-      this.select(id)
     } else if (!this.sessions.some(session => session.id === this.selected)) {
       const first = this.sessions.find(session => session.phase === 'running' || session.phase === 'waiting_input')
         ?? this.sessions[0]
@@ -579,35 +603,27 @@ struct AgentViewer {
     this.creationVersion += 1
     this.creationOpen = false
     this.creating = false
-    if (this.returningCreationResult) {
-      this.returningCreationResult = false
-      this.terminateWithCancellation()
-    }
-  }
-
-  private terminateWithCancellation(): void {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      context.terminateSelfWithResult({ resultCode: 1, want: { parameters: {} } })
-    } catch (_) {
-      // 终止失败时保持当前页面。
-    }
+    this.creationDraftSend = undefined
+    this.creationDraftSessionId = ''
   }
 
   private backInCreation(): void {
     if (this.creating) return
     this.creationError = ''
-    if (this.creationStep === 3) {
+    if (this.creationDraftSessionId) {
+      this.closeSessionCreation()
+    } else if (this.creationStep === 3) {
       this.creationStep = 2
     } else if (this.creationStep === 2) {
       this.creationStep = 1
     } else {
       this.closeSessionCreation()
+      this.openSharedDraft()
     }
   }
 
   private editCreationStep(step: CreationStep): void {
-    if (this.creating || step >= this.creationStep) return
+    if (this.creating || this.creationDraftSessionId || step >= this.creationStep) return
     this.creationError = ''
     this.creationStep = step
   }
@@ -688,47 +704,42 @@ struct AgentViewer {
     }
   }
 
-  private createSession(historyId: string | null): void {
+  private async createSession(historyId: string | null): Promise<void> {
     const shell = this.shell
     const project = this.projects[this.projectIndex]
     const agent = this.creationAgents[this.agentIndex]
     if (!shell || !project || !agent || !this.deviceOnline() || this.creating) return
     const version = this.creationVersion
-    const returning = this.returningCreationResult
+    const endpointId = this.endpointId
+    const send = this.creationDraftSend
     this.creating = true
     this.creationError = ''
     try {
-      shell.createSession(this.endpointId, project.id, agent.id, historyId, (id: string) => {
-        if (version !== this.creationVersion) return
-        this.closeSessionCreation()
-        if (returning) {
-          this.returnSessionResult(id)
-        } else if (this.sessions.some(session => session.id === id)) {
-          this.pendingSessionId = ''
-          this.select(id)
-        } else {
-          this.pendingSessionId = id
-        }
-      }, (error: ResponsError) => {
-        if (version !== this.creationVersion) return
-        this.creating = false
-        this.creationError = error.outcome === 'unknown' ? '操作结果未知，请先在会话列表中确认' : error.message
+      const id = this.creationDraftSessionId || await new Promise<string>((resolve, reject) => {
+        shell.createSession(endpointId, project.id, agent.id, historyId, resolve, (error: ResponsError) => {
+          reject(new Error(error.outcome === 'unknown' ? '操作结果未知，请先在会话列表中确认' : error.message))
+        })
       })
-    } catch (_) {
-      this.creating = false
-      this.creationError = historyId ? '无法提交恢复请求' : '无法提交创建请求'
-    }
-  }
-
-  private async returnSessionResult(sessionId: string): Promise<void> {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      await context.terminateSelfWithResult({
-        resultCode: 0,
-        want: { parameters: { sessionId: sessionId, sessionTitle: '新建会话' } }
-      })
-    } catch (_) {
-      this.select(sessionId)
+      if (version !== this.creationVersion) return
+      if (send) {
+        this.creationDraftSessionId = id
+        await send(id)
+        return
+      }
+      this.closeSessionCreation()
+      if (this.sessions.some(session => session.id === id)) {
+        this.pendingSessionId = ''
+        this.select(id)
+      } else {
+        this.pendingSessionId = id
+      }
+      this.openSharedDraft()
+    } catch (error) {
+      if (version === this.creationVersion) {
+        this.creationError = error instanceof Error ? error.message : '无法开启会话'
+      }
+    } finally {
+      if (version === this.creationVersion) this.creating = false
     }
   }
 
@@ -1006,6 +1017,10 @@ struct AgentViewer {
   }
 
   private creationActionLabel(): string {
+    if (this.creationDraftSend) {
+      if (this.creationDraftSessionId) return this.creating ? '发送中…' : '重试发送'
+      return this.creating ? '正在开启会话…' : this.selectedHistoryId === null ? '创建并发送' : '恢复并发送'
+    }
     if (this.selectedHistoryId === null) {
       return this.creating ? '正在创建…' : '开启会话'
     }
@@ -1132,36 +1147,53 @@ struct AgentViewer {
     AppPage({ title: '模式', onBack: () => { this.closeModePicker() }, titleLeading: () => { this.connectionAction() },
       content: () => { this.modePickerContent() } })
   }
-  private async openDraftComposer(seed: string): Promise<void> {
-    if (this.openingComposer) return
-    this.openingComposer = true
-    const endpoint = this.endpointId
-    const sessionId = this.selected
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      const session: RemoteViewerSession | undefined = this.sessions.find((s: RemoteViewerSession): boolean => s.id === this.selected)
-      const params: Record<string, string> = {
-        "mode": "session",
-        "endpointId": endpoint,
-        "sessionId": sessionId,
-        "sessionTitle": session ? session.title : "",
-        "text": seed
-      }
-      const result = await context.startAbilityForResult({
-        bundleName: context.abilityInfo.bundleName,
-        moduleName: "entry",
-        abilityName: "DraftComposerAbility",
-        parameters: { "lokiDraftComposerParams": JSON.stringify(params) }
-      })
-      const text = result.want?.parameters?.draftText
-      if (typeof text === 'string' && this.endpointId === endpoint && this.selected === sessionId) {
-        this.composerSeed = { nonce: this.composerSeed.nonce + 1, text: text }
-      }
-    } catch (_) {
-      console.error('打开草稿失败')
-    } finally {
-      this.openingComposer = false
-      this.refreshDraftCount()
+  private openDraftComposer(seed: string): void {
+    if (this.draftPages.length) return
+    const session = this.sessions.find(item => item.id === this.selected)
+    this.openDraftPage(JSON.stringify({
+      'mode': 'session', 'endpointId': this.endpointId, 'sessionId': this.selected,
+      'sessionTitle': session?.title ?? '', 'text': seed
+    } as Record<string, string>))
+  }
+
+  private openDraftPage(params: string): void {
+    this.getUIContext().getFocusController().clearFocus()
+    this.attachmentPreview = null
+    const page: DraftComposerPage = { id: ++this.draftPageVersion, params,
+      endpointId: this.endpointId, sessionId: this.selected }
+    this.draftPages = [page]
+  }
+
+  private closeDraftPage(page: DraftComposerPage, text?: string): void {
+    if (text !== undefined && page.endpointId === this.endpointId && page.sessionId === this.selected) {
+      this.composerSeed = { nonce: this.composerSeed.nonce + 1, text }
+    }
+    this.draftPages = []
+    this.refreshDraftCount()
+    this.openSharedDraft()
+  }
+
+  private createSessionForDraft(endpointId: string, send: (id: string) => Promise<void>): boolean {
+    if (!this.shell || !this.deviceOnline() || this.endpointId !== endpointId) return false
+    this.creationDraftSend = send
+    void this.openSessionCreation()
+    return true
+  }
+
+  private showDraftSession(sessionId: string): void {
+    if (this.creationOpen) this.closeSessionCreation()
+    this.pendingSessionId = this.sessions.some(session => session.id === sessionId) ? '' : sessionId
+    this.select(sessionId)
+    this.showingDraftSession = true
+  }
+
+  private backToDraft(): void {
+    this.getUIContext().getFocusController().clearFocus()
+    this.showingDraftSession = false
+    this.pendingSessionId = ''
+    const page = this.draftPages[0]
+    if (page && page.endpointId === this.endpointId && this.sessions.some(session => session.id === page.sessionId)) {
+      this.select(page.sessionId)
     }
   }
 
@@ -1277,7 +1309,9 @@ struct AgentViewer {
         .width('100%').height('100%').backgroundColor(PAGE_BACKGROUND)
         .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .hitTestBehavior(HitTestMode.None)
-      AgentViewerScreen({ title: $r('app.string.agent_viewer_title'), sessionId: this.selected,
+      AgentViewerScreen({ title: this.showingDraftSession ? '新建会话' : $r('app.string.agent_viewer_title'),
+        sessionId: this.selected, showBack: this.showingDraftSession,
+        onBack: () => { this.backToDraft() },
         sessions: this.sessions, agents: this.agents, conversations: this.conversationViews,
         commandState: this.commandState(),
         notice: this.notice.text,
@@ -1302,7 +1336,17 @@ struct AgentViewer {
         draftCount: this.draftCount,
         onOpenDraft: (text: string): void => { this.openDraftComposer(text) },
         readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session) })
-        .visibility(this.creationOpen || this.modelPickerOpen || this.modePickerOpen ? Visibility.None : Visibility.Visible)
+        .visibility(this.creationOpen || this.modelPickerOpen || this.modePickerOpen ||
+          (this.draftPages.length > 0 && !this.showingDraftSession) ? Visibility.None : Visibility.Visible)
+      ForEach(this.draftPages, (page: DraftComposerPage) => {
+        DraftComposer({ composerParams: page.params, backRequest: this.draftBackRequest,
+          presented: !this.creationOpen && !this.showingDraftSession,
+          onClose: (text?: string): void => { this.closeDraftPage(page, text) },
+          onCreateSession: (endpointId: string, send: (id: string) => Promise<void>): boolean =>
+            this.createSessionForDraft(endpointId, send),
+          onSentToNewSession: (id: string): void => { this.showDraftSession(id) } })
+          .visibility(this.creationOpen || this.showingDraftSession ? Visibility.None : Visibility.Visible)
+      }, (page: DraftComposerPage): string => page.id.toString())
       if (this.creationOpen) {
         this.creationPage()
       } else if (this.modelPickerOpen) {

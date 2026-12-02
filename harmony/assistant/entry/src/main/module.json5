@@ -96,28 +96,6 @@
         "startWindowIcon": "$media:agent_viewer_icon",
         "startWindowBackground": "$color:logical_app_start_background",
         "exported": true,
-        "removeMissionAfterTerminate": true
-      },
-      {
-        "name": "DyAbility",
-        "srcEntry": "./ets/entryability/DyAbility.ets",
-        "launchType": "singleton",
-        "label": "$string:dy_title",
-        "icon": "$media:app_icon",
-        "startWindowIcon": "$media:app_icon",
-        "startWindowBackground": "$color:start_window_background",
-        "exported": false,
-        "removeMissionAfterTerminate": true
-      },
-      {
-        "name": "DraftComposerAbility",
-        "srcEntry": "./ets/entryability/DraftComposerAbility.ets",
-        "launchType": "standard",
-        "label": "$string:agent_shell_share_title",
-        "icon": "$media:agent_viewer_icon",
-        "startWindowIcon": "$media:agent_viewer_icon",
-        "startWindowBackground": "$color:start_window_background",
-        "exported": true,
         "removeMissionAfterTerminate": true,
         "skills": [
           {
@@ -135,6 +113,17 @@
             ]
           }
         ]
+      },
+      {
+        "name": "DyAbility",
+        "srcEntry": "./ets/entryability/DyAbility.ets",
+        "launchType": "singleton",
+        "label": "$string:dy_title",
+        "icon": "$media:app_icon",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": false,
+        "removeMissionAfterTerminate": true
       }
     ]
   }
