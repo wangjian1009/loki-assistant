@@ -1,6 +1,7 @@
 #[cfg(target_env = "ohos")]
 use crate::agent_conversations::ConversationSubscriptions;
 use crate::{
+    actor::Actor,
     health::Health,
     network::{
         AutoBinding, BindingState, DeviceConnection, InvalidRequestReason, Network, ResponsError,
@@ -26,13 +27,10 @@ use serde_json::json;
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::watch};
 
 pub struct WorkspaceOptions {
     pub directory: PathBuf,
@@ -104,23 +102,110 @@ pub struct Workspace {
     health: Health,
     dy_library: OnceLock<DyLibrary>,
     dy_directory: PathBuf,
-    xbloom: Mutex<Option<Arc<Xbloom>>>,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
-    storage: Mutex<(PathBuf, storage::Store)>,
-    runtime: Mutex<Option<Runtime>>,
+    storage: Actor<WorkspaceStorage>,
+    lifecycle: Actor<WorkspaceLifecycle>,
     executor: tokio::runtime::Handle,
-    stopping: AtomicBool,
-    stop_gate: tokio::sync::Mutex<()>,
-    stop_executor: Mutex<()>,
-    http: Mutex<Option<HttpServer>>,
-    http_routes: Arc<HttpRoutes>,
 }
+
+struct WorkspaceStorage {
+    path: PathBuf,
+    store: storage::Store,
+    xbloom: Option<Arc<Xbloom>>,
+}
+
+struct WorkspaceLifecycle {
+    network: Arc<Network>,
+    runtime: Option<Runtime>,
+    http: Option<HttpServer>,
+    routes: Arc<HttpRoutes>,
+    stopping: bool,
+    stopped: Option<watch::Receiver<()>>,
+    shutdown: Option<watch::Receiver<()>>,
+}
+
+impl WorkspaceLifecycle {
+    fn begin_stop(&mut self) {
+        if !self.stopping {
+            self.stopping = true;
+            self.routes.clear();
+            if let Some(server) = &mut self.http {
+                server.begin_stop();
+            }
+        }
+    }
+
+    fn stop(&mut self) -> watch::Receiver<()> {
+        self.begin_stop();
+        self.stopped
+            .get_or_insert_with(|| {
+                let (done, finished) = watch::channel(());
+                let http = self.http.take();
+                let network = self.network.clone();
+                self.runtime
+                    .as_ref()
+                    .expect("工作空间尚未释放")
+                    .spawn(async move {
+                        if let Some(server) = http {
+                            server.stop().await;
+                        }
+                        network.shutdown().await;
+                        drop(done);
+                    });
+                finished
+            })
+            .clone()
+    }
+
+    fn shutdown(&mut self) -> watch::Receiver<()> {
+        let mut stopped = self.stop();
+        self.shutdown
+            .get_or_insert_with(|| {
+                let (done, finished) = watch::channel(());
+                let runtime = self.runtime.take().expect("工作空间尚未释放");
+                // 等待运行时退出时，状态线程仍可处理回调发来的请求。
+                std::thread::spawn(move || {
+                    runtime.block_on(stopped.changed()).ok();
+                    runtime.shutdown_timeout(Duration::from_secs(2));
+                    drop(done);
+                });
+                finished
+            })
+            .clone()
+    }
+}
+
+impl Drop for WorkspaceLifecycle {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            let http = self.http.take();
+            runtime.block_on(async {
+                self.network.begin_shutdown();
+                if let Some(server) = http {
+                    server.stop().await;
+                }
+                self.network.shutdown().await;
+            });
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
 impl Workspace {
     /// 初始化只读取本机存储，不连接预设服务器；统一持有执行环境。
     pub fn open(options: WorkspaceOptions) -> Result<Self, String> {
         let path = options.directory.join("devices.json");
         let store = storage::load(&path)?;
+        let storage = Actor::start(
+            "loki-workspace-storage",
+            WorkspaceStorage {
+                path,
+                store,
+                xbloom: None,
+            },
+        )
+        .map_err(|_| "无法启动工作空间")?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -130,40 +215,49 @@ impl Workspace {
             let _enter = runtime.enter();
             Arc::new(Network::new())
         };
-        let proxy = ServiceProxy::new(network.clone(), runtime.handle().clone());
+        let executor = runtime.handle().clone();
+        let proxy = ServiceProxy::new(network.clone(), executor.clone());
+        #[cfg(target_env = "ohos")]
+        let agent_conversations = Arc::new(ConversationSubscriptions::new(
+            proxy.clone(),
+            executor.clone(),
+        )?);
+        let lifecycle = Actor::start(
+            "loki-workspace-lifecycle",
+            WorkspaceLifecycle {
+                network: network.clone(),
+                runtime: Some(runtime),
+                http: None,
+                routes: Arc::new(HttpRoutes::default()),
+                stopping: false,
+                stopped: None,
+                shutdown: None,
+            },
+        )
+        .map_err(|_| "无法启动工作空间")?;
         let mail = Mail::new(proxy.clone());
         Ok(Self {
             #[cfg(target_env = "ohos")]
-            agent_conversations: Arc::new(ConversationSubscriptions::new(
-                proxy.clone(),
-                runtime.handle().clone(),
-            )),
+            agent_conversations,
             network,
             proxy,
             mail,
             health: Health::new(options.directory.join("health-cache.db")),
             dy_library: OnceLock::new(),
             dy_directory: options.directory.join("dy"),
-            xbloom: Mutex::new(None),
-            storage: Mutex::new((path, store)),
-            executor: runtime.handle().clone(),
-            runtime: Mutex::new(Some(runtime)),
-            stopping: AtomicBool::new(false),
-            stop_gate: tokio::sync::Mutex::new(()),
-            stop_executor: Mutex::new(()),
-            http: Mutex::new(None),
-            http_routes: Arc::new(HttpRoutes::default()),
+            storage,
+            lifecycle,
+            executor,
         })
     }
     pub fn network(&self) -> Arc<Network> {
         self.network.clone()
     }
     pub fn load_state(&self) -> ApplicationData {
-        let store = self.storage.lock().unwrap();
-        ApplicationData {
-            state: store.1.application.clone(),
-            endpoint_id: store.1.endpoint_id.clone(),
-        }
+        self.storage.call(|state| ApplicationData {
+            state: state.store.application.clone(),
+            endpoint_id: state.store.endpoint_id.clone(),
+        })
     }
 
     pub fn save_state(&self, state: serde_json::Map<String, Value>) -> Result<(), String> {
@@ -173,22 +267,19 @@ impl Workspace {
         {
             return Err("应用数据格式无效".into());
         }
-        let mut store = self.storage.lock().unwrap();
-        let mut candidate = store.1.clone();
-        candidate.application = state;
-        storage::save(&store.0, &candidate)?;
-        store.1 = candidate;
-        Ok(())
+        self.storage.call(move |owner| {
+            let mut candidate = owner.store.clone();
+            candidate.application = state;
+            storage::save(&owner.path, &candidate)?;
+            owner.store = candidate;
+            Ok(())
+        })
     }
 
     pub fn set_service(&self, config: ServiceConfiguration) -> Result<(), ResponsError> {
         let key = self
             .storage
-            .lock()
-            .unwrap()
-            .1
-            .secret_key
-            .parse()
+            .call(|owner| owner.store.secret_key.parse())
             .map_err(|_| InvalidRequestReason::InvalidService)?;
         let id = config
             .endpoint_id
@@ -226,16 +317,19 @@ impl Workspace {
     }
 
     pub fn xbloom(&self, directory: PathBuf) -> Result<Arc<Xbloom>, String> {
-        let mut module = self.xbloom.lock().unwrap();
-        if let Some(xbloom) = module.as_ref() {
-            if xbloom.directory() != directory {
-                return Err("xBloom 模块已使用另一个本地目录".into());
+        let proxy = self.proxy.clone();
+        let executor = self.executor.clone();
+        self.storage.call(move |state| {
+            if let Some(xbloom) = &state.xbloom {
+                if xbloom.directory() != directory {
+                    return Err("xBloom 模块已使用另一个本地目录".into());
+                }
+                return Ok(xbloom.clone());
             }
-            return Ok(xbloom.clone());
-        }
-        let xbloom = Arc::new(Xbloom::new(self.proxy.clone(), directory));
-        *module = Some(xbloom.clone());
-        Ok(xbloom)
+            let xbloom = Arc::new(Xbloom::new(proxy, directory, &executor)?);
+            state.xbloom = Some(xbloom.clone());
+            Ok(xbloom)
+        })
     }
 
     pub fn mail(&self) -> Mail {
@@ -287,77 +381,75 @@ impl Workspace {
         methods: &[String],
         dispatch: Box<HttpDispatch>,
     ) -> Result<(), String> {
-        let _server = self.http.lock().unwrap();
-        if self.stopping.load(Ordering::SeqCst) {
-            return Err("工作空间已停止".into());
-        }
-        self.http_routes.register(path, methods, dispatch)
+        let path = path.to_owned();
+        let methods = methods.to_vec();
+        self.lifecycle.call(move |state| {
+            if state.stopping {
+                return Err("工作空间已停止".into());
+            }
+            state.routes.register(&path, &methods, dispatch)
+        })
     }
 
     /// 使用当前工作空间的 Network 监听设备回环地址，端口 0 由系统分配。
     pub fn start_http_server(&self, port: u16) -> Result<SocketAddr, String> {
-        let _guard = self.stop_executor.lock().unwrap();
-        let mut server = self.http.lock().unwrap();
-        if self.stopping.load(Ordering::SeqCst) {
-            return Err("工作空间已停止".into());
-        }
-        if let Some(active) = server.as_ref().filter(|server| server.is_running()) {
-            return Ok(active.address);
-        }
-        let started = HttpServer::start(
-            &self.executor,
-            self.network(),
-            port,
-            self.http_routes.clone(),
-        )
-        .map_err(|error| format!("无法启动调试 HTTP 服务：{error}"))?;
-        let address = started.address;
-        *server = Some(started);
-        Ok(address)
+        self.lifecycle.call(move |state| {
+            if state.stopping {
+                return Err("工作空间已停止".into());
+            }
+            if let Some(active) = state.http.as_ref().filter(|server| server.is_running()) {
+                return Ok(active.address);
+            }
+            let started = HttpServer::start(
+                state.runtime.as_ref().expect("工作空间正在运行").handle(),
+                state.network.clone(),
+                port,
+                state.routes.clone(),
+            )
+            .map_err(|error| format!("无法启动调试 HTTP 服务：{error}"))?;
+            let address = started.address;
+            state.http = Some(started);
+            Ok(address)
+        })
     }
 
     pub fn respond_http(&self, id: u64, status: u16, body: &str) {
-        if let Some(server) = self.http.lock().unwrap().as_ref() {
-            server.respond(id, status, body);
-        }
+        let body = body.to_owned();
+        self.lifecycle.call(move |state| {
+            if let Some(server) = &state.http {
+                server.respond(id, status, &body);
+            }
+        });
     }
 
     pub async fn stop_http_server(&self) {
-        let server = self.http.lock().unwrap().take();
-        if let Some(server) = server {
+        if let Some(server) = self.lifecycle.call(|state| state.http.take()) {
             server.stop().await;
         }
     }
+
     /// 停止新操作并主动取消当前目标的所有请求。
     pub fn begin_stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        self.network.begin_shutdown();
         #[cfg(target_env = "ohos")]
         self.agent_conversations.close();
-        self.network.begin_shutdown();
-        let mut http = self.http.lock().unwrap();
-        self.http_routes.clear();
-        if let Some(server) = http.as_mut() {
-            server.begin_stop();
-        }
+        self.lifecycle.call(WorkspaceLifecycle::begin_stop);
     }
+
     pub async fn stop(&self) {
-        let _stop = self.stop_gate.lock().await;
         self.begin_stop();
-        self.stop_http_server().await;
-        self.network.shutdown().await;
+        let mut stopped = self.lifecycle.call(WorkspaceLifecycle::stop);
+        let _ = stopped.changed().await;
     }
+
     pub async fn close(&self) {
         self.stop().await;
     }
+
     pub fn shutdown(&self) {
         self.begin_stop();
-        let _guard = self.stop_executor.lock().unwrap();
-        if self.runtime.lock().unwrap().is_some() {
-            self.executor.block_on(self.stop());
-            if let Some(runtime) = self.runtime.lock().unwrap().take() {
-                runtime.shutdown_timeout(Duration::from_secs(2));
-            }
-        }
+        let mut finished = self.lifecycle.call(WorkspaceLifecycle::shutdown);
+        let _ = self.executor.block_on(finished.changed());
     }
 
     #[cfg(not(target_env = "ohos"))]
@@ -370,7 +462,7 @@ impl Workspace {
             self.executor.block_on(self.stop_http_server());
             return json!({"ok":true});
         }
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.lifecycle.call(|state| state.stopping) {
             return failure(crate::error::CancelledReason::NetworkClosed.into());
         }
         match operation {
@@ -421,14 +513,5 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         #[cfg(target_env = "ohos")]
         self.agent_conversations.close();
-        self.http.get_mut().unwrap().take();
-        if let Some(runtime) = self.runtime.get_mut().unwrap().take() {
-            let network = self.network.clone();
-            // 不在 Tokio 执行线程中阻塞销毁运行时。
-            std::thread::spawn(move || {
-                runtime.block_on(network.shutdown());
-                runtime.shutdown_timeout(std::time::Duration::from_secs(2));
-            });
-        }
     }
 }

@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Weak},
 };
 
 use base64::{Engine as _, engine::general_purpose};
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::{
+    actor::Actor,
     agent_shell::{AgentShell, AgentShellUpload, AgentShellUploadRequest},
     error::Outcome,
     service_proxy::StatusSubscription,
@@ -48,15 +49,19 @@ pub struct CachedAttachment {
     pub mime: String,
 }
 
-#[derive(Default)]
 pub(crate) struct AttachmentCache {
-    state: Mutex<CacheState>,
+    state: Actor<CacheState>,
 }
 
 #[derive(Default)]
 struct CacheState {
     sessions: HashMap<PathBuf, watch::Sender<()>>,
     observer: Option<StatusSubscription>,
+}
+
+enum CacheLookup {
+    Cached(CachedAttachment),
+    Pending(watch::Receiver<()>),
 }
 
 fn key(text: &str) -> String {
@@ -203,35 +208,38 @@ fn cached_attachment(
 }
 
 impl AttachmentCache {
-    fn state(&self) -> MutexGuard<'_, CacheState> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    pub(crate) fn new() -> Result<Self, String> {
+        Actor::start("loki-agent-attachments", CacheState::default())
+            .map(|state| Self { state })
+            .map_err(|_| "无法启动附件缓存任务".into())
     }
 
     fn observe_sessions(
-        self: &Arc<Self>,
         state: &mut CacheState,
+        owner: Weak<Self>,
         shell: &AgentShell,
         cache: PathBuf,
     ) {
         if state.observer.is_none() {
-            let weak = Arc::downgrade(self);
             state.observer = Some(shell.watch_attachment_sessions(move |update| {
-                let Some(cache_state) = weak.upgrade() else {
+                let Some(owner) = owner.upgrade() else {
                     return false;
                 };
                 if let Some((endpoint, ids)) = update {
-                    cache_state.reconcile(&cache, &endpoint, &ids);
+                    let cache = cache.clone();
+                    return owner
+                        .state
+                        .post(move |state| Self::reconcile(state, &cache, &endpoint, &ids));
                 }
                 true
             }));
         }
     }
 
-    fn reconcile(&self, cache: &Path, endpoint: &str, ids: &[String]) {
+    fn reconcile(state: &mut CacheState, cache: &Path, endpoint: &str, ids: &[String]) {
         let endpoint = key(endpoint);
         let device = cache.join(CACHE_DIRECTORY).join(&endpoint);
         let active = ids.iter().map(|id| key(id)).collect::<Vec<_>>();
-        let mut state = self.state();
         state.sessions.retain(|path, _| {
             path.parent() != Some(device.as_path())
                 || path
@@ -255,20 +263,20 @@ impl AttachmentCache {
             .join(CACHE_DIRECTORY)
             .join(key(endpoint))
             .join(key(session));
-        let mut state = self.state();
-        state.sessions.remove(&path);
-        remove_directory(&path);
-        remove_directory(
-            &cache
-                .join(BLOB_DIRECTORY)
-                .join(key(endpoint))
-                .join(key(session)),
-        );
+        let blobs = cache
+            .join(BLOB_DIRECTORY)
+            .join(key(endpoint))
+            .join(key(session));
+        self.state.call(move |state| {
+            state.sessions.remove(&path);
+            remove_directory(&path);
+            remove_directory(&blobs);
+        });
     }
 
     pub(crate) async fn send_draft(
         self: &Arc<Self>,
-        shell: &AgentShell,
+        shell: &Arc<AgentShell>,
         cache: PathBuf,
         endpoint: String,
         session: String,
@@ -330,42 +338,50 @@ impl AttachmentCache {
                     error.to_string()
                 }
             })?;
-        let mut state = self.state();
-        if !uploads.is_empty()
-            && shell.attachment_target().1 == generation
-            && (!was_visible || shell.has_session(generation, &session))
-        {
-            self.observe_sessions(&mut state, shell, cache.clone());
-            let directory = cache
-                .join(CACHE_DIRECTORY)
-                .join(key(&endpoint))
-                .join(key(&session));
-            let blobs = cache
-                .join(BLOB_DIRECTORY)
-                .join(key(&endpoint))
-                .join(key(&session));
-            for (upload, path) in uploads {
-                if let Ok(data) = draft_bytes(&path)
-                    && digest(&data) == upload.sha256
-                {
-                    let _ = store_attachment(
-                        &directory,
-                        &blobs,
-                        upload.source,
-                        upload.name,
-                        upload.mime,
-                        Some(upload.sha256),
-                        &data,
-                    );
-                }
-            }
+        if uploads.is_empty() {
+            return Ok(());
         }
+        let owner = Arc::downgrade(self);
+        let shell = shell.clone();
+        let _ = self
+            .state
+            .request_async(move |state| {
+                if shell.attachment_target().1 == generation
+                    && (!was_visible || shell.has_session(generation, &session))
+                {
+                    Self::observe_sessions(state, owner, &shell, cache.clone());
+                    let directory = cache
+                        .join(CACHE_DIRECTORY)
+                        .join(key(&endpoint))
+                        .join(key(&session));
+                    let blobs = cache
+                        .join(BLOB_DIRECTORY)
+                        .join(key(&endpoint))
+                        .join(key(&session));
+                    for (upload, path) in uploads {
+                        if let Ok(data) = draft_bytes(&path)
+                            && digest(&data) == upload.sha256
+                        {
+                            let _ = store_attachment(
+                                &directory,
+                                &blobs,
+                                upload.source,
+                                upload.name,
+                                upload.mime,
+                                Some(upload.sha256),
+                                &data,
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
         Ok(())
     }
 
     pub(crate) async fn read(
         self: Arc<Self>,
-        shell: &AgentShell,
+        shell: &Arc<AgentShell>,
         cache: PathBuf,
         session: String,
         source: String,
@@ -382,23 +398,41 @@ impl AttachmentCache {
             .join(key(&session));
         let source_key = key(&source);
         let mapping_path = directory.join(format!("{source_key}.json"));
-        let mut closed = {
-            let mut state = self.state();
-            self.observe_sessions(&mut state, shell, cache);
-            if !shell.has_session(generation, &session) {
-                return Err("会话已关闭".into());
-            }
-            if let Some(attachment) =
-                cached_attachment(&directory, &blobs, &mapping_path, &source_key, &source)
-            {
-                return Ok(attachment);
-            }
-            let scope = state
-                .sessions
-                .entry(directory.clone())
-                .or_insert_with(|| watch::channel(()).0);
-            // Receiver 不持有 Sender，移除会话会终止网络请求。
-            scope.subscribe()
+        let owner = Arc::downgrade(&self);
+        let current = shell.clone();
+        let session_id = session.clone();
+        let lookup = (
+            directory.clone(),
+            blobs.clone(),
+            mapping_path.clone(),
+            source_key.clone(),
+            source.clone(),
+        );
+        let lookup = self
+            .state
+            .request_async(move |state| {
+                let (directory, blobs, mapping_path, source_key, source) = lookup;
+                Self::observe_sessions(state, owner, &current, cache);
+                if !current.has_session(generation, &session_id) {
+                    return Err("会话已关闭".to_owned());
+                }
+                if let Some(attachment) =
+                    cached_attachment(&directory, &blobs, &mapping_path, &source_key, &source)
+                {
+                    return Ok(CacheLookup::Cached(attachment));
+                }
+                let scope = state
+                    .sessions
+                    .entry(directory)
+                    .or_insert_with(|| watch::channel(()).0);
+                // Receiver 不持有 Sender，移除会话会终止网络请求。
+                Ok(CacheLookup::Pending(scope.subscribe()))
+            })
+            .await
+            .ok_or_else(|| "附件缓存任务已停止".to_owned())??;
+        let mut closed = match lookup {
+            CacheLookup::Cached(attachment) => return Ok(attachment),
+            CacheLookup::Pending(closed) => closed,
         };
         let attachment = tokio::select! {
             biased;
@@ -434,25 +468,30 @@ impl AttachmentCache {
         {
             return Err("下载附件的摘要与会话引用不一致".into());
         }
-        let _state = self.state();
-        if closed.has_changed().is_err() || !shell.has_session(generation, &session) {
-            return Err("会话已关闭".into());
-        }
-        if let Some(attachment) =
-            cached_attachment(&directory, &blobs, &mapping_path, &source_key, &source)
-        {
-            return Ok(attachment);
-        }
-        store_attachment(
-            &directory,
-            &blobs,
-            source,
-            name,
-            attachment.mime,
-            sha256,
-            &data,
-        )
-        .map_err(|error| error.to_string())
+        let shell = shell.clone();
+        self.state
+            .request_async(move |_| {
+                if closed.has_changed().is_err() || !shell.has_session(generation, &session) {
+                    return Err("会话已关闭".into());
+                }
+                if let Some(attachment) =
+                    cached_attachment(&directory, &blobs, &mapping_path, &source_key, &source)
+                {
+                    return Ok(attachment);
+                }
+                store_attachment(
+                    &directory,
+                    &blobs,
+                    source,
+                    name,
+                    attachment.mime,
+                    sha256,
+                    &data,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .ok_or_else(|| "附件缓存任务已停止".to_owned())?
     }
 }
 

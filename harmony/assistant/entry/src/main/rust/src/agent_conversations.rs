@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -12,6 +12,7 @@ use tokio::{
 };
 
 use crate::{
+    actor::Actor,
     agent_shell::{
         AgentShell, AgentShellBlock, AgentShellConversationEvent, AgentShellConversationUpdate,
         AgentShellSession,
@@ -158,7 +159,7 @@ impl Conversations {
     }
 }
 
-type ConversationScope = Mutex<Option<Conversations>>;
+type ConversationScope = Actor<Option<Conversations>>;
 
 pub(crate) struct ConversationSubscriptions {
     proxy: Arc<ServiceProxy>,
@@ -167,18 +168,23 @@ pub(crate) struct ConversationSubscriptions {
 }
 
 impl ConversationSubscriptions {
-    pub(crate) fn new(proxy: Arc<ServiceProxy>, executor: Handle) -> Self {
-        Self {
+    pub(crate) fn new(proxy: Arc<ServiceProxy>, executor: Handle) -> Result<Self, String> {
+        Ok(Self {
             proxy,
             executor,
-            conversations: Arc::new(Mutex::new(Some(Conversations::default()))),
-        }
+            conversations: Arc::new(
+                Actor::start("loki-conversations", Some(Conversations::default()))
+                    .map_err(|_| "无法启动会话任务")?,
+            ),
+        })
     }
 
-    fn watch_device(&self) -> StatusSubscription {
-        let scope = Arc::downgrade(&self.conversations);
-        let target = Arc::downgrade(&self.proxy);
-        self.proxy.subscribe(
+    fn watch_device(
+        proxy: &Arc<ServiceProxy>,
+        scope: Weak<ConversationScope>,
+    ) -> StatusSubscription {
+        let target = Arc::downgrade(proxy);
+        proxy.subscribe(
             |snapshot| {
                 (
                     snapshot.generation,
@@ -194,18 +200,17 @@ impl ConversationSubscriptions {
                 let (Some(scope), Some(target)) = (scope.upgrade(), target.upgrade()) else {
                     return false;
                 };
-                let mut scope = scope.lock().unwrap();
-                let Some(scope) = scope.as_mut() else {
-                    return false;
-                };
-                if target.snapshot().generation == generation {
-                    scope.select_device(generation);
-                    if let Some(ids) = ids {
-                        scope.retain_sessions(&ids);
+                scope.post(move |scope| {
+                    if let Some(scope) = scope.as_mut()
+                        && target.snapshot().generation == generation
+                    {
+                        scope.select_device(generation);
+                        if let Some(ids) = ids {
+                            scope.retain_sessions(&ids);
+                        }
+                        scope.stop_watching_if_empty();
                     }
-                    scope.stop_watching_if_empty();
-                }
-                true
+                })
             },
         )
     }
@@ -218,35 +223,42 @@ impl ConversationSubscriptions {
         if session.is_empty() || session.chars().any(char::is_control) {
             return Err(InvalidRequestReason::InvalidPath.into());
         }
-        let mut conversations = self.conversations.lock().unwrap();
-        let scope = conversations
-            .as_mut()
-            .ok_or(CancelledReason::UserRequested)?;
-        let generation = self.proxy.snapshot().generation;
-        scope.select_device(generation);
-        scope.status.get_or_insert_with(|| self.watch_device());
-        let entry = scope.entries.entry(session.clone()).or_insert_with(|| {
-            let (publish, view) = watch::channel(ConversationState::default());
-            let owner = Arc::downgrade(&self.conversations);
-            let proxy = self.proxy.clone();
-            let session = session.clone();
-            let channel = view.clone();
-            let task = self.executor.spawn(async move {
-                if monitor(proxy, generation, &session, publish).await
-                    && let Some(owner) = owner.upgrade()
-                    && let Some(scope) = owner.lock().unwrap().as_mut()
-                    && scope
-                        .entries
-                        .get(&session)
-                        .is_some_and(|entry| entry.view.same_channel(&channel))
-                {
-                    scope.entries.remove(&session);
-                    scope.stop_watching_if_empty();
-                }
+        let proxy = self.proxy.clone();
+        let executor = self.executor.clone();
+        let owner = Arc::downgrade(&self.conversations);
+        let mut view = self.conversations.call(move |conversations| {
+            let scope = conversations
+                .as_mut()
+                .ok_or(CancelledReason::UserRequested)?;
+            let generation = proxy.snapshot().generation;
+            scope.select_device(generation);
+            scope
+                .status
+                .get_or_insert_with(|| Self::watch_device(&proxy, owner.clone()));
+            let entry = scope.entries.entry(session.clone()).or_insert_with(|| {
+                let (publish, view) = watch::channel(ConversationState::default());
+                let channel = view.clone();
+                let task = executor.spawn(async move {
+                    if monitor(proxy, generation, &session, publish).await
+                        && let Some(owner) = owner.upgrade()
+                    {
+                        owner.post(move |scope| {
+                            if let Some(scope) = scope.as_mut()
+                                && scope
+                                    .entries
+                                    .get(&session)
+                                    .is_some_and(|entry| entry.view.same_channel(&channel))
+                            {
+                                scope.entries.remove(&session);
+                                scope.stop_watching_if_empty();
+                            }
+                        });
+                    }
+                });
+                ConversationEntry { task, view }
             });
-            ConversationEntry { task, view }
-        });
-        let mut view = entry.view.clone();
+            Ok::<_, CancelledReason>(entry.view.clone())
+        })?;
         Ok(ConversationObserver(self.executor.spawn(async move {
             let mut previous = Vec::new();
             let mut phase = None;
@@ -280,7 +292,9 @@ impl ConversationSubscriptions {
     }
 
     pub(crate) fn close(&self) {
-        self.conversations.lock().unwrap().take();
+        self.conversations.call(|scope| {
+            scope.take();
+        });
     }
 }
 
@@ -546,14 +560,14 @@ mod tests {
             let _live = live;
             std::future::pending::<()>().await;
         });
-        scope
-            .conversations
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .entries
-            .insert(id.to_owned(), ConversationEntry { task, view });
+        let id = id.to_owned();
+        scope.conversations.call(move |state| {
+            state
+                .as_mut()
+                .unwrap()
+                .entries
+                .insert(id, ConversationEntry { task, view });
+        });
         (publish, ended)
     }
 
@@ -562,7 +576,8 @@ mod tests {
         let network = Arc::new(Network::new());
         let executor = Handle::current();
         let scope =
-            ConversationSubscriptions::new(ServiceProxy::new(network, executor.clone()), executor);
+            ConversationSubscriptions::new(ServiceProxy::new(network, executor.clone()), executor)
+                .unwrap();
         let (session_a, cancelled_a) = seed(&scope, "会话 A");
         let (_session_b, cancelled_b) = seed(&scope, "会话 B");
         let observer = scope.observe("会话 A".to_owned(), |_| true).unwrap();
@@ -589,13 +604,9 @@ mod tests {
             .unwrap();
         assert_eq!(message.as_deref(), Some("后台更新"));
 
-        scope
-            .conversations
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .retain_sessions(&["会话 B".into()]);
+        scope.conversations.call(|state| {
+            state.as_mut().unwrap().retain_sessions(&["会话 B".into()]);
+        });
         assert!(
             tokio::time::timeout(Duration::from_secs(1), cancelled_a)
                 .await

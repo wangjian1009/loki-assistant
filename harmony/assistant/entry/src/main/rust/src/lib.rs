@@ -1,3 +1,4 @@
+mod actor;
 pub use loki_service_proxy::{
     agent_shell, daily, error, mail, network, pairing, service_proxy, slack,
 };

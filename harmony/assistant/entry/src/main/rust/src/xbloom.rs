@@ -3,6 +3,7 @@ mod brew_log;
 pub use brew_log::{BrewLog, BrewMethod, BrewNote, NewBrewLog};
 
 use crate::{
+    actor::Actor,
     error::{CancelledReason, NetworkReason, NotConfiguredReason, ResponsError},
     network::ServiceRequest,
     service_proxy::ServiceProxy,
@@ -16,6 +17,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
+};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
 };
 use uuid::Uuid;
 
@@ -230,19 +235,49 @@ impl Snapshot {
 pub struct Xbloom {
     proxy: Arc<ServiceProxy>,
     directory: PathBuf,
-    syncing: tokio::sync::Mutex<()>,
-    logs: Arc<brew_log::LogStore>,
+    syncing: mpsc::Sender<RecipeSync>,
+    logs: Actor<brew_log::LogStore>,
+}
+
+struct RecipeSync {
+    generation: u64,
+    path: PathBuf,
+    reply: oneshot::Sender<XbloomResult<XbloomSyncSummary>>,
 }
 
 impl Xbloom {
-    pub(crate) fn new(proxy: Arc<ServiceProxy>, directory: PathBuf) -> Self {
-        let logs = Arc::new(brew_log::LogStore::new(directory.join("brew-logs")));
-        Self {
+    pub(crate) fn new(
+        proxy: Arc<ServiceProxy>,
+        directory: PathBuf,
+        executor: &Handle,
+    ) -> Result<Self, String> {
+        let logs = Actor::start(
+            "loki-xbloom-logs",
+            brew_log::LogStore::new(directory.join("brew-logs")),
+        )
+        .map_err(|_| "无法启动冲煮日志任务")?;
+        let (syncing, mut requests) = mpsc::channel::<RecipeSync>(16);
+        let target = proxy.clone();
+        executor.spawn(async move {
+            while let Some(RecipeSync { generation, path, mut reply }) = requests.recv().await {
+                let response = tokio::select! {
+                    biased;
+                    _ = reply.closed() => continue,
+                    response = target.request::<Value>(generation, ServiceRequest::get("/xbloom/recipes")) => response,
+                };
+                let result = match response {
+                    Ok(response) => save_recipes(path, response.data).await,
+                    Err(error) => Err(XbloomError::Remote { error }),
+                };
+                let _ = reply.send(result);
+            }
+        });
+        Ok(Self {
             proxy,
             directory,
-            syncing: tokio::sync::Mutex::new(()),
+            syncing,
             logs,
-        }
+        })
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -296,46 +331,60 @@ impl Xbloom {
         let endpoint = target.endpoint_id.ok_or_else(|| XbloomError::Remote {
             error: NotConfiguredReason::ServiceNotSet.into(),
         })?;
-        let _guard = self.syncing.lock().await;
-        let response = self
-            .proxy
-            .request::<Value>(target.generation, ServiceRequest::get("/xbloom/recipes"))
-            .await
-            .map_err(|error| XbloomError::Remote { error })?;
-        let snapshot = Snapshot::parse(response.data).map_err(|_| XbloomError::Remote {
-            error: NetworkReason::InvalidResponse.into(),
-        })?;
-        let path = self.path(&endpoint);
-        local_io(move || {
-            let changed = Snapshot::read(&path).ok().flatten().as_ref() != Some(&snapshot);
-            if changed {
-                save_json(&path, &snapshot)
-                    .map_err(|_| XbloomError::storage("无法保存本地配方"))?;
-            }
-            Ok(XbloomSyncSummary {
-                recipe_count: snapshot.recipes.len(),
-                changed,
+        let (reply, response) = oneshot::channel();
+        let stopped = || XbloomError::Remote {
+            error: CancelledReason::NetworkClosed.into(),
+        };
+        self.syncing
+            .send(RecipeSync {
+                generation: target.generation,
+                path: self.path(&endpoint),
+                reply,
             })
-        })
-        .await
+            .await
+            .map_err(|_| stopped())?;
+        response.await.map_err(|_| stopped())?
     }
 
     pub async fn add_brew_log(&self, input: NewBrewLog) -> XbloomResult<BrewLog> {
-        let logs = self.logs.clone();
-        local_io(move || logs.add(input)).await
+        self.logs
+            .request_async(move |logs| logs.add(input))
+            .await
+            .ok_or_else(|| XbloomError::storage("无法访问本地咖啡数据"))?
     }
 
     pub async fn brew_logs(&self, limit: usize) -> XbloomResult<Vec<BrewLog>> {
-        let logs = self.logs.clone();
-        local_io(move || logs.recent(limit)).await
+        self.logs
+            .request_async(move |logs| logs.recent(limit))
+            .await
+            .ok_or_else(|| XbloomError::storage("无法访问本地咖啡数据"))?
     }
 
     pub async fn add_brew_note(&self, log_id: &str, text: &str) -> XbloomResult<BrewLog> {
-        let logs = self.logs.clone();
         let log_id = log_id.to_owned();
         let text = text.to_owned();
-        local_io(move || logs.add_note(&log_id, &text)).await
+        self.logs
+            .request_async(move |logs| logs.add_note(&log_id, &text))
+            .await
+            .ok_or_else(|| XbloomError::storage("无法访问本地咖啡数据"))?
     }
+}
+
+async fn save_recipes(path: PathBuf, data: Value) -> XbloomResult<XbloomSyncSummary> {
+    let snapshot = Snapshot::parse(data).map_err(|_| XbloomError::Remote {
+        error: NetworkReason::InvalidResponse.into(),
+    })?;
+    local_io(move || {
+        let changed = Snapshot::read(&path).ok().flatten().as_ref() != Some(&snapshot);
+        if changed {
+            save_json(&path, &snapshot).map_err(|_| XbloomError::storage("无法保存本地配方"))?;
+        }
+        Ok(XbloomSyncSummary {
+            recipe_count: snapshot.recipes.len(),
+            changed,
+        })
+    })
+    .await
 }
 
 async fn local_io<T: Send + 'static>(

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 use uuid::Uuid;
 
@@ -43,15 +42,11 @@ pub struct BrewNote {
 
 pub(super) struct LogStore {
     directory: PathBuf,
-    files: Mutex<()>,
 }
 
 impl LogStore {
     pub(super) fn new(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            files: Mutex::new(()),
-        }
+        Self { directory }
     }
 
     pub(super) fn add(&self, input: NewBrewLog) -> XbloomResult<BrewLog> {
@@ -76,7 +71,6 @@ impl LogStore {
             used_parameters: input.used_parameters,
             notes: Vec::new(),
         };
-        let _guard = self.files.lock().unwrap();
         let path = self
             .directory
             .join(date.format("%Y-%m-%d.json").to_string());
@@ -90,7 +84,6 @@ impl LogStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let _guard = self.files.lock().unwrap();
         let mut logs = Vec::new();
         for path in self.daily_files()? {
             logs.extend(read_logs(&path)?);
@@ -108,7 +101,6 @@ impl LogStore {
         }
         let added_at = u64::try_from(Utc::now().timestamp_millis())
             .map_err(|_| XbloomError::invalid_input("手机时间无效"))?;
-        let _guard = self.files.lock().unwrap();
         for path in self.daily_files()? {
             let mut logs = read_logs(&path)?;
             if let Some(log) = logs.iter_mut().find(|log| log.id == log_id) {

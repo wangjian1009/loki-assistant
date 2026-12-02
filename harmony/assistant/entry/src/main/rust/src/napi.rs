@@ -1,8 +1,4 @@
-use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
@@ -27,9 +23,9 @@ use crate::{
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
-        DeviceRecord, DeviceRegistration, DeviceSession as RustDeviceSession, DeviceTransport,
-        Health as RustHealth, HealthStepHistory, HealthStepTotal, Reading as RustReading,
-        SessionAction as RustSessionAction, detect_device_type as rust_detect_device_type,
+        DeviceRecord, DeviceRegistration, DeviceTransport, Health as RustHealth, HealthStepHistory,
+        HealthStepTotal, Reading as RustReading, SessionAction as RustSessionAction,
+        detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
         device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
@@ -138,12 +134,14 @@ pub struct Workspace {
 impl Workspace {
     #[napi(factory)]
     pub async fn open(options: WorkspaceOptions) -> Result<Self> {
-        blocking(move || RustWorkspace::open(RustWorkspaceOptions::new(options.directory)))
-            .await
-            .map(|inner| Self {
+        blocking(move || {
+            let inner = RustWorkspace::open(RustWorkspaceOptions::new(options.directory))?;
+            Ok(Self {
                 inner: Arc::new(inner),
-                agent_attachments: Arc::new(AttachmentCache::default()),
+                agent_attachments: Arc::new(AttachmentCache::new()?),
             })
+        })
+        .await
     }
 
     #[napi]
@@ -362,10 +360,11 @@ impl Health {
     #[napi]
     pub async fn start_device_session(&self, device_id: String) -> Result<HealthDeviceSession> {
         let inner = self.inner.clone();
-        let session = blocking(move || inner.start_device_session(&device_id)).await?;
-        Ok(HealthDeviceSession {
-            inner: Arc::new(Mutex::new(session)),
+        blocking(move || {
+            let session = inner.start_device_session(&device_id)?;
+            DeviceSessionHandle::new(session).map(|inner| HealthDeviceSession { inner })
         })
+        .await
     }
 }
 
@@ -431,62 +430,46 @@ fn device_reading(reading: &RustReading) -> DeviceReading {
     }
 }
 
-const SESSION_LOCK_ERROR: &str = "设备会话已失效";
-
 /// 一次测量设备同步会话。协议时序、帧缓冲与记录归属均在 Rust 侧闭合，
 /// 调用方只按 `step` 收发字节，结束后调用 `commit` 入库。
 #[napi]
 pub struct HealthDeviceSession {
-    inner: Arc<Mutex<RustDeviceSession>>,
+    inner: DeviceSessionHandle,
 }
 
 #[napi]
 impl HealthDeviceSession {
     #[napi]
     pub fn device(&self) -> Result<DeviceRecord> {
-        let session = self
-            .inner
-            .lock()
-            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
-        Ok(session.device().clone())
+        self.inner.device().map_err(Error::from_reason)
     }
 
     #[napi]
     pub fn step(&self) -> Result<DeviceStep> {
-        let mut session = self
-            .inner
-            .lock()
-            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
-        Ok(device_step(session.step()))
+        self.inner
+            .step()
+            .map(device_step)
+            .map_err(Error::from_reason)
     }
 
     #[napi]
     pub fn feed(&self, bytes: Uint8Array) -> Result<Vec<DeviceReading>> {
-        let mut session = self
+        let readings = self
             .inner
-            .lock()
-            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
-        let readings = session.feed(&bytes).map_err(Error::from_reason)?;
+            .feed(bytes.to_vec())
+            .map_err(Error::from_reason)?;
         Ok(readings.iter().map(device_reading).collect())
     }
 
     #[napi]
     pub fn readings(&self) -> Result<Vec<DeviceReading>> {
-        let session = self
-            .inner
-            .lock()
-            .map_err(|_| Error::from_reason(SESSION_LOCK_ERROR))?;
-        Ok(session.readings().iter().map(device_reading).collect())
+        let readings = self.inner.readings().map_err(Error::from_reason)?;
+        Ok(readings.iter().map(device_reading).collect())
     }
 
     #[napi]
     pub async fn commit(&self) -> Result<u32> {
-        let inner = self.inner.clone();
-        blocking(move || {
-            let session = inner.lock().map_err(|_| SESSION_LOCK_ERROR.to_owned())?;
-            session.commit()
-        })
-        .await
+        self.inner.commit().await.map_err(Error::from_reason)
     }
 }
 

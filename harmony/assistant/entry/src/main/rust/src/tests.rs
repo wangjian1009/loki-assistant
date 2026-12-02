@@ -78,6 +78,37 @@ fn huawei_steps_are_saved_by_source_and_date_without_an_account_store() {
     assert_eq!([records[0].steps, records[1].steps], [37, 99]);
 }
 
+#[tokio::test]
+async fn health_device_session_serializes_fragmented_readings_and_commit() {
+    use crate::health::{DeviceRegistration, SessionAction, device::DeviceSessionHandle};
+
+    let fixture = Fixture::new();
+    let health = fixture.workspace().health();
+    let device = health
+        .bind_device(DeviceRegistration {
+            device_id: "ea19".into(),
+            device_type: "sinocare_sn".into(),
+            name: "血糖尿酸仪".into(),
+        })
+        .unwrap();
+    let session =
+        DeviceSessionHandle::new(health.start_device_session(&device.device_id).unwrap()).unwrap();
+    assert_eq!(session.device().unwrap().device_id, device.device_id);
+    assert!(matches!(session.step().unwrap(), SessionAction::Write(_)));
+
+    let history: [u8; 23] = [
+        0x53, 0x4e, 0x14, 0x20, 0x02, 0x05, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x1d,
+        0x00, 0x01, 0x04, 0x00, 0x01, 0x00, 0x35, 0x9b,
+    ];
+    assert!(session.feed(history[..9].to_vec()).unwrap().is_empty());
+    assert_eq!(session.commit().await.unwrap(), 0);
+    assert_eq!(session.feed(history[9..].to_vec()).unwrap().len(), 2);
+    assert_eq!(session.readings().unwrap().len(), 2);
+    assert_eq!(session.commit().await.unwrap(), 2);
+    assert_eq!(health.pending_count().unwrap(), 2);
+    assert!(health.devices().unwrap()[0].last_sync_ms > 0);
+}
+
 fn invitation() -> Value {
     json!({"version":1,"pairing_id":uuid::Uuid::new_v4().to_string(),
         "endpoint_id":SecretKey::generate().public().to_string(),"relay_url":"https://relay.example/",
@@ -593,4 +624,25 @@ fn debug_http_dispatches_registered_paths_and_methods() {
     assert!(response.starts_with("HTTP/1.1 405"));
     assert!(response.contains("allow: GET, POST"));
     assert!(request("GET", "/api/v1/ui/navigation", "").starts_with("HTTP/1.1 404"));
+}
+
+#[test]
+fn concurrent_workspace_shutdown_closes_http_and_rejects_restart() {
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace();
+    let address = workspace.start_http_server(0).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| workspace.shutdown());
+        workspace.shutdown();
+    });
+    assert!(std::net::TcpStream::connect(address).is_err());
+    assert_eq!(
+        workspace.start_http_server(0).unwrap_err(),
+        "工作空间已停止"
+    );
+    assert!(
+        workspace
+            .register_http_route("/test", &["GET".into()], Box::new(|_, _, _| true))
+            .is_err()
+    );
 }

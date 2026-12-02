@@ -9,6 +9,9 @@ use chrono::{Local, TimeZone};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
+#[cfg(any(target_env = "ohos", test))]
+use crate::actor::Actor;
+
 use super::protocol::{DeviceTransport, Reading, Session, SessionAction, detect, lookup};
 use super::{Health, HealthResult, RecordEntry, RecordKey, STORAGE_ERROR, SourceKind};
 
@@ -179,6 +182,52 @@ impl DeviceSession {
         let changed = self.health.write_records(&entries)?;
         self.health.mark_device_synced(&self.device.device_id)?;
         Ok(changed)
+    }
+}
+
+#[cfg(any(target_env = "ohos", test))]
+const SESSION_CLOSED: &str = "设备会话已失效";
+
+#[cfg(any(target_env = "ohos", test))]
+pub(crate) struct DeviceSessionHandle(Actor<DeviceSession>);
+
+#[cfg(any(target_env = "ohos", test))]
+impl DeviceSessionHandle {
+    pub(crate) fn new(session: DeviceSession) -> HealthResult<Self> {
+        Actor::start("loki-health-device", session)
+            .map(Self)
+            .map_err(|_| SESSION_CLOSED.to_owned())
+    }
+
+    pub(crate) fn device(&self) -> HealthResult<DeviceRecord> {
+        self.0
+            .request(|session| session.device().clone())
+            .ok_or_else(|| SESSION_CLOSED.to_owned())
+    }
+
+    pub(crate) fn step(&self) -> HealthResult<SessionAction> {
+        self.0
+            .request(DeviceSession::step)
+            .ok_or_else(|| SESSION_CLOSED.to_owned())
+    }
+
+    pub(crate) fn feed(&self, bytes: Vec<u8>) -> HealthResult<Vec<Reading>> {
+        self.0
+            .request(move |session| session.feed(&bytes))
+            .ok_or_else(|| SESSION_CLOSED.to_owned())?
+    }
+
+    pub(crate) fn readings(&self) -> HealthResult<Vec<Reading>> {
+        self.0
+            .request(|session| session.readings().to_vec())
+            .ok_or_else(|| SESSION_CLOSED.to_owned())
+    }
+
+    pub(crate) async fn commit(&self) -> HealthResult<u32> {
+        self.0
+            .request_async(|session| session.commit())
+            .await
+            .ok_or_else(|| SESSION_CLOSED.to_owned())?
     }
 }
 
