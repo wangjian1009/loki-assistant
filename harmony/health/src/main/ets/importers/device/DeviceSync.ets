@@ -23,8 +23,8 @@ import {
   HEALTH_ACCENT,
   HEALTH_BORDER,
   HEALTH_DANGER,
+  HEALTH_FILL,
   HEALTH_MUTED,
-  HEALTH_SHADE,
   HEALTH_TEXT
 } from '../../HealthTrend'
 
@@ -57,9 +57,11 @@ export struct DeviceSync {
   }
   /** 从首页设备条进入时自动同步的设备 */
   autoDevice: DeviceRecord | null = null
+  onDeviceChange: () => void = () => {}
 
   @State private bleEnabled: boolean = false
   @State private scanning: boolean = false
+  @State private hasScanned: boolean = false
   @State private scanned: ScannedDevice[] = []
   @State private bound: DeviceRecord[] = []
   @State private busy: boolean = false
@@ -67,6 +69,7 @@ export struct DeviceSync {
   @State private error: string = ''
   @State private readings: DeviceReading[] = []
   @State private saved: string = ''
+  private scanTimer: number = -1
   private client: ble.GattClientDevice | null = null
   private characteristic: ble.BLECharacteristic | null = null
   private session: HealthDeviceSession | null = null
@@ -157,7 +160,8 @@ export struct DeviceSync {
         dutyMode: ble.ScanDuty.SCAN_MODE_LOW_POWER,
         matchMode: ble.MatchMode.MATCH_MODE_AGGRESSIVE
       })
-      setTimeout(() => { this.stopScan() }, 10000)
+      this.hasScanned = true
+      this.scanTimer = setTimeout(() => { this.stopScan() }, 10000)
     } catch (_) {
       this.scanning = false
       this.error = '扫描启动失败'
@@ -167,6 +171,8 @@ export struct DeviceSync {
   private stopScan(): void {
     if (!this.scanning) { return }
     this.scanning = false
+    clearTimeout(this.scanTimer)
+    this.scanTimer = -1
     try {
       ble.stopBLEScan()
       ble.off('BLEDeviceFind')
@@ -211,6 +217,7 @@ export struct DeviceSync {
         name: name
       }
       await health.bindDevice(registration)
+      this.onDeviceChange()
 
       this.status = '正在读取设备数据'
       const session = await health.startDeviceSession(deviceId)
@@ -340,6 +347,8 @@ export struct DeviceSync {
     try {
       const changed = await session.commit()
       this.saved = changed === 0 ? '读数没有变化。' : '已保存 ' + changed.toString() + ' 条读数。'
+      await this.loadBound()
+      this.onDeviceChange()
     } catch (error) {
       this.error = (error as Error).message || '保存失败'
     } finally {
@@ -361,101 +370,162 @@ export struct DeviceSync {
 
   // ── UI ───────────────────────────────────────────────────
 
-  build() {
-    Column({ space: 14 }) {
-      Row({ space: 10 }) {
-        Text('蓝牙' + (this.bleEnabled ? '已开启' : '已关闭'))
-          .fontSize(14).fontColor(this.bleEnabled ? HEALTH_ACCENT : HEALTH_DANGER)
-        if (!this.bleEnabled) {
-          Button('开启蓝牙').fontSize(13).height(34).borderRadius(10)
-              .backgroundColor(HEALTH_ACCENT)
-            .onClick(() => { this.enableBluetooth() })
-        }
-        Blank()
-        Button(this.scanning ? '停止扫描' : '扫描设备')
-          .fontSize(13).height(34).borderRadius(10)
-          .backgroundColor(this.scanning ? HEALTH_SHADE : HEALTH_ACCENT)
-              .fontColor(this.scanning ? HEALTH_ACCENT : Color.White)
-          .enabled(this.bleEnabled && !this.busy)
-          .onClick(() => {
-            if (this.scanning) { this.stopScan() } else { this.startScan() }
-          })
-      }.width('100%')
+  @Builder
+  private action(label: string, primary: boolean, enabled: boolean, onClick: () => void) {
+    Button(label, { type: ButtonType.Normal })
+      .fontSize(13).fontWeight(FontWeight.Medium).height(44)
+      .padding({ left: 12, right: 12 }).borderRadius(12)
+      .backgroundColor(primary ? HEALTH_ACCENT : HEALTH_FILL)
+      .fontColor(primary ? Color.White : HEALTH_ACCENT).enabled(enabled).onClick(onClick)
+  }
 
+  @Builder
+  private bluetoothStatus() {
+    Row({ space: 12 }) {
+      Stack() {
+        if (this.scanning) {
+          LoadingProgress().width(22).height(22).color(HEALTH_ACCENT).accessibilityLevel('no')
+        } else {
+          SymbolGlyph($r('sys.symbol.bluetooth')).fontSize(21).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
+        }
+      }.width(42).height(42).borderRadius(13).backgroundColor(HEALTH_FILL)
+      Column({ space: 4 }) {
+        Text(this.scanning ? '正在扫描附近设备' : (this.bleEnabled ? '蓝牙已开启' : '蓝牙已关闭'))
+          .fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
+        if (!this.bleEnabled || this.scanning || this.readings.length === 0) {
+          Text(this.bleEnabled ? '打开设备电源并靠近手机。' : '开启蓝牙后可搜索测量设备。')
+            .fontSize(13).fontColor(HEALTH_MUTED).lineHeight(18).width('100%')
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      if (this.bleEnabled) {
+        this.action(this.scanning ? '停止' : '扫描设备',
+          !this.scanning && this.readings.length === 0, !this.busy, () => {
+          if (this.scanning) { this.stopScan() } else { this.startScan() }
+        })
+      } else {
+        this.action('开启蓝牙', true, !this.busy, () => { this.enableBluetooth() })
+      }
+    }.width('100%').padding(14).borderRadius(17).backgroundColor(Color.White)
+      .border({ width: 1, color: HEALTH_BORDER })
+  }
+
+  @Builder
+  private sectionLabel(label: string) {
+    Text(label).fontSize(14).fontWeight(FontWeight.Medium).fontColor(HEALTH_MUTED).width('100%')
+  }
+
+  @Builder
+  private deviceLabel(name: string, detail: string) {
+    Column({ space: 4 }) {
+      Text(name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
+      Text(detail).fontSize(13).fontColor(HEALTH_MUTED).width('100%')
+    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+  }
+
+  @Builder
+  private deviceDivider() {
+    Divider().color(HEALTH_BORDER).margin({ left: 14, right: 14 })
+  }
+
+  @Builder
+  private boundDevices() {
+    Column({ space: 8 }) {
+      this.sectionLabel('已绑定设备')
+      Column() {
+        ForEach(this.bound, (device: DeviceRecord, index: number) => {
+          if (index > 0) { this.deviceDivider() }
+          Row({ space: 12 }) {
+            this.deviceLabel(device.name, syncLabel(device.lastSyncMs))
+            this.action('同步', false, !this.busy && this.bleEnabled,
+              () => { this.sync(device.deviceId, device.name, device.deviceType) })
+          }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 })
+        }, (device: DeviceRecord) => device.deviceId)
+      }.width('100%').borderRadius(17).backgroundColor(Color.White)
+        .border({ width: 1, color: HEALTH_BORDER })
+    }.width('100%')
+  }
+
+  private unboundScanned(): ScannedDevice[] {
+    return this.scanned.filter(device => !this.bound.some(bound => bound.deviceId === device.deviceId))
+  }
+
+  @Builder
+  private nearbyDevices(devices: ScannedDevice[]) {
+    if (this.hasScanned) {
+      Column({ space: 8 }) {
+        this.sectionLabel('附近设备')
+        if (devices.length === 0) {
+          Text(this.scanning ? '等待发现设备…' : '未发现新的设备，可再次扫描。')
+            .fontSize(13).fontColor(HEALTH_MUTED).width('100%')
+        } else {
+          Column() {
+            ForEach(devices, (device: ScannedDevice, index: number) => {
+              if (index > 0) { this.deviceDivider() }
+              Row({ space: 12 }) {
+                this.deviceLabel(device.name,
+                  (device.deviceType.length > 0 ? '可绑定' : '未支持') + ' · ' + device.rssi.toString() + ' dBm')
+                if (device.deviceType.length > 0) {
+                  this.action('绑定', false, !this.busy && this.bleEnabled,
+                    () => { this.sync(device.deviceId, device.name, device.deviceType) })
+                }
+              }.width('100%').constraintSize({ minHeight: 64 })
+                .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+            }, (device: ScannedDevice) => device.deviceId)
+          }.width('100%').borderRadius(17).backgroundColor(Color.White)
+            .border({ width: 1, color: HEALTH_BORDER })
+        }
+      }.width('100%')
+    }
+  }
+
+  @Builder
+  private readingReview() {
+    Column({ space: 8 }) {
+      this.sectionLabel('本次读到 ' + this.readings.length.toString() + ' 条')
+      Column() {
+        ForEach(this.readings, (reading: DeviceReading, index: number) => {
+          if (index > 0) { this.deviceDivider() }
+          Row({ space: 12 }) {
+            Text(metricLabel(reading.metric)).fontSize(14).fontColor(HEALTH_TEXT).layoutWeight(1)
+            Text(reading.originalValue + ' ' + reading.originalUnit)
+              .fontSize(16).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
+          }.width('100%').padding(14)
+        }, (reading: DeviceReading) => reading.measurementId + reading.metric)
+      }.width('100%').borderRadius(17).backgroundColor(Color.White)
+        .border({ width: 1, color: HEALTH_BORDER })
+      // 设备的历史记录不含测量时刻，入库时按同步时刻归档
+      Text('设备未提供测量时刻，读数按本次同步时间归档。')
+        .fontSize(13).fontColor(HEALTH_MUTED).width('100%')
+      Row() {
+        if (this.saved.length > 0) {
+          SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(16)
+            .fontColor([HEALTH_ACCENT]).accessibilityLevel('no').margin({ right: 6 })
+          Text(this.saved).fontSize(14).fontColor(HEALTH_ACCENT)
+        } else {
+          Blank()
+          this.action(this.busy ? '保存中…' : '保存到本机', true, !this.busy, () => { this.save() })
+        }
+      }.width('100%')
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  build() {
+    Column({ space: 18 }) {
+      this.bluetoothStatus()
       if (this.error.length > 0) {
         Text(this.error).fontSize(13).fontColor(HEALTH_DANGER).width('100%')
       }
       if (this.status.length > 0) {
         Row({ space: 8 }) {
-          LoadingProgress().width(16).height(16)
+          if (this.busy) {
+            LoadingProgress().width(16).height(16).color(HEALTH_ACCENT).accessibilityLevel('no')
+          }
           Text(this.status).fontSize(13).fontColor(HEALTH_MUTED)
         }.width('100%')
       }
-      if (this.saved.length > 0) {
-        Text(this.saved).fontSize(13).fontColor(HEALTH_ACCENT).width('100%')
-      }
-
-      if (this.bound.length > 0) {
-        Text('已绑定设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-          .width('100%')
-        ForEach(this.bound, (device: DeviceRecord) => {
-          Row({ space: 10 }) {
-            Column({ space: 2 }) {
-              Text(device.name).fontSize(15).fontColor(HEALTH_TEXT)
-              Text(syncLabel(device.lastSyncMs)).fontSize(11).fontColor(HEALTH_MUTED)
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            Button('同步').fontSize(12).height(32).borderRadius(9)
-              .backgroundColor(HEALTH_ACCENT)
-              .enabled(!this.busy && this.bleEnabled)
-              .onClick(() => { this.sync(device.deviceId, device.name, device.deviceType) })
-          }.width('100%').padding(12).borderRadius(12).backgroundColor(Color.White)
-          .border({ width: 1, color: HEALTH_BORDER })
-        }, (device: DeviceRecord) => device.deviceId)
-      }
-
-      if (this.scanned.length > 0) {
-        Text('附近设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-          .width('100%')
-        ForEach(this.scanned, (device: ScannedDevice) => {
-          Row({ space: 10 }) {
-            Column({ space: 2 }) {
-              Text(device.name)
-                .fontSize(14)
-                .fontColor(device.deviceType.length > 0 ? HEALTH_ACCENT : HEALTH_TEXT)
-                .fontWeight(device.deviceType.length > 0 ? FontWeight.Medium : FontWeight.Normal)
-              Text(device.deviceType.length > 0 ? device.deviceType : '未支持的设备')
-                .fontSize(11).fontColor(HEALTH_MUTED)
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            Text(device.rssi.toString() + ' dBm').fontSize(11).fontColor(HEALTH_MUTED)
-            if (device.deviceType.length > 0) {
-              Button('绑定').fontSize(12).height(32).borderRadius(9)
-              .backgroundColor(HEALTH_ACCENT)
-                .enabled(!this.busy)
-                .onClick(() => { this.sync(device.deviceId, device.name, device.deviceType) })
-            }
-          }.width('100%').padding(10).borderRadius(12).backgroundColor(Color.White)
-          .border({ width: 1, color: HEALTH_BORDER })
-        }, (device: ScannedDevice) => device.deviceId)
-      }
-
-      if (this.readings.length > 0) {
-        Text('本次读到 ' + this.readings.length.toString() + ' 条').fontSize(13)
-          .fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
-        ForEach(this.readings, (reading: DeviceReading) => {
-          Row({ space: 10 }) {
-            Text(metricLabel(reading.metric)).fontSize(14).fontColor(HEALTH_TEXT).layoutWeight(1)
-            Text(reading.originalValue + ' ' + reading.originalUnit)
-              .fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-          }.width('100%').padding(12).borderRadius(12).backgroundColor(Color.White)
-          .border({ width: 1, color: HEALTH_BORDER })
-        }, (reading: DeviceReading) => reading.measurementId + reading.metric)
-        // 设备的历史记录不含测量时刻，入库时按同步时刻归档
-        Text('设备未提供测量时刻，以上读数按本次同步时间归档。')
-          .fontSize(11).fontColor(HEALTH_MUTED).width('100%')
-        Button('保存到本机').fontSize(15).height(44).width('100%').borderRadius(12)
-          .backgroundColor(HEALTH_ACCENT).enabled(!this.busy)
-          .onClick(() => { this.save() })
-      }
+      if (this.readings.length > 0) { this.readingReview() }
+      if (this.bound.length > 0) { this.boundDevices() }
+      this.nearbyDevices(this.unboundScanned())
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

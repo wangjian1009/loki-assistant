@@ -1,7 +1,8 @@
 import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend, SourceKind,
   TrendDirection } from 'liblokiworkspace.so'
+import { HealthButton } from './HealthButton'
 import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
-import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_DISABLED, HEALTH_FILL,
+import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL,
   HEALTH_MUTED, HEALTH_OUTLINE, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
 import { DeviceSync } from './importers/device/DeviceSync'
 
@@ -20,31 +21,6 @@ function chipSyncLabel(lastSyncMs: number): string {
   const date = new Date(lastSyncMs)
   return '同步于 ' + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
     date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
-}
-
-@Component
-struct HealthButton {
-  @Prop label: string = ''
-  @Prop disabled: boolean = false
-  @Prop add: boolean = false
-  @Prop active: boolean = true
-  @Prop primary: boolean = false
-  action: () => void = () => {}
-
-  build() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 7 }) {
-        if (this.add) {
-          SymbolGlyph($r('sys.symbol.plus')).fontSize(18).fontColor([Color.White]).accessibilityLevel('no')
-        }
-        Text(this.label).fontSize(this.primary ? 15 : 14).fontWeight(FontWeight.Medium)
-          .fontColor(this.active ? Color.White : HEALTH_ACCENT)
-      }
-    }.width(this.primary ? 210 : undefined).height(this.primary ? 50 : 44)
-      .padding({ left: 14, right: 14 }).borderRadius(this.primary ? 14 : 12)
-      .backgroundColor(this.active ? HEALTH_ACCENT : HEALTH_FILL)
-      .enabled(!this.disabled).accessibilityText(this.label).onClick(() => { this.action() })
-  }
 }
 
 @Component
@@ -177,18 +153,18 @@ export struct HealthScreen {
   // ── 首页 ─────────────────────────────────────────────────
 
   @Builder
-  private headerAction(label: string, icon: Resource, selected: boolean, enabled: boolean, action: () => void) {
+  private headerAction(label: string, icon: Resource, selected: boolean, action: () => void) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 5 }) {
-        SymbolGlyph(icon).fontSize(16).fontColor([enabled ? HEALTH_ACCENT : HEALTH_DISABLED])
+        SymbolGlyph(icon).fontSize(16).fontColor([HEALTH_ACCENT])
           .accessibilityLevel('no')
         Text(label).fontSize(13).fontWeight(FontWeight.Medium).maxLines(1)
-          .fontColor(enabled ? HEALTH_ACCENT : HEALTH_DISABLED)
+          .fontColor(HEALTH_ACCENT)
       }
     }.height(44).padding({ left: 10, right: 10 })
-      .backgroundColor(enabled ? (selected ? HEALTH_FILL : Color.White) : HEALTH_SHADE)
-      .border({ width: enabled ? 1 : 0, color: HEALTH_OUTLINE, radius: 14 })
-      .enabled(enabled).accessibilityText(label).onClick(action)
+      .backgroundColor(selected ? HEALTH_FILL : Color.White)
+      .border({ width: 1, color: HEALTH_OUTLINE, radius: 14 })
+      .accessibilityText(label).onClick(action)
   }
 
   @Builder
@@ -197,14 +173,14 @@ export struct HealthScreen {
       Text('健康概览').fontSize(28).minFontSize(16).maxFontSize(28).maxLines(1)
         .fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
       if (this.records.length > 0) {
-        this.headerAction('数据来源', $r('sys.symbol.slider_horizontal_2'), false, true,
+        this.headerAction('数据来源', $r('sys.symbol.slider_horizontal_2'), false,
           () => { this.onNavigate(HealthPage.Sources) })
-        this.headerAction('对照查看', $r('sys.symbol.histogram'), true, this.stepRecords.length > 0, () => {
+      }
+      if (this.stepRecords.length > 0) {
+        this.headerAction('对照查看', $r('sys.symbol.histogram'), true, () => {
           this.compareDay = 6
           this.onNavigate(HealthPage.Compare)
         })
-      } else {
-        this.headerAction('对照查看', $r('sys.symbol.histogram'), true, false, () => {})
       }
     }.width('100%').height(44)
   }
@@ -311,20 +287,34 @@ export struct HealthScreen {
   private overview() {
     Column({ space: 14 }) {
       this.overviewHeader()
-      if (this.records.length >= 6) {
+      if (this.records.length > 0 && (this.records.length >= 6 || this.search.length > 0)) {
         this.searchField()
       }
       if (this.loading && this.records.length === 0) {
-        LoadingProgress().width(32).height(32).color(HEALTH_ACCENT).margin({ top: 84 })
-          .accessibilityText('正在读取健康记录')
+        Column({ space: 10 }) {
+          LoadingProgress().width(28).height(28).color(HEALTH_ACCENT).accessibilityLevel('no')
+          Text('正在读取健康记录').fontSize(14).fontColor(HEALTH_MUTED)
+        }.width('100%').margin({ top: 84 })
       } else if (this.historyError.length > 0 && this.records.length === 0) {
-        this.emptyState(this.historyError, $r('sys.symbol.exclamationmark_circle'))
-        HealthButton({ label: '重试', primary: true, action: () => { this.onRetry() } })
-        HealthButton({ label: '数据来源', primary: true, action: () => { this.onNavigate(HealthPage.Sources) } })
+        Column({ space: 14 }) {
+          this.emptyState(this.historyError, $r('sys.symbol.exclamationmark_circle'))
+          Row({ space: 8 }) {
+            HealthButton({ label: '重试', primary: true, action: () => { this.onRetry() } })
+            HealthButton({ label: '数据来源', active: false,
+              action: () => { this.onNavigate(HealthPage.Sources) } })
+          }
+        }.width('100%')
       } else if (this.records.length === 0) {
-        this.emptyState('暂无健康记录', $r('sys.symbol.heart'))
-        HealthButton({ label: '添加数据来源', primary: true, add: true,
-          action: () => { this.onNavigate(HealthPage.Sources) } })
+        Column({ space: 12 }) {
+          this.emptyState('暂无健康记录', $r('sys.symbol.heart'), '连接数据来源后，各指标的最新值与趋势会显示在这里。')
+          this.sourceRow('华为运动健康', '导入每日步数', $r('sys.symbol.steps'), '连接', true, () => {
+            this.onNavigate(HealthPage.Authorization)
+          })
+          this.sourceRow('蓝牙测量设备', '绑定设备并读取历史记录', $r('sys.symbol.bluetooth'), '添加', true, () => {
+            this.autoDevice = null
+            this.onNavigate(HealthPage.Devices)
+          })
+        }.width('100%')
       } else if (this.visibleRows().length === 0) {
         this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'))
       } else {
@@ -345,12 +335,15 @@ export struct HealthScreen {
   }
 
   @Builder
-  private emptyState(label: string, icon: Resource) {
+  private emptyState(label: string, icon: Resource, detail: string = '') {
     Column({ space: 10 }) {
       Stack() {
         SymbolGlyph(icon).fontSize(23).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
       }.width(56).height(56).borderRadius(17).backgroundColor(HEALTH_FILL)
       Text(label).fontSize(18).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Bold)
+      if (detail.length > 0) {
+        Text(detail).fontSize(14).lineHeight(21).fontColor(HEALTH_MUTED).textAlign(TextAlign.Center)
+      }
     }.width('100%').margin({ top: 80 })
   }
 
@@ -361,59 +354,68 @@ export struct HealthScreen {
     Row({ space: 6 }) {
       Button({ type: ButtonType.Normal }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([HEALTH_ACCENT])
-      }.width(44).height(44).padding(0).borderRadius(14).backgroundColor(Color.White)
+      }.width(44).height(44).padding(0).borderRadius(14).backgroundColor(Color.Transparent)
         .accessibilityText('返回').onClick(() => {
           this.autoDevice = null
           this.onBack()
         })
-      Text(title).fontSize(24).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+      Text(title).fontSize(24).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
     }.width('100%').height(44).margin({ bottom: 4 })
   }
 
   @Builder
-  private dataSources() {
-    Column({ space: 14 }) {
-      this.backHeader('数据来源')
-      Text('平台导入').width('100%').fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
-      Column({ space: 10 }) {
-        Text('华为运动健康').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-        Text('每日步数').fontSize(14).fontColor(HEALTH_MUTED)
-        if (this.notice.length > 0) {
-          Text(this.notice).fontSize(14).fontColor(HEALTH_MUTED)
+  private sourceRow(title: string, detail: string, icon: Resource, actionLabel: string, enabled: boolean,
+    action: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 12 }) {
+        Stack() {
+          SymbolGlyph(icon).fontSize(20).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
+        }.width(42).height(42).borderRadius(13).backgroundColor(HEALTH_FILL)
+        Column({ space: 3 }) {
+          Text(title).fontSize(16).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium).width('100%')
+          Text(detail).fontSize(13).fontColor(HEALTH_MUTED).lineHeight(18).width('100%')
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Text(actionLabel).fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT)
+        if (enabled) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([HEALTH_MUTED])
+            .accessibilityLevel('no')
         }
-        HealthButton({
-          label: this.importing ? '正在导入…' : (this.stepRecords.length > 0 ? '立即导入' : '连接华为运动健康'),
-          primary: true,
-          disabled: this.importing,
-          action: () => {
+      }.width('100%')
+    }.width('100%').padding(14).borderRadius(17).backgroundColor(Color.White)
+      .border({ width: 1, color: HEALTH_BORDER }).enabled(enabled)
+      .accessibilityText(title + '，' + detail + '，' + actionLabel).onClick(action)
+  }
+
+  @Builder
+  private dataSources() {
+    Column({ space: 20 }) {
+      this.backHeader('数据来源')
+      Column({ space: 8 }) {
+        Text('平台导入').width('100%').fontSize(14).fontColor(HEALTH_MUTED).fontWeight(FontWeight.Medium)
+        this.sourceRow('华为运动健康', '导入每日步数', $r('sys.symbol.cloud'),
+          this.importing ? '导入中…' : (this.stepRecords.length > 0 ? '导入' : '连接'), !this.importing, () => {
             if (this.stepRecords.length > 0) {
               this.onImport()
             } else {
               this.onNavigate(HealthPage.Authorization)
             }
-          }
-        })
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
-        .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
-      if (this.pending > 0) {
-        Text(this.pending.toString() + ' 条记录待同步').width('100%').fontSize(13).fontColor(HEALTH_MUTED)
-      }
-      Text('测量设备').width('100%').fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
-        .padding({ top: 10 })
-      Column({ space: 10 }) {
-        Text('添加测量设备').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-        Text('扫描并绑定蓝牙测量设备，把设备上的历史记录读到本机。')
-          .fontSize(14).fontColor(HEALTH_MUTED)
-        HealthButton({
-          label: '扫描设备',
-          primary: true,
-          action: () => {
+          })
+        if (this.notice.length > 0) {
+          Text(this.notice).fontSize(13).fontColor(HEALTH_MUTED).width('100%')
+        }
+        if (this.pending > 0) {
+          Text(this.pending.toString() + ' 条记录待同步').width('100%').fontSize(13).fontColor(HEALTH_MUTED)
+        }
+      }.width('100%')
+      Column({ space: 8 }) {
+        Text('测量设备').width('100%').fontSize(14).fontColor(HEALTH_MUTED).fontWeight(FontWeight.Medium)
+        this.sourceRow('蓝牙测量设备',
+          this.devices.length > 0 ? '已绑定 ' + this.devices.length.toString() + ' 台' : '绑定设备并读取历史记录',
+          $r('sys.symbol.bluetooth'), this.devices.length > 0 ? '管理' : '添加', true, () => {
             this.autoDevice = null
             this.onNavigate(HealthPage.Devices)
-          }
-        })
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
-        .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
+          })
+      }.width('100%')
     }.width('100%')
   }
 
@@ -427,10 +429,13 @@ export struct HealthScreen {
           .fontSize(14).fontColor(HEALTH_MUTED).lineHeight(22)
       }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
         .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
-      HealthButton({ label: '继续授权', primary: true, disabled: this.importing, action: () => {
-        this.onNavigate(HealthPage.Sources)
-        this.onImport()
-      } })
+      Row() {
+        Blank()
+        HealthButton({ label: '继续授权', primary: true, disabled: this.importing, action: () => {
+          this.onNavigate(HealthPage.Sources)
+          this.onImport()
+        } })
+      }.width('100%')
     }.width('100%')
   }
 
@@ -527,7 +532,7 @@ export struct HealthScreen {
   private devicePage() {
     Column({ space: 14 }) {
       this.backHeader('测量设备')
-      DeviceSync({ openHealth: this.openHealth, autoDevice: this.autoDevice })
+      DeviceSync({ openHealth: this.openHealth, autoDevice: this.autoDevice, onDeviceChange: this.onRetry })
     }.width('100%')
   }
 
