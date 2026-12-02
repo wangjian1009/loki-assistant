@@ -409,15 +409,51 @@ export interface HealthStepTotal {
   steps: number
 }
 
-export interface HealthStepRecord {
-  sourceId: string
-  date: string
-  steps: number
+export enum Metric {
+  Steps = 0,
+  SleepDuration = 1,
+  BodyWeight = 2,
+  BloodGlucose = 3,
+  UricAcid = 4
 }
 
-export interface HealthStepHistory {
-  records: Array<HealthStepRecord>
-  pending: number
+export enum TrendDirection {
+  Up = 0,
+  Down = 1,
+  Flat = 2
+}
+
+export interface MetricTrend {
+  metric: Metric
+  /** None = 记录不足，展示层标「记录不足」、不画箭头。 */
+direction?: TrendDirection
+}
+
+export enum SourceKind {
+  HuaweiHealth = 0,
+  BleDevice = 1,
+  Manual = 2
+}
+
+export interface Source {
+  kind: SourceKind
+  /** 来源唯一标识：平台账号指纹或设备 ID。 */
+id: string
+}
+
+export interface MetricRecord {
+  metric: Metric
+  /** 按类型固定单位换算后的数值。 */
+value: number
+  source: Source
+  /** 采集日期，YYYY-MM-DD。 */
+date: string
+  /** 测量时刻（UTC 毫秒）；按天指标恒为 None，设备未提供时也为 None。 */
+measuredAtMs?: number
+  /** 首次接收时间（UTC 毫秒）；测量时刻缺失时的显示兜底与行排序依据。 */
+receivedAtMs: number
+  /** 是否待同步到电脑。 */
+pending: boolean
 }
 
 export interface DraftUploadFile {
@@ -472,10 +508,19 @@ export class Workspace {
 export class Health {
   private constructor()
   write(huaweiOpenId: string, totals: Array<HealthStepTotal>): Promise<number>
-  stepHistory(): Promise<HealthStepHistory>
+  query(query: RecordQuery): Promise<Array<MetricRecord>>
+  trends(): Promise<Array<MetricTrend>>
+  pendingCount(): Promise<number>
   bindDevice(registration: DeviceRegistration): Promise<DeviceRecord>
   devices(): Promise<Array<DeviceRecord>>
   startDeviceSession(deviceId: string): Promise<HealthDeviceSession>
+}
+
+export interface RecordQuery {
+  metric?: Metric
+  from?: string
+  to?: string
+  perMetricLimit?: number
 }
 
 function detectDeviceType(advertisedName: string): string

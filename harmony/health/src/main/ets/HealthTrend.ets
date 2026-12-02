@@ -8,6 +8,14 @@ export const HEALTH_BORDER: string = '#DCE8E1'
 export const HEALTH_FILL: string = '#E0F0E7'
 export const HEALTH_PREVIOUS: string = '#75A192'
 export const HEALTH_BAR: string = '#679880'
+// 控件描边：按钮、输入框，比卡片边框深一档
+export const HEALTH_OUTLINE: string = '#CFE1D7'
+// 次级底：禁用输入、空态、进行中的按钮
+export const HEALTH_SHADE: string = '#E4ECE8'
+// 禁用态的文字与图标
+export const HEALTH_DISABLED: string = '#A9BCB4'
+// 错误与失败提示
+export const HEALTH_DANGER: string = '#B4453A'
 
 @Component
 export struct DailyBars {

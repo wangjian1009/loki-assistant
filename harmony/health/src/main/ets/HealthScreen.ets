@@ -1,10 +1,9 @@
-import { Health as NativeHealth } from 'liblokiworkspace.so'
-import { dayLabel, StepDay, StepRecord, stepDays, stepScale } from './HealthSteps'
-import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL, HEALTH_MUTED,
-  HEALTH_PREVIOUS, HEALTH_TEXT } from './HealthTrend'
+import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend, SourceKind,
+  TrendDirection } from 'liblokiworkspace.so'
+import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
+import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_DISABLED, HEALTH_FILL,
+  HEALTH_MUTED, HEALTH_OUTLINE, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
 import { DeviceSync } from './importers/device/DeviceSync'
-
-export { StepRecord } from './HealthSteps'
 
 export enum HealthPage {
   Overview,
@@ -13,6 +12,14 @@ export enum HealthPage {
   Steps,
   Compare,
   Devices
+}
+
+/** 设备条上的上次同步时间文案 */
+function chipSyncLabel(lastSyncMs: number): string {
+  if (lastSyncMs === 0) { return '尚未同步' }
+  const date = new Date(lastSyncMs)
+  return '同步于 ' + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
+    date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
 }
 
 @Component
@@ -42,8 +49,15 @@ struct HealthButton {
 
 @Component
 export struct HealthScreen {
-  @Prop records: StepRecord[] = []
+  /** 每指标最新一条记录 */
+  @Prop records: MetricRecord[] = []
+  /** 各指标趋势判定 */
+  @Prop trends: MetricTrend[] = []
+  /** 全量步数记录 */
+  @Prop stepRecords: MetricRecord[] = []
   @Prop pending: number = 0
+  /** 已绑定测量设备 */
+  @Prop devices: DeviceRecord[] = []
   @Prop importing: boolean = false
   @Prop notice: string = ''
   @Prop historyError: string = ''
@@ -62,9 +76,95 @@ export struct HealthScreen {
   @State private showRecords: boolean = false
   @State private selectedDay: number = -1
   @State private compareDay: number = 6
+  /** 点击首页设备条后，进入设备页要自动同步的设备 */
+  @State private autoDevice: DeviceRecord | null = null
 
-  private searchMatches(): boolean {
-    return '步数'.includes(this.search.trim())
+  // ── 指标与记录的展示映射 ──────────────────────────────────
+
+  private metricName(metric: Metric): string {
+    if (metric === Metric.Steps) { return '步数' }
+    if (metric === Metric.SleepDuration) { return '睡眠时长' }
+    if (metric === Metric.BodyWeight) { return '体重' }
+    if (metric === Metric.BloodGlucose) { return '血糖' }
+    return '尿酸'
+  }
+
+  private metricIcon(metric: Metric): Resource {
+    if (metric === Metric.Steps) { return $r('sys.symbol.steps') }
+    if (metric === Metric.SleepDuration) { return $r('sys.symbol.moon') }
+    if (metric === Metric.BodyWeight) { return $r('sys.symbol.body_fat_scale') }
+    if (metric === Metric.BloodGlucose) { return $r('sys.symbol.blood_glucose') }
+    return $r('sys.symbol.drop')
+  }
+
+  private metricUnit(metric: Metric): string {
+    if (metric === Metric.Steps) { return '步' }
+    if (metric === Metric.SleepDuration) { return '分钟' }
+    if (metric === Metric.BodyWeight) { return 'kg' }
+    if (metric === Metric.BloodGlucose) { return 'mmol/L' }
+    return 'µmol/L'
+  }
+
+  /** 数值文案：体重、血糖保留一位小数，其余取整 */
+  private metricValue(record: MetricRecord): string {
+    if (record.metric === Metric.BodyWeight || record.metric === Metric.BloodGlucose) {
+      return record.value.toFixed(1)
+    }
+    return Math.round(record.value).toLocaleString()
+  }
+
+  /** 平台来源只显示日期，设备与手动来源到分钟；测量时刻缺失时用接收时间兜底 */
+  private recordTime(record: MetricRecord): string {
+    if (record.source.kind === SourceKind.HuaweiHealth) { return dayLabel(record.date) }
+    const date = new Date(record.measuredAtMs ?? record.receivedAtMs)
+    return (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
+      date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
+  }
+
+  private sourceName(record: MetricRecord): string {
+    if (record.source.kind === SourceKind.HuaweiHealth) { return '华为运动健康' }
+    if (record.source.kind === SourceKind.Manual) { return '手动记录' }
+    const device = this.devices.find(item => item.deviceId === record.source.id)
+    return device !== undefined ? device.name : '测量设备'
+  }
+
+  private trendOf(metric: Metric): TrendDirection | undefined {
+    const trend = this.trends.find(item => item.metric === metric)
+    return trend?.direction
+  }
+
+  private trendIcon(direction: TrendDirection): Resource {
+    if (direction === TrendDirection.Up) { return $r('sys.symbol.arrow_up') }
+    if (direction === TrendDirection.Down) { return $r('sys.symbol.arrow_down') }
+    return $r('sys.symbol.arrow_right')
+  }
+
+  private trendLabel(direction: TrendDirection): string {
+    if (direction === TrendDirection.Up) { return '上升趋势' }
+    if (direction === TrendDirection.Down) { return '下降趋势' }
+    return '持平'
+  }
+
+  private rowTime(record: MetricRecord): number {
+    return record.measuredAtMs ?? record.receivedAtMs
+  }
+
+  /** 首页行排序：可判定趋势的行按时间倒序在前，记录不足的行在后 */
+  private visibleRows(): MetricRecord[] {
+    const keyword = this.search.trim()
+    const rows = this.records.filter(record => this.metricName(record.metric).includes(keyword))
+    const trended = rows.filter(record => this.trendOf(record.metric) !== undefined)
+    const lacking = rows.filter(record => this.trendOf(record.metric) === undefined)
+    trended.sort((a, b) => this.rowTime(b) - this.rowTime(a))
+    return trended.concat(lacking)
+  }
+
+  private rowAccessibility(record: MetricRecord): string {
+    const trend = this.trendOf(record.metric)
+    const trendText = trend === undefined ? '记录不足' : this.trendLabel(trend)
+    return this.metricName(record.metric) + '，' + this.metricValue(record) + ' ' +
+      this.metricUnit(record.metric) + '，' + this.sourceName(record) + ' ' + this.recordTime(record) +
+      '，' + trendText + (record.metric === Metric.Steps ? '，查看趋势' : '')
   }
 
   private openSteps(): void {
@@ -74,18 +174,20 @@ export struct HealthScreen {
     this.onNavigate(HealthPage.Steps)
   }
 
+  // ── 首页 ─────────────────────────────────────────────────
+
   @Builder
   private headerAction(label: string, icon: Resource, selected: boolean, enabled: boolean, action: () => void) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 5 }) {
-        SymbolGlyph(icon).fontSize(16).fontColor([enabled ? HEALTH_ACCENT : '#829691'])
+        SymbolGlyph(icon).fontSize(16).fontColor([enabled ? HEALTH_ACCENT : HEALTH_DISABLED])
           .accessibilityLevel('no')
         Text(label).fontSize(13).fontWeight(FontWeight.Medium).maxLines(1)
-          .fontColor(enabled ? HEALTH_ACCENT : '#728981')
+          .fontColor(enabled ? HEALTH_ACCENT : HEALTH_DISABLED)
       }
     }.height(44).padding({ left: 10, right: 10 })
-      .backgroundColor(enabled ? (selected ? '#DDECE4' : Color.White) : '#E4ECE8')
-      .border({ width: enabled ? 1 : 0, color: '#CFE1D7', radius: 14 })
+      .backgroundColor(enabled ? (selected ? HEALTH_FILL : Color.White) : HEALTH_SHADE)
+      .border({ width: enabled ? 1 : 0, color: HEALTH_OUTLINE, radius: 14 })
       .enabled(enabled).accessibilityText(label).onClick(action)
   }
 
@@ -97,7 +199,7 @@ export struct HealthScreen {
       if (this.records.length > 0) {
         this.headerAction('数据来源', $r('sys.symbol.slider_horizontal_2'), false, true,
           () => { this.onNavigate(HealthPage.Sources) })
-        this.headerAction('对照查看', $r('sys.symbol.histogram'), true, true, () => {
+        this.headerAction('对照查看', $r('sys.symbol.histogram'), true, this.stepRecords.length > 0, () => {
           this.compareDay = 6
           this.onNavigate(HealthPage.Compare)
         })
@@ -123,16 +225,95 @@ export struct HealthScreen {
           .accessibilityText('清除搜索').onClick(() => { this.search = '' })
       }
     }.width('100%').height(48).padding({ left: 14, right: 6 }).borderRadius(15)
-      .border({ width: this.records.length > 0 ? 1 : 0, color: '#CFE1D7' })
-      .backgroundColor(this.records.length > 0 ? Color.White : '#E4ECE8')
-      .enabled(this.records.length > 0)
+      .border({ width: 1, color: HEALTH_OUTLINE }).backgroundColor(Color.White)
+  }
+
+  @Builder
+  private deviceChips() {
+    Scroll() {
+      Row({ space: 8 }) {
+        ForEach(this.devices, (device: DeviceRecord) => {
+          Button({ type: ButtonType.Normal }) {
+            Column({ space: 1 }) {
+              Text(device.name).fontSize(13).fontWeight(FontWeight.Medium)
+                .fontColor(HEALTH_TEXT).maxLines(1)
+              Text(chipSyncLabel(device.lastSyncMs)).fontSize(10).fontColor(HEALTH_MUTED).maxLines(1)
+            }.alignItems(HorizontalAlign.Start)
+          }.padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 13 })
+            .accessibilityText(device.name + '，' + chipSyncLabel(device.lastSyncMs) + '，点按同步')
+            .onClick(() => {
+              this.autoDevice = device
+              this.onNavigate(HealthPage.Devices)
+            })
+        }, (device: DeviceRecord) => device.deviceId + '|' + device.lastSyncMs)
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 5 }) {
+            SymbolGlyph($r('sys.symbol.plus')).fontSize(13).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
+            Text('添加设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT).maxLines(1)
+          }
+        }.padding({ left: 12, right: 12, top: 7, bottom: 7 })
+          .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 13 })
+          .accessibilityText('添加设备').onClick(() => { this.onNavigate(HealthPage.Devices) })
+      }
+    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+      .width('100%').align(Alignment.Start)
+  }
+
+  @Builder
+  private metricRow(record: MetricRecord) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 12 }) {
+        Stack() {
+          SymbolGlyph(this.metricIcon(record.metric)).fontSize(20).fontColor([HEALTH_ACCENT])
+            .accessibilityLevel('no')
+        }.width(40).height(40).borderRadius(12).backgroundColor(HEALTH_FILL)
+        Column({ space: 4 }) {
+          Text(this.metricName(record.metric)).fontSize(15).fontWeight(FontWeight.Medium)
+            .fontColor(HEALTH_TEXT).maxLines(1)
+          Row({ space: 6 }) {
+            Text(this.sourceName(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6).backgroundColor(HEALTH_SHADE)
+            Text(this.recordTime(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Column({ space: 4 }) {
+          if (this.trendOf(record.metric) === undefined) {
+            Text('记录不足').fontSize(10).fontColor(HEALTH_MUTED)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(6).backgroundColor(HEALTH_SHADE)
+          } else {
+            SymbolGlyph(this.trendIcon(this.trendOf(record.metric) as TrendDirection))
+              .fontSize(16).fontColor([HEALTH_MUTED])
+              .accessibilityText(this.trendLabel(this.trendOf(record.metric) as TrendDirection))
+          }
+          Row({ space: 3 }) {
+            Text(this.metricValue(record)).fontSize(22).minFontSize(14).maxFontSize(22)
+              .maxLines(1).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+            Text(this.metricUnit(record.metric)).fontSize(12).fontColor(HEALTH_MUTED)
+          }.alignItems(VerticalAlign.Bottom)
+        }.alignItems(HorizontalAlign.End)
+        if (record.metric === Metric.Steps) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([HEALTH_MUTED])
+            .accessibilityLevel('no')
+        }
+      }.width('100%')
+    }.width('100%').padding({ left: 12, right: 12, top: 11, bottom: 11 })
+      .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 17 })
+      .accessibilityText(this.rowAccessibility(record))
+      .onClick(() => {
+        if (record.metric === Metric.Steps) { this.openSteps() }
+      })
   }
 
   @Builder
   private overview() {
     Column({ space: 14 }) {
       this.overviewHeader()
-      this.searchField()
+      if (this.records.length >= 6) {
+        this.searchField()
+      }
       if (this.loading && this.records.length === 0) {
         LoadingProgress().width(32).height(32).color(HEALTH_ACCENT).margin({ top: 84 })
           .accessibilityText('正在读取健康记录')
@@ -144,16 +325,21 @@ export struct HealthScreen {
         this.emptyState('暂无健康记录', $r('sys.symbol.heart'))
         HealthButton({ label: '添加数据来源', primary: true, add: true,
           action: () => { this.onNavigate(HealthPage.Sources) } })
-      } else if (!this.searchMatches()) {
+      } else if (this.visibleRows().length === 0) {
         this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'))
       } else {
         Row() {
           Text(this.search.trim() ? '搜索结果' : '健康指标')
             .fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
           Blank()
-          Text('近 7 天 · 截至各卡日期').fontSize(12).fontColor(HEALTH_MUTED)
+          Text('各指标最新值').fontSize(12).fontColor(HEALTH_MUTED)
         }.width('100%').padding({ left: 2, right: 10, top: 3 })
-        this.stepsCard(this.records[0], stepDays(this.records, 7))
+        if (this.devices.length > 0) {
+          this.deviceChips()
+        }
+        ForEach(this.visibleRows(), (record: MetricRecord) => {
+          this.metricRow(record)
+        }, (record: MetricRecord) => record.metric + '|' + record.date + '|' + record.source.id + '|' + record.value)
       }
     }.width('100%')
   }
@@ -168,34 +354,7 @@ export struct HealthScreen {
     }.width('100%').margin({ top: 80 })
   }
 
-  @Builder
-  private stepsCard(latest: StepRecord, days: StepDay[]) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 12 }) {
-        Stack() {
-          SymbolGlyph($r('sys.symbol.steps')).fontSize(21).fontColor([HEALTH_ACCENT])
-            .accessibilityLevel('no')
-        }.width(40).height(40).borderRadius(12).backgroundColor(HEALTH_FILL)
-        Column({ space: 2 }) {
-          Text('步数').fontSize(14).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium)
-          Row({ space: 3 }) {
-            Text(latest.steps.toLocaleString()).fontSize(27).minFontSize(15).maxFontSize(27)
-              .maxLines(1).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-            Text('步').fontSize(13).fontColor(HEALTH_MUTED)
-          }.alignItems(VerticalAlign.Bottom)
-          Text(dayLabel(latest.date)).fontSize(12).fontColor(HEALTH_MUTED)
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Column() {
-          DailyBars({ days, maximum: stepScale(days), compact: true })
-        }.width('32%').accessibilityLevel('no-hide-descendants')
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([HEALTH_MUTED])
-          .accessibilityLevel('no')
-      }.width('100%').height('100%')
-    }.width('100%').height(90).padding({ left: 12, right: 12 })
-      .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 17 })
-      .accessibilityText('步数，' + latest.steps.toLocaleString() + ' 步，' + dayLabel(latest.date) + '，查看趋势')
-      .onClick(() => { this.openSteps() })
-  }
+  // ── 子页面 ───────────────────────────────────────────────
 
   @Builder
   private backHeader(title: string) {
@@ -203,7 +362,10 @@ export struct HealthScreen {
       Button({ type: ButtonType.Normal }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([HEALTH_ACCENT])
       }.width(44).height(44).padding(0).borderRadius(14).backgroundColor(Color.White)
-        .accessibilityText('返回').onClick(() => { this.onBack() })
+        .accessibilityText('返回').onClick(() => {
+          this.autoDevice = null
+          this.onBack()
+        })
       Text(title).fontSize(24).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
     }.width('100%').height(44).margin({ bottom: 4 })
   }
@@ -220,11 +382,11 @@ export struct HealthScreen {
           Text(this.notice).fontSize(14).fontColor(HEALTH_MUTED)
         }
         HealthButton({
-          label: this.importing ? '正在导入…' : (this.records.length > 0 ? '立即导入' : '连接华为运动健康'),
+          label: this.importing ? '正在导入…' : (this.stepRecords.length > 0 ? '立即导入' : '连接华为运动健康'),
           primary: true,
           disabled: this.importing,
           action: () => {
-            if (this.records.length > 0) {
+            if (this.stepRecords.length > 0) {
               this.onImport()
             } else {
               this.onNavigate(HealthPage.Authorization)
@@ -245,7 +407,10 @@ export struct HealthScreen {
         HealthButton({
           label: '扫描设备',
           primary: true,
-          action: () => { this.onNavigate(HealthPage.Devices) }
+          action: () => {
+            this.autoDevice = null
+            this.onNavigate(HealthPage.Devices)
+          }
         })
       }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
         .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
@@ -295,10 +460,10 @@ export struct HealthScreen {
     return dayLabel(day.date) + '　' + value
   }
 
-  private visibleRecords(): StepRecord[] {
-    const days = stepDays(this.records, this.range)
+  private visibleRecords(): MetricRecord[] {
+    const days = stepDays(this.stepRecords, this.range)
     if (days.length === 0) { return [] }
-    return this.records.filter(record => record.date >= days[0].date)
+    return this.stepRecords.filter(record => record.date >= days[0].date)
   }
 
   @Builder
@@ -315,22 +480,22 @@ export struct HealthScreen {
         HealthButton({ label: '最近 30 天', active: this.range === 30,
           action: () => { this.range = 30; this.selectedDay = -1 } })
       }.width('100%')
-      if (this.records.length === 0) {
+      if (this.stepRecords.length === 0) {
         Text('此时段无记录').fontSize(14).fontColor(HEALTH_MUTED)
       } else if (this.showRecords) {
-        ForEach(this.visibleRecords(), (record: StepRecord) => {
+        ForEach(this.visibleRecords(), (record: MetricRecord) => {
           Row() {
             Column({ space: 4 }) {
               Text(record.date).fontSize(14).fontColor(HEALTH_TEXT)
-              Text('华为运动健康').fontSize(12).fontColor(HEALTH_MUTED)
+              Text(this.sourceName(record)).fontSize(12).fontColor(HEALTH_MUTED)
             }.alignItems(HorizontalAlign.Start)
             Blank()
-            Text(record.steps.toLocaleString() + ' 步').fontSize(16)
+            Text(Math.round(record.value).toLocaleString() + ' 步').fontSize(16)
               .fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium)
           }.width('100%').padding(14).borderRadius(14).backgroundColor(Color.White)
-        }, (record: StepRecord) => record.date + '|' + record.sourceId + '|' + record.steps)
+        }, (record: MetricRecord) => record.date + '|' + record.source.id + '|' + record.value)
       } else {
-        this.stepChart(stepDays(this.records, this.range))
+        this.stepChart(stepDays(this.stepRecords, this.range))
       }
     }.width('100%')
   }
@@ -359,10 +524,10 @@ export struct HealthScreen {
   }
 
   @Builder
-  private devices() {
+  private devicePage() {
     Column({ space: 14 }) {
       this.backHeader('测量设备')
-      DeviceSync({ openHealth: this.openHealth })
+      DeviceSync({ openHealth: this.openHealth, autoDevice: this.autoDevice })
     }.width('100%')
   }
 
@@ -378,9 +543,9 @@ export struct HealthScreen {
         } else if (this.page === HealthPage.Steps) {
           this.steps()
         } else if (this.page === HealthPage.Devices) {
-          this.devices()
+          this.devicePage()
         } else {
-          this.compare(stepDays(this.records, 7), stepDays(this.records, 7, 7))
+          this.compare(stepDays(this.stepRecords, 7), stepDays(this.stepRecords, 7, 7))
         }
       }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 20, right: 20, top: 12, bottom: 24 })
     }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).backgroundColor(HEALTH_BACKGROUND)

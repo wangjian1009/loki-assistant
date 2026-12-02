@@ -1,7 +1,6 @@
 import { common } from '@kit.AbilityKit'
-import { Health as NativeHealth } from 'liblokiworkspace.so'
+import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend } from 'liblokiworkspace.so'
 import { HealthPage, HealthScreen } from '../HealthScreen'
-import { StepRecord } from '../HealthSteps'
 import { HuaweiSteps } from '../importers/huawei/HuaweiSteps'
 
 export interface HealthHost {
@@ -11,8 +10,15 @@ export interface HealthHost {
 @Entry({ routeName: 'Health' })
 @Component
 struct Health {
-  @State private records: StepRecord[] = []
+  /** 每指标最新一条记录，首页行列表数据源 */
+  @State private records: MetricRecord[] = []
+  /** 各指标固定算法的趋势判定 */
+  @State private trends: MetricTrend[] = []
+  /** 全量步数记录，步数详情与对照页数据源 */
+  @State private stepRecords: MetricRecord[] = []
   @State private pending: number = 0
+  /** 已绑定测量设备，首页设备条数据源 */
+  @State private devices: DeviceRecord[] = []
   @State private importing: boolean = false
   @State private notice: string = ''
   @State private historyError: string = ''
@@ -49,10 +55,18 @@ struct Health {
     this.loading = true
     this.historyError = ''
     try {
-      const history = await (await this.module()).stepHistory()
+      const health = await this.module()
+      const records = await health.query({ perMetricLimit: 1 })
+      const trends = await health.trends()
+      const stepRecords = await health.query({ metric: Metric.Steps })
+      const pending = await health.pendingCount()
+      const devices = await health.devices()
       if (request === this.historyRequest) {
-        this.records = history.records
-        this.pending = history.pending
+        this.records = records
+        this.trends = trends
+        this.stepRecords = stepRecords
+        this.pending = pending
+        this.devices = devices
       }
     } catch (_) {
       if (request === this.historyRequest) { this.historyError = '无法读取本机健康记录' }
@@ -82,7 +96,10 @@ struct Health {
     Column() {
       HealthScreen({
         records: this.records,
+        trends: this.trends,
+        stepRecords: this.stepRecords,
         pending: this.pending,
+        devices: this.devices,
         importing: this.importing,
         notice: this.notice,
         historyError: this.historyError,

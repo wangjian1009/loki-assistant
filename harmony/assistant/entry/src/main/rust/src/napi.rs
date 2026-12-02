@@ -23,8 +23,9 @@ use crate::{
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
-        DeviceRecord, DeviceRegistration, DeviceTransport, Health as RustHealth, HealthStepHistory,
-        HealthStepTotal, Reading as RustReading, SessionAction as RustSessionAction,
+        DeviceRecord, DeviceRegistration, DeviceTransport, Health as RustHealth, HealthStepTotal,
+        Metric, MetricRecord, MetricTrend, Reading as RustReading,
+        RecordQuery as RustRecordQuery, SessionAction as RustSessionAction,
         detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
         device_transport as rust_device_transport,
     },
@@ -331,6 +332,24 @@ pub struct Health {
     inner: RustHealth,
 }
 
+/// 查询条件的跨语言形态。日期为 YYYY-MM-DD 字符串，绑定层解析为 Rust 侧的 NaiveDate。
+#[napi(object)]
+pub struct RecordQuery {
+    pub metric: Option<Metric>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub per_metric_limit: Option<u32>,
+}
+
+fn parse_date(value: Option<String>) -> Result<Option<chrono::NaiveDate>> {
+    match value {
+        Some(text) => chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| Error::from_reason(format!("日期格式无效：{text}"))),
+        None => Ok(None),
+    }
+}
+
 #[napi]
 impl Health {
     #[napi]
@@ -340,9 +359,27 @@ impl Health {
     }
 
     #[napi]
-    pub async fn step_history(&self) -> Result<HealthStepHistory> {
+    pub async fn query(&self, query: RecordQuery) -> Result<Vec<MetricRecord>> {
+        let query = RustRecordQuery {
+            metric: query.metric,
+            from: parse_date(query.from)?,
+            to: parse_date(query.to)?,
+            per_metric_limit: query.per_metric_limit,
+        };
         let inner = self.inner.clone();
-        blocking(move || inner.step_history()).await
+        blocking(move || inner.query(query)).await
+    }
+
+    #[napi]
+    pub async fn trends(&self) -> Result<Vec<MetricTrend>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.trends()).await
+    }
+
+    #[napi]
+    pub async fn pending_count(&self) -> Result<u32> {
+        let inner = self.inner.clone();
+        blocking(move || inner.pending_count()).await
     }
 
     #[napi]

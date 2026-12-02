@@ -1,8 +1,4 @@
-export interface StepRecord {
-  sourceId: string
-  date: string
-  steps: number
-}
+import { MetricRecord } from 'liblokiworkspace.so'
 
 export interface StepDay {
   date: string
@@ -13,13 +9,14 @@ export function dayLabel(date: string): string {
   return Number(date.slice(5, 7)) + '月' + Number(date.slice(8, 10)) + '日'
 }
 
-export function stepDays(records: StepRecord[], count: number, offset: number = 0): StepDay[] {
+/** 按最新记录的来源过滤步数记录，以最新日期为终点生成连续天数组 */
+export function stepDays(records: MetricRecord[], count: number, offset: number = 0): StepDay[] {
   const latest = records[0]
   if (!latest) { return [] }
   const indexed = new Map<string, number>()
   for (const record of records) {
-    if (record.sourceId === latest.sourceId) {
-      indexed.set(record.date, record.steps)
+    if (record.source.id === latest.source.id) {
+      indexed.set(record.date, Math.round(record.value))
     }
   }
   const end = Date.parse(latest.date + 'T00:00:00Z')
