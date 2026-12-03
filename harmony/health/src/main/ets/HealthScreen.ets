@@ -223,8 +223,8 @@ export struct HealthScreen {
                 Text(chipSyncLabel(device.lastSyncMs)).fontSize(10).fontColor(HEALTH_MUTED).maxLines(1)
               }.alignItems(HorizontalAlign.Start)
             }
-          }.padding({ left: 12, right: 12, top: 7, bottom: 7 })
-            .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 13 })
+          }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 11 })
             .accessibilityText((deviceTypeNameText(this.getUIContext().getHostContext(),
               device.deviceType) ?? device.name) + '，' +
               chipSyncLabel(device.lastSyncMs) + '，点按同步')
@@ -238,8 +238,8 @@ export struct HealthScreen {
             SymbolGlyph($r('sys.symbol.plus')).fontSize(13).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
             Text('添加设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT).maxLines(1)
           }
-        }.padding({ left: 12, right: 12, top: 7, bottom: 7 })
-          .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 13 })
+        }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
+          .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 11 })
           .accessibilityText('添加设备').onClick(() => { this.onNavigate(HealthPage.Devices) })
       }
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
@@ -249,13 +249,13 @@ export struct HealthScreen {
   @Builder
   private metricRow(record: MetricRecord) {
     Button({ type: ButtonType.Normal }) {
-      Row({ space: 12 }) {
+      Row({ space: 10 }) {
         Stack() {
-          SymbolGlyph(this.metricIcon(record.metric)).fontSize(20).fontColor([HEALTH_ACCENT])
+          SymbolGlyph(this.metricIcon(record.metric)).fontSize(18).fontColor([HEALTH_ACCENT])
             .accessibilityLevel('no')
-        }.width(40).height(40).borderRadius(12).backgroundColor(HEALTH_FILL)
-        Column({ space: 4 }) {
-          Text(this.metricName(record.metric)).fontSize(15).fontWeight(FontWeight.Medium)
+        }.width(34).height(34).borderRadius(10).backgroundColor(HEALTH_FILL)
+        Column({ space: 3 }) {
+          Text(this.metricName(record.metric)).fontSize(14).fontWeight(FontWeight.Medium)
             .fontColor(HEALTH_TEXT).maxLines(1)
           Row({ space: 6 }) {
             Text(this.sourceName(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
@@ -275,9 +275,9 @@ export struct HealthScreen {
               .accessibilityText(this.trendLabel(this.trendOf(record.metric) as TrendDirection))
           }
           Row({ space: 3 }) {
-            Text(this.metricValue(record)).fontSize(22).minFontSize(14).maxFontSize(22)
+            Text(this.metricValue(record)).fontSize(20).minFontSize(14).maxFontSize(20)
               .maxLines(1).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-            Text(this.metricUnit(record.metric)).fontSize(12).fontColor(HEALTH_MUTED)
+            Text(this.metricUnit(record.metric)).fontSize(11).fontColor(HEALTH_MUTED)
           }.alignItems(VerticalAlign.Bottom)
         }.alignItems(HorizontalAlign.End)
         if (record.metric === Metric.Steps) {
@@ -285,8 +285,8 @@ export struct HealthScreen {
             .accessibilityLevel('no')
         }
       }.width('100%')
-    }.width('100%').padding({ left: 12, right: 12, top: 11, bottom: 11 })
-      .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 17 })
+    }.width('100%').padding({ left: 12, right: 12, top: 9, bottom: 9 })
+      .backgroundColor(Color.Transparent)
       .accessibilityText(this.rowAccessibility(record))
       .onClick(() => {
         if (record.metric === Metric.Steps) { this.openSteps() }
@@ -295,7 +295,7 @@ export struct HealthScreen {
 
   @Builder
   private overview() {
-    Column({ space: 14 }) {
+    Column({ space: 10 }) {
       this.overviewHeader()
       if (this.records.length > 0 && (this.records.length >= 6 || this.search.length > 0)) {
         this.searchField()
@@ -327,34 +327,55 @@ export struct HealthScreen {
         }.width('100%')
       } else if (this.visibleRows().length === 0) {
         this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'))
+      } else if (this.search.trim().length > 0) {
+        this.sectionHead('搜索结果', '')
+        this.metricCards()
       } else {
-        Row() {
-          Text(this.search.trim() ? '搜索结果' : '健康指标')
-            .fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
-          Blank()
-          Text('各指标最新值').fontSize(12).fontColor(HEALTH_MUTED)
-        }.width('100%').padding({ left: 2, right: 10, top: 3 })
         if (this.devices.length > 0) {
+          this.sectionHead('测量设备', '点按同步')
           this.deviceChips()
         }
-        ForEach(this.visibleRows(), (record: MetricRecord) => {
-          this.metricRow(record)
-        }, (record: MetricRecord) => record.metric + '|' + record.date + '|' + record.source.id + '|' + record.value)
+        this.sectionHead('健康指标', '各指标最新值')
+        this.metricCards()
       }
     }.width('100%')
+  }
+
+  /** 分区小标题行：左标题、右说明。 */
+  @Builder
+  private sectionHead(title: string, detail: string) {
+    Row() {
+      Text(title).fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
+      Blank()
+      if (detail.length > 0) {
+        Text(detail).fontSize(12).fontColor(HEALTH_MUTED)
+      }
+    }.width('100%').padding({ left: 2, right: 10, top: 3 })
+  }
+
+  /** 指标最新值行合组单卡，行间细分隔线。 */
+  @Builder
+  private metricCards() {
+    Column() {
+      ForEach(this.visibleRows(), (record: MetricRecord, index: number) => {
+        if (index > 0) { Divider().color(HEALTH_BORDER).margin({ left: 12, right: 12 }) }
+        this.metricRow(record)
+      }, (record: MetricRecord) => record.metric + '|' + record.date + '|' + record.source.id + '|' + record.value)
+    }.width('100%').borderRadius(14).backgroundColor(Color.White)
+      .border({ width: 1, color: HEALTH_BORDER })
   }
 
   @Builder
   private emptyState(label: string, icon: Resource, detail: string = '') {
     Column({ space: 10 }) {
       Stack() {
-        SymbolGlyph(icon).fontSize(23).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
-      }.width(56).height(56).borderRadius(17).backgroundColor(HEALTH_FILL)
-      Text(label).fontSize(18).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Bold)
+        SymbolGlyph(icon).fontSize(21).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
+      }.width(48).height(48).borderRadius(14).backgroundColor(HEALTH_FILL)
+      Text(label).fontSize(16).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Bold)
       if (detail.length > 0) {
-        Text(detail).fontSize(14).lineHeight(21).fontColor(HEALTH_MUTED).textAlign(TextAlign.Center)
+        Text(detail).fontSize(13).lineHeight(19).fontColor(HEALTH_MUTED).textAlign(TextAlign.Center)
       }
-    }.width('100%').margin({ top: 80 })
+    }.width('100%').margin({ top: 56 })
   }
 
   // ── 子页面 ───────────────────────────────────────────────
