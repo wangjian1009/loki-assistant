@@ -2,7 +2,7 @@
 
 * 项目说明
 
-这是 Loki Assistant 的 HarmonyOS 手机执行中心工程，使用 Stage 模式和 ArkTS，Rust/NAPI 提供 iroh 设备通信。「Loki的助理」首页显示当前电脑的连接、设备信息、未读消息和邮件同步进度。右上角「更多」提供设备管理和设置。跨设备同步与后台常驻仍在规划中。
+这是 Loki Assistant 的 HarmonyOS 手机执行中心工程，使用 Stage 模式和 ArkTS，Rust/NAPI 提供 iroh 设备通信。「Loki的助理」首页显示当前电脑的连接、设备信息、未读消息和邮件同步进度。右上角「更多」提供设备管理和设置。跨设备同步仍在规划中。
 
 桌面和启动窗口使用项目统一的“对话中的 L”图标，与 macOS 应用共用仓库根目录 ~resources/icons/~ 的 SVG 母版。桌面使用系统裁切的分层图标，启动窗口使用静态 PNG。根目录 ~make export-icons~ 将资源导出到 ~AppScope/resources/base/media/~ ，构建直接使用仓库中的导出资源。 [[file:../../docs/icon-design.org][图标设计]]
 
@@ -40,7 +40,9 @@ ArkTS 通过原生 ~Workspace~ 获取 ~Network~ 、 ~Mail~ 和 ~Slack~ 对象。
 
 首页的「应用启动器」面板提供个人健康、咖啡管理和 AI 远程对话。三个入口随面板一起排序，电脑离线时也可使用。点击入口打开独立窗口。三个窗口可分别启动和返回，共用手机助手的安装包和进程。分屏和浮窗的可用性由设备窗口模式决定。
 
-在助理主应用的「设置 → 应用程序」中打开 Dy。Dy 使用当前配对电脑上的 services，电脑配置中心的 Dy 分组提供用户名和密码设置。打开 Dy 后可搜索视频并翻页，下载完成后可用「导出」将视频保存到所选目录。 [[file:../../docs/dy-http-interface.org][Dy HTTP 接口]]
+在助理主应用的「设置 → 应用程序」中打开 Dy。Dy 使用当前配对电脑上的 services，电脑配置中心的 Dy 分组提供用户名和密码设置。打开 Dy 后可搜索视频并翻页，下载完成后可用「导出」将视频保存到所选目录。
+
+下载期间退到后台会申请系统长时任务，通知栏出现后台任务提示，下载继续到完成；回到前台或下载结束后提示自动消失，前台下载全程不出现该提示。划掉这条通知或关闭 Dy 窗口会中断下载。电脑离线时任务停在等待连接，不申请长时任务，电脑回线后自动继续。系统因低速或负载告警挂起任务时无法阻止，此类中断由后续的断点续传兜底。 [[file:../../docs/dy-http-interface.org][Dy HTTP 接口]]
 
 左滑应用图标，点击方框加号，可通过 HarmonyOS 添加一格大小的桌面快捷方式。系统确认后即可从桌面直达对应应用。编辑模式下，左滑应用图标还会显示划线眼睛图标，用于隐藏该入口。 [[https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/store-productviewmanager][桌面快捷方式接口]]
 

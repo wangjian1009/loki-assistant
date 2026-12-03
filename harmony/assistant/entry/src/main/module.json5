@@ -24,6 +24,9 @@
         "name": "ohos.permission.GET_NETWORK_INFO"
       },
       {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      {
         "name": "ohos.permission.ACCESS_BLUETOOTH",
         "reason": "$string:bluetooth_reason",
         "usedScene": {
@@ -123,7 +126,8 @@
         "startWindowIcon": "$media:app_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": false,
-        "removeMissionAfterTerminate": true
+        "removeMissionAfterTerminate": true,
+        "backgroundModes": ["dataTransfer"]
       }
     ]
   }

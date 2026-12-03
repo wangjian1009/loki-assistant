@@ -18,7 +18,7 @@
 - `pages/` 放置手机助手的当前设备、设备管理和设置页面，由 `main_pages.json` 注册。
 - `panels/` 放置能注册到「当前设备」的插件及其专用代码，按设备信息、邮件、Slack、应用启动器和 Agent Shell 分别维护在 `device/`、`mail/`、`slack/`、`launcher/` 和 `agent-shell/`。
 - `components/` 放置页面共用组件和当前设备页的面板容器。面板长按进入编辑、排序、左滑删除及恢复由 `CurrentDeviceWidgets.ets` 统一负责。
-- `app/` 放置应用状态、导航、布局存储、面板接口和注册入口。 `entryability/` 放置 UIAbility 入口及主窗口加载代码， `workspace/` 放置 Rust Workspace 的 ArkTS 适配。
+- `app/` 只放置跨应用公用的应用状态、导航、布局存储、面板接口和注册入口；只服务于单个业务应用的代码维护在 `harmony/` 下该应用自己的目录中，如 Dy 的下载后台任务在 `dy/src/main/ets/`，不在 `app/` 下按应用分子目录。 `entryability/` 放置 UIAbility 入口及主窗口加载代码， `workspace/` 放置 Rust Workspace 的 ArkTS 适配。
 
 ### 依赖倒置
 

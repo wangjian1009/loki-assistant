@@ -184,6 +184,69 @@ function request(network) {
   return new Promise(resolve => network.request({ method: 'GET', path: '/network/session', query: [] }, { timeout_ms: 10000 }, () => assert.fail('请求不得成功'), resolve));
 }
 
+// 长时任务替身：假时钟精确推进节流与退避，假 Dy 驱动下载状态回调。
+// setTimeout 与 Date.now 是全局替换，用例必须以 restore 收尾。
+function backgroundFixture(tasks = []) {
+  // 起点取真实量级的时间戳：退避判据是 Date.now() - failedAt，而 failedAt 初值为 0，
+  // 从 0 起算会让首次申请也被退避挡住，与真机行为不符。
+  const clock = { now: 1700000000000, timers: new Map(), sequence: 0 };
+  const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now };
+  globalThis.setTimeout = (fn, ms) => { const handle = ++clock.sequence; clock.timers.set(handle, { fn, at: clock.now + ms }); return handle; };
+  globalThis.clearTimeout = handle => { clock.timers.delete(handle); };
+  Date.now = () => clock.now;
+  const record = { starts: 0, stops: 0, agents: 0, events: [], offlineVideos: 0, startError: undefined, holdStart: undefined };
+  let cancelCallback;
+  let stateCallback;
+  const backgroundTaskManager = {
+    async startBackgroundRunning(context, bgModes, agent) {
+      record.starts++;
+      assert.deepEqual(bgModes, ['dataTransfer']);
+      assert.equal(agent !== undefined, true);
+      if (record.holdStart) await record.holdStart;
+      if (record.startError) throw new Error(record.startError);
+      return { slotType: 1, contentType: 1, notificationId: 1, continuousTaskId: 100 + record.starts };
+    },
+    async stopBackgroundRunning() { record.stops++; },
+    on(event, callback) { record.events.push(`on:${event}`); cancelCallback = callback; },
+    off(event) { record.events.push(`off:${event}`); cancelCallback = undefined; }
+  };
+  const wantAgent = { OperationType: { START_ABILITY: 1 }, async getWantAgent(info) { record.agents++; return { info }; } };
+  const context = {
+    abilityInfo: { bundleName: 'cc.github.wangjian1009.assistant', moduleName: 'entry', name: 'DyAbility' },
+    getApplicationContext: () => ({
+      on(event, callback) { record.events.push(`on:${event}`); stateCallback = callback; },
+      off(event) { record.events.push(`off:${event}`); stateCallback = undefined; }
+    })
+  };
+  const dy = {
+    tasks,
+    offlineVideos() { record.offlineVideos++; return { tasks: dy.tasks }; },
+    subscribe(callback) { dy.subscriber = callback; callback(); return { cancel() { dy.subscriber = undefined; } }; }
+  };
+  const { load } = fixture({}, { '@kit.AbilityKit': { wantAgent }, '@kit.BackgroundTasksKit': { backgroundTaskManager } });
+  const { DownloadBackgroundTask } = load(path.resolve(__dirname, '../../dy/src/main/ets/DownloadBackgroundTask.ets'));
+  const task = new DownloadBackgroundTask(context);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const count = name => record.events.filter(event => event === name).length;
+  return {
+    record, dy, task, settle, count,
+    attach() { task.attach(dy); },
+    publish() { dy.subscriber?.(); },
+    background() { stateCallback.onApplicationBackground(); },
+    foreground() { stateCallback.onApplicationForeground(); },
+    cancel: info => cancelCallback(info),
+    async advance(ms) {
+      clock.now += ms;
+      for (const [handle, timer] of [...clock.timers].sort((a, b) => a[1].at - b[1].at)) {
+        if (timer.at <= clock.now) { clock.timers.delete(handle); timer.fn(); }
+      }
+      await settle();
+    },
+    restore() { globalThis.setTimeout = real.setTimeout; globalThis.clearTimeout = real.clearTimeout; Date.now = real.now; }
+  };
+}
+const downloading = { status: 'downloading', waiting_for_connection: false };
+
 test('独立草稿目录兼容旧草稿，写入失败时保留正文和图片，删除后可读取剩余草稿', async () => {
   const files = new Map();
   const directories = new Set();
@@ -833,4 +896,119 @@ test('删除其他已绑定设备保留当前目标，磁盘失败保留原记�
   assert.equal((await app.list()).length, 1);
   assert.equal((await (await workspace.open()).service()).endpoint_id, id(2));
   assert.ok(!fixtureState.control.calls.some(call => ['bind', 'request', 'clear_service'].includes(call.operation)));
+});
+
+test('应用在前台时不申请长时任务，也不读取下载列表', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); await f.advance(1000); f.publish(); await f.advance(1000);
+    assert.equal(f.record.starts, 0); assert.equal(f.record.offlineVideos, 0);
+  } finally { f.restore(); }
+});
+
+test('退后台且有活跃下载时申请一次，高频进度回调不重复申请', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1); assert.equal(f.record.agents, 1);
+    for (let round = 0; round < 5; round++) { f.publish(); await f.advance(200); }
+    assert.equal(f.record.starts, 1); assert.equal(f.record.agents, 1, 'WantAgent 应复用');
+  } finally { f.restore(); }
+});
+
+test('下载全部结束后释放长时任务', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1);
+    f.dy.tasks = [{ status: 'completed', waiting_for_connection: false }, { status: 'failed', waiting_for_connection: false }];
+    f.publish(); await f.advance(1000);
+    assert.equal(f.record.stops, 1);
+  } finally { f.restore(); }
+});
+
+test('电脑离线导致任务等待连接时不申请长时任务', async () => {
+  const f = backgroundFixture([{ status: 'downloading', waiting_for_connection: true }]);
+  try {
+    f.attach(); f.background(); await f.settle(); await f.advance(1000);
+    assert.equal(f.record.starts, 0); assert.ok(f.record.offlineVideos > 0, '后台时应读取下载列表求值');
+  } finally { f.restore(); }
+});
+
+test('回到前台释放长时任务，再次退后台重新申请', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1);
+    f.foreground(); await f.advance(1000);
+    assert.equal(f.record.stops, 1);
+    f.background(); await f.settle();
+    assert.equal(f.record.starts, 2);
+  } finally { f.restore(); }
+});
+
+test('一秒内前后台抖动不产生多余的申请与释放', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1);
+    f.foreground(); f.background(); f.foreground(); f.background();
+    await f.advance(1000);
+    assert.equal(f.record.starts, 1); assert.equal(f.record.stops, 0);
+  } finally { f.restore(); }
+});
+
+test('申请进行中 detach，仍会释放已拿到的长时任务', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    let resume;
+    f.record.holdStart = new Promise(resolve => { resume = resolve; });
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1); assert.equal(f.record.stops, 0);
+    f.task.detach(); resume(); await f.settle();
+    assert.equal(f.record.stops, 1, '申请期间 detach 不能把长时任务悬挂');
+  } finally { f.restore(); }
+});
+
+test('申请失败后 30 秒内不重试，退避结束后自动恢复', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.record.startError = '9800005';
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1);
+    f.foreground(); await f.advance(1000); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1, '退避窗口内不应重试');
+    f.record.startError = undefined;
+    f.foreground(); await f.advance(30000); f.background(); await f.settle();
+    assert.equal(f.record.starts, 2, '退避结束后应自愈');
+  } finally { f.restore(); }
+});
+
+test('系统取消事件按任务 id 过滤，复位后可重新申请', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1);
+    f.cancel({ reason: 4, id: 999 }); await f.settle();
+    f.cancel({ reason: 4, id: 101 }); await f.settle();
+    assert.equal(f.record.starts, 1, '取消后进入退避窗口，不应立即重申');
+    await f.advance(30000); f.publish(); await f.advance(1000);
+    assert.equal(f.record.starts, 2);
+  } finally { f.restore(); }
+});
+
+test('重复 attach 只保留一份订阅，detach 注销监听并释放', async () => {
+  const f = backgroundFixture([downloading]);
+  try {
+    f.attach(); f.attach(); f.background(); await f.settle();
+    assert.equal(f.record.starts, 1, '重复 attach 不应产生第二个长时任务');
+    assert.equal(f.count('on:applicationStateChange'), 1, '重复 attach 不应重复注册前后台监听');
+    f.task.detach(); await f.settle();
+    assert.equal(f.record.stops, 1);
+    assert.equal(f.count('off:applicationStateChange'), 1);
+    f.task.detach(); await f.settle();
+    assert.equal(f.record.stops, 1, '重复 detach 不应再次释放');
+    f.publish(); await f.advance(1000);
+    assert.equal(f.record.starts, 1, 'detach 后不应再申请');
+  } finally { f.restore(); }
 });
