@@ -411,6 +411,8 @@ pub struct DiscoveredDevice {
     pub name: Option<String>,
     pub rssi: i32,
     pub device_type: Option<String>,
+    /// 协议定义的设备稳定身份，尚未匹配到协议时为空。
+    pub stable_id: Option<String>,
 }
 
 /// 一轮扫描的设备列表。
@@ -448,6 +450,7 @@ impl DeviceScan {
                 name: device.name,
                 rssi: device.rssi,
                 device_type: device.device_type.map(|kind| kind.as_str().to_owned()),
+                stable_id: device.stable_id,
             })
             .collect()
     }

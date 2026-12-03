@@ -53,7 +53,9 @@ pub fn device_transport(device_type: &str) -> Option<DeviceTransport> {
 #[derive(Clone, Debug)]
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
 pub struct DeviceRecord {
-    /// 蓝牙地址等设备稳定标识。
+    /// 协议定义的设备稳定身份，档案合并与读数归属都以此为准，框架不解释其内容。
+    pub stable_id: String,
+    /// 最近一次见到的蓝牙地址，仅用于连接；地址会轮换的设备以其协议身份为准。
     pub device_id: String,
     /// 设备类型键，取值同 `DeviceType::as_str`。
     pub device_type: String,
@@ -74,15 +76,102 @@ pub struct DeviceRegistration {
 
 /// 设备档案表。与 `health_record` 同库，保证设备与读数在一个事务内一致。
 pub(super) fn ensure_table(connection: &Connection) -> HealthResult<()> {
+    migrate_stable_id(connection)?;
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS health_device (
-                 device_id     TEXT NOT NULL PRIMARY KEY,
+                 stable_id     TEXT NOT NULL PRIMARY KEY,
+                 device_id     TEXT NOT NULL,
                  device_type   TEXT NOT NULL,
                  name          TEXT NOT NULL,
                  bound_at_ms   INTEGER NOT NULL,
                  last_sync_ms  INTEGER NOT NULL DEFAULT 0
              );",
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    Ok(())
+}
+
+/// 旧档案以蓝牙地址为主键，重建为以协议稳定身份为主键。
+///
+/// 存量行的身份由所属协议从广播名回填；协议已不在注册表时退回原地址。
+fn migrate_stable_id(connection: &Connection) -> HealthResult<()> {
+    let has_table = connection
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_device'")
+        .map_err(|_| STORAGE_ERROR)?
+        .exists([])
+        .map_err(|_| STORAGE_ERROR)?;
+    if !has_table {
+        return Ok(());
+    }
+    let migrated = connection
+        .prepare("SELECT 1 FROM pragma_table_info('health_device') WHERE name='stable_id'")
+        .map_err(|_| STORAGE_ERROR)?
+        .exists([])
+        .map_err(|_| STORAGE_ERROR)?;
+    if migrated {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, String, i64, i64)> = {
+        let mut statement = connection
+            .prepare(
+                "SELECT device_id, device_type, name, bound_at_ms, last_sync_ms
+                 FROM health_device ORDER BY bound_at_ms",
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|_| STORAGE_ERROR)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| STORAGE_ERROR)?;
+        rows
+    };
+    connection
+        .execute_batch(
+            "CREATE TABLE health_device_next (
+                 stable_id     TEXT NOT NULL PRIMARY KEY,
+                 device_id     TEXT NOT NULL,
+                 device_type   TEXT NOT NULL,
+                 name          TEXT NOT NULL,
+                 bound_at_ms   INTEGER NOT NULL,
+                 last_sync_ms  INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    for (device_id, device_type, name, bound_at_ms, last_sync_ms) in rows {
+        let stable_id = DeviceType::from_str(&device_type)
+            .and_then(lookup)
+            .map(|protocol| protocol.stable_id(&device_id, Some(&name), &[]))
+            .unwrap_or_else(|| device_id.clone());
+        // 同一身份回填出多行时保留最早绑定的一行
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO health_device_next
+                 (stable_id, device_id, device_type, name, bound_at_ms, last_sync_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    stable_id,
+                    device_id,
+                    device_type,
+                    name,
+                    bound_at_ms,
+                    last_sync_ms
+                ],
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+    }
+    connection
+        .execute_batch(
+            "DROP TABLE health_device;
+             ALTER TABLE health_device_next RENAME TO health_device;",
         )
         .map_err(|_| STORAGE_ERROR)?;
     Ok(())
@@ -97,13 +186,16 @@ fn now_ms() -> i64 {
 
 fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
     Ok(DeviceRecord {
-        device_id: row.get(0)?,
-        device_type: row.get(1)?,
-        name: row.get(2)?,
-        bound_at_ms: row.get(3)?,
-        last_sync_ms: row.get(4)?,
+        stable_id: row.get(0)?,
+        device_id: row.get(1)?,
+        device_type: row.get(2)?,
+        name: row.get(3)?,
+        bound_at_ms: row.get(4)?,
+        last_sync_ms: row.get(5)?,
     })
 }
+
+const DEVICE_COLUMNS: &str = "stable_id, device_id, device_type, name, bound_at_ms, last_sync_ms";
 
 /// 一次设备同步会话，持有协议时序、设备档案与已解析读数。
 ///
@@ -144,10 +236,11 @@ impl DeviceSession {
             return Ok(0);
         }
         let received_at_ms = now_ms();
-        // 设备蓝牙地址不入库明文，仅保存摘要作为来源标识
+        // 设备身份不入库明文，仅保存摘要作为来源标识；按协议稳定身份计算，
+        // 蓝牙地址轮换不改变读数归属
         let source_id = format!(
             "ble_device:{}",
-            URL_SAFE_NO_PAD.encode(Sha256::digest(self.device.device_id.as_bytes()))
+            URL_SAFE_NO_PAD.encode(Sha256::digest(self.device.stable_id.as_bytes()))
         );
         let entries: Vec<RecordEntry> = self
             .readings
@@ -180,7 +273,7 @@ impl DeviceSession {
             })
             .collect();
         let changed = self.health.write_records(&entries)?;
-        self.health.mark_device_synced(&self.device.device_id)?;
+        self.health.mark_device_synced(&self.device.stable_id)?;
         Ok(changed)
     }
 }
@@ -233,12 +326,13 @@ impl DeviceSessionHandle {
 
 impl Health {
     /// 为已登记设备建立一次同步会话。设备未登记或类型无对应协议时报错。
+    ///
+    /// 调用前须先登记（`bind_device`）当次连接使用的蓝牙地址。
     pub fn start_device_session(&self, device_id: &str) -> HealthResult<DeviceSession> {
         let connection = self.open()?;
         let device = connection
             .query_row(
-                "SELECT device_id, device_type, name, bound_at_ms, last_sync_ms
-                 FROM health_device WHERE device_id = ?1",
+                &format!("SELECT {DEVICE_COLUMNS} FROM health_device WHERE device_id = ?1"),
                 params![device_id],
                 read_record,
             )
@@ -255,37 +349,46 @@ impl Health {
         })
     }
 
-    /// 登记测量设备。同一设备重复登记时更新名称与设备信息，保留首次登记时间。
+    /// 登记测量设备。身份由所属协议定义，同一设备换地址重复登记时更新地址与
+    /// 名称，保留首次登记时间。
     pub fn bind_device(&self, registration: DeviceRegistration) -> HealthResult<DeviceRecord> {
         if registration.device_id.trim().is_empty() || registration.device_id.len() > 128 {
             return Err("无法识别测量设备".into());
         }
-        if DeviceType::from_str(&registration.device_type).is_none() {
-            return Err(format!("不支持的设备类型：{}", registration.device_type));
-        }
+        let device_type = DeviceType::from_str(&registration.device_type)
+            .ok_or_else(|| format!("不支持的设备类型：{}", registration.device_type))?;
         let name = registration.name.trim();
         if name.is_empty() || name.len() > 128 {
             return Err("设备名称无效".into());
         }
+        let protocol = lookup(device_type)
+            .ok_or_else(|| format!("设备类型 {} 尚无可用协议实现", registration.device_type))?;
+        let stable_id = protocol.stable_id(&registration.device_id, Some(name), &[]);
         let now = now_ms();
         let connection = self.open()?;
         // bound_at_ms 沿用首次登记时间，重连同一设备不算新绑定
         connection
             .execute(
                 "INSERT INTO health_device
-                 (device_id, device_type, name, bound_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (device_id) DO UPDATE SET
+                 (stable_id, device_id, device_type, name, bound_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (stable_id) DO UPDATE SET
+                     device_id = excluded.device_id,
                      device_type = excluded.device_type,
                      name = excluded.name",
-                params![registration.device_id, registration.device_type, name, now],
+                params![
+                    stable_id,
+                    registration.device_id,
+                    registration.device_type,
+                    name,
+                    now
+                ],
             )
             .map_err(|_| STORAGE_ERROR)?;
         connection
             .query_row(
-                "SELECT device_id, device_type, name, bound_at_ms, last_sync_ms
-                 FROM health_device WHERE device_id = ?1",
-                params![registration.device_id],
+                &format!("SELECT {DEVICE_COLUMNS} FROM health_device WHERE stable_id = ?1"),
+                params![stable_id],
                 read_record,
             )
             .map_err(|_| STORAGE_ERROR.to_owned())
@@ -295,10 +398,10 @@ impl Health {
     pub fn devices(&self) -> HealthResult<Vec<DeviceRecord>> {
         let connection = self.open()?;
         let mut statement = connection
-            .prepare(
-                "SELECT device_id, device_type, name, bound_at_ms, last_sync_ms
-                 FROM health_device ORDER BY bound_at_ms DESC, device_id",
-            )
+            .prepare(&format!(
+                "SELECT {DEVICE_COLUMNS}
+                 FROM health_device ORDER BY bound_at_ms DESC, stable_id"
+            ))
             .map_err(|_| STORAGE_ERROR)?;
         let records = statement
             .query_map([], read_record)
@@ -309,14 +412,108 @@ impl Health {
     }
 
     /// 记录一次成功同步的时刻。
-    pub fn mark_device_synced(&self, device_id: &str) -> HealthResult<()> {
+    pub fn mark_device_synced(&self, stable_id: &str) -> HealthResult<()> {
         let connection = self.open()?;
         connection
             .execute(
-                "UPDATE health_device SET last_sync_ms = ?2 WHERE device_id = ?1",
-                params![device_id, now_ms()],
+                "UPDATE health_device SET last_sync_ms = ?2 WHERE stable_id = ?1",
+                params![stable_id, now_ms()],
             )
             .map_err(|_| STORAGE_ERROR)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("loki-health-device-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn health(&self) -> Health {
+            Health::new(self.0.join("health-cache.db"))
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn registration(device_id: &str) -> DeviceRegistration {
+        DeviceRegistration {
+            device_id: device_id.to_owned(),
+            device_type: "sinocare_sn".to_owned(),
+            name: "SN-6XP5MS01565".to_owned(),
+        }
+    }
+
+    #[test]
+    fn 地址轮换后重复绑定保持单条档案() {
+        let fixture = Fixture::new();
+        let health = fixture.health();
+        let first = health
+            .bind_device(registration("46:E6:B4:CC:20:D5"))
+            .unwrap();
+        assert_eq!(first.stable_id, "SN-6XP5MS01565");
+
+        // 设备换了随机地址，身份不变：更新地址、保留首次绑定时间
+        let second = health
+            .bind_device(registration("52:11:22:33:44:55"))
+            .unwrap();
+        assert_eq!(second.stable_id, "SN-6XP5MS01565");
+        assert_eq!(second.device_id, "52:11:22:33:44:55");
+        assert_eq!(second.bound_at_ms, first.bound_at_ms);
+
+        let devices = health.devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        // 会话按当前地址建立，旧地址已不在档案中
+        let session = health.start_device_session("52:11:22:33:44:55").unwrap();
+        assert_eq!(session.device().stable_id, "SN-6XP5MS01565");
+        assert!(health.start_device_session("46:E6:B4:CC:20:D5").is_err());
+    }
+
+    #[test]
+    fn 旧地址档案迁移为协议身份() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("health-cache.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE health_device (
+                         device_id     TEXT NOT NULL PRIMARY KEY,
+                         device_type   TEXT NOT NULL,
+                         name          TEXT NOT NULL,
+                         bound_at_ms   INTEGER NOT NULL,
+                         last_sync_ms  INTEGER NOT NULL DEFAULT 0
+                     );
+                     INSERT INTO health_device
+                     (device_id, device_type, name, bound_at_ms, last_sync_ms)
+                     VALUES ('46:E6:B4:CC:20:D5', 'sinocare_sn', 'SN-6XP5MS01565', 123, 0);",
+                )
+                .unwrap();
+        }
+        let health = Health::new(path);
+        let devices = health.devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].stable_id, "SN-6XP5MS01565");
+        assert_eq!(devices[0].device_id, "46:E6:B4:CC:20:D5");
+        assert_eq!(devices[0].bound_at_ms, 123);
+
+        // 迁移后按身份合并：新地址绑定不再产生第二条档案
+        health
+            .bind_device(registration("52:11:22:33:44:55"))
+            .unwrap();
+        let devices = health.devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, "52:11:22:33:44:55");
+        assert_eq!(devices[0].bound_at_ms, 123);
     }
 }

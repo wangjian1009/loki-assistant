@@ -38,6 +38,14 @@ function metricLabel(metric: string): string {
   return metric
 }
 
+function readingTimeLabel(measuredAtMs?: number): string {
+  if (measuredAtMs === undefined || measuredAtMs === null) { return '时刻未知，按同步时间归档' }
+  const date = new Date(measuredAtMs)
+  return date.getFullYear().toString() + '年' + (date.getMonth() + 1).toString() + '月' +
+    date.getDate().toString() + '日 ' + date.getHours().toString().padStart(2, '0') + ':' +
+    date.getMinutes().toString().padStart(2, '0')
+}
+
 function syncLabel(lastSyncMs: number): string {
   if (lastSyncMs === 0) { return '尚未同步' }
   const date = new Date(lastSyncMs)
@@ -88,7 +96,7 @@ export struct DeviceSync {
     this.loadBound().then(() => {
       const device = this.autoDevice
       if (this.visible && device !== null && this.bleEnabled && !this.busy) {
-        this.sync(device.deviceId, device.name, device.deviceType)
+        this.sync(device.deviceId, device.name, device.deviceType, device.stableId)
       }
     })
     try {
@@ -236,8 +244,12 @@ export struct DeviceSync {
 
   /**
    * 绑定设备并拉取一次历史数据。读数先留在内存，由用户确认后调用 `save` 入库。
+   *
+   * `stableId` 非空表示档案地址可能已过期（设备轮换随机地址），先扫描发现
+   * 当前地址再连接；扫描结果直接绑定时地址是新鲜的，传 `null` 跳过发现。
    */
-  private async sync(deviceId: string, name: string, deviceType: string): Promise<void> {
+  private async sync(deviceId: string, name: string, deviceType: string,
+    stableId: string | null): Promise<void> {
     if (this.busy) { return }
     this.stopScan()
     this.busy = true
@@ -245,15 +257,20 @@ export struct DeviceSync {
     this.saved = ''
     this.readings = []
     this.feedError = ''
-    this.status = '正在连接 ' + name
     try {
       if (!await this.ensureBluetoothPermission() || !this.visible) {
         this.status = ''
         return
       }
+      let address = deviceId
+      if (stableId !== null) {
+        this.status = '正在查找设备…'
+        address = await this.discoverAddress(stableId)
+      }
+      this.status = '正在连接 ' + name
       const health = await this.openHealth()
       const transport = deviceTransport(deviceType)
-      const client = ble.createGattClientDevice(deviceId)
+      const client = ble.createGattClientDevice(address)
       this.client = client
       await this.connect(client)
 
@@ -267,7 +284,7 @@ export struct DeviceSync {
 
       this.status = '正在登记设备'
       const registration: DeviceRegistration = {
-        deviceId: deviceId,
+        deviceId: address,
         deviceType: deviceType,
         name: name
       }
@@ -275,7 +292,7 @@ export struct DeviceSync {
       this.onDeviceChange()
 
       this.status = '正在读取设备数据'
-      const session = await health.startDeviceSession(deviceId)
+      const session = await health.startDeviceSession(address)
       this.session = session
       await this.runSession(session)
       this.readings = session.readings()
@@ -349,18 +366,89 @@ export struct DeviceSync {
     await client.writeDescriptorValue(enabled)
   }
 
+  /**
+   * 扫描发现设备的当前蓝牙地址。
+   *
+   * 设备可能使用周期性轮换的随机地址，档案里的地址只是上次见到的记录；
+   * 身份匹配值由 Rust 协议层给出，本组件不解释其内容。
+   */
+  private async discoverAddress(stableId: string): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const scan = new DeviceScan()
+      let settled = false
+      let timer = -1
+      const listener = (results: ble.ScanResult[]): void => {
+        if (settled) { return }
+        const batch = results.map((result): BleAdvertisement => {
+          return {
+            deviceId: result.deviceId,
+            name: result.deviceName,
+            rssi: result.rssi,
+            data: new Uint8Array(result.data)
+          }
+        })
+        let devices: DiscoveredDevice[]
+        try {
+          devices = scan.ingest(batch)
+        } catch (_) {
+          return
+        }
+        const found = devices.find(device => device.stableId === stableId)
+        if (found !== undefined) {
+          settled = true
+          cleanup()
+          resolve(found.deviceId)
+        }
+      }
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        try {
+          ble.off('BLEDeviceFind', listener)
+        } catch (_) { /* 蓝牙已关闭时忽略 */ }
+        try {
+          ble.stopBLEScan()
+        } catch (_) { /* 已停止时忽略 */ }
+      }
+      timer = setTimeout(() => {
+        if (settled) { return }
+        settled = true
+        cleanup()
+        reject(new Error('未找到设备，请确认设备已开机并靠近手机'))
+      }, 10000)
+      try {
+        ble.on('BLEDeviceFind', listener)
+        // 系统要求无过滤扫描传 null，当前 SDK 的类型声明只接受数组。
+        ble.startBLEScan(null!)
+      } catch (_) {
+        settled = true
+        cleanup()
+        reject(new Error('扫描启动失败，请重试'))
+      }
+    })
+  }
+
   private async connect(client: ble.GattClientDevice): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      // 系统栈对无法寻呼的地址约 30 秒才报错，这里提前失败给出明确提示
+      const timer = setTimeout(() => {
+        try {
+          client.off('BLEConnectionStateChange')
+        } catch (_) { /* 已释放时忽略 */ }
+        reject(new Error('连接设备超时，请确认设备已开机并靠近手机'))
+      }, 15000)
       client.on('BLEConnectionStateChange', (data: ble.BLEConnectionChangeState) => {
         if (data.state === 2) {
+          clearTimeout(timer)
           resolve()
         } else if (data.state === 0) {
+          clearTimeout(timer)
           reject(new Error('设备已断开'))
         }
       })
       try {
         client.connect()
       } catch (_) {
+        clearTimeout(timer)
         reject(new Error('连接设备失败'))
       }
     })
@@ -376,7 +464,12 @@ export struct DeviceSync {
         continue
       }
       const arrived = await this.waitForNotify(8000)
-      if (!arrived) { throw new Error('设备没有响应，请确认设备已开机') }
+      if (!arrived) {
+        // 逐条回溯历史时，设备对已无记录的序号可能不再应答；
+        // 已有读数则按读完收尾，否则维持无响应报错
+        if (session.readings().length > 0) { return }
+        throw new Error('设备没有响应，请确认设备已开机')
+      }
       if (this.feedError.length > 0) { throw new Error(this.feedError) }
     }
   }
@@ -534,16 +627,16 @@ export struct DeviceSync {
           Row({ space: 12 }) {
             this.deviceLabel(device.name, syncLabel(device.lastSyncMs))
             this.action('同步', false, !this.busy && this.bleEnabled,
-              () => { this.sync(device.deviceId, device.name, device.deviceType) })
+              () => { this.sync(device.deviceId, device.name, device.deviceType, device.stableId) })
           }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        }, (device: DeviceRecord) => device.deviceId)
+        }, (device: DeviceRecord) => device.stableId)
       }.width('100%').borderRadius(17).backgroundColor(Color.White)
         .border({ width: 1, color: HEALTH_BORDER })
     }.width('100%')
   }
 
   private unboundScanned(): DiscoveredDevice[] {
-    return this.scanned.filter(device => !this.bound.some(bound => bound.deviceId === device.deviceId))
+    return this.scanned.filter(device => !this.bound.some(bound => bound.stableId === device.stableId))
   }
 
   @Builder
@@ -567,7 +660,10 @@ export struct DeviceSync {
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                 if (entry.item.deviceType) {
                   this.action('绑定', false, !this.busy && this.bleEnabled,
-                    () => { this.sync(entry.item.deviceId, entry.item.name ?? '(未命名)', entry.item.deviceType!) })
+                    () => {
+                      this.sync(entry.item.deviceId, entry.item.name ?? '(未命名)', entry.item.deviceType!,
+                        null)
+                    })
                 }
               }.width('100%').constraintSize({ minHeight: 64 })
                 .padding({ left: 14, right: 14, top: 10, bottom: 10 })
@@ -587,16 +683,13 @@ export struct DeviceSync {
         ForEach(this.readings, (reading: DeviceReading, index: number) => {
           if (index > 0) { this.deviceDivider() }
           Row({ space: 12 }) {
-            Text(metricLabel(reading.metric)).fontSize(14).fontColor(HEALTH_TEXT).layoutWeight(1)
+            this.deviceLabel(metricLabel(reading.metric), readingTimeLabel(reading.measuredAtMs))
             Text(reading.originalValue + ' ' + reading.originalUnit)
               .fontSize(16).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
           }.width('100%').padding(14)
         }, (reading: DeviceReading) => reading.measurementId + reading.metric)
       }.width('100%').borderRadius(17).backgroundColor(Color.White)
         .border({ width: 1, color: HEALTH_BORDER })
-      // 设备的历史记录不含测量时刻，入库时按同步时刻归档
-      Text('设备未提供测量时刻，读数按本次同步时间归档。')
-        .fontSize(13).fontColor(HEALTH_MUTED).width('100%')
       Row() {
         if (this.saved.length > 0) {
           SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(16)

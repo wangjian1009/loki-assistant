@@ -158,18 +158,50 @@ async fn health_device_session_serializes_fragmented_readings_and_commit() {
     let session =
         DeviceSessionHandle::new(health.start_device_session(&device.device_id).unwrap()).unwrap();
     assert_eq!(session.device().unwrap().device_id, device.device_id);
+    // 握手请求
     assert!(matches!(session.step().unwrap(), SessionAction::Write(_)));
 
-    let history: [u8; 23] = [
-        0x53, 0x4e, 0x14, 0x20, 0x02, 0x05, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x1d,
-        0x00, 0x01, 0x04, 0x00, 0x01, 0x00, 0x35, 0x9b,
+    // 以下帧取自 2026-12-03 真机抓包；概要帧分两片喂入，验证跨 feed 的帧缓冲。
+    let handshake_response: [u8; 13] = [
+        0x53, 0x4e, 0x0a, 0x20, 0x00, 0x0c, 0x1a, 0x0c, 0x03, 0x0f, 0x0a, 0x09, 0x81,
     ];
-    assert!(session.feed(history[..9].to_vec()).unwrap().is_empty());
+    let clock_ack: [u8; 15] = [
+        0x53, 0x4e, 0x0c, 0x20, 0x00, 0x06, 0x1a, 0x0c, 0x03, 0x0f, 0x0a, 0x0a, 0x00, 0x01, 0x7f,
+    ];
+    let summary: [u8; 23] = [
+        0x53, 0x4e, 0x14, 0x20, 0x02, 0x05, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x1d,
+        0x00, 0x01, 0x04, 0x00, 0x01, 0x00, 0x36, 0x9c,
+    ];
+    let detail: [u8; 31] = [
+        0x53, 0x4e, 0x1c, 0x20, 0x02, 0x05, 0x02, 0x00, 0x36, 0x1a, 0x0c, 0x03, 0x0a, 0x2a, 0x0a,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x16, 0x00, 0x02, 0xf0, 0x28, 0x02, 0x0d,
+        0x24,
+    ];
+    // 详情响应时刻清零：模拟设备对已无记录的序号的无效回报
+    let exhausted: [u8; 31] = [
+        0x53, 0x4e, 0x1c, 0x20, 0x02, 0x05, 0x02, 0x00, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x16, 0x00, 0x02, 0xf0, 0x28, 0x02, 0x0d,
+        0xbd,
+    ];
+
+    session.feed(handshake_response.to_vec()).unwrap();
+    assert!(matches!(session.step().unwrap(), SessionAction::Write(_))); // 校时
+    session.feed(clock_ack.to_vec()).unwrap();
+    assert!(matches!(session.step().unwrap(), SessionAction::Write(_))); // 概要请求
+
+    assert!(session.feed(summary[..9].to_vec()).unwrap().is_empty());
     assert_eq!(session.commit().await.unwrap(), 0);
-    assert_eq!(session.feed(history[9..].to_vec()).unwrap().len(), 2);
-    assert_eq!(session.readings().unwrap().len(), 2);
-    assert_eq!(session.commit().await.unwrap(), 2);
-    assert_eq!(health.pending_count().unwrap(), 2);
+    assert!(session.feed(summary[9..].to_vec()).unwrap().is_empty());
+    assert!(matches!(session.step().unwrap(), SessionAction::Write(_))); // 序号 54 详情查询
+
+    assert_eq!(session.feed(detail.to_vec()).unwrap().len(), 1);
+    assert!(matches!(session.step().unwrap(), SessionAction::Write(_))); // 序号 53 详情查询
+    assert!(session.feed(exhausted.to_vec()).unwrap().is_empty());
+    assert!(matches!(session.step().unwrap(), SessionAction::Done));
+
+    assert_eq!(session.readings().unwrap().len(), 1);
+    assert_eq!(session.commit().await.unwrap(), 1);
+    assert_eq!(health.pending_count().unwrap(), 1);
     assert!(health.devices().unwrap()[0].last_sync_ms > 0);
 }
 

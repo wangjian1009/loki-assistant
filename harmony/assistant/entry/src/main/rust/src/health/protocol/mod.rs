@@ -67,6 +67,13 @@ pub trait Protocol: Send + Sync {
     /// 依据广播名和原始广播数据判断是否为本协议设备。
     fn matches(&self, advertised_name: Option<&str>, data: &[u8]) -> bool;
 
+    /// 本协议设备的稳定标识。
+    ///
+    /// 框架不解释该值，只用于合并设备档案与归属读数；标识由协议自行定义，
+    /// 蓝牙地址会轮换的设备应从广播中提取不随地址变化的身份（如序列号），
+    /// 无法提取时退回蓝牙地址。
+    fn stable_id(&self, device_id: &str, advertised_name: Option<&str>, data: &[u8]) -> String;
+
     /// 该协议的 BLE 传输参数。
     fn transport(&self) -> DeviceTransport;
 

@@ -378,7 +378,9 @@ export interface DyOfflineLibrary {
 }
 
 export interface DeviceRecord {
-  /** 蓝牙地址等设备稳定标识。 */
+  /** 协议定义的设备稳定身份，档案合并与读数归属都以此为准，框架不解释其内容。 */
+stableId: string
+  /** 最近一次见到的蓝牙地址，仅用于连接；地址会轮换的设备以其协议身份为准。 */
 deviceId: string
   /** 设备类型键，取值同 `DeviceType::as_str`。 */
 deviceType: string
@@ -535,6 +537,8 @@ export interface DiscoveredDevice {
   name?: string
   rssi: number
   deviceType?: string
+  /** 协议定义的设备稳定身份，尚未匹配到协议时为空。 */
+stableId?: string
 }
 
 export class DeviceScan {

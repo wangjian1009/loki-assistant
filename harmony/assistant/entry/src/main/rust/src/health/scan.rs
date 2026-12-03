@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use super::{device::DeviceType, protocol::detect_advertisement};
+use super::{
+    device::DeviceType,
+    protocol::{detect_advertisement, lookup},
+};
 
 /// 平台 BLE 扫描回调收到的一条广播。
 pub struct BleAdvertisement {
@@ -17,6 +20,8 @@ pub struct DiscoveredDevice {
     pub name: Option<String>,
     pub rssi: i32,
     pub device_type: Option<DeviceType>,
+    /// 协议定义的设备稳定身份，尚未匹配到协议时为空。
+    pub stable_id: Option<String>,
 }
 
 /// 一轮扫描的设备列表，由发起平台扫描的调用方独占。
@@ -47,6 +52,7 @@ impl DeviceScan {
                     name: None,
                     rssi,
                     device_type: None,
+                    stable_id: None,
                 });
                 index
             });
@@ -59,6 +65,11 @@ impl DeviceScan {
             // 广播可能轮换载荷，保留本轮已经匹配到的协议。
             if let Some(protocol) = detect_advertisement(None, &data) {
                 device.device_type = Some(protocol.device_type());
+            }
+            // 广播名可能晚于载荷到达，身份随每次合并重算。
+            if let Some(protocol) = device.device_type.and_then(lookup) {
+                device.stable_id =
+                    Some(protocol.stable_id(&device.device_id, device.name.as_deref(), &data));
             }
         }
         self.devices.clone()
@@ -109,12 +120,15 @@ mod tests {
                     name: Some("SN-6XP5M".to_owned()),
                     rssi: -60,
                     device_type: Some(DeviceType::SinocareSn),
+                    // 广播名晚到：身份随名称合并后重算为序列号
+                    stable_id: Some("SN-6XP5M".to_owned()),
                 },
                 DiscoveredDevice {
                     device_id: "scale".to_owned(),
                     name: Some("Scale".to_owned()),
                     rssi: -40,
                     device_type: None,
+                    stable_id: None,
                 },
             ]
         );
@@ -125,11 +139,14 @@ mod tests {
         let mut scan = DeviceScan::new();
         let found = scan.ingest(vec![advertisement("meter", None, -70, METER_ADVERTISEMENT)]);
         assert_eq!(found[0].device_type, Some(DeviceType::SinocareSn));
+        // 广播名缺失时身份退回蓝牙地址
+        assert_eq!(found[0].stable_id.as_deref(), Some("meter"));
 
         let mut other_scan = DeviceScan::new();
         assert!(other_scan.ingest(vec![]).is_empty());
         let found = other_scan.ingest(vec![advertisement("meter", Some("EA-19"), -70, &[])]);
         assert_eq!(found[0].device_type, None);
+        assert_eq!(found[0].stable_id, None);
         assert_eq!(scan.ingest(vec![])[0].name, None);
     }
 }
