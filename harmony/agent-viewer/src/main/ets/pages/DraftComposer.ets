@@ -22,7 +22,9 @@ interface ComposerParams {
   sessionTitle: string
   text: string
   shareUris: string[]
-  shareImages: boolean
+  shareImageUris: string[]
+  shareText: string
+  shareError: string
   editId: string
 }
 
@@ -171,7 +173,8 @@ export struct DraftComposer {
   private loadedDraft?: DraftRecord
   private shareMode: boolean = false
   private sharedUris: string[] = []
-  private sharedImages: boolean = false
+  private sharedImageUris: string[] = []
+  private shareError: string = ''
   private host?: AgentViewerHost
   private endpointId: string = ''
   private activeEndpointId: string = ''
@@ -193,7 +196,7 @@ export struct DraftComposer {
           fromSession && !this.returnText ? this.drafts[0] : undefined
         if (draft) {
           this.openDraft(draft)
-        } else if (this.drafts.length && (this.returnText || this.sharedUris.length)) {
+        } else if (this.drafts.length && (this.returnText || this.sharedUris.length || (this.shareMode && this.text))) {
           // 给新编辑内容预留稳定的分页 ID，首次保存时继续使用同一个页面。
           const pending = this.draftStore.create('', [])
           this.drafts = [pending, ...this.drafts]
@@ -204,9 +207,12 @@ export struct DraftComposer {
       } catch (_) {
         this.error = '读取草稿失败，请重试'
       }
-      await this.importAttachments(this.sharedUris, this.sharedImages)
+      await this.importAttachments(this.sharedUris, false, this.sharedImageUris)
     }
-    if (this.shareMode && !this.sharedUris.length && !this.error) this.error = '未收到分享的附件'
+    if (this.shareError) this.error = [this.error, this.shareError].filter(message => !!message).join('\n')
+    if (this.shareMode && !this.sharedUris.length && !this.text && !this.error) {
+      this.error = '未收到分享内容'
+    }
     this.loading = false
   }
 
@@ -218,7 +224,9 @@ export struct DraftComposer {
       if (params.mode === 'share') {
         this.shareMode = true
         this.sharedUris = Array.isArray(params.shareUris) ? params.shareUris : []
-        this.sharedImages = params.shareImages
+        this.sharedImageUris = Array.isArray(params.shareImageUris) ? params.shareImageUris : []
+        this.text = params.shareText || ''
+        this.shareError = params.shareError || ''
         return false
       }
       if (params.sessionId) this.targetSessionId = params.sessionId
@@ -563,7 +571,7 @@ export struct DraftComposer {
     }
   }
 
-  private async importAttachments(uris: string[], fromPhotos: boolean = false): Promise<void> {
+  private async importAttachments(uris: string[], fromPhotos: boolean = false, imageUris: string[] = []): Promise<void> {
     if (!uris.length) return
     this.importing = true
     this.error = ''
@@ -572,7 +580,7 @@ export struct DraftComposer {
     try {
       for (const uri of uris) {
         try {
-          if (await this.importAttachment(uri, fromPhotos)) compressed += 1
+          if (await this.importAttachment(uri, fromPhotos || imageUris.includes(uri))) compressed += 1
         } catch (error) {
           const message = error instanceof Error ? error.message : '无法添加附件'
           const detail = fileName(uri) + '：' + message
