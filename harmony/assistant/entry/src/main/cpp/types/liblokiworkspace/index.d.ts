@@ -439,8 +439,10 @@ export enum SourceKind {
 
 export interface Source {
   kind: SourceKind
-  /** 来源唯一标识：平台账号指纹或设备 ID。 */
+  /** 来源唯一标识：平台账号指纹或设备稳定身份，只代表实例，不用于显示。 */
 id: string
+  /** 设备类型键，仅设备来源有值；图标与显示名等平台资源由页面按类型键映射。 */
+deviceType?: string
 }
 
 export interface MetricRecord {

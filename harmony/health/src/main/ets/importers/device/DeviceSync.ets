@@ -3,7 +3,7 @@
  *
  * 协议帧格式、校验、时序与解码全部由 Rust 的设备类型实现，本组件只负责 BLE
  * 字节收发与结果展示。服务 UUID、特征值 UUID 和 MTU 也来自 Rust，界面不持有
- * 任何协议常量。新增设备类型无需改动本文件。
+ * 任何协议常量。新增设备类型无需改动本文件，图标与显示名在 DeviceAppearance.ets 按类型键登记。
  *
  * 用法：健康应用 → 数据来源 → 测量设备 → 扫描并绑定，之后可从已绑定列表直接同步。
  */
@@ -31,6 +31,7 @@ import {
   HEALTH_MUTED,
   HEALTH_TEXT
 } from '../../HealthTrend'
+import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './DeviceAppearance'
 
 function metricLabel(metric: string): string {
   if (metric === 'blood_glucose') { return '血糖' }
@@ -267,7 +268,8 @@ export struct DeviceSync {
         this.status = '正在查找设备…'
         address = await this.discoverAddress(stableId)
       }
-      this.status = '正在连接 ' + name
+      this.status = '正在连接 ' +
+        (deviceTypeNameText(this.getUIContext().getHostContext(), deviceType) ?? name)
       const health = await this.openHealth()
       const transport = deviceTransport(deviceType)
       const client = ble.createGattClientDevice(address)
@@ -605,7 +607,7 @@ export struct DeviceSync {
   }
 
   @Builder
-  private deviceLabel(name: string, detail: string) {
+  private deviceLabel(name: ResourceStr, detail: string) {
     Column({ space: 4 }) {
       Text(name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
       Text(detail).fontSize(13).fontColor(HEALTH_MUTED).width('100%')
@@ -618,6 +620,22 @@ export struct DeviceSync {
   }
 
   @Builder
+  private deviceIcon(deviceType: string) {
+    if (deviceTypeIcon(deviceType) !== null) {
+      Image(deviceTypeIcon(deviceType) as Resource)
+        .width(38).height(38).borderRadius(12).accessibilityLevel('no')
+    }
+  }
+
+  /** 附近设备副标题：已识别类型时带上广播名，区分同型号的多台设备 */
+  private scannedDetail(device: DiscoveredDevice): string {
+    const state = device.deviceType ? '可绑定' : '未支持'
+    const rssi = device.rssi.toString() + ' dBm'
+    if (!device.deviceType) { return state + ' · ' + rssi }
+    return (device.name ?? device.deviceId) + ' · ' + state + ' · ' + rssi
+  }
+
+  @Builder
   private boundDevices() {
     Column({ space: 8 }) {
       this.sectionLabel('已绑定设备')
@@ -625,7 +643,9 @@ export struct DeviceSync {
         ForEach(this.bound, (device: DeviceRecord, index: number) => {
           if (index > 0) { this.deviceDivider() }
           Row({ space: 12 }) {
-            this.deviceLabel(device.name, syncLabel(device.lastSyncMs))
+            this.deviceIcon(device.deviceType)
+            this.deviceLabel(deviceTypeName(device.deviceType) ?? device.name,
+              device.name + ' · ' + syncLabel(device.lastSyncMs))
             this.action('同步', false, !this.busy && this.bleEnabled,
               () => { this.sync(device.deviceId, device.name, device.deviceType, device.stableId) })
           }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 })
@@ -652,10 +672,11 @@ export struct DeviceSync {
             Repeat(this.unboundScanned()).each((entry: RepeatItem<DiscoveredDevice>) => {
               if (entry.index > 0) { this.deviceDivider() }
               Row({ space: 12 }) {
+                this.deviceIcon(entry.item.deviceType ?? '')
                 Column({ space: 4 }) {
-                  Text(entry.item.name ?? '(未命名)')
+                  Text(deviceTypeName(entry.item.deviceType ?? '') ?? entry.item.name ?? '(未命名)')
                     .fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
-                  Text((entry.item.deviceType ? '可绑定' : '未支持') + ' · ' + entry.item.rssi.toString() + ' dBm')
+                  Text(this.scannedDetail(entry.item))
                     .fontSize(13).fontColor(HEALTH_MUTED).width('100%')
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                 if (entry.item.deviceType) {

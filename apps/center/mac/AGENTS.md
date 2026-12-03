@@ -4,7 +4,7 @@
 - 使用 Swift 6、SwiftUI `MenuBarExtra` 和必要的 AppKit。
 - macOS 27 的菜单项图标默认隐藏；`MenuBarExtra` 内容必须设置 `.labelStyle(.titleAndIcon)`。
 - 应用显示名称为“Loki的助理”；Bundle ID、target 与可执行文件名按现有英文标识维护。
-- 应用图标使用 `Resources/Assets.xcassets/AppIcon.appiconset`，由 Xcode 生成 `Assets.car` 和 `AppIcon.icns`；单独导出的 `Resources/AppIcon/loki-assistant-v1.icns` 作为交付资产保留。顶部菜单栏使用 20/40 像素单色 PNG，保持 template 渲染；状态颜色只用于菜单第一项圆点。SVG 母版位于仓库根目录 `resources/icons/`，根目录 `scripts/export-icons.py` 同步导出各应用资源；入口为 `make export-icons`，构建只消费导出资源。
+- 应用图标使用 `Resources/Assets.xcassets/AppIcon.appiconset`，由 Xcode 生成 `Assets.car` 和 `AppIcon.icns`；单独导出的 `Resources/AppIcon/loki-assistant-v1.icns` 作为交付资产保留。顶部菜单栏使用 20/40 像素单色 PNG，保持 template 渲染；状态颜色只用于菜单第一项圆点。SVG 母版位于仓库根目录 `resources/svg/`，根目录 `scripts/export-resources.py` 同步导出各应用资源；入口为 `make export-resources`，构建只消费导出资源。
 - `Info.plist` 的显示名称、图标名称和版本字段使用 CMake 的 `MACOSX_BUNDLE_*` 值；不要引用本工程未设置的 Xcode `MARKETING_VERSION`、`CURRENT_PROJECT_VERSION`，否则构建时会丢失版本字段。
 - Xcode 将菜单栏的 1x/2x PNG 合并为多倍率 TIFF；通过 `Bundle.main.image(forResource:)` 加载并设置 `isTemplate = true`。菜单第一项圆点由 `MenuStatusDot` 单独生成红、黄、绿的原色图像，设置 `isTemplate = false` 后以 `.renderingMode(.original)` 显示。独立资源不使用只查找 asset catalog 的 `Image("名称")` 加载方式；资源缺失时回退到系统图标。
 - 最低支持 macOS 14；应用设置 `LSUIElement = YES`，不显示 Dock 图标。

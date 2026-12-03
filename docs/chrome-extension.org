@@ -217,8 +217,8 @@ services 将目标 ~article~ 和网页全文信息转交给 ~loki-assistant-doc-
 | =docs/control-center-services.org= | 维护已实现 API 目录和 Emacs 模块协议 |
 | =chrome-plugin/README.org= | 插件构建、加载和排错 |
 
-插件图标仍从 =resources/icons/= 的 SVG 母版导出；新增导出目标前先扩展
-=scripts/export-icons.py= ，不手工修改生成的 PNG。
+插件图标仍从 =resources/svg/= 的 SVG 母版导出；新增导出目标前先扩展
+=scripts/export-resources.py= ，不手工修改生成的 PNG。
 
 * 验证范围
 

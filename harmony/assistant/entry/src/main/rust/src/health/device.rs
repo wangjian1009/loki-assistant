@@ -49,6 +49,14 @@ pub fn device_transport(device_type: &str) -> Option<DeviceTransport> {
         .map(|protocol| protocol.transport())
 }
 
+/// 设备来源标识：协议稳定身份的 SHA-256 摘要，入库不保存身份明文。
+pub(super) fn device_source_id(stable_id: &str) -> String {
+    format!(
+        "ble_device:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(stable_id.as_bytes()))
+    )
+}
+
 /// 已登记的测量设备。
 #[derive(Clone, Debug)]
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
@@ -236,12 +244,8 @@ impl DeviceSession {
             return Ok(0);
         }
         let received_at_ms = now_ms();
-        // 设备身份不入库明文，仅保存摘要作为来源标识；按协议稳定身份计算，
-        // 蓝牙地址轮换不改变读数归属
-        let source_id = format!(
-            "ble_device:{}",
-            URL_SAFE_NO_PAD.encode(Sha256::digest(self.device.stable_id.as_bytes()))
-        );
+        // 按协议稳定身份计算，蓝牙地址轮换不改变读数归属
+        let source_id = device_source_id(&self.device.stable_id);
         let entries: Vec<RecordEntry> = self
             .readings
             .iter()
@@ -477,6 +481,46 @@ mod tests {
         let session = health.start_device_session("52:11:22:33:44:55").unwrap();
         assert_eq!(session.device().stable_id, "SN-6XP5MS01565");
         assert!(health.start_device_session("46:E6:B4:CC:20:D5").is_err());
+    }
+
+    #[test]
+    fn 查询将设备来源摘要还原为稳定身份() {
+        let fixture = Fixture::new();
+        let health = fixture.health();
+        health
+            .bind_device(registration("46:E6:B4:CC:20:D5"))
+            .unwrap();
+        health
+            .write_records(&[RecordEntry {
+                key: RecordKey {
+                    source_id: device_source_id("SN-6XP5MS01565"),
+                    stream_key: "uric_acid".to_owned(),
+                    source_record_key: "1-1".to_owned(),
+                },
+                source_kind: SourceKind::BleDevice,
+                source_name: "SN-6XP5MS01565".to_owned(),
+                metric: super::super::Metric::UricAcid,
+                record_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                measured_at_ms: None,
+                received_at_ms: 0,
+                value_scaled: 278,
+                original_value: "278".to_owned(),
+                original_unit: "µmol/L".to_owned(),
+                measurement_key: None,
+            }])
+            .unwrap();
+        let records = health
+            .query(super::super::RecordQuery {
+                metric: Some(super::super::Metric::UricAcid),
+                from: None,
+                to: None,
+                per_metric_limit: None,
+            })
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        // id 代表实例，type 供页面映射图标与显示名；摘要本身不交给界面
+        assert_eq!(records[0].source.id, "SN-6XP5MS01565");
+        assert_eq!(records[0].source.device_type.as_deref(), Some("sinocare_sn"));
     }
 
     #[test]

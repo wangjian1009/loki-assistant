@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::NaiveDate;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{collections::{BTreeSet, HashMap}, path::PathBuf, time::Duration};
 
 pub mod device;
 pub mod protocol;
@@ -224,8 +224,10 @@ pub struct RecordEntry {
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
 pub struct Source {
     pub kind: SourceKind,
-    /// 来源唯一标识：平台账号指纹或设备 ID。
+    /// 来源唯一标识：平台账号指纹或设备稳定身份，只代表实例，不用于显示。
     pub id: String,
+    /// 设备类型键，仅设备来源有值；图标与显示名等平台资源由页面按类型键映射。
+    pub device_type: Option<String>,
 }
 
 /// 统一健康记录，查询返回行。
@@ -440,6 +442,21 @@ impl Health {
         };
         let mut connection = self.open()?;
         let snapshot = connection.transaction().map_err(|_| STORAGE_ERROR)?;
+        // 设备来源的 source_id 是不可逆的身份摘要，查询时按档案还原稳定身份
+        // 与设备类型：id 代表实例，type 供页面映射显示名
+        let devices: Vec<(String, String)> = snapshot
+            .prepare("SELECT stable_id, device_type FROM health_device")
+            .map_err(|_| STORAGE_ERROR)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| STORAGE_ERROR)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| STORAGE_ERROR)?;
+        let device_sources: HashMap<String, (String, String)> = devices
+            .into_iter()
+            .map(|(stable_id, device_type)| {
+                (device::device_source_id(&stable_id), (stable_id, device_type))
+            })
+            .collect();
         let mut records = Vec::new();
         for metric in metrics {
             let mut sql = String::from(
@@ -470,12 +487,20 @@ impl Health {
                 .query_map(param_refs.as_slice(), |row| {
                     let source_kind: String = row.get(1)?;
                     let value_scaled: i64 = row.get(5)?;
+                    let source_id: String = row.get(0)?;
+                    let (id, device_type) = match device_sources.get(&source_id) {
+                        Some((stable_id, device_type)) => {
+                            (stable_id.clone(), Some(device_type.clone()))
+                        }
+                        None => (source_id, None),
+                    };
                     Ok(MetricRecord {
                         metric,
                         value: metric.display_value(value_scaled),
                         source: Source {
                             kind: SourceKind::from_str(&source_kind).unwrap_or(SourceKind::Manual),
-                            id: row.get(0)?,
+                            id,
+                            device_type,
                         },
                         date: row.get(2)?,
                         measured_at_ms: row.get(3)?,

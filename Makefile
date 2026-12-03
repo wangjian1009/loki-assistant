@@ -22,7 +22,7 @@ HARMONY_ASSISTANT_DIR := $(PROJECT_ROOT)/harmony/assistant
 WEBDAV_PLATFORM ?= linux/amd64
 WEBDAV_LINUX_OUTPUT ?= $(PROJECT_ROOT)/.build/webdav/$(subst /,-,$(WEBDAV_PLATFORM))
 
-.PHONY: emacs-deps emacs-load emacs-test emacs-config emacs-devices chrome-build chrome-test export-icons
+.PHONY: emacs-deps emacs-load emacs-test emacs-config emacs-devices chrome-build chrome-test export-resources
 .PHONY: relay-image webdav-build webdav-linux-build webdav-test harmony-test install org-daily-build org-daily-test xbloom-build xbloom-test
 
 .PHONY: help configure build test test-mac services-test services-fmt services-run install-service uninstall-service start-service stop-service restart-service service-status run restart-center xcode release deploy harmony-help harmony-deps harmony-check-sdk harmony-build harmony-install harmony-run harmony-deploy harmony-devices harmony-clean clean
@@ -45,7 +45,7 @@ help:
 	  'make org-daily-test  执行 Org-roam 日记查询测试' \
 	  'make xbloom-build    构建 xBloom 命令行程序' \
 	  'make xbloom-test     执行 xBloom 配方导出和设备控制测试' \
-	  'make export-icons    从公共 SVG 母版导出 macOS、HarmonyOS 和 Chrome 图标' \
+	  'make export-resources  从公共母版统一导出 macOS、HarmonyOS 和 Chrome 等平台资源' \
 	  'make services-test   执行 services Rust 测试' \
 	  'make services-fmt    检查 services Rust 格式' \
 	  'make services-run    运行 services 本地服务' \
@@ -213,8 +213,8 @@ org-daily-test:
 xbloom-test:
 	"$(CARGO)" test --locked --manifest-path "$(XBLOOM_MANIFEST)" --target-dir "$(XBLOOM_TARGET)"
 
-export-icons:
-	python3 "$(PROJECT_ROOT)/scripts/export-icons.py"
+export-resources:
+	python3 "$(PROJECT_ROOT)/scripts/export-resources.py"
 
 configure:
 	"$(CMAKE)" -S "$(PROJECT_ROOT)/apps/center/mac" -B "$(BUILD_DIR)" -G Xcode -DBUILD_TESTING=ON

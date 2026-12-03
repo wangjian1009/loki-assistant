@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从公共 SVG 母版导出 macOS、HarmonyOS 与 Chrome 插件所需的图标。"""
+"""从公共资源母版导出各平台所需资源，当前母版类型为 SVG。"""
 
 from pathlib import Path
 import shutil
@@ -83,21 +83,34 @@ def main() -> None:
             raise SystemExit(f"缺少图标导出工具：{executable}")
 
     root = Path(__file__).resolve().parent.parent
-    sources = root / "resources" / "icons"
-    mac_resources = Path("apps/center/mac/Resources")
-    harmony_media = Path("harmony/assistant/AppScope/resources/base/media")
-    chrome_icons = Path("chrome-plugin/extension/icons")
+    sources = root / "resources" / "svg"
+    # 导出目的地按各平台构建要求集中声明：母版统一维护在顶层 resources/，
+    # 各平台从母版生成符合自身要求的资源；新增平台或资源类型只改这张表与对应导出函数。
+    destinations = {
+        "mac_resources": Path("apps/center/mac/Resources"),
+        "harmony_app_media": Path("harmony/assistant/AppScope/resources/base/media"),
+        "harmony_entry_media": Path("harmony/assistant/entry/src/main/resources/base/media"),
+        "harmony_health_media": Path("harmony/health/src/main/resources/base/media"),
+        "chrome_icons": Path("chrome-plugin/extension/icons"),
+    }
     with tempfile.TemporaryDirectory(prefix="loki-icon-export-") as temporary:
         staging = Path(temporary)
+        mac_resources = destinations["mac_resources"]
         app_png = export_macos(sources / "loki-assistant-v1.svg",
                                sources / "loki-assistant-menu-v1.svg",
                                sources / "loki-assistant-menu-sleep-v1.svg", staging / mac_resources)
-        export_harmony(sources / "loki-assistant-v1.svg", app_png, staging / harmony_media)
-        entry_media = staging / "harmony/assistant/entry/src/main/resources/base/media"
+        export_harmony(sources / "loki-assistant-v1.svg", app_png,
+                       staging / destinations["harmony_app_media"])
+        entry_media = staging / destinations["harmony_entry_media"]
         entry_media.mkdir(parents=True)
         for app in ("health", "coffee", "agent-viewer"):
             render(sources / f"{app}.svg", entry_media / f"{app.replace('-', '_')}_icon.png", 384)
-        export_chrome(sources / "loki-assistant-chrome-v1.svg", staging / chrome_icons)
+        # 设备类型图标由健康 HAR 自用，按列表行尺寸导出
+        device_media = staging / destinations["harmony_health_media"]
+        device_media.mkdir(parents=True)
+        render(sources / "device-sinocare-sn.svg", device_media / "device_sinocare_sn.png", 128)
+        export_chrome(sources / "loki-assistant-chrome-v1.svg",
+                      staging / destinations["chrome_icons"])
         notifications = staging / mac_resources / "NotificationAppIcons"
         notifications.mkdir()
         for app in ("mail", "slack", "sync"):
@@ -107,9 +120,8 @@ def main() -> None:
                 output = root / generated.relative_to(staging)
                 output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(generated, output)
-    print(f"macOS 图标已导出：{root / mac_resources}")
-    print(f"HarmonyOS 图标已导出：{root / harmony_media}")
-    print(f"Chrome 图标已导出：{root / chrome_icons}")
+    for key, destination in destinations.items():
+        print(f"已导出 {key}：{root / destination}")
 
 
 if __name__ == "__main__":

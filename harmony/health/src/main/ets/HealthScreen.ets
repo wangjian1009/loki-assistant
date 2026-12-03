@@ -5,6 +5,7 @@ import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL,
   HEALTH_MUTED, HEALTH_OUTLINE, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
 import { DeviceSync } from './importers/device/DeviceSync'
+import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './importers/device/DeviceAppearance'
 
 export enum HealthPage {
   Overview,
@@ -100,8 +101,8 @@ export struct HealthScreen {
   private sourceName(record: MetricRecord): string {
     if (record.source.kind === SourceKind.HuaweiHealth) { return '华为运动健康' }
     if (record.source.kind === SourceKind.Manual) { return '手动记录' }
-    const device = this.devices.find(item => item.deviceId === record.source.id)
-    return device !== undefined ? device.name : '测量设备'
+    return deviceTypeNameText(this.getUIContext().getHostContext(), record.source.deviceType) ??
+      '测量设备'
   }
 
   private trendOf(metric: Metric): TrendDirection | undefined {
@@ -210,14 +211,23 @@ export struct HealthScreen {
       Row({ space: 8 }) {
         ForEach(this.devices, (device: DeviceRecord) => {
           Button({ type: ButtonType.Normal }) {
-            Column({ space: 1 }) {
-              Text(device.name).fontSize(13).fontWeight(FontWeight.Medium)
-                .fontColor(HEALTH_TEXT).maxLines(1)
-              Text(chipSyncLabel(device.lastSyncMs)).fontSize(10).fontColor(HEALTH_MUTED).maxLines(1)
-            }.alignItems(HorizontalAlign.Start)
+            Row({ space: 6 }) {
+              if (deviceTypeIcon(device.deviceType) !== null) {
+                Image(deviceTypeIcon(device.deviceType) as Resource)
+                  .width(16).height(16).borderRadius(5).accessibilityLevel('no')
+              }
+              Column({ space: 1 }) {
+                Text(deviceTypeName(device.deviceType) ?? device.name)
+                  .fontSize(13).fontWeight(FontWeight.Medium)
+                  .fontColor(HEALTH_TEXT).maxLines(1)
+                Text(chipSyncLabel(device.lastSyncMs)).fontSize(10).fontColor(HEALTH_MUTED).maxLines(1)
+              }.alignItems(HorizontalAlign.Start)
+            }
           }.padding({ left: 12, right: 12, top: 7, bottom: 7 })
             .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 13 })
-            .accessibilityText(device.name + '，' + chipSyncLabel(device.lastSyncMs) + '，点按同步')
+            .accessibilityText((deviceTypeNameText(this.getUIContext().getHostContext(),
+              device.deviceType) ?? device.name) + '，' +
+              chipSyncLabel(device.lastSyncMs) + '，点按同步')
             .onClick(() => {
               this.autoDevice = device
               this.onNavigate(HealthPage.Devices)
