@@ -157,6 +157,7 @@ struct ConversationMessage {
   @Prop agentName: string = ''
   @Prop respondingPermission: string = ''
   @Prop respondingOption: string = ''
+  @Prop respondedPermissions: string[] = []
   @Prop permissionErrorId: string = ''
   @Prop permissionError: string = ''
   readAttachment: (source: string) => Promise<ViewerAttachment> = () => Promise.reject(new Error('附件不可用'))
@@ -234,6 +235,7 @@ struct ConversationMessage {
             permission: this.row.content.permission,
             fallbackText: this.row.content.text,
             busyOption: this.respondingPermission === this.row.content.permission.id ? this.respondingOption : '',
+            submitted: this.respondedPermissions.includes(this.row.content.permission.id),
             error: this.permissionErrorId === this.row.content.permission.id ? this.permissionError : '',
             parseDocument: this.parseDocument,
             onOpenWebLink: this.onOpenWebLink,
@@ -303,6 +305,7 @@ export struct AgentViewerScreen {
   @State private sendError: string = ''
   @State private respondingPermission: string = ''
   @State private respondingOption: string = ''
+  @State private respondedPermissions: string[] = []
   @State private permissionErrorId: string = ''
   @State private permissionError: string = ''
   private attachmentLoading: boolean = false
@@ -331,6 +334,7 @@ export struct AgentViewerScreen {
     this.sendError = ''
     this.respondingPermission = ''
     this.respondingOption = ''
+    this.respondedPermissions = []
     this.permissionErrorId = ''
     this.permissionError = ''
     this.attachmentLoading = false
@@ -446,6 +450,9 @@ export struct AgentViewerScreen {
       if (error) {
         this.permissionErrorId = permissionId
         this.permissionError = error
+      } else if (!this.respondedPermissions.includes(permissionId)) {
+        // 提交成功后保持选项禁用，等待服务端推送刷新，只有失败才恢复可点击重试。
+        this.respondedPermissions.push(permissionId)
       }
     } catch (_) {
       if (this.conversationKey === key) {
@@ -757,6 +764,7 @@ export struct AgentViewerScreen {
               parseDocument: this.parseDocument,
               respondingPermission: this.respondingPermission,
               respondingOption: this.respondingOption,
+              respondedPermissions: this.respondedPermissions,
               permissionErrorId: this.permissionErrorId,
               permissionError: this.permissionError,
               onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },

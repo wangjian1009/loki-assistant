@@ -30,6 +30,7 @@ export struct PermissionPrompt {
   @Prop permission: ViewerPermission
   @Prop fallbackText: string = ''
   @Prop busyOption: string = ''
+  @Prop submitted: boolean = false
   @Prop error: string = ''
   parseDocument: (source: string, format: string) => string = () => ''
   onOpenWebLink: (url: string) => void = () => {}
@@ -69,7 +70,7 @@ export struct PermissionPrompt {
             .fontColor(this.primary(option) ? ACCENT_TEXT : this.danger(option) ? RED : TEXT)
             .backgroundColor(this.primary(option) ? ACCENT : this.danger(option) ? Color.Transparent : SELECTED)
             .border({ width: this.primary(option) ? 0 : 1, color: BORDER })
-            .enabled(this.busyOption === '')
+            .enabled(this.busyOption === '' && !this.submitted)
             .onClick(() => { this.onRespond(this.permission.id, option.optionId) })
         }, (option: ViewerPermissionOption) => option.optionId)
       }.width('100%')
