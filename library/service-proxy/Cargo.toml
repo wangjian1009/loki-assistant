@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# 私有变体开关：启用后才编译 Dy 模块。
+assistant_private = []
+
 [dependencies]
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

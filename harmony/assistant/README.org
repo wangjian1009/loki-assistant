@@ -42,7 +42,7 @@ ArkTS 通过原生 ~Workspace~ 获取 ~Network~ 、 ~Mail~ 和 ~Slack~ 对象。
 
 在助理主应用的「设置 → 应用程序」中打开 Dy。Dy 使用当前配对电脑上的 services，电脑配置中心的 Dy 分组提供用户名和密码设置。打开 Dy 后可搜索视频并翻页，下载完成后可用「导出」将视频保存到所选目录。
 
-下载期间退到后台会申请系统长时任务，通知栏出现后台任务提示，下载继续到完成；回到前台或下载结束后提示自动消失，前台下载全程不出现该提示。划掉这条通知或关闭 Dy 窗口会中断下载。电脑离线时任务停在等待连接，不申请长时任务，电脑回线后自动继续。系统因低速或负载告警挂起任务时无法阻止，此类中断由后续的断点续传兜底。 [[file:../../docs/dy-http-interface.org][Dy HTTP 接口]]
+下载期间退到后台会申请系统长时任务，通知栏出现后台任务提示，下载继续到完成；回到前台或下载结束后提示自动消失，前台下载全程不出现该提示。划掉这条通知或关闭 Dy 窗口会中断下载。电脑离线时任务停在等待连接，不申请长时任务，电脑回线后自动继续。系统因低速或负载告警挂起任务时无法阻止，此类中断由后续的断点续传兜底。Dy 只在 ~private~ 变体中提供，见「构建变体」。 [[file:../../docs/dy-http-interface.org][Dy HTTP 接口]]
 
 左滑应用图标，点击方框加号，可通过 HarmonyOS 添加一格大小的桌面快捷方式。系统确认后即可从桌面直达对应应用。编辑模式下，左滑应用图标还会显示划线眼睛图标，用于隐藏该入口。 [[https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/store-productviewmanager][桌面快捷方式接口]]
 
@@ -58,7 +58,7 @@ ArkTS 通过原生 ~Workspace~ 获取 ~Network~ 、 ~Mail~ 和 ~Slack~ 对象。
 #+begin_src sh
 make check-sdk   # 检查 SDK 安装
 make deps        # 检查 SDK 并安装工程依赖
-make build       # 构建 Debug HAP，使用 OrgTasksDebug 调试签名
+make build       # 构建 Debug HAP 并调试签名，默认 private 变体
 make test        # 检查并测试应用层与 Rust 网络模块
 make devices     # 查看 hdc 设备
 make install     # 安装到已连接设备
@@ -66,11 +66,27 @@ make run         # 启动手机应用
 make deploy      # 检查真机，构建、安装并启动
 #+end_src
 
-~make build~ 自动检查 SDK 目录及 ~sdk-pkg.json~ ，执行工程和 entry 模块的 OHPM 依赖安装，使用 Rust 和 DevEco NDK 编译设备通信库，再通过 Hvigor 的 ~default@PackingCheck~ 和 ~default@CollectDebugSymbol~ 打包。构建显式指定 ~module=entry@default~ 、 ~product=default~ 、 ~buildMode=debug~ 和 ~debuggable=true~ ，随后由 ~scripts/sign-hap.cjs~ 使用 ~signing/config.json~ 指定的材料独立签名，生成 ~entry/build/default/outputs/default/entry-default-signed.hap~ 。安装入口只使用已签名产物，真机还需已授权的 ~hdc~ 连接。根目录 ~make harmony-test~ 执行手机应用层测试与 Rust 检查；~make services-test~ 同时验证手机入口与 services 的真实 relay 握手。
+~make build~ 自动检查 SDK 目录及 ~sdk-pkg.json~ ，执行工程和 entry 模块的 OHPM 依赖安装，使用 Rust 和 DevEco NDK 编译设备通信库，再通过 Hvigor 的 ~PackingCheck~ 和 ~CollectDebugSymbol~ 打包。构建显式指定当前变体对应的 ~module=entry@<变体>~ 、 ~product~ 、 ~buildMode=debug~ 和 ~debuggable=true~ ，随后由 ~scripts/sign-hap.cjs~ 使用 ~signing/config.json~ 指定的材料独立签名，生成 ~entry/build/<变体>/outputs/<变体>/entry-<变体>-signed.hap~ 。任务名前缀是 entry 的 target 名，与变体同名。安装入口只使用已签名产物，真机还需已授权的 ~hdc~ 连接。根目录 ~make harmony-test~ 执行手机应用层测试与 Rust 检查；~make services-test~ 同时验证手机入口与 services 的真实 relay 握手。
 
 ~make install~ 和 ~make run~ 同样通过设备选择脚本自动选择唯一真机；也可用 ~HDC_TARGET=<设备 ID>~ 显式选择已连接的模拟器。根目录提供 ~make harmony-deps~ 和 ~make harmony-check-sdk~ 对应依赖安装与 SDK 检查。
 
 ~make deploy~ 在构建前检查真机，自动选中唯一已连接的真机；多台真机时通过 ~HDC_TARGET=<设备 ID>~ 指定。模拟器、离线或未授权设备不能作为部署目标。确认设备后依次完成构建签名、安装和启动，任一步失败即停止；并行执行 make 时也保持此顺序。根目录的 ~make deploy~ 和 ~make harmony-deploy~ 均调用此入口。
+
+** 构建变体
+
+工程有两个构建变体，包名相同，区别只在于是否包含 Dy。
+
+- ~private~ 包含 Dy，是默认变体，日常开发、~make deploy~ 与自用安装都走它。
+- ~public~ 不包含 Dy，只用于提交应用商店。Dy 的窗口声明、设置页入口、原生库符号与后台权限都不进入产物。
+
+#+begin_src sh
+make build                 # private 变体
+make build PRODUCT=public  # public 变体
+#+end_src
+
+~public~ 变体的产物在 ~entry/build/public/outputs/public/entry-public-signed.hap~ 。~PRODUCT~ 取其他值时 Makefile 直接报错，避免静默产出另一个变体。~make deploy~ 固定 ~private~ ，不接受覆盖。
+
+Hvigor 要求工程配置中存在名为 ~default~ 的 product，~private~ 在 ~build-profile.json5~ 里对应这个名字并由 Makefile 映射。两个变体各绑定一个同名 target，任务名前缀、 ~-p module=~ 、 ~-p product=~ 与产物路径用的都是映射后的名字。摘除 Dy 的实现约定见 [[file:../AGENTS.md][harmony 协作约定]]。
 
 * 启动页面与导航测试
 

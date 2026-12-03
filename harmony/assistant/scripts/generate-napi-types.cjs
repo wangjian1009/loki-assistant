@@ -1,7 +1,12 @@
 const fs = require('node:fs');
 const [metadata, models, output] = process.argv.slice(2);
 const entries = fs.readFileSync(metadata, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-const implementations = new Map(entries.filter(item => item.kind === 'impl').map(item => [item.name, item.def]));
+// 同一个 class 允许有多个 #[napi] impl 块（变体专属方法单独成块），方法要合并而不是互相覆盖。
+// def 内部用字面 \n 分隔各方法，与下面 split('\\n') 的解析方式一致。
+const implementations = new Map();
+for (const { name, def } of entries.filter(item => item.kind === 'impl')) {
+  implementations.set(name, implementations.has(name) ? `${implementations.get(name)}\\n${def}` : def);
+}
 const declarations = entries.flatMap(({ kind, name, def }) => {
   if (kind === 'impl') return [];
   if (kind === 'fn') return [def];

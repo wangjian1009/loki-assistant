@@ -20,6 +20,8 @@
 - `components/` 放置页面共用组件和当前设备页的面板容器。面板长按进入编辑、排序、左滑删除及恢复由 `CurrentDeviceWidgets.ets` 统一负责。
 - `app/` 只放置跨应用公用的应用状态、导航、布局存储、面板接口和注册入口；只服务于单个业务应用的代码维护在 `harmony/` 下该应用自己的目录中，如 Dy 的下载后台任务在 `dy/src/main/ets/`，不在 `app/` 下按应用分子目录。 `entryability/` 放置 UIAbility 入口及主窗口加载代码， `workspace/` 放置 Rust Workspace 的 ArkTS 适配。
 
+以上仅覆盖 `src/main`。构建变体专属的代码与资源位于 `entry/src/private/` 和 `entry/src/public/`，与 `src/main` 同级，由 target 的 `sourceRoots` 与 `resource.directories` 选择其一参与构建，见「构建变体」。
+
 ### 依赖倒置
 
 - 展示组件只消费渲染所需的数据和操作回调。应用层负责当前设备的选择、设备身份与数据的对应关系及订阅，并在数据变化后发布事件，驱动界面更新。
@@ -54,3 +56,25 @@
 - `signing/` 管理调试证书、Profile、密码保护的 PKCS#12 密钥库和签名配置。密钥库密码从 macOS Keychain 读取。签名工具的编译产物放在 Git 忽略的 `.signing/`。
 - `make build` 先检查 SDK 并安装 OHPM 依赖，显式指定 Debug 模式与可调试标记，通过 Hvigor 的 `PackingCheck` 和 `CollectDebugSymbol` 打包，再由 `scripts/sign-hap.cjs` 独立签名；安装入口只使用已签名 HAP。
 - `install`、`run`、`deploy` 统一通过 `scripts/select-hdc-target.sh` 选择设备；默认选择唯一已连接真机。`install` 和 `run` 可显式指定模拟器，`deploy` 始终要求真机并顺序完成构建、安装、启动。
+
+### 构建变体
+
+手机助手有两个构建变体，`bundleName` 相同，区别只在于是否包含 Dy。
+
+- `private` 包含 Dy，是 `PRODUCT` 的默认值，日常开发、`make deploy` 与自用安装都走这个变体。
+- `public` 不包含 Dy，只用于提交应用商店。
+
+变体由 `assistant/build-profile.json5` 的 `app.products` 定义，`make PRODUCT=public build` 选择，`deploy` 固定 `private`，`PRODUCT` 取其他值时 Makefile 直接报错，避免静默产出另一个变体。
+
+hvigor 在工程加载阶段无条件校验 `app.products` 中存在名为 `default` 的 product（`hvigor-ohos-plugin` 的 `validateContainsDefault`），`-p product=` 绕不过去。因此 `private` 只是 Makefile 层的语义名，工程配置里对应 `default`。两个变体各绑定一个同名 target（`default` 与 `public`），由 `HVIGOR_VARIANT` 一并映射；hvigor 任务名前缀、`-p module=entry@<target>`、`-p product=`、产物路径与 `scripts/sign-hap.cjs` 的入参都用映射后的名字，产物是 `entry/build/<变体>/outputs/<变体>/entry-<变体>-signed.hap`。`build-profile.json5` 由 `scripts/sign-hap.cjs` 以 `JSON.parse` 读取，虽是 json5 后缀但不能写注释，变体说明维护在本节与 `assistant/README.org`。
+
+某个应用只在部分变体中提供时，要在另一个变体中彻底摘除，不能只隐藏界面入口。hvigor 的 product/target 机制只提供三种差异化手段：`targets[].source.sourceRoots`（源码根，追加且无法排除 `src/main`）、`targets[].resource.directories`（资源目录，整体替换默认值）与 `arkOptions.buildProfileFields`（编译期标量常量）。它没有条件编译（`arkOptions` 的 schema 是闭合枚举，无 `define`），没有排除单个源文件的配置（`compileEntry` 是 `GenerateLoaderJson` 的 private 字段），也不能按 product 覆盖 `module.json5`——`getSourceSetByTargetName` 对自定义 target 一律回落到 `src/main`，`targets[].source.abilities` 只被 FA 模型的 legacy 任务消费。缺口由 `entry/hvigorfile.ts` 的插件用官方 `OhosModuleContext` API 补齐。以 Dy 为例需同时覆盖四层：
+
+- ArkTS 依赖与 Ability 声明：`applyToProducts` 对 HAR 模块无效（`checkHasTargetApplyProduct` 对 HAR 直接返回 true），`module.json5` 也不能按 product 覆盖，只能在 `entry/hvigorfile.ts` 的自定义插件里按 `target.getCurrentProduct().getProductName()` 判断，用 `setModuleJsonOpt()` 摘掉 `DyAbility` 声明、`setDependenciesOpt()` 摘掉 `dy` 依赖。声明摘除后 `DyAbility.ets` 不再进入编译入口图。判据取「非 `default` 即剔除」，新增变体默认不含 Dy；插件须校验最终结果并在剔除失败时中断构建。
+- Rust 符号：`assistant_private` cargo feature 由 `library/service-proxy` 定义、`entry/src/main/rust` 转发，`dy` 模块与 `Workspace.dy()` 都挂在该 feature 下。`scripts/build-device-network.sh` 只在 `private` 传 `--features assistant_private`，public 的 `.so` 中不残留 Dy 符号。
+- 专属权限：`buildOption.removePermissions` 只摘 HAR/HSP 依赖带入的权限，本模块 `module.json5` 里声明的会被 `getRemovePermissionSet` 显式跳过并告警，因此只服务于 Dy 的 `ohos.permission.KEEP_BACKGROUND_RUNNING` 也在同一个插件里从 `moduleJsonOpt` 删除。
+- 界面入口与专属资源：`entry/build-profile.json5` 给两个 target 分别配 `source.sourceRoots` 指向 `./src/private` 与 `./src/public`，两目录下各有一份同名 `VariantSettingsEntry.ets`，private 是 Dy 入口、public 是空实现。共用的 `pages/Settings.ets` 以 `import { VariantSettingsEntry } from 'entry/VariantSettingsEntry'` 引用：裸包名的首段必须等于 importer 所属模块的包名（`entry/oh-package.json5` 的 `name`），其余分段才拼到 sourceRoot 下解析（`addSourceRootsIntoImportSpecifiers` 的 `r===c` 判据），写成 `'VariantSettingsEntry'` 会被当成外部依赖而解析失败。DyAbility 的 `label` 引用的 `dy_title` 放在 `src/private/resources/base/element/string.json`；private target 的 `resource.directories` 必须同时列出 `./src/main/resources`（该字段整体替换默认值而非追加），restool 按资源名逐条合并，不会整文件覆盖，public target 不配该字段即走默认的 `src/main/resources`。跨变体共用的代码不得 import 只在单一变体中存在的模块，也不得引用只在该变体定义的资源。
+
+`#[napi]` 宏按 `impl` 块整体展开，块内单个方法上的 `#[cfg]` 会留下悬空的 `*_c_callback` 注册并编译失败，变体专属的 NAPI 入口必须独立成一个带 `#[cfg]` 的 `impl` 块。
+
+`entry/src/main/cpp/types/liblokiworkspace/index.d.ts` 由 `scripts/generate-napi-types.cjs` 从 cargo 的类型元数据生成并提交到仓库，同目录的 `models.d.ts` 是拼接用的输入而非产物。生成脚本按 class 名合并多个 `#[napi] impl` 块的方法，变体专属方法单独成块时不会互相覆盖。该文件由 `private` 变体维护，`public` 构建不重新生成，避免抹掉 Dy 类型。

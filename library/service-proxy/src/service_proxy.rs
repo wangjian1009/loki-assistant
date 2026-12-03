@@ -362,6 +362,8 @@ pub struct ServiceProxy {
 struct ProxyState {
     network: Arc<Network>,
     snapshot: watch::Sender<ServiceSnapshot>,
+    // 播放计数只服务于 Dy 的播放让路，public 变体不需要。
+    #[cfg(feature = "assistant_private")]
     playbacks: watch::Sender<usize>,
     cache: Cache,
 }
@@ -388,6 +390,7 @@ impl ServiceProxy {
             ProxyState {
                 network: network.clone(),
                 snapshot: state.clone(),
+                #[cfg(feature = "assistant_private")]
                 playbacks: active_playbacks.clone(),
                 cache: Cache::default(),
             },
@@ -407,6 +410,7 @@ impl ServiceProxy {
         proxy
     }
 
+    #[cfg(feature = "assistant_private")]
     pub(crate) fn runtime_handle(&self) -> &tokio::runtime::Handle {
         &self.runtime
     }
@@ -501,11 +505,13 @@ impl ServiceProxy {
         self.active_playbacks.subscribe()
     }
 
+    #[cfg(feature = "assistant_private")]
     pub(crate) fn start_playback(&self) {
         self.actor
             .call(|owner| owner.playbacks.send_modify(|count| *count += 1));
     }
 
+    #[cfg(feature = "assistant_private")]
     pub(crate) fn end_playback(&self) {
         self.actor
             .call(|owner| owner.playbacks.send_modify(|count| *count -= 1));

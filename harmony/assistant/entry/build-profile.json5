@@ -3,7 +3,27 @@
   "targets": [
     {
       "name": "default",
-      "runtimeOS": "HarmonyOS"
+      "runtimeOS": "HarmonyOS",
+      "source": {
+        "sourceRoots": [
+          "./src/private"
+        ]
+      },
+      "resource": {
+        "directories": [
+          "./src/main/resources",
+          "./src/private/resources"
+        ]
+      }
+    },
+    {
+      "name": "public",
+      "runtimeOS": "HarmonyOS",
+      "source": {
+        "sourceRoots": [
+          "./src/public"
+        ]
+      }
     }
   ]
 }

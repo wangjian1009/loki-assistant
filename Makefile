@@ -66,7 +66,7 @@ help:
 	  'make deploy          检查 HarmonyOS 真机，构建、安装并启动' \
 	  'make harmony-deps    检查 SDK 并安装 HarmonyOS 工程依赖' \
 	  'make harmony-check-sdk 检查 HarmonyOS SDK 安装' \
-	  'make harmony-build   构建 HarmonyOS 手机应用并使用 OrgTasksDebug 签名' \
+	  'make harmony-build   构建 HarmonyOS 手机应用并使用 OrgTasksDebug 签名，可指定 PRODUCT=public 构建不含 Dy 的商店变体' \
 	  'make harmony-test    检查并测试 HarmonyOS 应用层与 Rust 网络模块' \
 	  'make harmony-install 构建并安装 HarmonyOS 手机应用' \
 	  'make harmony-run     启动 HarmonyOS 手机应用，可指定 PAGE=Devices、PAGE=Index,Settings 和 HTTP_API_ENABLED=true/false' \

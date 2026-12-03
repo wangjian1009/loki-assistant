@@ -6,7 +6,10 @@ const { spawnSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 const local = path.join(root, '.signing');
-const signed = path.join(root, 'entry/build/default/outputs/default/entry-default-signed.hap');
+// 变体名由 make build 传入，既是 build-profile.json5 里的 product 名也是 target 名，
+// 产物目录与文件名都以它分段。
+const variant = process.argv[3] || 'default';
+const signed = path.join(root, `entry/build/${variant}/outputs/${variant}/entry-${variant}-signed.hap`);
 let password = '';
 
 function checked(command, args, options = {}) {
@@ -61,7 +64,7 @@ function main() {
   checked(path.join(java, 'javac'), ['-encoding', 'UTF-8', '-cp', jar, '-d', local,
     path.join(__dirname, 'LokiHapSigner.java')]);
   const build = JSON.parse(fs.readFileSync(path.join(root, 'build-profile.json5'), 'utf8'));
-  const version = String(build.app.products.find(p => p.name === 'default').compatibleSdkVersion);
+  const version = String(build.app.products.find(p => p.name === variant).compatibleSdkVersion);
   const compatible = /^\d+$/.test(version) ? version : version.match(/\((\d+)\)/)?.[1];
   if (!compatible) throw new Error('无法确定签名兼容 API 版本。');
   const payload = Buffer.from(password);

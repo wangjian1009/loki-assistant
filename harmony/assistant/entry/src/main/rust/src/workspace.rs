@@ -10,13 +10,14 @@ use crate::{
     storage,
     xbloom::Xbloom,
 };
+#[cfg(feature = "assistant_private")]
+use loki_service_proxy::dy::{Dy, DyLibrary};
 use loki_service_proxy::{
     agent_shell::{AgentShell, AgentShellSession},
     alert::Alert,
     daily::Daily,
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
     download::Download,
-    dy::{Dy, DyLibrary},
     mail::{Mail, MailActivity, MailStatus},
     service_proxy::{ComputerStatus, ServiceProxy, ServiceSnapshot, StatusSubscription},
     slack::SlackStatus,
@@ -24,12 +25,9 @@ use loki_service_proxy::{
 use serde_json::Value;
 #[cfg(not(target_env = "ohos"))]
 use serde_json::json;
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+#[cfg(feature = "assistant_private")]
+use std::sync::OnceLock;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{runtime::Runtime, sync::watch};
 
 pub struct WorkspaceOptions {
@@ -100,7 +98,9 @@ pub struct Workspace {
     proxy: Arc<ServiceProxy>,
     mail: Mail,
     health: Health,
+    #[cfg(feature = "assistant_private")]
     dy_library: OnceLock<DyLibrary>,
+    #[cfg(feature = "assistant_private")]
     dy_directory: PathBuf,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
@@ -243,7 +243,9 @@ impl Workspace {
             proxy,
             mail,
             health: Health::new(options.directory.join("health-cache.db")),
+            #[cfg(feature = "assistant_private")]
             dy_library: OnceLock::new(),
+            #[cfg(feature = "assistant_private")]
             dy_directory: options.directory.join("dy"),
             storage,
             lifecycle,
@@ -348,10 +350,12 @@ impl Workspace {
         Download::new(self.proxy.clone())
     }
 
+    #[cfg(feature = "assistant_private")]
     pub fn dy(&self) -> Dy {
         Dy::new(self.proxy.clone())
     }
 
+    #[cfg(feature = "assistant_private")]
     pub fn dy_library(&self) -> DyLibrary {
         self.dy_library
             .get_or_init(|| DyLibrary::new(self.proxy.clone(), self.dy_directory.clone()))

@@ -1,12 +1,13 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
+#[cfg(feature = "assistant_private")]
+use loki_service_proxy::dy::{
+    Collection as RustDyCollection, DyLibrary as RustDy, DySubscription as RustDySubscription,
+    Playback as RustDyPlayback,
+};
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
     download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
-    dy::{
-        Collection as RustDyCollection, DyLibrary as RustDy, DySubscription as RustDySubscription,
-        Playback as RustDyPlayback,
-    },
 };
 use napi_derive_ohos::napi;
 use napi_ohos::{
@@ -179,17 +180,6 @@ impl Workspace {
         Download {
             inner: self.inner.download(),
         }
-    }
-
-    #[napi]
-    pub async fn dy(&self) -> Result<Dy> {
-        let workspace = self.inner.clone();
-        blocking(move || {
-            Ok(Dy {
-                inner: workspace.dy_library(),
-            })
-        })
-        .await
     }
 
     #[napi]
@@ -749,16 +739,36 @@ impl Download {
     }
 }
 
+// napi 宏按 impl 块整体展开，块内单个方法上的 cfg 会留下悬空的回调注册，
+// 所以 Dy 入口单独成一个 impl 块，public 变体下整块不参与编译。
+#[cfg(feature = "assistant_private")]
+#[napi]
+impl Workspace {
+    #[napi]
+    pub async fn dy(&self) -> Result<Dy> {
+        let workspace = self.inner.clone();
+        blocking(move || {
+            Ok(Dy {
+                inner: workspace.dy_library(),
+            })
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "assistant_private")]
 #[napi]
 pub struct Dy {
     inner: RustDy,
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 pub struct DyPlayback {
     inner: RustDyPlayback,
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 impl DyPlayback {
     #[napi]
@@ -777,16 +787,19 @@ impl DyPlayback {
     }
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 pub struct DyCollection {
     inner: RustDyCollection,
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 pub struct DyCollectionSubscription {
     inner: RustDySubscription,
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 impl DyCollectionSubscription {
     #[napi]
@@ -795,6 +808,7 @@ impl DyCollectionSubscription {
     }
 }
 
+#[cfg(feature = "assistant_private")]
 fn subscribe_dy<T: Serialize + 'static>(
     changed: Function<'_, Value, ()>,
     subscribe: impl FnOnce(Box<dyn FnMut(T) -> bool + Send>) -> RustDySubscription,
@@ -811,6 +825,7 @@ fn subscribe_dy<T: Serialize + 'static>(
     })
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 impl DyCollection {
     #[napi(ts_return_type = "DyCollectionSnapshot")]
@@ -860,6 +875,7 @@ impl DyCollection {
     }
 }
 
+#[cfg(feature = "assistant_private")]
 #[napi]
 impl Dy {
     #[napi(ts_return_type = "DyCollectionsSnapshot")]

@@ -485,7 +485,6 @@ export class Workspace {
   health(): Health
   mail(): Mail
   download(): Download
-  dy(): Promise<Dy>
   alert(): Alert
   slack(): Slack
   agentShell(): AgentShell
@@ -503,6 +502,7 @@ export class Workspace {
   service(): ServiceState | null
   parseInvitation(payload: string): Invitation
   shutdown(): Promise<void>
+  dy(): Promise<Dy>
 }
 
 export class Health {

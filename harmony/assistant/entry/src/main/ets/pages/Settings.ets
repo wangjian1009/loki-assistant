@@ -4,6 +4,9 @@ import { NavigatorManager, NavigationResult } from '../app/NavigatorManager'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, CONTENT_GAP, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND,
   PAGE_INSET, PAGE_MAX_WIDTH, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SECTION_SIZE, SURFACE, TOUCH_SIZE,
   setSystemColors } from 'app_ui'
+// 变体专属的设置页入口，public 变体是空实现。首段 entry 是本模块包名，hvigor 用 target 的
+// sourceRoots 解析剩余路径，见 entry/build-profile.json5。
+import { VariantSettingsEntry } from 'entry/VariantSettingsEntry'
 
 @Entry
 @Component
@@ -70,16 +73,6 @@ struct Settings {
       this.errorMessage = ''
     } catch (error) { this.errorMessage = (error as Error).message }
     finally { this.working = false }
-  }
-
-  private async openDy(): Promise<void> {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      await context.startAbility({ bundleName: context.abilityInfo.bundleName, abilityName: 'DyAbility' })
-    } catch (_) {
-      try { this.getUIContext().getPromptAction().showToast({ message: '无法打开 Dy，请重试' }) }
-      catch (_) { console.error('无法显示 Dy 打开失败提示') }
-    }
   }
 
   private editName(): void {
@@ -164,14 +157,7 @@ struct Settings {
 
         this.sectionTitle('应用程序')
         Column() {
-          Row({ space: CONTENT_GAP }) {
-            SymbolGlyph($r('sys.symbol.picture')).fontSize(16).fontColor([SECONDARY_TEXT])
-            Text($r('app.string.dy_title')).fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).layoutWeight(1)
-            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(META_SIZE).fontColor([SECONDARY_TEXT])
-          }.constraintSize({ minHeight: TOUCH_SIZE }).width('100%')
-            .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 6, bottom: 6 })
-            .onClick(() => { this.openDy() }).accessibilityGroup(true).accessibilityText('打开 Dy')
-          Divider().color(BORDER).strokeWidth(0.5)
+          VariantSettingsEntry()
           Row({ space: CONTENT_GAP }) {
             SymbolGlyph($r('sys.symbol.info_circle')).fontSize(16).fontColor([SECONDARY_TEXT])
             Text('应用版本').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).layoutWeight(1)

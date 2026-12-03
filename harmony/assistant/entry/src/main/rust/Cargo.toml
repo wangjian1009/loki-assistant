@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# 私有变体开关：启用后才编译 Dy 的 NAPI 导出与 Workspace 入口。
+assistant_private = ["loki-service-proxy/assistant_private"]
+
 [dependencies]
 ammonia = "4.1"
 base64 = "0.22"
