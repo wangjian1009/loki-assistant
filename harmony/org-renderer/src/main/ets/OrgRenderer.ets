@@ -83,6 +83,8 @@ export struct OrgRenderer {
   @State private failed: boolean = false
   private readonly controller: webview.WebviewController = new webview.WebviewController()
   private attached: boolean = false
+  private laidOut: boolean = false
+  private pendingLoad: boolean = false
   private activeLink: string = ''
   private attachmentIssue?: AttachmentOpenIssue
 
@@ -141,6 +143,11 @@ export struct OrgRenderer {
 
   private loadContent(): void {
     if (!this.attached) return
+    if (!this.laidOut) {
+      // 组件还没有宽度（例如所在页面被隐藏）。此时加载会按 0 宽度计算 viewport，恢复显示后页面缩放异常。
+      this.pendingLoad = true
+      return
+    }
     try {
       const content = this.parse(this.source, this.format)
       if (!content && this.source) {
@@ -153,6 +160,7 @@ export struct OrgRenderer {
         '>' + (this.onOpenAttachment ? renderAttachmentLinks(content, this.activeLink, this.attachmentIssue) : content) +
         '</body></html>',
         'text/html', 'UTF-8', 'https://localhost/')
+      this.pendingLoad = false
     } catch (_) {
       this.failed = true
     }
@@ -187,6 +195,12 @@ export struct OrgRenderer {
         .onControllerAttached(() => {
           this.attached = true
           this.loadContent()
+        })
+        .onAreaChange((_oldValue: Area, newValue: Area) => {
+          const laidOut = Number(newValue.width) > 0
+          if (laidOut === this.laidOut) return
+          this.laidOut = laidOut
+          if (laidOut && this.pendingLoad) this.loadContent()
         })
     }
   }

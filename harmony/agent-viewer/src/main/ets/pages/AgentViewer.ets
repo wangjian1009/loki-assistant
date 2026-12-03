@@ -1336,8 +1336,9 @@ struct AgentViewer {
         draftCount: this.draftCount,
         onOpenDraft: (text: string): void => { this.openDraftComposer(text) },
         readAttachment: (source: string, session?: string): Promise<ViewerAttachment> => this.readAttachment(source, session) })
+        // 隐藏时保留布局：Visibility.None 会让会话正文的 Web 宽度归零，恢复显示后页面缩放异常。
         .visibility(this.creationOpen || this.modelPickerOpen || this.modePickerOpen ||
-          (this.draftPages.length > 0 && !this.showingDraftSession) ? Visibility.None : Visibility.Visible)
+          (this.draftPages.length > 0 && !this.showingDraftSession) ? Visibility.Hidden : Visibility.Visible)
       ForEach(this.draftPages, (page: DraftComposerPage) => {
         DraftComposer({ composerParams: page.params, backRequest: this.draftBackRequest,
           presented: !this.creationOpen && !this.showingDraftSession,
@@ -1345,7 +1346,7 @@ struct AgentViewer {
           onCreateSession: (endpointId: string, send: (id: string) => Promise<void>): boolean =>
             this.createSessionForDraft(endpointId, send),
           onSentToNewSession: (id: string): void => { this.showDraftSession(id) } })
-          .visibility(this.creationOpen || this.showingDraftSession ? Visibility.None : Visibility.Visible)
+          .visibility(this.creationOpen || this.showingDraftSession ? Visibility.Hidden : Visibility.Visible)
       }, (page: DraftComposerPage): string => page.id.toString())
       if (this.creationOpen) {
         this.creationPage()
