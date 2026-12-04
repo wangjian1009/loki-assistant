@@ -83,6 +83,7 @@ esac
         Some(environment),
         Arc::new(ProcessCommandRunner),
         Duration::from_secs(15),
+        crate::modules::notification::NotificationService::silent(),
     ));
     let config_path = fixture.join("config.yml");
     let config = Module::from_service(

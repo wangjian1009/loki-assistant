@@ -1,3 +1,4 @@
+mod export;
 mod payload;
 pub mod protocol;
 mod routes;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use axum::Router;
 
 use crate::modules::discover::registry::ModuleRegistration;
+use crate::modules::notification::NotificationService;
 
 use self::service::{PasswordEnvironment, PasswordService};
 
@@ -28,9 +30,12 @@ pub struct Module {
 }
 
 impl Module {
-    pub(crate) fn new(environment: Option<PasswordEnvironment>) -> Self {
+    pub(crate) fn new(
+        environment: Option<PasswordEnvironment>,
+        notification: Arc<NotificationService>,
+    ) -> Self {
         Self {
-            service: Arc::new(PasswordService::new(environment)),
+            service: Arc::new(PasswordService::new(environment, notification)),
         }
     }
 

@@ -2492,6 +2492,7 @@ fn password_config(
         Some(environment),
         Arc::new(FakeGpg),
         Duration::from_secs(2),
+        crate::modules::notification::NotificationService::silent(),
     ));
     let config = Arc::new(config.with_password_service(passwords.clone()));
     (config, passwords)

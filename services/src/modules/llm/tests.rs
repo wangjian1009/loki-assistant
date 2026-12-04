@@ -592,6 +592,7 @@ async fn persistent_router(directory: &Directory) -> (Router, Arc<Router>) {
         Some(environment),
         Arc::new(FixtureGpg),
         Duration::from_secs(3),
+        crate::modules::notification::NotificationService::silent(),
     ));
     let config = ConfigService::load(directory.0.join("config.yml"))
         .unwrap()

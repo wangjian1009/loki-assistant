@@ -214,90 +214,56 @@ async fn sync_write(
     path = "/password/key/export",
     access = "paired",
     summary = "导出收件人 GPG 私钥",
-    description = "协议版本 1：导出全部生效收件人的私钥 armor 与指纹，供已绑定设备离线解密；省略 passphrase 时依赖 gpg-agent 缓存，携带 passphrase 时经 loopback pinentry 解锁。私钥与口令不进入日志和错误回显，私钥不存在或无法导出返回 404 password-key-not-found。"
+    description = "协议版本 1：导出全部生效收件人的私钥 armor 与指纹，供已绑定设备离线解密。导出由脱离请求生命周期的后台任务执行（任务超时 120 秒，覆盖电脑端 pinentry 人工输入口令），请求最多等待 1 秒：命中内存缓存（成功结果缓存 5 分钟）或任务在 1 秒内完成则正常返回，未决返回 409 password-key-exporting，客户端应在电脑端完成口令输入后重试；同一时刻只有一个后台任务，并发请求共享其结果。省略 passphrase 时依赖 gpg-agent 缓存或电脑端 pinentry 输入，携带 passphrase 时经 loopback pinentry 解锁，任务进行中时后续请求的 passphrase 不生效。属危险操作：每次请求到达与后台任务失败都会向用户发送系统通知，通知只含设备标识、时间与中文失败原因。私钥与口令不进入日志、通知和错误回显，私钥不存在或无法导出返回 404 password-key-not-found。"
 )]
 async fn key_export(
     State(service): State<Arc<PasswordService>>,
+    headers: HeaderMap,
     body: Result<Json<KeyExportRequest>, JsonRejection>,
 ) -> Result<Json<KeyExportResponse>, Response> {
     let Json(request) = body.map_err(|_| error_response(PasswordError::InvalidRequest))?;
+    // 来源设备标识：远端分发注入的绑定设备 Endpoint ID；规则与审计日志一致。
+    let device = headers
+        .get("x-loki-device")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("local");
     let passphrase = request
         .passphrase
         .filter(|value| !value.is_empty())
         .map(Zeroizing::new);
     let keys = service
-        .export_keys(passphrase)
+        .acquire_keys(passphrase, device)
         .await
         .map_err(error_response)?;
     Ok(Json(KeyExportResponse {
         api_version: API_VERSION.to_owned(),
         keys: keys
-            .into_iter()
+            .iter()
             .map(|key| ExportedKey {
-                fingerprint: key.fingerprint,
-                armor: key.armor,
+                fingerprint: key.fingerprint.clone(),
+                armor: key.armor.to_string(),
             })
             .collect(),
     }))
 }
 
 fn error_response(error: PasswordError) -> Response {
-    let (status, source, code) = match &error {
-        PasswordError::InvalidRequest => (
-            StatusCode::BAD_REQUEST,
-            ErrorSource::Business,
-            "invalid-request",
-        ),
-        PasswordError::NotConfigured => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorSource::Business,
-            "password-not-configured",
-        ),
-        PasswordError::StoreUnavailable | PasswordError::Recipients => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorSource::Business,
-            "password-store-unavailable",
-        ),
-        PasswordError::EntryNotFound => (
-            StatusCode::NOT_FOUND,
-            ErrorSource::Business,
-            "password-entry-not-found",
-        ),
-        PasswordError::InvalidPath => (
-            StatusCode::BAD_REQUEST,
-            ErrorSource::Business,
-            "invalid-password-path",
-        ),
-        PasswordError::SyncConflict => (
-            StatusCode::CONFLICT,
-            ErrorSource::Business,
-            "password-sync-conflict",
-        ),
-        PasswordError::KeyNotFound => (
-            StatusCode::NOT_FOUND,
-            ErrorSource::Business,
-            "password-key-not-found",
-        ),
-        PasswordError::Process => (
-            StatusCode::BAD_GATEWAY,
-            ErrorSource::Services,
-            "pass-unavailable",
-        ),
-        PasswordError::CommandFailed { .. } => (
-            StatusCode::BAD_GATEWAY,
-            ErrorSource::Services,
-            "pass-command-failed",
-        ),
-        PasswordError::Timeout => (
-            StatusCode::GATEWAY_TIMEOUT,
-            ErrorSource::Services,
-            "pass-timeout",
-        ),
-        PasswordError::InvalidOutput => (
-            StatusCode::BAD_GATEWAY,
-            ErrorSource::Services,
-            "invalid-pass-response",
-        ),
+    // 错误码由 PasswordError::code 统一维护，导出失败日志复用同一份。
+    let (status, source) = match &error {
+        PasswordError::InvalidRequest => (StatusCode::BAD_REQUEST, ErrorSource::Business),
+        PasswordError::NotConfigured => (StatusCode::SERVICE_UNAVAILABLE, ErrorSource::Business),
+        PasswordError::StoreUnavailable | PasswordError::Recipients => {
+            (StatusCode::SERVICE_UNAVAILABLE, ErrorSource::Business)
+        }
+        PasswordError::EntryNotFound => (StatusCode::NOT_FOUND, ErrorSource::Business),
+        PasswordError::InvalidPath => (StatusCode::BAD_REQUEST, ErrorSource::Business),
+        PasswordError::SyncConflict => (StatusCode::CONFLICT, ErrorSource::Business),
+        PasswordError::KeyNotFound => (StatusCode::NOT_FOUND, ErrorSource::Business),
+        PasswordError::ExportInProgress => (StatusCode::CONFLICT, ErrorSource::Business),
+        PasswordError::Process => (StatusCode::BAD_GATEWAY, ErrorSource::Services),
+        PasswordError::CommandFailed { .. } => (StatusCode::BAD_GATEWAY, ErrorSource::Services),
+        PasswordError::Timeout => (StatusCode::GATEWAY_TIMEOUT, ErrorSource::Services),
+        PasswordError::InvalidOutput => (StatusCode::BAD_GATEWAY, ErrorSource::Services),
     };
-    api_error(status, source, code, error.to_string()).into_response()
+    api_error(status, source, error.code(), error.to_string()).into_response()
 }

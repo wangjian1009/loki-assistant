@@ -14,9 +14,17 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::{Services, runtime::RuntimeState};
+use crate::{
+    Services,
+    modules::notification::NotificationService,
+    platform::macos::notification::{
+        NotificationContent, NotificationFuture, NotificationLauncher,
+    },
+    runtime::RuntimeState,
+};
 
 use super::{
+    export::EXPORT_CACHE_TTL,
     routes,
     service::{
         CommandFuture, CommandOutput, CommandRunner, PasswordEnvironment, PasswordError,
@@ -61,6 +69,8 @@ struct FakeRunner {
     calls: Mutex<Vec<Vec<String>>>,
     outputs: Mutex<VecDeque<(Option<i32>, Vec<u8>)>>,
     pending: bool,
+    /// 模拟慢导出：应答 `--export-secret-keys` 前睡眠，如等待 pinentry 人工输入口令。
+    export_delay: Duration,
 }
 
 impl FakeRunner {
@@ -84,6 +94,10 @@ impl CommandRunner for FakeRunner {
             if self.pending {
                 return std::future::pending().await;
             }
+            if !self.export_delay.is_zero() && args.iter().any(|arg| arg == "--export-secret-keys")
+            {
+                tokio::time::sleep(self.export_delay).await;
+            }
             if args.iter().any(|arg| arg == "--show-only-session-key") {
                 return Ok(CommandOutput {
                     status: Some(0),
@@ -101,6 +115,47 @@ impl CommandRunner for FakeRunner {
     }
 }
 
+/// 通知测试替身：记录通知内容供断言；生产链路为菜单栏应用的系统通知。
+#[derive(Debug, Default)]
+struct RecordingLauncher {
+    contents: Mutex<Vec<NotificationContent>>,
+}
+
+impl NotificationLauncher for RecordingLauncher {
+    fn launch(&self, content: NotificationContent) -> NotificationFuture<'_> {
+        self.contents.lock().unwrap().push(content);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// 构造带记录型发送器的共享通知服务。
+fn recording_notification() -> (Arc<NotificationService>, Arc<RecordingLauncher>) {
+    let launcher = Arc::new(RecordingLauncher::default());
+    let notification = Arc::new(NotificationService::with_launcher(
+        Arc::clone(&launcher) as Arc<dyn NotificationLauncher>,
+        Duration::from_secs(1),
+    ));
+    (notification, launcher)
+}
+
+/// 等待后台提交（trigger）的通知落到发送器。
+async fn wait_for_notifications(
+    launcher: &RecordingLauncher,
+    count: usize,
+) -> Vec<NotificationContent> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let contents = launcher.contents.lock().unwrap().clone();
+            if contents.len() >= count {
+                return contents;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("通知应在超时前提交到发送器")
+}
+
 fn configured(fixture: &Fixture, runner: Arc<FakeRunner>) -> Arc<PasswordService> {
     Arc::new(PasswordService::with_fixture_runner(
         Some(PasswordEnvironment::new(
@@ -109,6 +164,8 @@ fn configured(fixture: &Fixture, runner: Arc<FakeRunner>) -> Arc<PasswordService
         )),
         runner,
         Duration::from_secs(30),
+        // 不断言通知的用例使用静默替身，不触发真实系统通知。
+        NotificationService::silent(),
     ))
 }
 
@@ -274,6 +331,7 @@ async fn decrypts_openpgp_in_rust_and_reuses_the_cached_session_key() {
         )),
         agent.clone(),
         Duration::from_secs(1),
+        NotificationService::silent(),
     );
     let (left, right) = tokio::join!(service.fetch("entry.gpg"), service.fetch("entry.gpg"));
     assert_eq!(left.unwrap(), "fixture\n");
@@ -447,6 +505,7 @@ async fn reports_missing_configuration_and_unavailable_store_without_running_gpg
         None,
         runner.clone(),
         Duration::from_secs(1),
+        NotificationService::silent(),
     ));
     let (status, body) = request(routes::router(service), "GET", "/password/entries").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -900,4 +959,267 @@ async fn exports_secret_keys_through_the_agent_or_a_loopback_passphrase() {
         assert!(export.iter().all(|arg| arg != "口令"));
     }
     assert!(calls[4].iter().any(|arg| arg == "--list-secret-keys"));
+}
+
+const EXPORT_LISTING: &str = "sec:u:4096:1:DEADBEEFDEADBEEF:1700000000:::u:::sc::::::23::0:\n\
+                              fpr:::::::::0123456789abcdef0123456789abcdef01234567:\n";
+const EXPORT_ARMOR: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nfake-armor\n";
+
+/// 建立带 .gpg-id 的密码库与可选慢导出的进程替身。
+fn export_setup(export_delay: Duration) -> (Fixture, Arc<FakeRunner>, Arc<PasswordService>) {
+    let (fixture, runner, service, _) = export_setup_recording(export_delay);
+    (fixture, runner, service)
+}
+
+/// 同 `export_setup`，但返回记录型通知发送器供断言通知内容。
+fn export_setup_recording(
+    export_delay: Duration,
+) -> (
+    Fixture,
+    Arc<FakeRunner>,
+    Arc<PasswordService>,
+    Arc<RecordingLauncher>,
+) {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join(".gpg-id"), "recipient@example.org\n").unwrap();
+    let runner = Arc::new(FakeRunner {
+        export_delay,
+        ..Default::default()
+    });
+    let (notification, launcher) = recording_notification();
+    let service = Arc::new(PasswordService::with_fixture_runner(
+        Some(PasswordEnvironment::new(
+            "/bin/echo".into(),
+            fixture.0.clone(),
+        )),
+        runner.clone(),
+        Duration::from_secs(30),
+        notification,
+    ));
+    (fixture, runner, service, launcher)
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_repeat_key_exports_from_the_in_memory_cache() {
+    let (_fixture, runner, service) = export_setup(Duration::ZERO);
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+
+    let keys = service.acquire_keys(None, "test-device").await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].armor.contains("fake-armor"));
+    // 缓存命中：立即返回且不再触发 gpg。
+    let cached = service.acquire_keys(None, "test-device").await.unwrap();
+    assert!(cached[0].armor.contains("fake-armor"));
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].iter().any(|arg| arg == "--list-secret-keys"));
+    assert!(calls[1].iter().any(|arg| arg == "--export-secret-keys"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn key_export_waits_one_second_then_the_background_task_outlives_the_request() {
+    let (_fixture, runner, service) = export_setup(Duration::from_secs(5));
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+
+    // 1 秒内无结果：返回「导出中」，请求 future 就此结束并被丢弃。
+    assert!(matches!(
+        service.acquire_keys(None, "test-device").await,
+        Err(PasswordError::ExportInProgress)
+    ));
+
+    // 后台任务脱离请求生命周期：请求返回后继续运行直至成功并写入缓存。
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let keys = service.acquire_keys(None, "test-device").await.unwrap();
+    assert!(keys[0].armor.contains("fake-armor"));
+    // 全程只发起过一次导出：list + export 共两次调用。
+    assert_eq!(runner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_key_exports_share_one_background_task() {
+    let (_fixture, runner, service) = export_setup(Duration::from_millis(500));
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+
+    // 两个并发请求都在 1 秒窗口内共享同一个后台任务的结果。
+    let (first, second) = tokio::join!(
+        service.acquire_keys(None, "test-device"),
+        service.acquire_keys(None, "test-device")
+    );
+    for keys in [first.unwrap(), second.unwrap()] {
+        assert!(keys[0].armor.contains("fake-armor"));
+    }
+    // 并发去重：只发起过一次导出。
+    assert_eq!(runner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cached_key_export_expires_by_the_actor_timer_and_relaunches() {
+    let (_fixture, runner, service) = export_setup(Duration::ZERO);
+    for _ in 0..2 {
+        runner.output(Some(0), EXPORT_LISTING);
+        runner.output(Some(0), EXPORT_ARMOR);
+    }
+
+    let keys = service.acquire_keys(None, "test-device").await.unwrap();
+    assert!(keys[0].armor.contains("fake-armor"));
+
+    // 推进超过缓存 TTL：actor select 循环内的到期定时器自行清除缓存。
+    tokio::time::sleep(EXPORT_CACHE_TTL + Duration::from_secs(1)).await;
+
+    let renewed = service.acquire_keys(None, "test-device").await.unwrap();
+    assert!(renewed[0].armor.contains("fake-armor"));
+    // 缓存已清除：第二轮重新发起了导出，共四次调用。
+    assert_eq!(runner.calls.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_key_export_reports_error_and_retry_relaunches_the_task() {
+    let (_fixture, runner, service) = export_setup(Duration::ZERO);
+    // 私钥定位失败：1 秒窗口内完成的任务把失败原样交给请求。
+    runner.output(Some(2), "");
+    assert!(matches!(
+        service.acquire_keys(None, "test-device").await,
+        Err(PasswordError::KeyNotFound)
+    ));
+
+    // 失败已清除进行中标志：重试重新发起任务并成功。
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+    let keys = service.acquire_keys(None, "test-device").await.unwrap();
+    assert!(keys[0].armor.contains("fake-armor"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn key_export_route_reports_exporting_conflict_then_serves_the_cache() {
+    let (_fixture, runner, service) = export_setup(Duration::from_secs(5));
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+    let app = routes::router(service);
+    let post = || {
+        Request::builder()
+            .method("POST")
+            .uri("/password/key/export")
+            .header("content-type", "application/json")
+            .body(Body::from("{\"passphrase\":\"秘密口令\"}"))
+            .unwrap()
+    };
+
+    // 后台任务未决：1 秒后返回 409 password-key-exporting。
+    let response = app.clone().oneshot(post()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["api_version"], "1");
+    assert_eq!(body["status"], 409);
+    assert_eq!(body["error"]["source"], "business");
+    assert_eq!(body["error"]["code"], "password-key-exporting");
+    // 错误回显不包含口令。
+    assert!(!body.to_string().contains("秘密口令"));
+
+    // 后台任务完成后的重试直接命中缓存。
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let response = app.oneshot(post()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        body["keys"][0]["armor"]
+            .as_str()
+            .unwrap()
+            .contains("fake-armor")
+    );
+    // 全程只发起过一次导出。
+    assert_eq!(runner.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_key_export_request_notifies_the_user_with_device_and_time() {
+    let (_fixture, runner, service, launcher) = export_setup_recording(Duration::ZERO);
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+    let app = routes::router(service);
+    let post = |body: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/password/key/export")
+            .header("content-type", "application/json")
+            .header("x-loki-device", "phone-endpoint-id")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+
+    // 首次请求触发后台导出并在 1 秒内成功；第二次命中缓存。
+    for body in ["{\"passphrase\":\"秘密口令\"}", "{}"] {
+        let response = app.clone().oneshot(post(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // 每次请求到达都发送危险操作感知通知，无论结果如何。
+    let contents = wait_for_notifications(&launcher, 2).await;
+    for content in &contents {
+        assert_eq!(content.title, "密码密钥导出请求");
+        let body = content.body.as_deref().unwrap();
+        assert!(body.contains("危险操作"));
+        assert!(body.contains("phone-endpoint-id"));
+        assert!(body.contains("时间："));
+        // 通知不含口令与私钥 armor。
+        assert!(!body.contains("秘密口令"));
+        assert!(!body.contains("fake-armor"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_key_export_notifies_the_user_with_a_chinese_reason() {
+    use zeroize::Zeroizing;
+
+    let (_fixture, runner, service, launcher) = export_setup_recording(Duration::ZERO);
+    // 私钥定位失败：1 秒窗口内任务失败，请求原样收到错误。
+    runner.output(Some(2), "");
+    assert!(matches!(
+        service
+            .acquire_keys(
+                Some(Zeroizing::new("秘密口令".to_owned())),
+                "phone-endpoint-id"
+            )
+            .await,
+        Err(PasswordError::KeyNotFound)
+    ));
+
+    // 两条通知：请求到达 + 失败原因（中文类别），均不含口令与私钥。
+    let contents = wait_for_notifications(&launcher, 2).await;
+    assert_eq!(contents[0].title, "密码密钥导出请求");
+    assert_eq!(contents[1].title, "密码密钥导出失败");
+    let body = contents[1].body.as_deref().unwrap();
+    assert!(body.contains("私钥不存在"));
+    assert!(body.contains("时间："));
+    for content in &contents {
+        let body = content.body.as_deref().unwrap();
+        assert!(!body.contains("秘密口令"));
+        assert!(!body.contains("fake-armor"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_key_export_notifies_the_user_with_the_timeout_reason() {
+    use super::export::EXPORT_TASK_TIMEOUT;
+
+    // 导出命令超过任务总超时：后台任务以超时失败并发送失败通知。
+    let (_fixture, runner, service, launcher) =
+        export_setup_recording(EXPORT_TASK_TIMEOUT + Duration::from_secs(1));
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+    assert!(matches!(
+        service.acquire_keys(None, "phone-endpoint-id").await,
+        Err(PasswordError::ExportInProgress)
+    ));
+
+    tokio::time::sleep(EXPORT_TASK_TIMEOUT + Duration::from_secs(2)).await;
+    let contents = wait_for_notifications(&launcher, 2).await;
+    assert_eq!(contents[1].title, "密码密钥导出失败");
+    let body = contents[1].body.as_deref().unwrap();
+    assert!(body.contains("超时"));
+    assert!(body.contains("时间："));
 }

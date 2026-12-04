@@ -146,7 +146,7 @@ impl Services {
             Arc::clone(&notification),
         ));
         let service = service::Module::new(Arc::clone(&status));
-        let password = password::Module::new(password_environment);
+        let password = password::Module::new(password_environment, Arc::clone(&notification));
         let config = config.with_password_service(password.service());
         let downloads = download::DownloadService::new();
         let network = Arc::new(

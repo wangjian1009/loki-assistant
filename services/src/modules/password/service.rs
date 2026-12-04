@@ -13,15 +13,24 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use super::payload;
+use super::{
+    export::{EXPORT_WAIT, ExportMessage, ExportVault, SharedKeys},
+    payload,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use zeroize::Zeroizing;
 
 use crate::process::{Process, WeakProcess};
 
 use crate::modules::config::{executable, model::ExecutableMetadata};
+use crate::modules::notification::NotificationService;
 
 pub(crate) const SYSTEM_PASSWORD_PREFIX: &str = "loki-assistant/network/";
 pub(crate) const WEBDAV_PASSWORD_PREFIX: &str = "loki-assistant/webdav/";
@@ -159,7 +168,7 @@ impl CommandRunner for ProcessCommandRunner {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum PasswordError {
     #[error("请求格式无效，请按接口约定提供查询参数。")]
     InvalidRequest,
@@ -185,6 +194,28 @@ pub enum PasswordError {
     SyncConflict,
     #[error("收件人的 GPG 私钥不存在或无法导出。")]
     KeyNotFound,
+    #[error("密钥导出中，请在电脑端完成口令输入后稍候重试。")]
+    ExportInProgress,
+}
+
+impl PasswordError {
+    /// 稳定错误码：HTTP 错误外壳与导出失败日志共用，避免两处维护。
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid-request",
+            Self::NotConfigured => "password-not-configured",
+            Self::StoreUnavailable | Self::Recipients => "password-store-unavailable",
+            Self::EntryNotFound => "password-entry-not-found",
+            Self::InvalidPath => "invalid-password-path",
+            Self::SyncConflict => "password-sync-conflict",
+            Self::KeyNotFound => "password-key-not-found",
+            Self::ExportInProgress => "password-key-exporting",
+            Self::Process => "pass-unavailable",
+            Self::CommandFailed { .. } => "pass-command-failed",
+            Self::Timeout => "pass-timeout",
+            Self::InvalidOutput => "invalid-pass-response",
+        }
+    }
 }
 
 /// 同步上传解码后的密文上限。
@@ -218,10 +249,11 @@ pub(crate) struct SyncWriteOutcome {
     pub(crate) created: bool,
 }
 
-// 不派生 Debug，避免诊断输出包含私钥 armor。
+// 不派生 Debug，避免诊断输出包含私钥 armor；armor 以 Zeroizing 持有，
+// Drop 时擦除内存。
 pub(crate) struct ExportedSecretKey {
     pub(crate) fingerprint: String,
-    pub(crate) armor: String,
+    pub(crate) armor: Zeroizing<String>,
 }
 
 #[derive(Debug)]
@@ -229,10 +261,11 @@ pub struct PasswordService {
     store: Arc<Store>,
     agent: Process<SessionKeys>,
     writers: Process<HashMap<String, WeakProcess<()>>>,
+    exporter: mpsc::UnboundedSender<ExportMessage>,
 }
 
 #[derive(Debug)]
-struct Store {
+pub(super) struct Store {
     environment: Option<PasswordEnvironment>,
     runner: Arc<dyn CommandRunner>,
     timeout: Duration,
@@ -340,11 +373,15 @@ impl Drop for CiphertextSnapshot {
 }
 
 impl PasswordService {
-    pub(crate) fn new(environment: Option<PasswordEnvironment>) -> Self {
+    pub(crate) fn new(
+        environment: Option<PasswordEnvironment>,
+        notification: Arc<NotificationService>,
+    ) -> Self {
         Self::with_runner(
             environment,
             Arc::new(ProcessCommandRunner),
             Duration::from_secs(30),
+            notification,
         )
     }
 
@@ -352,18 +389,18 @@ impl PasswordService {
         environment: Option<PasswordEnvironment>,
         runner: Arc<dyn CommandRunner>,
         timeout: Duration,
+        notification: Arc<NotificationService>,
     ) -> Self {
-        Self {
-            store: Arc::new(Store {
+        Self::from_store(
+            Store {
                 environment,
                 runner,
                 timeout,
                 #[cfg(test)]
                 fixture_payload: false,
-            }),
-            agent: Process::start(SessionKeys::default()),
-            writers: Process::start(HashMap::new()),
-        }
+            },
+            notification,
+        )
     }
 
     #[cfg(test)]
@@ -371,12 +408,27 @@ impl PasswordService {
         environment: Option<PasswordEnvironment>,
         runner: Arc<dyn CommandRunner>,
         timeout: Duration,
+        notification: Arc<NotificationService>,
     ) -> Self {
-        let mut service = Self::with_runner(environment, runner, timeout);
-        Arc::get_mut(&mut service.store)
-            .expect("独立的密码库")
-            .fixture_payload = true;
-        service
+        Self::from_store(
+            Store {
+                environment,
+                runner,
+                timeout,
+                fixture_payload: true,
+            },
+            notification,
+        )
+    }
+
+    fn from_store(store: Store, notification: Arc<NotificationService>) -> Self {
+        let store = Arc::new(store);
+        Self {
+            exporter: ExportVault::start(Arc::clone(&store), notification),
+            store,
+            agent: Process::start(SessionKeys::default()),
+            writers: Process::start(HashMap::new()),
+        }
     }
 
     async fn writer(&self, file: &str) -> Result<Process<()>, PasswordError> {
@@ -521,7 +573,32 @@ impl PasswordService {
             .await
     }
 
-    /// 导出全部生效收件人的私钥；passphrase 仅用于本次 gpg 调用。
+    /// handler 取钥入口：向密钥导出 actor 发消息，最多等待 `EXPORT_WAIT`。
+    ///
+    /// 缓存命中或后台任务在等待窗口内完成时由 actor 应答结果；超时未决返回
+    /// `ExportInProgress` 供客户端稍后重试。等待超时只丢弃本次回复通道，
+    /// 后台导出任务与 gpg 子进程归 actor 管理，不随调用方取消。
+    pub(crate) async fn acquire_keys(
+        &self,
+        passphrase: Option<Zeroizing<String>>,
+        device: &str,
+    ) -> Result<SharedKeys, PasswordError> {
+        let (reply, response) = oneshot::channel();
+        self.exporter
+            .send(ExportMessage::Acquire {
+                device: device.to_owned(),
+                passphrase,
+                reply,
+            })
+            .expect("密钥导出内部服务已退出");
+        match timeout(EXPORT_WAIT, response).await {
+            Ok(response) => response.expect("密钥导出内部服务未返回响应"),
+            Err(_) => Err(PasswordError::ExportInProgress),
+        }
+    }
+
+    /// 同步导出全部生效收件人的私钥；不经过后台任务与内存缓存，仅供测试。
+    #[cfg(test)]
     pub(crate) async fn export_keys(
         &self,
         passphrase: Option<Zeroizing<String>>,
@@ -688,11 +765,22 @@ impl Store {
         operation: Vec<String>,
         input: Option<&[u8]>,
     ) -> Result<Vec<u8>, PasswordError> {
+        self.run_with_timeout(operation, input, self.timeout).await
+    }
+
+    /// 以指定单命令超时运行 GPG；后台导出借此覆盖 pinentry 人工输入窗口。
+    async fn run_with_timeout(
+        &self,
+        operation: Vec<String>,
+        input: Option<&[u8]>,
+        command_timeout: Duration,
+    ) -> Result<Vec<u8>, PasswordError> {
         let environment = self.environment()?;
         let mut args = environment.options.clone();
         args.extend(["--batch".into(), "--no-tty".into(), "--quiet".into()]);
         args.extend(operation);
-        self.run_gpg(&environment.program, &args, input).await
+        self.run_gpg(&environment.program, &args, input, command_timeout)
+            .await
     }
 
     async fn run_gpg(
@@ -700,8 +788,9 @@ impl Store {
         program: &str,
         args: &[String],
         input: Option<&[u8]>,
+        command_timeout: Duration,
     ) -> Result<Vec<u8>, PasswordError> {
-        let output = timeout(self.timeout, self.runner.run(program, args, input))
+        let output = timeout(command_timeout, self.runner.run(program, args, input))
             .await
             .map_err(|_| PasswordError::Timeout)??;
         if output.status != Some(0) {
@@ -931,10 +1020,25 @@ impl Store {
         .map_err(|_| PasswordError::StoreUnavailable)?
     }
 
-    /// 依次导出生效收件人的私钥；同一私钥只导出一次。
+    /// 同步导出，沿用默认命令超时；仅供测试。
+    #[cfg(test)]
     async fn export_keys(
         &self,
         passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<Vec<ExportedSecretKey>, PasswordError> {
+        self.export_keys_with_timeout(passphrase, self.timeout)
+            .await
+    }
+
+    /// 依次导出生效收件人的私钥；同一私钥只导出一次。
+    ///
+    /// `export_timeout` 是 `--export-secret-keys` 命令的单命令超时：后台导出
+    /// 传入加长值，覆盖 gpg 拉起 pinentry 等待人工输入口令的窗口；其余命令
+    /// 沿用默认超时。
+    pub(super) async fn export_keys_with_timeout(
+        &self,
+        passphrase: Option<&Zeroizing<String>>,
+        export_timeout: Duration,
     ) -> Result<Vec<ExportedSecretKey>, PasswordError> {
         let store = self.store().await?;
         let recipients = self.recipients(&store, Some(store.join(".gpg-id"))).await?;
@@ -956,7 +1060,11 @@ impl Store {
             operation.extend(["--".into(), fingerprint.clone()]);
             // 私钥缺失与口令错误统一按找不到密钥处理，不回显 GPG 细节。
             let armor = self
-                .run(operation, passphrase.map(|value| value.as_bytes()))
+                .run_with_timeout(
+                    operation,
+                    passphrase.map(|value| value.as_bytes()),
+                    export_timeout,
+                )
                 .await
                 .map_err(|error| match error {
                     PasswordError::Timeout
@@ -968,7 +1076,10 @@ impl Store {
             if armor.trim().is_empty() {
                 return Err(PasswordError::KeyNotFound);
             }
-            keys.push(ExportedSecretKey { fingerprint, armor });
+            keys.push(ExportedSecretKey {
+                fingerprint,
+                armor: Zeroizing::new(armor),
+            });
         }
         Ok(keys)
     }

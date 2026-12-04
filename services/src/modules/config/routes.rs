@@ -1217,6 +1217,7 @@ mod tests {
             Some(environment),
             Arc::new(FixtureRunner),
             Duration::from_secs(1),
+            crate::modules::notification::NotificationService::silent(),
         ));
         let app = router(Arc::new(
             password_fixture().with_password_service(passwords),

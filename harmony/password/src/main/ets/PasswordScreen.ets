@@ -193,13 +193,13 @@ export struct PasswordScreen {
   keySetupView() {
     Column() {
       Row() {
+        ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
+          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
         Text('设置解密钥匙')
           .fontSize(28)
           .fontWeight(FontWeight.Bold)
           .fontColor(PASSWORD_TEXT)
           .layoutWeight(1)
-        ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
-          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
       }
       .width('100%')
       .margin({ top: 24 })
@@ -317,15 +317,16 @@ export struct PasswordScreen {
         .onClick(() => this.onBack())
         .margin({ right: 12 })
       }
+      if (this.view === PasswordView.Home) {
+        ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
+          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
+      }
       Text(this.viewTitle())
         .fontSize(this.view === PasswordView.Home ? 30 : 24)
         .fontWeight(FontWeight.Bold)
         .fontColor(PASSWORD_TEXT)
         .layoutWeight(1)
-      if (this.view === PasswordView.Home) {
-        ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
-          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
-      } else if (this.view === PasswordView.Detail) {
+      if (this.view === PasswordView.Detail) {
         Row() {
           Image($r('sys.symbol.ellipsis_bubble')).width(20).height(20).fillColor(PASSWORD_MUTED)
         }

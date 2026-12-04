@@ -223,6 +223,33 @@ impl NotificationService {
     }
 }
 
+/// 测试替身：不做任何真实转交的静默发送器。
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SilentLauncher;
+
+#[cfg(test)]
+impl NotificationLauncher for SilentLauncher {
+    fn launch(
+        &self,
+        _content: NotificationContent,
+    ) -> crate::platform::macos::notification::NotificationFuture<'_> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+impl NotificationService {
+    /// 测试注入：构造不触发真实系统通知的共享通知服务，
+    /// 供不关心通知内容的跨模块用例使用。
+    pub(crate) fn silent() -> Arc<Self> {
+        Arc::new(Self::with_launcher(
+            Arc::new(SilentLauncher),
+            Duration::from_secs(1),
+        ))
+    }
+}
+
 impl State {
     fn forward(&self, attempt: DeliveryAttempt) -> tokio::task::JoinHandle<()> {
         let launcher = Arc::clone(&self.launcher);

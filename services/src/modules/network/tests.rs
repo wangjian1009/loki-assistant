@@ -166,6 +166,7 @@ esac
             Some(environment),
             Arc::new(ProcessCommandRunner),
             Duration::from_secs(30),
+            crate::modules::notification::NotificationService::silent(),
         ));
         ConfigService::load(self.root.join("config.yml"))
             .unwrap()

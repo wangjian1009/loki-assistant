@@ -272,4 +272,63 @@ mod tests {
         let decrypted = run(&["--decrypt", "-"], Some(&ciphertext));
         assert_eq!(String::from_utf8(decrypted).unwrap(), from_rpgp);
     }
+
+    /// 真机矩阵覆盖的受保护私钥解锁路径：临时 gpg 造 ed25519+cv25519 带口令钥，
+    /// 验证正确口令可解锁、错误口令被拒。不承载任何真实机密。
+    #[test]
+    #[ignore = "依赖本机 gpg 二进制"]
+    fn protected_key_unlock() {
+        let home = tempfile::tempdir().expect("临时 GNUPGHOME");
+        let home_arg = home.path().to_str().unwrap().to_owned();
+        let pass = "loki-repro-pass";
+        let run = |args: &[&str]| -> Vec<u8> {
+            let output = std::process::Command::new("gpg")
+                .args([
+                    "--homedir",
+                    &home_arg,
+                    "--batch",
+                    "--yes",
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase",
+                    pass,
+                ])
+                .args(args)
+                .output()
+                .expect("启动 gpg 应成功");
+            assert!(
+                output.status.success(),
+                "gpg {args:?} 失败：{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        // 与真机旧钥一致的保护参数：SHA1 + AES128 iter+salt
+        run(&[
+            "--quick-generate-key",
+            "--s2k-digest-algo",
+            "SHA1",
+            "--s2k-cipher-algo",
+            "AES128",
+            "--s2k-count",
+            "58720256",
+            "Loki Repro <repro@localhost>",
+            "ed25519",
+            "cert",
+            "never",
+        ]);
+        let listing = String::from_utf8(run(&["--list-keys", "--with-colons"])).unwrap();
+        let fpr = listing
+            .lines()
+            .find(|line| line.starts_with("fpr:"))
+            .unwrap()
+            .split(':')
+            .nth(9)
+            .unwrap()
+            .to_owned();
+        run(&["--quick-add-key", &fpr, "cv25519", "encr", "never"]);
+        let armor = String::from_utf8(run(&["--export-secret-keys", "--armor", "--", &fpr])).unwrap();
+        unlock(&armor, Some(pass)).expect("受保护私钥应能以正确口令解锁");
+        assert!(unlock(&armor, Some("wrong-pass")).is_err(), "错误口令应被拒");
+    }
 }

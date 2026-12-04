@@ -135,6 +135,7 @@ pub(super) mod tests {
             Some(environment),
             Arc::new(FixtureRunner),
             Duration::from_secs(1),
+            crate::modules::notification::NotificationService::silent(),
         ));
         ConfigService::from_registry().with_password_service(passwords)
     }

@@ -456,7 +456,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let remote_config_service = remote_config.service();
     let emacs = crate::modules::emacs::Module::new(
         remote_config_service.clone(),
-        notification,
+        notification.clone(),
         fixture.status.clone(),
     );
     let daily_directory = tempfile::tempdir().unwrap();
@@ -498,6 +498,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             )),
             Arc::new(PasswordKeyRunner),
             Duration::from_secs(30),
+            notification,
         ),
     );
     let routes = remote_config
