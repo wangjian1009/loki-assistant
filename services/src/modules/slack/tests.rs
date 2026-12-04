@@ -496,8 +496,11 @@ async fn verify_paired_preview_read(
                 method: axum::http::Method::PUT,
                 path: path.into(),
                 query: Vec::new(),
-                body: Some(json!({"through_ts":through_ts})),
-                response_mode: Default::default(),
+                headers: axum::http::HeaderMap::from_iter([(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )]),
+                body: serde_json::to_vec(&json!({"through_ts":through_ts})).unwrap(),
             },
         )
     };

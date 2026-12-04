@@ -17,7 +17,6 @@ use crate::modules::{
     },
     network::remote::{
         DispatchRequest, HttpDispatcher, QueryParameter, RequestContext, RequestDispatcher,
-        ResponseMode,
     },
     notification::NotificationService,
     status::StatusService,
@@ -198,8 +197,8 @@ async fn paired_device_can_read_complete_recipe_list_while_writes_are_local() {
                     method,
                     path: path.into(),
                     query,
-                    body: None,
-                    response_mode: ResponseMode::Json,
+                    headers: axum::http::HeaderMap::new(),
+                    body: Vec::new(),
                 },
             )
             .await;

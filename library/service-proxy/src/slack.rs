@@ -66,6 +66,7 @@ impl Slack {
             method: Method::PUT,
             path: format!("/slack/conversations/{conversation_id}/unread/read-position"),
             query: vec![],
+            headers: vec![],
             body: Some(json!({ "through_ts": through_ts })),
         };
         self.proxy

@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     http::{
         error::{ErrorSource, response as error_response},
-        sse::{self, RemoteSse, SseEvent},
+        sse::{self, SseEvent},
     },
     modules::network::remote::AuthenticatedPeer,
 };
@@ -875,11 +875,10 @@ async fn conversation_events(
     State(emacs): State<Arc<EmacsService>>,
     session_id: Result<Path<String>, PathRejection>,
     query: Result<Query<ConversationQuery>, QueryRejection>,
-    remote: Option<Extension<RemoteSse>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let session_id = conversation_session_id(session_id)?;
-    if remote.is_none() && !sse::accepts_event_stream(&headers) {
+    if !sse::accepts_event_stream(&headers) {
         return Err(error_response(
             StatusCode::NOT_ACCEPTABLE,
             ErrorSource::Services,
@@ -941,11 +940,7 @@ async fn conversation_events(
         ))
     });
     let events = stream::iter(initial_event).chain(updates);
-    Ok((
-        [(CACHE_CONTROL, "no-store")],
-        sse::response(events, remote.map(|Extension(remote)| remote)),
-    )
-        .into_response())
+    Ok(([(CACHE_CONTROL, "no-store")], sse::response(events)).into_response())
 }
 
 enum ConversationSource {

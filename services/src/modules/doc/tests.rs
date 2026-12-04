@@ -423,36 +423,31 @@ async fn oversized_block_fragments_fit_in_remote_frames_and_reassemble() {
         .oneshot(
             Request::builder()
                 .uri("/doc/daily/blocks")
-                .extension(crate::http::sse::RemoteSse)
+                .header(header::ACCEPT, "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        response
-            .extensions()
-            .get::<crate::http::sse::FramedSse>()
-            .is_some()
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
     );
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert!(bytes.len() > 4 * 1024 * 1024);
-    let mut buf = bytes.as_ref();
+    let events = crate::http::sse::test_util::parse_sse_frames(&bytes);
     let mut expected = 0;
     let mut reassembled = String::new();
     let mut last = false;
     let mut done = false;
-    while !buf.is_empty() {
-        let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
-        assert!(len <= crate::http::sse::EVENT_LIMIT);
-        let frame: Value = serde_json::from_slice(&buf[4..4 + len]).unwrap();
-        assert_eq!(frame["event"], "daily");
-        let data = &frame["data"];
-        buf = &buf[len + 4..];
+    for (index, (event, data)) in events.iter().enumerate() {
+        assert_eq!(event, "daily");
+        // 手机端 SSE 读取按单事件 1 MiB 设限，分片后 data 不得超限。
+        assert!(serde_json::to_string(data).unwrap().len() <= crate::http::sse::EVENT_LIMIT);
         if data["type"] == "done" {
             assert!(last);
-            assert!(buf.is_empty());
+            assert_eq!(index, events.len() - 1);
             done = true;
         } else {
             assert!(!last);

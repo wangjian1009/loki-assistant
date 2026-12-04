@@ -21,6 +21,10 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 hex = "0.4"
 hmac = "0.12"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 lexpr = "0.2"
 linkme = "0.3"
@@ -60,6 +64,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 
 [dev-dependencies]
+# pairing_tests 以真实 HTTP/1.1 客户端模拟手机端手写通道请求。
+hyper = { version = "1", features = ["client"] }
 # pairing_tests 覆盖 Dy 播放等 private 变体能力，测试构建固定启用 assistant_private。
 loki-mobile-network = { path = "../harmony/assistant/entry/src/main/rust", features = ["assistant_private"] }
 quircs = "0.10"

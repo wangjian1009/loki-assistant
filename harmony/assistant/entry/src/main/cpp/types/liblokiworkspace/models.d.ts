@@ -37,8 +37,9 @@ export interface ServicesError extends Failure {
 }
 export interface InvalidRequestError extends Failure {
   kind: 'invalid_request'
-  reason: 'invalid_method' | 'invalid_body' | 'invalid_query' | 'invalid_path' | 'invalid_timeout' | 'request_too_large' |
-    'invalid_service' | 'invalid_device_name' | 'invalid_invitation' | 'expired_invitation' | 'invitation_target_mismatch'
+  reason: 'invalid_method' | 'invalid_body' | 'invalid_header' | 'invalid_query' | 'invalid_path' | 'invalid_timeout' |
+    'request_too_large' | 'invalid_service' | 'invalid_device_name' | 'invalid_invitation' | 'expired_invitation' |
+    'invitation_target_mismatch'
 }
 export type ResponsError = NotConfiguredError | NotBoundError | NetworkFailure |
   CancelledError | ServicesError | InvalidRequestError
@@ -55,7 +56,6 @@ export interface Invitation {
   endpoint_id: string
   relay_url: string
   relay_token: string
-  alpn: string
   pairing_token: string
   expires_at: number
 }
@@ -72,12 +72,14 @@ export interface ServiceRequest {
   method: string
   path: string
   query: QueryParameter[]
+  headers?: HeaderField[]
   body?: Object | null
 }
 
 export interface ServiceResponse {
   request_id: string
   status: number
+  headers: HeaderField[]
   data: Object | null
   generation: number
 }

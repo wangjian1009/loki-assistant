@@ -19,7 +19,7 @@ use crate::{
     error::{
         CancelledReason, InvalidRequestReason, NetworkReason, NotConfiguredReason, ResponsError,
     },
-    network::ServiceRequest,
+    network::{RequestBody, ServiceRequest},
     service_proxy::ServiceProxy,
 };
 
@@ -371,7 +371,10 @@ impl Download {
                 method: Method::POST,
                 path: path.to_owned(),
                 query: vec![],
-                body: Some(block),
+                headers: vec![],
+                body: Some(
+                    RequestBody::json(block).expect("BlockRequest 为纯数据结构，序列化不会失败"),
+                ),
             };
             match self.proxy.request::<BlockReply>(generation, request).await {
                 Ok(response) => {

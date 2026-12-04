@@ -327,8 +327,12 @@ mod tests {
             .unwrap()
             .to_owned();
         run(&["--quick-add-key", &fpr, "cv25519", "encr", "never"]);
-        let armor = String::from_utf8(run(&["--export-secret-keys", "--armor", "--", &fpr])).unwrap();
+        let armor =
+            String::from_utf8(run(&["--export-secret-keys", "--armor", "--", &fpr])).unwrap();
         unlock(&armor, Some(pass)).expect("受保护私钥应能以正确口令解锁");
-        assert!(unlock(&armor, Some("wrong-pass")).is_err(), "错误口令应被拒");
+        assert!(
+            unlock(&armor, Some("wrong-pass")).is_err(),
+            "错误口令应被拒"
+        );
     }
 }

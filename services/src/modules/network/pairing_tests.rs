@@ -11,14 +11,12 @@ use tower::ServiceExt;
 
 use super::{
     pairing::PairingService,
-    protocol::{BindRequest, PAIRING_ALPN, PairingStatus},
+    protocol::{BindRequest, PairingStatus},
     tests::Fixture,
 };
 
 fn request(id: &str, token: &str) -> BindRequest {
     BindRequest {
-        api_version: "1".to_owned(),
-        kind: "pairing.bind".to_owned(),
         pairing_id: id.to_owned(),
         pairing_token: token.to_owned(),
         device_name: "我的手机".to_owned(),
@@ -384,12 +382,12 @@ async fn services_mounts_network_apis_and_access_without_exposing_credentials() 
     assert_eq!(response.status(), 200);
     let metadata: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
-    assert_eq!(metadata["apis"].as_array().unwrap().len(), 6);
+    assert_eq!(metadata["apis"].as_array().unwrap().len(), 7);
     for api in metadata["apis"].as_array().unwrap() {
-        let expected = if api["id"] == "session" {
-            "paired"
-        } else {
-            "local"
+        let expected = match api["id"].as_str().unwrap() {
+            "session" => "paired",
+            "bindings" => "pairing",
+            _ => "local",
         };
         assert_eq!(api["access"], expected);
     }
@@ -454,11 +452,15 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             .with_change_handler("network", remote_network),
     );
     let remote_config_service = remote_config.service();
-    let emacs = crate::modules::emacs::Module::new(
-        remote_config_service.clone(),
-        notification.clone(),
-        fixture.status.clone(),
-    );
+    let emacs = crate::modules::emacs::Module::with_service(Arc::new(
+        crate::modules::emacs::service::EmacsService::with_runner(
+            crate::modules::emacs::config::EmacsConfig::new(remote_config_service.clone()),
+            notification.clone(),
+            fixture.status.clone(),
+            Arc::new(AttachmentRunner),
+            Duration::from_secs(30),
+        ),
+    ));
     let daily_directory = tempfile::tempdir().unwrap();
     fs::write(
         daily_directory.path().join("2026-11-23.org"),
@@ -544,61 +546,97 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let endpoint = phone.endpoint().unwrap();
     let remote = EndpointAddr::new(created.qr_payload.endpoint_id.parse().unwrap())
         .with_relay_url(address.parse().unwrap());
-    let exchange_alpn = |body: Vec<u8>, alpn: &'static [u8]| {
+    // 手机端每请求新开一条双向流，完成一次真实 HTTP/1.1 交换。
+    let exchange = |method: &'static str,
+                    path: &'static str,
+                    headers: Vec<(&'static str, String)>,
+                    body: Vec<u8>| {
         let endpoint = endpoint.clone();
         let remote = remote.clone();
         async move {
-            let connection = endpoint.connect(remote, alpn).await.unwrap();
-            let (mut send, mut recv) = connection.open_bi().await.unwrap();
-            send.write_all(&body).await.unwrap();
-            send.finish().unwrap();
-            let data = recv.read_to_end(16_384).await.unwrap();
-            serde_json::from_slice::<Value>(&data).unwrap()
+            let request = phone_request(method, path, headers, body);
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                phone_http(&endpoint, &remote, request),
+            )
+            .await
+            .expect("手机 HTTP 交换超时")
         }
     };
-    let exchange = |body| exchange_alpn(body, PAIRING_ALPN);
-    let status_request =
-        serde_json::to_vec(&json!({ "api_version": "1", "type": "device.status" })).unwrap();
-    let unbound = exchange_alpn(status_request.clone(), super::protocol::DEVICE_STATUS_ALPN).await;
-    assert_eq!(unbound["error"]["code"], "peer-not-bound");
-    let bad = serde_json::to_vec(&request(&created.pairing_id, &"0".repeat(64))).unwrap();
-    let rejected = tokio::time::timeout(Duration::from_secs(10), exchange(bad))
-        .await
-        .unwrap();
-    assert_eq!(rejected["status"], 403);
-    let good = serde_json::to_vec(&request(
-        &created.pairing_id,
-        &created.qr_payload.pairing_token,
-    ))
-    .unwrap();
-    let mut spoofed: Value = serde_json::from_slice(&good).unwrap();
-    spoofed["endpoint_id"] = json!(SecretKey::generate().public().to_string());
-    let rejected = tokio::time::timeout(
-        Duration::from_secs(10),
-        exchange(serde_json::to_vec(&spoofed).unwrap()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(rejected["status"], 400);
-    let response = tokio::time::timeout(Duration::from_secs(10), exchange(good.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response["type"], "pairing.bound");
-    let repeated = exchange(good).await;
-    assert_eq!(repeated["status"], 410);
-    assert_eq!(repeated["error"]["code"], "pairing-expired");
-    assert_eq!(
-        exchange_alpn(status_request.clone(), super::protocol::DEVICE_STATUS_ALPN).await["error"]["code"],
-        "invalid-binding-token"
-    );
-    let mut authenticated_status: Value = serde_json::from_slice(&status_request).unwrap();
-    authenticated_status["binding_token"] = response["binding_token"].clone();
-    let online = exchange_alpn(
-        serde_json::to_vec(&authenticated_status).unwrap(),
-        super::protocol::DEVICE_STATUS_ALPN,
+    let bind_body = |request: &BindRequest| serde_json::to_vec(request).unwrap();
+    let error_code =
+        |body: &[u8]| serde_json::from_slice::<Value>(body).unwrap()["error"]["code"].clone();
+
+    // 未绑定设备直接请求业务接口，按身份拒绝。
+    let (status, _, body) = exchange("GET", "/network/session", vec![], Vec::new()).await;
+    assert_eq!(status, 403);
+    assert_eq!(error_code(&body), "peer-not-bound");
+
+    // 错误的一次性令牌绑定被拒。
+    let (status, _, body) = exchange(
+        "POST",
+        "/network/bindings",
+        vec![],
+        bind_body(&request(&created.pairing_id, &"0".repeat(64))),
     )
     .await;
-    assert_eq!(online["status"], "online");
+    assert_eq!(status, 403);
+    assert_eq!(error_code(&body), "invalid-pairing-token");
+
+    // 请求体出现未知字段（伪造 endpoint_id）时被 deny_unknown_fields 拒绝。
+    let mut spoofed: Value = serde_json::from_slice(&bind_body(&request(
+        &created.pairing_id,
+        &created.qr_payload.pairing_token,
+    )))
+    .unwrap();
+    spoofed["endpoint_id"] = json!(SecretKey::generate().public().to_string());
+    let (status, _, body) = exchange(
+        "POST",
+        "/network/bindings",
+        vec![],
+        serde_json::to_vec(&spoofed).unwrap(),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error_code(&body), "invalid-request");
+
+    // 伪造 x-loki-device 头被剥离，绑定身份仍取自 iroh 已认证连接。
+    let (status, headers, body) = exchange(
+        "POST",
+        "/network/bindings",
+        vec![("x-loki-device", SecretKey::generate().public().to_string())],
+        bind_body(&request(
+            &created.pairing_id,
+            &created.qr_payload.pairing_token,
+        )),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["cache-control"], "no-store");
+    let bound: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(bound["endpoint_id"], created.qr_payload.endpoint_id);
+    let binding_token = bound["binding_token"].as_str().unwrap().to_owned();
+    assert_eq!(binding_token.len(), 64);
+    assert!(bound["bound_at"].as_u64().unwrap() > 0);
+    assert_eq!(
+        service.peers().await.unwrap()[0].endpoint_id,
+        phone_id.to_string()
+    );
+
+    // 重复绑定命中已消费邀请。
+    let (status, _, body) = exchange(
+        "POST",
+        "/network/bindings",
+        vec![],
+        bind_body(&request(
+            &created.pairing_id,
+            &created.qr_payload.pairing_token,
+        )),
+    )
+    .await;
+    assert_eq!(status, 410);
+    assert_eq!(error_code(&body), "pairing-expired");
+
     assert_eq!(
         service.peers().await.unwrap()[0].device_type,
         super::protocol::DeviceType::Mobile
@@ -606,59 +644,35 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     assert!(
         !serde_json::to_string(&service.peers().await.unwrap())
             .unwrap()
-            .contains(response["binding_token"].as_str().unwrap())
+            .contains(&binding_token)
     );
-    let mut raw = json!({"api_version":"1","request_id":uuid::Uuid::new_v4().to_string(),"method":"GET","path":"/network/session","query":[]});
-    assert_eq!(
-        exchange_alpn(
-            serde_json::to_vec(&raw).unwrap(),
-            super::protocol::SERVICES_ALPN
-        )
-        .await["body"]["error"]["code"],
-        "invalid-binding-token"
-    );
-    raw["binding_token"] = json!("0".repeat(64));
-    assert_eq!(
-        exchange_alpn(
-            serde_json::to_vec(&raw).unwrap(),
-            super::protocol::SERVICES_ALPN
-        )
-        .await["body"]["error"]["code"],
-        "invalid-binding-token"
-    );
-    raw["binding_token"] = response["binding_token"].clone();
-    let valid = exchange_alpn(
-        serde_json::to_vec(&raw).unwrap(),
-        super::protocol::SERVICES_ALPN,
+
+    // 业务鉴权：缺失或不匹配的 Bearer 令牌均拒绝，凭据不透传给业务。
+    let (status, _, body) = exchange("GET", "/network/session", vec![], Vec::new()).await;
+    assert_eq!(status, 403);
+    assert_eq!(error_code(&body), "invalid-binding-token");
+    let (status, _, body) = exchange(
+        "GET",
+        "/network/session",
+        vec![("authorization", format!("Bearer {}", "0".repeat(64)))],
+        Vec::new(),
     )
     .await;
-    assert_eq!(valid["status"], 200);
-    assert_eq!(valid["body"]["device_type"], "computer");
-    assert!(!valid["body"]["name"].as_str().unwrap().is_empty());
-    let mut oversize = raw.clone();
-    oversize["method"] = json!("POST");
-    oversize["path"] = json!("/network-test/echo/phone");
-    oversize["body"] = json!({"value":"x".repeat(1024 * 1024)});
-    let rejected = exchange_alpn(
-        serde_json::to_vec(&oversize).unwrap(),
-        super::protocol::SERVICES_ALPN,
-    )
-    .await;
-    assert_eq!(rejected["status"], 413);
-    assert_eq!(rejected["body"]["error"]["code"], "request-too-large");
-    assert_eq!(online["endpoint_id"], created.qr_payload.endpoint_id);
-    let spoofed_status = serde_json::to_vec(&json!({
-        "api_version": "1", "type": "device.status", "endpoint_id": phone_id.to_string(),
-    }))
-    .unwrap();
-    assert_eq!(
-        exchange_alpn(spoofed_status, super::protocol::DEVICE_STATUS_ALPN).await["status"],
-        400
-    );
-    assert_eq!(
-        service.peers().await.unwrap()[0].endpoint_id,
-        phone_id.to_string()
-    );
+    assert_eq!(status, 403);
+    assert_eq!(error_code(&body), "invalid-binding-token");
+    let auth = vec![("authorization", format!("Bearer {binding_token}"))];
+    let (status, _, body) = exchange("GET", "/network/session", auth.clone(), Vec::new()).await;
+    assert_eq!(status, 200);
+    let session: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(session["device_type"], "computer");
+    assert!(!session["name"].as_str().unwrap().is_empty());
+
+    // 请求体超过 4 MiB 由通道层拒绝。
+    let oversize = serde_json::to_vec(&json!({"value": "x".repeat(4 * 1024 * 1024)})).unwrap();
+    let (status, _, body) = exchange("POST", "/network-test/echo/phone", auth, oversize).await;
+    assert_eq!(status, 413);
+    assert_eq!(error_code(&body), "request-too-large");
+
     assert_eq!(
         service
             .pairing(&created.pairing_id, false)
@@ -667,20 +681,6 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             .status,
         PairingStatus::Completed
     );
-    let (status, removed) = http(
-        service.router(),
-        "DELETE",
-        &format!("/network/peers/{phone_id}"),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(removed["removed"], true);
-    assert!(service.peers().await.unwrap().is_empty());
-    assert_eq!(
-        exchange_alpn(status_request, super::protocol::DEVICE_STATUS_ALPN).await["error"]["code"],
-        "peer-not-bound"
-    );
-
     // 业务保存 Network 返回的完整配置，重建 Workspace 后显式设置恢复。
     let mobile_path = fixture.root.join("mobile");
     fs::create_dir(&mobile_path).unwrap();
@@ -697,7 +697,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     );
     let invitation = service.create_pairing().await.unwrap();
     use loki_mobile_network::network::{
-        BindingState, QueryParameter, ResponsError, ServiceRequest,
+        BindingState, NetworkReason, QueryParameter, ResponsError, ServiceRequest,
     };
     let config = json!({"endpoint_id":invitation.qr_payload.endpoint_id,"relay_url":invitation.qr_payload.relay_url,"relay_token":invitation.qr_payload.relay_token,"binding":{"status":"unbound"},"auto_binding":{"invitation":invitation.qr_payload,"device_name":"测试手机"}});
     let mut wrong = config.clone();
@@ -830,10 +830,12 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     );
     let (status, body) = mobile_http(debug_address, "/service/network/peers").await;
     assert_eq!(status, 403);
-    assert_eq!(body["code"], "remote-api-forbidden");
+    assert_eq!(body["status"], 403);
+    assert_eq!(body["error"]["code"], "remote-api-forbidden");
     let (status, body) = mobile_http(debug_address, "/service/missing").await;
     assert_eq!(status, 404);
     assert_eq!(body["status"], 404);
+    assert_eq!(body["error"]["code"], "api-not-found");
     assert_eq!(
         mobile_execute(workspace.clone(), "stop_http", String::new()).await["ok"],
         true
@@ -855,7 +857,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let echoed = channel_request(network.clone(), request.clone())
         .await
         .unwrap();
-    assert_eq!(echoed.status, 202);
+    assert_eq!(echoed.status.as_u16(), 202);
     assert_eq!(echoed.data["id"], "phone test");
     assert_eq!(echoed.data["device"], mobile_id);
     assert_eq!(echoed.data["remote_device"], mobile_id);
@@ -884,6 +886,11 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     .unwrap_err();
     assert!(matches!(response, ResponsError::Services(error)
             if error.status == 406 && error.code == "agent-shell-stream-required"));
+    let contents = vec![0u8; 2 * 1024 * 1024];
+    let sha256 = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&contents))
+    };
     let mut upload = ServiceRequest::get(format!(
         "/agent-shell/sessions/{encoded_buffer}/attachments"
     ));
@@ -891,12 +898,20 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     upload.body = Some(json!({
         "name": "data.bin",
         "mime": "application/octet-stream",
-        "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0; 2 * 1024 * 1024]),
-        "sha256": "0".repeat(64),
+        "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, contents),
+        "sha256": sha256,
     }));
-    let response = channel_request(network.clone(), upload).await.unwrap_err();
-    assert!(matches!(response, ResponsError::Services(error)
-            if error.status == 400 && error.code == "invalid-request"));
+    // base64 后约 2.8 MiB 的请求体应整体通过 4 MiB 通道限额并入库成功。
+    let uploaded = channel_request(network.clone(), upload).await.unwrap();
+    assert_eq!(uploaded.status.as_u16(), 200);
+    let scope_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(mobile_id.as_bytes()))
+    };
+    assert_eq!(
+        uploaded.data["source"],
+        format!("file:./.loki-attachments/{scope_hash}/{sha256}/data.bin")
+    );
     request.body = None;
     assert_eq!(
         channel_request(network.clone(), request.clone())
@@ -960,20 +975,28 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         .await
         .unwrap_err();
     assert!(matches!(error,ResponsError::Services(error) if error.status == 405));
+    // 非 JSON 响应体无法按 JSON 解码，归为手机端协议错误。
     let error = channel_request(network.clone(), ServiceRequest::get("/network-test/bad"))
         .await
         .unwrap_err();
     assert!(
-        matches!(error,ResponsError::Services(error) if error.code == "invalid-service-response")
+        matches!(error, ResponsError::Network(error) if error.reason == NetworkReason::InvalidResponse)
     );
+    // 响应超过手机端 4 MiB 读取限额。
     let error = channel_request(network.clone(), ServiceRequest::get("/network-test/large"))
         .await
         .unwrap_err();
-    assert!(matches!(error,ResponsError::Services(error) if error.code == "response-too-large"));
+    assert!(
+        matches!(error, ResponsError::Network(error) if error.reason == NetworkReason::ResponseTooLarge)
+    );
     assert_eq!(
         http(service.router(), "GET", "/network/session").await.0,
         401
     );
+    // 绑定接口只在远程通道有意义：loopback 缺少认证扩展返回 401。
+    let (status, error) = http(service.router(), "POST", "/network/bindings").await;
+    assert_eq!(status, 401);
+    assert_eq!(error["error"]["code"], "peer-authentication-required");
     // 在保持连接的情况下解绑，后续请求不得继续进入业务路由。
     service
         .remove_peer(mobile_id.parse().unwrap())
@@ -1369,6 +1392,70 @@ async fn check_bound_daily_queries(network: Arc<loki_mobile_network::network::Ne
     .unwrap();
 }
 
+/// emacsclient gateway 替身：只应答 Agent Shell 附件上传，按 handler 契约回引用。
+#[derive(Debug)]
+struct AttachmentRunner;
+
+impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
+    fn run<'a>(
+        &'a self,
+        _program: &'a str,
+        args: &'a [String],
+    ) -> crate::modules::emacs::service::ServiceFuture<
+        'a,
+        crate::modules::emacs::service::CommandOutput,
+    > {
+        Box::pin(async move {
+            let script = &args[3];
+            let argument = |name: &str| -> String {
+                // args[3] 里脚本被 JSON 字符串化，引号已转义为 \"。
+                let pattern = regex::Regex::new(&format!(
+                    r#"\({name} \(decode-coding-string \(base64-decode-string \\"([A-Za-z0-9+/=]+)\\""#
+                ))
+                .unwrap();
+                String::from_utf8(
+                    STANDARD
+                        .decode(
+                            &pattern
+                                .captures(script)
+                                .expect("gateway 脚本应内嵌 Base64 参数")[1],
+                        )
+                        .unwrap(),
+                )
+                .unwrap()
+            };
+            let scope = argument("scope");
+            let scope_hash = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(scope.as_bytes()))
+            };
+            let payload: Value =
+                serde_json::from_slice(&fs::read(argument("path")).unwrap()).unwrap();
+            let data = STANDARD.decode(payload["data"].as_str().unwrap()).unwrap();
+            let name = payload["name"].as_str().unwrap();
+            let sha256 = payload["sha256"].as_str().unwrap();
+            let reply = json!({
+                "kind": "found",
+                "id": "upload-phone",
+                "path": "/private/attachments/data.bin",
+                "source": format!("file:./.loki-attachments/{scope_hash}/{sha256}/{name}"),
+                "name": name,
+                "mime": payload["mime"],
+                "bytes": data.len(),
+                "sha256": sha256
+            });
+            let result = serde_json::to_string(&STANDARD.encode(reply.to_string())).unwrap();
+            let envelope = serde_json::to_string(&json!({ "result": result }).to_string()).unwrap();
+            Ok(crate::modules::emacs::service::CommandOutput {
+                success: true,
+                status: Some(0),
+                stdout: envelope,
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
 /// gpg 进程替身：只应答私钥定位与导出，不接触真实密钥。
 #[derive(Debug)]
 struct PasswordKeyRunner;
@@ -1463,7 +1550,7 @@ async fn check_bound_password(
     let created = upload(b"cipher-new", json!({"if_none_match": true}))
         .await
         .unwrap();
-    assert_eq!(created.status, 200);
+    assert_eq!(created.status.as_u16(), 200);
     assert_eq!(created.data["action"], "create");
     assert_eq!(created.data["file"], "mobile/new.gpg");
     assert_eq!(
@@ -1560,7 +1647,7 @@ async fn check_remote_sse(network: &loki_mobile_network::network::Network) {
         let SseUpdate::Opened(head) = events.recv().await.unwrap() else {
             panic!("首帧应是响应头");
         };
-        assert_eq!(head.status, 200);
+        assert_eq!(head.status.as_u16(), 200);
         for text in ["同步开始", "已完成"] {
             let SseUpdate::Event(event) = events.recv().await.unwrap() else {
                 panic!("响应头之后应收到事件");
@@ -1920,13 +2007,11 @@ impl crate::http::sse::SseEvent for TestEvent {
     summary = "测试流式 HTTP 通道",
     description = "验证编码后的 SSE 事件可由手机恢复为对象。"
 )]
-async fn event_channel(
-    remote: Option<axum::Extension<crate::http::sse::RemoteSse>>,
-) -> axum::response::Response {
+async fn event_channel() -> axum::response::Response {
     let events = futures_util::stream::iter(
         ["同步开始", "已完成"].map(|text| TestEvent { text: text.into() }),
     );
-    crate::http::sse::response(events, remote.map(|axum::Extension(remote)| remote))
+    crate::http::sse::response(events)
 }
 
 #[loki_services_macros::loki_api(
@@ -1968,6 +2053,93 @@ async fn bad_channel() -> &'static str {
 )]
 async fn large_channel() -> axum::Json<Value> {
     axum::Json(json!({"data":"x".repeat(4_200_000)}))
+}
+
+/// 把 iroh 双向流的收发两半合并为 hyper 客户端可驱动的单个 IO 对象。
+struct TestStreamIo {
+    send: iroh::endpoint::SendStream,
+    recv: iroh::endpoint::RecvStream,
+}
+
+impl tokio::io::AsyncRead for TestStreamIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // noq 流有同名固有方法，显式走 tokio trait 实现。
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TestStreamIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.send), cx)
+    }
+}
+
+/// 构造带合成 Host 与 Connection: close 的单次 HTTP/1.1 请求。
+fn phone_request(
+    method: &str,
+    path: &str,
+    headers: Vec<(&str, String)>,
+    body: Vec<u8>,
+) -> axum::http::Request<http_body_util::Full<axum::body::Bytes>> {
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "services.local")
+        .header("connection", "close");
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(http_body_util::Full::from(axum::body::Bytes::from(body)))
+        .unwrap()
+}
+
+/// 对电脑新开一条双向流并完成一次 HTTP/1.1 交换，返回状态、响应头与完整响应体。
+async fn phone_http(
+    endpoint: &iroh::Endpoint,
+    remote: &EndpointAddr,
+    request: axum::http::Request<http_body_util::Full<axum::body::Bytes>>,
+) -> (u16, axum::http::HeaderMap, Vec<u8>) {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+
+    let connection = endpoint
+        .connect(remote.clone(), super::protocol::SERVICES_ALPN)
+        .await
+        .unwrap();
+    let (send, recv) = connection.open_bi().await.unwrap();
+    let (mut sender, driver) =
+        hyper::client::conn::http1::handshake(TokioIo::new(TestStreamIo { send, recv }))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(async move { driver.await });
+    let response = sender.send_request(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes().to_vec();
+    driver.abort();
+    (parts.status.as_u16(), parts.headers, body)
 }
 
 async fn channel_request(

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     http::{
         error::{ErrorSource, response},
-        sse::{self, RemoteSse},
+        sse,
     },
     modules::network::remote::AuthenticatedPeer,
 };
@@ -63,13 +63,12 @@ async fn metadata(
 async fn snapshot(
     State(service): State<Arc<StatusService>>,
     peer: Option<Extension<AuthenticatedPeer>>,
-    remote_sse: Option<Extension<RemoteSse>>,
     headers: HeaderMap,
 ) -> Response {
     let remote = peer.is_some();
     let body = if sse::accepts_event_stream(&headers) {
         let events = service.subscribe_for(remote).await;
-        sse::response(events, remote_sse.map(|Extension(mode)| mode))
+        sse::response(events)
     } else {
         Json(service.snapshot_for(remote).await).into_response()
     };

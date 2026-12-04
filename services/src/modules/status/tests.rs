@@ -108,9 +108,13 @@ async fn status_sse_sends_current_snapshot_and_subsequent_batch_updates() {
 
 #[tokio::test(start_paused = true)]
 async fn remote_status_sse_filters_private_values_and_only_sends_visible_changes() {
-    use crate::modules::network::remote::{
-        DispatchRequest, HttpDispatcher, RequestContext, RequestDispatcher, ResponseMode,
+    use crate::{
+        http::sse::test_util::next_sse_event,
+        modules::network::remote::{
+            DispatchRequest, HttpDispatcher, RequestContext, RequestDispatcher,
+        },
     };
+    use axum::http::{HeaderMap, HeaderValue, header::ACCEPT};
 
     let service = Arc::new(StatusService::new());
     service
@@ -133,21 +137,20 @@ async fn remote_status_sse_filters_private_values_and_only_sends_visible_changes
                 method: axum::http::Method::GET,
                 path: "/status".to_owned(),
                 query: Vec::new(),
-                body: None,
-                response_mode: ResponseMode::Sse,
+                headers: HeaderMap::from_iter([(
+                    ACCEPT,
+                    HeaderValue::from_static("text/event-stream"),
+                )]),
+                body: Vec::new(),
             },
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut frames = response.into_body().into_data_stream();
-    let frame = tokio::time::timeout(Duration::from_secs(1), frames.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let event: Value = serde_json::from_slice(&frame[4..]).unwrap();
-    assert_eq!(event["event"], "status");
-    assert_eq!(event["data"]["status"], json!({"service":{"name":"电脑"}}));
+    let mut buffer = String::new();
+    let (event, data) = next_sse_event(&mut frames, &mut buffer).await;
+    assert_eq!(event, "status");
+    assert_eq!(data["status"], json!({"service":{"name":"电脑"}}));
 
     service
         .publish("local", "private", json!("更新本机状态"))
@@ -169,15 +172,10 @@ async fn remote_status_sse_filters_private_values_and_only_sends_visible_changes
             )
             .await
             .unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(1), frames.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event: Value = serde_json::from_slice(&frame[4..]).unwrap();
-        assert_eq!(event["event"], "status");
+        let (event, data) = next_sse_event(&mut frames, &mut buffer).await;
+        assert_eq!(event, "status");
         assert_eq!(
-            event["data"]["status"],
+            data["status"],
             json!({"service":{"name":"电脑"},"emacs":{"agent_shell":agent_shell}})
         );
     }

@@ -42,10 +42,10 @@ services 绑定监听地址后写入 ~~/.assistant/service~ JSON pfile，客户�
 
 ** 错误响应原则
 
-所有 HTTP 错误统一返回 ~api_version~、HTTP 数字 ~status~ 和 ~error{source,code,message}~；~source~ 只能是 ~services~、~emacs~ 或 ~business~，~code~ 和 ~message~ 为非空字符串，客户端按 ~code~ 处理并显示 ~message~ 。
+所有 HTTP 错误统一返回 HTTP 数字 ~status~ 和 ~error{source,code,message}~，不携带 ~api_version~；~source~ 只能是 ~services~、~emacs~ 或 ~business~，~code~ 和 ~message~ 为非空字符串，客户端按 ~code~ 处理并显示 ~message~ 。
 
 #+begin_src json
-{"api_version":"1","status":409,"error":{"source":"business","code":"capture-source-conflict","message":"该网页对应多篇文章，请在 Emacs 中确认它们的来源。"}}
+{"status":409,"error":{"source":"business","code":"capture-source-conflict","message":"该网页对应多篇文章，请在 Emacs 中确认它们的来源。"}}
 #+end_src
 
 * 目录
@@ -181,7 +181,7 @@ Slack 模块通过只读配置 ~slack/watches~ 持久化全局主题聊天关注
 
 配置成功落盘后，提交回调通知中转任务读取最新的地址和令牌。配置请求与其他模块的写入可以继续完成。中转任务用持久化身份注册候选连接，注册最多等待 10 秒，认证拒绝会提前结束。注册失败时保留已保存的设置、当前活动连接和邀请，并通过告警模块发布 ~network.relay-registration~ 。注册成功时切换活动连接、作废未完成邀请并清理该告警。相同配置已连接时复用连接并清理告警，失败后重新提交可重试。
 
-同一中转任务监控连接，接收 ~loki-assistant/pair/1~ 、 ~loki-assistant/device-status/1~ 和 ~loki-assistant/services/1~ 并按协议分发请求。入口发送初始化请求，退出时通知中转任务释放连接。清空地址或令牌后关闭活动连接、保留身份并清理注册告警。HTTP listener 只监听 loopback。
+同一中转任务监控连接，只接收 ~loki-assistant/services/1~ 一个 ALPN，绑定、业务与 SSE 请求统一以 HTTP/1.1 over QUIC 处理。入口发送初始化请求，退出时通知中转任务释放连接。清空地址或令牌后关闭活动连接、保留身份并清理注册告警。HTTP listener 只监听 loopback。
 
 ** 本机网络状态
 
@@ -217,12 +217,11 @@ Emacs 的 ~loki-assistant-devices~ 管理界面通过现有异步 HTTP 客户端
   "pairing_id": "550e8400-e29b-41d4-a716-446655440000",
   "status": "pending",
   "qr_payload": {
-    "version": 1,
+    "version": 2,
     "pairing_id": "550e8400-e29b-41d4-a716-446655440000",
     "endpoint_id": "<services Endpoint ID>",
     "relay_url": "<当前中继 URL>",
     "relay_token": "<当前中继访问令牌>",
-    "alpn": "loki-assistant/pair/1",
     "pairing_token": "<64 个小写十六进制字符>",
     "expires_at": 1795104300
   },
@@ -254,14 +253,12 @@ Emacs 打开管理页面仅调用 ~GET /network/peers~ ，不创建邀请。点�
 
 *** iroh 绑定握手
 
-手机持久化自己的随机身份，根据二维码的 ~endpoint_id~ 和 ~relay_url~ 构造目标地址，使用 ~relay_token~ 接入中继，并按 ~alpn~ 拨号。~relay_token~ 负责中继准入；~pairing_token~ 只负责本次设备绑定授权。services 使用现有中继 Endpoint 接收，不创建第二个服务身份或监听公网 HTTP。
+手机持久化自己的随机身份，根据二维码的 ~endpoint_id~ 和 ~relay_url~ 构造目标地址，使用 ~relay_token~ 接入中继，并按 ~loki-assistant/services/1~ 拨号。~relay_token~ 负责中继准入；~pairing_token~ 只负责本次设备绑定授权。services 使用现有中继 Endpoint 接收，不创建第二个服务身份或监听公网 HTTP。
 
-握手使用完整认证的 QUIC 连接，不接受 0-RTT。每条连接使用一个双向 stream，请求与响应分别为 UTF-8 JSON，以各自方向的 FIN 标记结束；请求上限为 16 KiB，不包含换行分帧或额外长度前缀。服务端最多同时处理 32 条握手，QUIC 建连超时 10 秒，单次请求处理超时 15 秒，响应发送完成后关闭连接。
+绑定就是通用请求通道上的一次普通 HTTP 请求：~POST /network/bindings~ ，不接受 0-RTT，请求体为 UTF-8 JSON：
 
 #+begin_src json
 {
-  "api_version": "1",
-  "type": "pairing.bind",
   "pairing_id": "550e8400-e29b-41d4-a716-446655440000",
   "pairing_token": "<二维码中的一次性令牌>",
   "device_name": "我的手机",
@@ -269,13 +266,13 @@ Emacs 打开管理页面仅调用 ~GET /network/peers~ ，不创建邀请。点�
 }
 #+end_src
 
-请求不接受未知字段。~device_type~ 为 ~computer~ 或 ~mobile~ ，当前手机上报 ~mobile~ ，旧记录缺省按 ~mobile~ 读取；类型仅用于展示。~device_name~ 必须包含非空白内容，不含控制字符，UTF-8 编码最多 128 字节，保存时去除两端空白。手机 Endpoint ID 仅从 iroh 已认证连接读取，不接受消息自行声明；本机不能绑定自己。校验邀请、令牌与有效期后，在同一事务中保存设备、移出有效邀请队列并记录 ~completed~ 查询元数据，再返回：
+请求不接受未知字段，~pairing_token~ 为 64 个小写十六进制字符。该路径是唯一免绑定凭据的远程 API，但要求中转会话处于活跃状态，未就绪返回 503 ~network-not-ready~ ；电脑 loopback HTTP 调用返回 401 ~peer-authentication-required~ 。~device_type~ 为 ~computer~ 或 ~mobile~ ，当前手机上报 ~mobile~ ，旧记录缺省按 ~mobile~ 读取；类型仅用于展示。~device_name~ 必须包含非空白内容，不含控制字符，UTF-8 编码最多 128 字节，保存时去除两端空白。手机 Endpoint ID 仅从 iroh 已认证连接读取，请求体自行声明的身份字段按未知字段拒绝；本机不能绑定自己。校验邀请、令牌与有效期后，在同一事务中保存设备、移出有效邀请队列并记录 ~completed~ 查询元数据，再返回 HTTP 200：
 
 #+begin_src json
-{"api_version":"1","type":"pairing.bound","endpoint_id":"<services Endpoint ID>","bound_at":1795104100,"binding_token":"<64 个小写十六进制字符>"}
+{"binding_token":"<64 个小写十六进制字符>","endpoint_id":"<services Endpoint ID>","bound_at":1795104100}
 #+end_src
 
-电脑生成随机 256 bit ~binding_token~ ，与已认证手机身份一起持久化，成功后通过绑定响应交给手机。只有绑定接口允许不携带此凭据；其他远程请求必须同时验证 Endpoint ID、当前授权记录与 token。凭据不能由名称、类型、时间或客户端布尔值替代。重新绑定签发新凭据，旧凭据立即失效；解绑删除凭据。
+成功与失败响应均携带 ~Cache-Control: no-store~ 。电脑生成随机 256 bit ~binding_token~ ，与已认证手机身份一起持久化，成功后通过绑定响应交给手机。只有绑定接口允许不携带此凭据；其他远程请求必须同时验证 Endpoint ID、当前授权记录与 token。凭据不能由名称、类型、时间或客户端布尔值替代。重新绑定签发新凭据，旧凭据立即失效；解绑删除凭据。
 
 绑定设备持久化成功后才消费并移除邀请。并发绑定只有一个设备成功；任何手机再次提交已消费、已过期、已取消、重启后丢失或未知的邀请，均返回 410 ~pairing-expired~ ，不重发绑定 token。持久化失败不消费邀请。接受的持久化事务由独立任务完成，不因请求断开而中断磁盘提交与内存更新。
 
@@ -283,27 +280,13 @@ Emacs 打开管理页面仅调用 ~GET /network/peers~ ，不创建邀请。点�
 
 ~GET /network/peers~ 返回 ~{"api_version":"1","peers":[...]}~ ，每个设备包含 ~endpoint_id~ 、 ~name~ 、 ~device_type~ 和 ~bound_at~ ，按 Endpoint ID 排序。列表表示授权关系，不表示设备在线。
 
-~DELETE /network/peers/{endpoint_id}~ 先持久化删除，再关闭该设备当前被跟踪的连接，并取消该设备已经消费的邀请，防止旧请求恢复绑定。成功返回 ~{"api_version":"1","endpoint_id":"...","removed":true}~ ；设备不存在返回 404 ~peer-not-found~ 。解除绑定不撤销共享中继令牌，持有新邀请的设备可以再次绑定。设备状态 ALPN 查询同一份绑定关系并纳入连接撤销；后续业务协议同样必须遵守此边界。
+~DELETE /network/peers/{endpoint_id}~ 先持久化删除，再关闭该设备当前被跟踪的连接，并取消该设备已经消费的邀请，防止旧请求恢复绑定。成功返回 ~{"api_version":"1","endpoint_id":"...","removed":true}~ ；设备不存在返回 404 ~peer-not-found~ 。解除绑定不撤销共享中继令牌，持有新邀请的设备可以再次绑定。远程通道查询同一份绑定关系并纳入连接撤销；后续业务协议同样必须遵守此边界。
 
 设备记录保存在 ~~/.assistant/config.yml~ 的 ~_system.network_peers~ 中，最多 256 个设备。每个 ~binding_token~ 字段为 ~Password~ 引用，凭据由 GPG 加密。重新绑定时先保存新凭据并提交配置，再清理旧条目。解绑先撤销设备授权，再清理对应的密码库条目。导入和读取时均校验结构与身份唯一性。损坏记录须人工修复，服务会返回设备记录错误。邀请仅在内存中保留。设备列表和邀请查询只返回设备元数据。旧授权记录缺少绑定凭据时须重新扫码。
 
 *** 电脑状态查询与手机持久化
 
-新手机已将状态检查切换为通用通道的 ~GET /network/session~ ，下述 ~device-status/1~ 仍保留，但也必须携带绑定凭据；旧版无凭据客户端须升级重新绑定。
-
-手机使用同一随机身份、中继地址和访问令牌，按 ~loki-assistant/device-status/1~ 建立完整认证的 QUIC 连接；stream 的 FIN 分帧、16 KiB 上限、连接跟踪与服务端超时沿用绑定握手。每条连接只处理一次状态请求，不接受 0-RTT。请求严格拒绝未知字段：
-
-#+begin_src json
-{"api_version":"1","type":"device.status","binding_token":"<绑定后签发的凭据>"}
-#+end_src
-
-services 每次从当前绑定关系验证已认证的远端 Endpoint ID 和绑定凭据，缺少或无效凭据返回 403 ~invalid-binding-token~ ；未绑定或已解绑返回 403 ~peer-not-bound~ ；配置切换期间或会话已失效返回 503 ~network-not-ready~ 。成功返回：
-
-#+begin_src json
-{"api_version":"1","type":"device.status","endpoint_id":"<services Endpoint ID>","status":"online","bound_at":1795104100}
-#+end_src
-
-~online~ 表示此次请求时电脑服务可用。手机校验返回版本、类型、身份和绑定时间。此兼容状态请求返回本机在线与绑定时间。当前手机端通过下节的 services/1 订阅 ~GET /status~ 。
+手机通过通用通道调用 ~GET /network/session~ 查询电脑身份、在线状态与本机绑定时间，并订阅 ~GET /status~ 获取完整状态。每次请求都从当前绑定关系验证已认证的远端 Endpoint ID 与 ~Authorization~ 头中的绑定凭据，缺少或无效凭据返回 403 ~invalid-binding-token~ ，未绑定或已解绑返回 403 ~peer-not-bound~ ，配置切换期间或会话已失效返回 503 ~network-not-ready~ 。
 
 手机 ArkTS Application 负责最多 64 台电脑的列表、目标选择、名称和完整配置持久化；Rust Workspace 只持有本机身份、唯一 Network 和通用私有存储适配，不提供 devices 管理模块。应用保存 ~endpoint_id/relay_url/relay_token/binding~ ，下次读取后重新设置到 Network，首次请求时复用随机身份与绑定凭据恢复连接。~binding~ 是 ~unbound~ 、~binding~ 、携带 ~error~ 的 ~failed~ 或携带 ~credential{token,bound_at}~ 的 ~bound~ Union；没有凭据不能构造有效已绑定状态。
 
@@ -317,37 +300,30 @@ services 每次从当前绑定关系验证已认证的远端 Endpoint ID 和绑�
 
 *** 通用 services 请求通道
 
-手机 Network 使用 ~loki-assistant/services/1~ ALPN 和完整认证的 QUIC。同一连接复用，每个请求独占双向 stream。请求以 FIN 结束 UTF-8 JSON，目标来自 Network 预设的唯一绑定。默认响应以 FIN 结束一个 UTF-8 JSON 对象。
+手机 Network 使用 ~loki-assistant/services/1~ 作为唯一 ALPN，建立完整认证的 QUIC 连接。同一连接复用，每个请求独占一条双向 stream，并在该 stream 上完成一次真实的 HTTP/1.1 交换：请求携带 ~Connection: close~ ，服务端使用 hyper 的单连接 HTTP/1 服务处理，响应完成后关闭 stream。目标来自 Network 预设的唯一绑定。
 
-#+begin_src json
-{"api_version":"1","request_id":"550e8400-e29b-41d4-a716-446655440000","binding_token":"<当前 Service 的绑定凭据>","method":"GET","path":"/network/session","query":[]}
-#+end_src
+请求就是普通 HTTP 请求，method、路径、query 与请求头按 HTTP 语义编码；路径必须是以单个 ~/~ 开始的相对资源路径，不接受 scheme、host、fragment 或反斜杠。手机以 ~Authorization: Bearer <binding_token>~ 携带绑定凭据；服务端剥离 ~x-loki-device~ 、 ~x-loki-remote-devices~ 和 ~authorization~ 等保留请求头后再注入认证身份，凭据不透传给业务 handler。~X-Request-Id~ 仅用于日志关联，不提供去重或幂等性。
 
-query 元素为 ~{"name":"...","value":"..."}~ ，支持重复键。无请求体时省略 body；显式 JSON null 使用 ~"body":null~ ，服务端保留区别。拒绝未知外壳字段、非法方法、路径或版本；路径必须是以单个 ~/~ 开始的相对资源路径，不接受 scheme、host、query、fragment 或反斜杠。动态路径与 query 由网络适配器按 HTTP 语义编码。
+响应透传业务 HTTP 状态码、真实响应头与响应体；SSE 响应以 ~Content-Type: text/event-stream~ 流式返回。失败响应使用统一错误壳，壳内 ~status~ 与 HTTP 状态码一致。
 
-#+begin_src json
-{"api_version":"1","request_id":"550e8400-e29b-41d4-a716-446655440000","status":200,"body":{"api_version":"1","endpoint_id":"<电脑 Endpoint ID>","status":"online","bound_at":1795104100,"name":"工作电脑","device_type":"computer"}}
-#+end_src
-
-响应保留 HTTP 状态码和业务 JSON，204 的 body 为 null；失败 body 使用现有版本化错误格式，两层 status 一致。客户端校验版本、请求 ID、状态、错误外壳与 DTO。请求 ID 只关联结果，不提供去重或幂等性。
-
-电脑 network 模块统一完成通用请求到 HTTP request 的转换，通过进程内 Axum Router 调用现有 handler；业务模块不另写远程分发逻辑。Services 组合根调用 ~attach_remote~ 注入共享业务路由工厂，仅持有 Weak 引用。每次请求都校验当前会话、已认证手机的绑定记录以及 ~binding_token~ ，凭据使用常量时间比较，解绑关闭被跟踪连接及其 stream。
+电脑 network 模块统一完成 QUIC stream 到 HTTP request 的转换，通过进程内 Axum Router 调用现有 handler；业务模块不另写远程分发逻辑。Services 组合根调用 ~attach_remote~ 注入共享业务路由工厂，仅持有 Weak 引用。除绑定接口外，每次请求都校验当前会话、已认证手机的绑定记录以及 ~binding_token~ ，凭据使用常量时间比较，解绑关闭被跟踪连接及其 stream。
 
 ~#[loki_api]~ 的 ~access~ 默认 ~local~ ，显式声明 ~paired~ 后允许绑定设备调用。network 按请求方法与实际匹配的 Axum 路由模板检查同一份声明。远端 ~GET /discover~ 和 ~GET /discover/modules~ 只列出含 ~paired~ API 的模块，模块详情也只返回这些 API。远端查询没有开放 API 的模块详情时返回 404 ~module-not-found~ 。配置元数据和状态元数据依据各项的 ~remote_access~ 裁剪，只保留可读项及其所属模块。配置元数据和数据进一步省略密码字段及其引用。配置写入默认仅限本机。 [[file:config-module.org][配置中心协议]]
 
-network 将 iroh 已认证的 Endpoint ID 写入转发请求的 ~x-loki-device~ 和 ~x-loki-remote-devices~ 请求头，并注入 Axum 请求扩展。发现、配置和状态接口通过该扩展判断请求来源。loopback HTTP 入口移除这两个请求头。~GET /network/session~ 返回当前电脑的身份、在线状态、名称、设备类型和请求方的绑定时间。本机调用该接口返回 401 ~peer-authentication-required~ 。已解绑返回 403 ~peer-not-bound~ ，本机专用 API 返回 403 ~remote-api-forbidden~ ，未知路径返回 404，方法不支持返回 405。
+network 将 iroh 已认证的 Endpoint ID 写入转发请求的 ~x-loki-device~ 和 ~x-loki-remote-devices~ 请求头，并注入 Axum 请求扩展。发现、配置和状态接口通过该扩展判断请求来源。loopback HTTP 入口移除这两个请求头。~GET /network/session~ 返回当前电脑的身份、在线状态、名称、设备类型和请求方的绑定时间。本机调用绑定接口返回 401 ~peer-authentication-required~ 。已解绑返回 403 ~peer-not-bound~ ，本机专用 API 返回 403 ~remote-api-forbidden~ ，未知路径返回 404 ~api-not-found~ ，方法不支持返回 405 ~method-not-allowed~ 。
 
-远程请求按整个 JSON 封包计，默认最大 1 MiB，Agent Shell 附件上传的普通 JSON 请求最大 3 MiB。普通 JSON 响应最大 4 MiB。每个手机最多 8 个正在执行的普通 JSON 请求，服务总上限 64，超限返回 429。服务端普通请求处理上限 30 秒。手机请求默认 10 秒，允许 1 至 30 秒，覆盖连接、发送与读取。手机显式取消时终止当前 stream，已执行的写操作依照业务自身的语义完成。
+请求体在通道层完整收集并限制为 4 MiB，超限返回 413 ~request-too-large~ ；HTTP 头部缓冲限制 64 KiB，非法请求行、请求头或旧版 JSON 信封格式由 hyper 直接返回 HTTP 400。响应体流式透传，不设大小限制；响应头发送超时 30 秒，超时后重置 stream。每个手机最多 8 个正在执行的普通 JSON 请求和 8 条 SSE 流，服务总上限分别为 64 与 16，超限返回 429 ~too-many-requests~ ；每条连接最多同时处理 16 条 stream。服务端普通请求处理上限 30 秒。手机请求默认 10 秒，允许 1 至 30 秒，覆盖连接、发送与读取。手机显式取消时终止当前 stream，已执行的写操作依照业务自身的语义完成。
 
-SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现的 ~supports_sse~ 和 ~sse_events~ 描述接口能力和事件数据结构。绑定设备请求一个开放但不支持 SSE 的接口时返回 406 ~sse-not-supported~ 。SSE 使用独立的并发额度，每个手机最多 8 条流，服务总上限 16。 [[file:core-module-interface.org::*模块与 API 元数据][API 元数据]] [[file:service-client.org::*SSE 远程请求][JSON 帧和手机客户端]]
+SSE 请求通过 ~Accept: text/event-stream~ 请求头声明，本机与远程使用同一套 axum SSE 实现，每 15 秒发送保活注释帧。服务发现的 ~supports_sse~ 和 ~sse_events~ 描述接口能力和事件数据结构。绑定设备请求一个开放但不支持 SSE 的接口时返回 406 ~sse-not-supported~ 。SSE 使用独立的并发额度，每个手机最多 8 条流，服务总上限 16。 [[file:core-module-interface.org::*模块与 API 元数据][API 元数据]] [[file:service-client.org::*SSE 远程请求][SSE 事件与手机客户端]]
 
 *** 错误和敏感数据
 
-绑定 HTTP 接口成功与失败响应均包含 ~Cache-Control: no-store~ ，沿用统一 ~api_version/status/error{source,code,message}~ 外壳；iroh 错误使用相同 JSON 结构，~status~ 为对应 HTTP 数字语义。模块通过 ~#[loki_api]~ 暴露五个绑定管理接口和会话查询接口的静态元数据，不暴露运行时身份或令牌。
+绑定接口的成功与失败响应均包含 ~Cache-Control: no-store~ ；远程通道错误沿用统一 ~status/error{source,code,message}~ 外壳，~status~ 与 HTTP 状态码一致。模块通过 ~#[loki_api]~ 暴露五个绑定管理接口和会话查询接口的静态元数据，不暴露运行时身份或令牌。
 
 | status | code | 含义 |
 |--------+------+------|
-| 400 | ~invalid-request~ | 无效参数、消息、设备名称、版本或本机自绑定 |
+| 400 | ~invalid-request~ | 无效参数、消息、设备名称或本机自绑定 |
+| 401 | ~peer-authentication-required~ | loopback HTTP 调用绑定接口，source 为 services |
 | 403 | ~invalid-pairing-token~ | 绑定令牌不匹配 |
 | 403 | ~invalid-binding-token~ | 缺少绑定凭据、凭据不匹配或已失效 |
 | 403 | ~peer-not-bound~ | 状态查询的已认证手机未绑定或已被解绑 |
@@ -356,12 +332,14 @@ SSE 请求在同一请求 JSON 中使用 ~response_mode: "sse"~ 。服务发现�
 | 405 | ~method-not-allowed~ | 不支持的 HTTP 方法，source 为 services |
 | 406 | ~sse-not-supported~ | 接口未声明 SSE，source 为 services |
 | 409 | ~pairing-completed~ | 无法通过取消邀请解除已完成的绑定 |
-| 410 | ~pairing-expired~ | 握手邀请已消费、过期、取消、重启后丢失或不存在 |
+| 410 | ~pairing-expired~ | 绑定邀请已消费、过期、取消、重启后丢失或不存在 |
+| 413 | ~request-too-large~ | 请求体超过 4 MiB 通道限额，source 为 services |
 | 422 | ~pairing-qr-code-error~ | 绑定数据过长或二维码 PNG 编码失败 |
+| 429 | ~too-many-requests~ | 超过每设备或服务级并发限额，source 为 services |
 | 500 | ~peer-storage-error~ | 设备记录无法读取、保存或超过容量 |
 | 503 | ~network-not-ready~ | 中继未就绪或正在切换配置 |
 
-表中标有 ~source~ 的错误使用对应来源，其余错误的 ~source~ 为 ~business~ 。绑定令牌原文只出现在创建邀请响应与二维码，以及手机提交的加密绑定请求中，不进入状态中心、发现元数据、通知或日志；本机身份私钥始终不导出。
+表中标有 ~source~ 的错误使用对应来源，其余错误的 ~source~ 为 ~business~ 。绑定令牌原文只出现在创建邀请响应与二维码，以及手机提交的绑定请求体和后续请求的 ~Authorization~ 头中，不进入状态中心、发现元数据、通知、业务 handler 或日志；本机身份私钥始终不导出。
 
 * WebDAV 同步模块
 
@@ -511,7 +489,7 @@ Emacs 将捕获错误作为结构化结果返回给 services。services 在原 P
 | 504 | ~emacs-timeout~ | Emacs gateway 调用超时 |
 
 #+begin_src json
-{"api_version":"1","status":404,"error":{"source":"business","code":"capture-target-not-found","message":"Emacs 不支持此全文捕获目标。"}}
+{"status":404,"error":{"source":"business","code":"capture-target-not-found","message":"Emacs 不支持此全文捕获目标。"}}
 #+end_src
 
 *** Gateway 传输
@@ -562,7 +540,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 
 ** 错误响应
 
-错误沿用 services 的 ~api_version~ 、 ~status~ 和 ~error{source,code,message}~ 格式。文档模块返回的错误响应同样携带 ~Cache-Control: no-store~ 。
+错误沿用 services 的 ~status~ 和 ~error{source,code,message}~ 格式。文档模块返回的错误响应同样携带 ~Cache-Control: no-store~ 。
 
 | HTTP 状态 | source | code | 条件 |
 |-----------+--------+------+------|
@@ -578,7 +556,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 | 504 | ~emacs~ | ~emacs-timeout~ | Emacs gateway 调用超时 |
 
 #+begin_src json
-{"api_version":"1","status":404,"error":{"source":"business","code":"document-not-found","message":"未找到该 ID 对应的 Org 文档。"}}
+{"status":404,"error":{"source":"business","code":"document-not-found","message":"未找到该 ID 对应的 Org 文档。"}}
 #+end_src
 
 ** 稍后阅读
@@ -611,7 +589,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 
 ** Org 日记块接口
 
-接口归属 services 的 ~doc~ 模块。路由声明 ~access = "paired"~ ，本机和经绑定认证的设备均可使用。本机请求携带 ~Accept: text/event-stream~ ，绑定设备发送 ~response_mode: "sse"~ 。响应携带 ~Cache-Control: no-store~ 。请求与业务事件省略版本字段，公共错误响应和绑定通道封装沿用既有协议。
+接口归属 services 的 ~doc~ 模块。路由声明 ~access = "paired"~ ，本机和经绑定认证的设备均可使用。本机与绑定设备均通过 ~Accept: text/event-stream~ 请求头声明。响应携带 ~Cache-Control: no-store~ 。请求与业务事件省略版本字段，公共错误响应和绑定通道封装沿用既有协议。
 
 services 经 Emacs gateway 获取 Org-roam 日记目录，读取磁盘上已保存的 Org 文件，更新交由 Emacs 完成。日期取文件名。存在多个同日文件时返回冲突，新建文件使用 Org-roam 日记模板。
 
@@ -626,7 +604,7 @@ services 经 Emacs gateway 获取 Org-roam 日记目录，读取磁盘上已保�
 | ~done~ | 无 | 查询完成或写入已确认 |
 | ~failed~ | ~status~ 、 ~code~ 、 ~message~ | 流建立后发生的错误。~status~ 是对应的 HTTP 状态码 |
 
-日期使用 ~YYYY-MM-DD~ 。同一块的分片连续发送，拼接 ~content~ 后按 JSON 解析得到 Block。绑定通道每个编码事件帧最多 1 MiB，响应流可以包含多个帧。空结果直接产生 ~done~ 。请求在 ~done~ 或 ~failed~ 后关闭。客户端以收到 ~done~ 为成功依据。流建立前的错误使用标准 HTTP 错误。 [[file:service-client.org::*SSE 远程请求][SSE 远程请求]]
+日期使用 ~YYYY-MM-DD~ 。同一块的分片连续发送，拼接 ~content~ 后按 JSON 解析得到 Block。每条编码事件最多 1 MiB，响应流可以包含多条事件。空结果直接产生 ~done~ 。请求在 ~done~ 或 ~failed~ 后关闭。客户端以收到 ~done~ 为成功依据。流建立前的错误使用标准 HTTP 错误。 [[file:service-client.org::*SSE 远程请求][SSE 远程请求]]
 
 *** Block
 
@@ -852,7 +830,7 @@ GET /password/entries/example.com/alice.gpg
 
 本机明文查询只提供 GET；~/password/entries~ 路径上的 POST、PUT、PATCH 和 DELETE 请求返回 405 ~method-not-allowed~ ，沿用统一 JSON 错误外壳及禁止缓存响应头。请求不能指定其他库目录、程序或命令。HTTP 不提供明文密码写入：新增密码由客户端自行加密后经同步接口按密文文件级条件上传（见[[*同步与密钥导出][同步与密钥导出]]），模块不提供删除、剪贴板或 OTP 接口。密码库位置取自服务的启动环境。
 
-错误采用统一的 ~api_version/status/error{source,code,message}~ 外壳：
+错误采用统一的 ~status/error{source,code,message}~ 外壳：
 
 | HTTP | code | source | 含义 |
 |------+------+--------+------|
@@ -898,7 +876,7 @@ GET /password/entries/example.com/alice.gpg
 
 私钥不存在、口令错误或导出失败统一返回 404 ~password-key-not-found~ ，不回显 GPG 细节；导出任务超过 120 秒返回 504 ~pass-timeout~ 。私钥 armor 与口令绝不进入日志、通知、状态、发现元数据或错误信息。
 
-密钥导出属危险操作：每次 ~POST /password/key/export~ 请求到达（含命中缓存与任务进行中返回 409 的请求）与每次后台任务失败（口令输入失败、超时、私钥不存在等），经共享通知服务向用户发送 macOS 系统通知；通知只含来源设备标识（ ~x-loki-device~ ，规则与审计日志一致，本机 loopback 记为 ~local~ ）、时间与中文失败原因。通知在后台提交，不改变该接口的 HTTP 行为与响应时延。密钥导出 actor 在请求到达（含设备标识）、后台任务启动、任务成功/失败（失败原因码与错误响应共用 ~PasswordError::code()~ 维护）、缓存写入与缓存过期等状态转换点记录 info 日志；通知与日志均不含口令、私钥 armor 或 GPG 原始错误。
+密钥导出属危险操作： ~POST /password/key/export~ 请求到达且命中内存缓存或发起新后台任务时，以及每次后台任务失败（口令输入失败、超时、私钥不存在等）时，经共享通知服务向用户发送 macOS 系统通知；后台任务未决、本次返回 409 的请求到达不发送通知，避免客户端自动重试期间刷屏，actor 仍记含设备标识的 info 日志。通知只含来源设备标识（ ~x-loki-device~ ，规则与审计日志一致，本机 loopback 记为 ~local~ ）、时间与中文失败原因。通知在后台提交，不改变该接口的 HTTP 行为与响应时延。密钥导出 actor 在请求到达（含设备标识）、后台任务启动、任务成功/失败（失败原因码与错误响应共用 ~PasswordError::code()~ 维护）、缓存写入与缓存过期等状态转换点记录 info 日志；通知与日志均不含口令、私钥 armor 或 GPG 原始错误。
 
 ** 更新审计日志
 
@@ -949,7 +927,7 @@ HTTP 状态路由仅提供 GET 查询，POST 和 PUT 返回 405。外部程序�
 全部通过后才发布；任意一项错误都保留原有数据和全局、单项更新时间。HTTP 业务入口返回 400 ~invalid-request~ ，说明包含具体路径，不回显提交值。例如：
 
 #+begin_src json
-{"api_version":"1","status":400,"error":{"source":"business","code":"invalid-request","message":"请求无效：状态数据无效：emacs/runtime.pid：必须是 integer"}}
+{"status":400,"error":{"source":"business","code":"invalid-request","message":"请求无效：状态数据无效：emacs/runtime.pid：必须是 integer"}}
 #+end_src
 
 ~GET /status~ 返回 ~api_version~ 、完整 ~status~ object 和全局 ~updated_at~ ；未发布任何值时返回空 object 与 ~updated_at: null~ 。~GET /status/{module_id}/{key}~ 返回完整状态项；~GET /status/{module_id}/{key}/{*path}~ 返回 ~module_id~、层级 ~path~、字段 ~value~ 和该项最后发布的 Unix 秒 ~updated_at~ 。字段路径按 URL 层级编码，不使用点号；未发布或字段不存在时返回 404 ~status-not-found~ 。显式发布 null 是有效值。
@@ -958,7 +936,7 @@ HTTP 状态路由仅提供 GET 查询，POST 和 PUT 返回 405。外部程序�
 
 ** 订阅可见状态
 
-~GET /status~ 默认返回一次 JSON 快照。本机通过 ~Accept: text/event-stream~ 请求订阅，绑定设备通过 iroh 请求的 ~response_mode: "sse"~ 请求订阅。成功返回 200，事件名为 ~status~ ，每条事件的 ~data~ 使用普通查询的完整快照结构。第一条事件是订阅时的当前快照，随后在可见快照变化时推送最新值。连续发布可以合并为同一条快照，批量发布以同一版快照送达。
+~GET /status~ 默认返回一次 JSON 快照。本机与绑定设备均通过 ~Accept: text/event-stream~ 请求订阅。成功返回 200，事件名为 ~status~ ，每条事件的 ~data~ 使用普通查询的完整快照结构。第一条事件是订阅时的当前快照，随后在可见快照变化时推送最新值。连续发布可以合并为同一条快照，批量发布以同一版快照送达。
 
 远端订阅按普通查询的状态项权限过滤数据和更新时间。服务发现提供 ~supports_sse~ 和 ~sse_events~ 。连接中断后，客户端重新发起订阅以取得当前快照。 [[file:service-client.org::*SSE 远程请求][远端 SSE 帧]]
 
@@ -1088,7 +1066,7 @@ mu4e 在启动、查看邮件、更新标记、移动或删除邮件完成后，
 
 本机和已绑定设备可通过 ~POST /mail/sync~ 提交空请求体，服务返回 ~202~ 和 ~{"api_version":"1","id":"<uuid>"}~ 。关闭自动同步时仍可手动触发。已排队或开始的同步与手动请求合并，返回同一个任务 ID。完成一轮同步后，已启用的定时任务从该轮结束起重新计时。
 
-本机托盘发送 ~Accept: text/event-stream~ ，已绑定手机使用 iroh 的 ~response_mode: "sse"~ ，服务返回 ~202~ 及进度事件流。每个事件名为 ~sync~ ， ~data~ 字段包含当前任务的 JSON 快照 ~{"api_version":"1","sync":{...}}~ 。服务先发送请求受理时的快照，再发送阶段、下载和索引消息更新，短时间内的多次更新可合并到一个快照。服务发送完成或失败快照后关闭响应。多个客户端可订阅同一任务，取消一条订阅仅关闭对应的流。 [[file:service-client.org::*SSE 远程请求][手机 SSE 请求]]
+本机托盘与已绑定手机均发送 ~Accept: text/event-stream~ ，服务返回 ~202~ 及进度事件流。每个事件名为 ~sync~ ， ~data~ 字段包含当前任务的 JSON 快照 ~{"api_version":"1","sync":{...}}~ 。服务先发送请求受理时的快照，再发送阶段、下载和索引消息更新，短时间内的多次更新可合并到一个快照。服务发送完成或失败快照后关闭响应。多个客户端可订阅同一任务，取消一条订阅仅关闭对应的流。 [[file:service-client.org::*SSE 远程请求][手机 SSE 请求]]
 
 ~mail/sync_runs~ 发布当前同步和最近八轮任务的 ~id~ 与 ~phase~ 。手机使用 ~GET /status~ 查询该数组，可在仅支持 JSON 的电脑上查看同步阶段，也可在流中断后按任务 ID 恢复进度。
 
@@ -1229,7 +1207,7 @@ HTTP 201 响应包含 ~api_version: "1"~ 和 ~session_id~ 。响应中的会话�
 
 ** Agent Shell 会话订阅
 
-~GET /agent-shell/sessions/{session_id}/events~ 读取指定的打开会话。取状态项 ~emacs/agent_shell~ 的 ~id~ ，按 UTF-8 字节进行单一路径段的百分号编码。空格、斜线和引号分别编码为 ~%20~ 、 ~%2F~ 和 ~%22~ 。本机使用 ~Accept: text/event-stream~ ，已绑定手机通过通用 services 请求的 ~response_mode: "sse"~ 订阅。每条订阅占用一个 SSE 并发额度，响应带 ~Cache-Control: no-store~ 。现有设备状态订阅继续提供会话列表和执行阶段。 [[*通用 services 请求通道][远端 SSE 与认证]]
+~GET /agent-shell/sessions/{session_id}/events~ 读取指定的打开会话。取状态项 ~emacs/agent_shell~ 的 ~id~ ，按 UTF-8 字节进行单一路径段的百分号编码。空格、斜线和引号分别编码为 ~%20~ 、 ~%2F~ 和 ~%22~ 。本机与已绑定手机均使用 ~Accept: text/event-stream~ 订阅。每条订阅占用一个 SSE 并发额度，响应带 ~Cache-Control: no-store~ 。现有设备状态订阅继续提供会话列表和执行阶段。 [[*通用 services 请求通道][远端 SSE 与认证]]
 
 事件名均为 ~agent-shell~ 。事件的 ~data~ 为 JSON object，包含 ~api_version: "1"~ 、 ~session_id~ 、非负整数 ~revision~ 和 ~kind~ 。
 
@@ -1440,7 +1418,7 @@ Emacs 模块将应用标识映射到固定入口，通过已有 gateway 连接�
 缺少或为空的 ~app~ 返回 HTTP 400 ~invalid-request~ 。未知应用在调用 gateway 前返回 HTTP 404 ~app-not-found~ ；已知应用在目标 Emacs 中未安装（无法加载对应 feature）也返回相同错误。标识不会作为 Lisp 符号或脚本执行。
 
 #+begin_src json
-{"api_version":"1","status":404,"error":{"source":"business","code":"app-not-found","message":"Emacs 应用不存在或未安装：missing"}}
+{"status":404,"error":{"source":"business","code":"app-not-found","message":"Emacs 应用不存在或未安装：missing"}}
 #+end_src
 
 应用代码加载或运行失败返回 ~lisp-error~ ，连接、超时和无效响应沿用下表错误约定。控制中心将服务端 ~message~ 显示在“无法打开配置”弹窗中，关闭请求期间的重复点击，不自动重试；用户可在修复后再次点击。
@@ -1536,7 +1514,7 @@ Emacs 包提供异步通知函数，内部读取 services pfile 并复用通用 
 ** 错误
 
 #+begin_src json
-{"api_version":"1","status":422,"error":{"source":"emacs","code":"lisp-error","message":"Emacs Lisp 执行失败：示例错误"}}
+{"status":422,"error":{"source":"emacs","code":"lisp-error","message":"Emacs Lisp 执行失败：示例错误"}}
 #+end_src
 
 | HTTP 状态 | code | 含义 |

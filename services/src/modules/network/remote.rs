@@ -1,38 +1,44 @@
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     future::Future,
+    io,
     pin::Pin,
     sync::{Arc, Weak},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::Body,
     extract::MatchedPath,
-    http::{HeaderName, HeaderValue, Method, Request, StatusCode, header::ACCEPT},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header::AUTHORIZATION,
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::any,
 };
-use futures_util::StreamExt;
+use http_body::Frame;
+use http_body_util::{BodyExt, Limited};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::{
-    sync::Semaphore,
-    time::{Instant, timeout, timeout_at},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    time::timeout,
 };
 use tower::ServiceExt;
 
-use super::{relay::RelaySession, service::RelayContext};
+use super::{protocol::NetworkError, relay::RelaySession, service::RelayContext};
 use crate::{
     http::{
         error::{ErrorSource, response as api_error},
-        sse::{self, FramedSse, RemoteSse},
+        sse,
     },
     modules::discover::registry::API_DESCRIPTORS,
 };
@@ -46,21 +52,22 @@ pub struct QueryParameter {
     pub name: String,
     pub value: String,
 }
+
+/// 远程通道分发请求：真实 HTTP 头与原始请求体，SSE 由 Accept 头推导。
 pub struct DispatchRequest {
     pub method: Method,
     pub path: String,
     pub query: Vec<QueryParameter>,
-    pub body: Option<Value>,
-    pub response_mode: ResponseMode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
 }
 pub type DispatchFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
 pub trait RequestDispatcher: Send + Sync {
     fn dispatch(&self, context: RequestContext, request: DispatchRequest) -> DispatchFuture;
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponseMode {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ResponseMode {
     #[default]
     Json,
     Sse,
@@ -73,16 +80,24 @@ impl AuthenticatedPeer {
     pub(crate) fn endpoint_id(&self) -> EndpointId {
         self.0
     }
+
+    /// 供绕过 HttpDispatcher 的单元测试注入远端身份。
+    #[cfg(test)]
+    pub(crate) fn for_test(id: EndpointId) -> Self {
+        Self(id)
+    }
 }
 
 const DEVICE_HEADER: HeaderName = HeaderName::from_static("x-loki-device");
 const REMOTE_DEVICES_HEADER: HeaderName = HeaderName::from_static("x-loki-remote-devices");
+const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+/// 绑定路径只在远程通道有意义，loopback 调用因缺少认证扩展返回 401。
+const BINDINGS_PATH: &str = "/network/bindings";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const SSE_HEADER_LIMIT: usize = 16_384;
-const JSON_BODY_LIMIT: usize = 4_000_000;
-const REQUEST_LIMIT: usize = 1024 * 1024;
-const ATTACHMENT_UPLOAD_REQUEST_LIMIT: usize = 3 * REQUEST_LIMIT;
+/// 请求体统一上限 4 MiB。
+const BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// hyper 请求头缓冲防御上限；手机端另行预检 ≤16 KiB。
+const HEADER_BUF_LIMIT: usize = 64 * 1024;
 
 pub(crate) async fn strip_device_headers(mut request: Request<Body>, next: Next) -> Response {
     request.headers_mut().remove(DEVICE_HEADER);
@@ -100,19 +115,19 @@ pub(super) struct Gateway {
 }
 
 struct RequestLimits {
-    json: Semaphore,
-    sse: Semaphore,
+    json: Arc<Semaphore>,
+    sse: Arc<Semaphore>,
 }
 
 impl RequestLimits {
     fn new(json: usize, sse: usize) -> Self {
         Self {
-            json: Semaphore::new(json),
-            sse: Semaphore::new(sse),
+            json: Arc::new(Semaphore::new(json)),
+            sse: Arc::new(Semaphore::new(sse)),
         }
     }
 
-    fn for_mode(&self, mode: ResponseMode) -> &Semaphore {
+    fn for_mode(&self, mode: ResponseMode) -> &Arc<Semaphore> {
         match mode {
             ResponseMode::Json => &self.json,
             ResponseMode::Sse => &self.sse,
@@ -128,6 +143,15 @@ impl std::fmt::Debug for Gateway {
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
     api_error(status, ErrorSource::Services, code, message)
+}
+
+fn business_error(reason: NetworkError) -> Response {
+    api_error(
+        StatusCode::from_u16(reason.status()).unwrap(),
+        ErrorSource::Business,
+        reason.code(),
+        reason.to_string(),
+    )
 }
 
 fn remote_api_forbidden() -> Response {
@@ -146,6 +170,22 @@ fn sse_not_supported() -> Response {
     )
 }
 
+fn request_too_large() -> Response {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request-too-large",
+        "请求超过大小限制",
+    )
+}
+
+fn too_many_requests() -> Response {
+    error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too-many-requests",
+        "同时处理的请求过多",
+    )
+}
+
 impl Gateway {
     pub fn new() -> Self {
         let mut paths: BTreeMap<&str, BTreeMap<&str, (&str, bool)>> = BTreeMap::new();
@@ -161,26 +201,25 @@ impl Gateway {
         for (path, methods) in paths {
             policy = policy.route(
                 path,
-                any(
-                    move |method: Method, mode: Option<axum::Extension<RemoteSse>>| {
-                        let access = methods
-                            .get(method.as_str())
-                            .or_else(|| methods.get("ANY"))
-                            .copied();
-                        async move {
-                            match access {
-                                Some(("paired", false)) if mode.is_some() => sse_not_supported(),
-                                Some(("paired", _)) => StatusCode::NO_CONTENT.into_response(),
-                                Some(_) => remote_api_forbidden(),
-                                None => error(
-                                    StatusCode::METHOD_NOT_ALLOWED,
-                                    "method-not-allowed",
-                                    "此接口不支持该请求方法",
-                                ),
-                            }
+                any(move |method: Method, headers: HeaderMap| {
+                    let access = methods
+                        .get(method.as_str())
+                        .or_else(|| methods.get("ANY"))
+                        .copied();
+                    let sse = sse::accepts_event_stream(&headers);
+                    async move {
+                        match access {
+                            Some(("paired", false)) if sse => sse_not_supported(),
+                            Some(("paired", _)) => StatusCode::NO_CONTENT.into_response(),
+                            Some(_) => remote_api_forbidden(),
+                            None => error(
+                                StatusCode::METHOD_NOT_ALLOWED,
+                                "method-not-allowed",
+                                "此接口不支持该请求方法",
+                            ),
                         }
-                    },
-                ),
+                    }
+                }),
             );
         }
         Self {
@@ -208,63 +247,95 @@ impl Gateway {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Query {
-    name: String,
-    value: String,
-}
-
-fn present_body<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireRequest {
-    api_version: String,
-    request_id: String,
-    #[serde(default)]
-    binding_token: String,
-    method: String,
-    path: String,
-    #[serde(default)]
-    query: Vec<Query>,
-    #[serde(default, deserialize_with = "present_body")]
-    body: Option<Value>,
-    #[serde(default)]
-    response_mode: ResponseMode,
-}
-
-impl WireRequest {
-    fn is_attachment_upload(&self) -> bool {
-        self.method == Method::POST.as_str()
-            && self.response_mode == ResponseMode::Json
-            && self
-                .path
-                .strip_prefix("/agent-shell/sessions/")
-                .and_then(|path| path.strip_suffix("/attachments"))
-                .is_some_and(|session| !session.is_empty() && !session.contains('/'))
-    }
-}
-
-#[derive(Serialize)]
-struct SseResponseHead<'a> {
-    api_version: &'static str,
-    request_id: Option<&'a str>,
-    status: u64,
-    content_type: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<Value>,
-}
-
 impl Gateway {
     pub(super) fn set_dispatcher(&self, dispatcher: Arc<dyn RequestDispatcher>) {
         self.dispatcher
             .post(move |current| *current = Some(dispatcher));
     }
+}
+
+/// 把 iroh 双向流的收发两端合并为单条 IO 流，交给 hyper 驱动一次 HTTP/1.1 交换。
+/// noq 的 SendStream 丢弃时隐式 finish；响应头超时须显式 reset，故记录超时标志。
+struct StreamIo {
+    send: SendStream,
+    recv: RecvStream,
+    timed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for StreamIo {
+    fn drop(&mut self) {
+        if self.timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self.send.reset(1u8.into());
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for StreamIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        // noq 流有同名固有方法，显式走 tokio trait 实现。
+        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for StreamIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+/// 并发许可附着在响应体上，流式响应写完后才释放名额。
+struct GuardedBody {
+    inner: Body,
+    _permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+}
+
+impl http_body::Body for GuardedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        http_body::Body::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+type Permits = (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>);
+
+fn guarded(response: Response, permits: Permits) -> Response<GuardedBody> {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        GuardedBody {
+            inner: body,
+            _permits: permits,
+        },
+    )
 }
 
 impl RelayContext {
@@ -273,7 +344,8 @@ impl RelayContext {
         session: &Arc<dyn RelaySession>,
         connection: &Connection,
     ) {
-        let limit = self.remote.peer_limit(connection.remote_id()).await;
+        let peer_id = connection.remote_id();
+        let limit = self.remote.peer_limit(peer_id).await;
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -283,315 +355,235 @@ impl RelayContext {
                     let Ok((send, recv)) = stream else { break; };
                     let service = self.clone();
                     let session = session.clone();
-                    let connection = connection.clone();
                     let limit = limit.clone();
                     tasks.spawn(async move {
-                        service.handle_request(&session, &connection, &limit, send, recv).await;
+                        service.handle_http(&session, &limit, peer_id, send, recv).await;
                     });
                 }
             }
         }
     }
 
-    async fn handle_request(
+    /// 每条双向流上跑一次标准 HTTP/1.1 交换；响应头 30 秒未产出则丢弃连接以 reset 该流。
+    async fn handle_http(
         &self,
         session: &Arc<dyn RelaySession>,
-        connection: &Connection,
-        limit: &RequestLimits,
-        mut send: SendStream,
-        mut recv: RecvStream,
+        limit: &Arc<RequestLimits>,
+        peer_id: EndpointId,
+        send: SendStream,
+        recv: RecvStream,
     ) {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let bytes = match timeout_at(deadline, recv.read_to_end(ATTACHMENT_UPLOAD_REQUEST_LIMIT))
-            .await
-        {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => {
-                let response = error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request-too-large",
-                    "请求超过大小限制",
-                );
-                let _ = timeout_at(deadline, send_json_response(&mut send, None, response)).await;
-                return;
+        let responded = Arc::new(Notify::new());
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let io = TokioIo::new(StreamIo {
+            send,
+            recv,
+            timed_out: timed_out.clone(),
+        });
+        let context = self.clone();
+        let session = session.clone();
+        let limit = limit.clone();
+        let notified = responded.clone();
+        let service = service_fn(move |request: Request<Incoming>| {
+            let context = context.clone();
+            let session = session.clone();
+            let limit = limit.clone();
+            let responded = notified.clone();
+            async move {
+                let response = context.handle_one(&session, &limit, peer_id, request).await;
+                responded.notify_one();
+                Ok::<_, Infallible>(response)
             }
-            Err(_) => {
-                let _ = send.reset(1u8.into());
-                return;
-            }
-        };
-        let request = serde_json::from_slice::<WireRequest>(&bytes).ok();
-        if bytes.len() > REQUEST_LIMIT
-            && !request
-                .as_ref()
-                .is_some_and(WireRequest::is_attachment_upload)
-        {
-            let response = error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request-too-large",
-                "请求超过大小限制",
-            );
-            let _ = timeout_at(deadline, send_json_response(&mut send, None, response)).await;
-            return;
-        }
-        let mode = request
-            .as_ref()
-            .map(|request| request.response_mode)
-            .unwrap_or_default();
-        let request_id = request
-            .as_ref()
-            .and_then(|request| uuid::Uuid::parse_str(&request.request_id).ok())
-            .map(|id| id.to_string());
-        let total = self.remote.total.for_mode(mode).try_acquire();
-        let peer = limit.for_mode(mode).try_acquire();
-        let response = if total.is_err() || peer.is_err() {
-            error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too-many-requests",
-                "同时处理的请求过多",
-            )
-        } else if let Some(request) = request.filter(|request| {
-            request.api_version == "1" && request_id.as_deref() == Some(request.request_id.as_str())
-        }) {
-            tokio::select! {
-                response = timeout_at(deadline, self.dispatch_remote(session, connection, request)) => {
-                    match response {
-                        Ok(response) => response,
-                        Err(_) => {
-                            let _ = send.reset(1u8.into());
-                            return;
-                        }
-                    }
+        });
+        let connection = http1::Builder::new()
+            .max_buf_size(HEADER_BUF_LIMIT)
+            .serve_connection(io, service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => {
+                if let Err(error) = result {
+                    log::debug!("远程 HTTP 流结束：{error}");
                 }
-                _ = send.stopped() => return,
             }
-        } else {
-            error(
-                StatusCode::BAD_REQUEST,
-                "invalid-request",
-                "请求格式或协议版本无效",
-            )
-        };
-
-        match mode {
-            ResponseMode::Json => {
-                let _ = timeout_at(
-                    deadline,
-                    send_json_response(&mut send, request_id, response),
-                )
-                .await;
-            }
-            ResponseMode::Sse => {
-                if !send_sse_response(&mut send, request_id, response, deadline).await {
-                    let _ = send.reset(1u8.into());
+            // 超时语义沿用 REQUEST_TIMEOUT：只约束响应头生成，SSE body 流式期间不设整体超时。
+            _ = async {
+                if timeout(REQUEST_TIMEOUT, responded.notified()).await.is_ok() {
+                    std::future::pending::<()>().await;
                 }
+            } => {
+                log::debug!("远程请求 30 秒内未产出响应，reset 该流");
+                timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
 
-    async fn dispatch_remote(
+    async fn handle_one(
         &self,
         session: &Arc<dyn RelaySession>,
-        connection: &Connection,
-        request: WireRequest,
-    ) -> Response {
-        if let Err(reason) = self
-            .authenticated_peer(session, connection.remote_id())
-            .await
-        {
-            return api_error(
-                StatusCode::from_u16(reason.status()).unwrap(),
-                ErrorSource::Business,
-                reason.code(),
-                reason.to_string(),
-            );
-        }
-        if let Err(reason) = self
-            .pairings
-            .authenticate(connection.remote_id(), &request.binding_token)
-            .await
-        {
-            return api_error(
-                StatusCode::from_u16(reason.status()).unwrap(),
-                ErrorSource::Business,
-                reason.code(),
-                reason.to_string(),
-            );
-        }
-        if !request.path.starts_with('/')
-            || request.path.starts_with("//")
-            || request.path.contains(['?', '#', '\\'])
-            || request.path.chars().any(char::is_control)
-        {
-            return error(StatusCode::BAD_REQUEST, "invalid-request", "接口路径无效");
-        }
-        let method: Method = match request.method.parse() {
-            Ok(method) => method,
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid-request", "请求方法无效"),
-        };
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(request.query.iter().map(|q| (&q.name, &q.value)))
-            .finish();
-        let uri = if query.is_empty() {
-            request.path
+        limit: &RequestLimits,
+        peer_id: EndpointId,
+        request: Request<Incoming>,
+    ) -> Response<GuardedBody> {
+        let (parts, incoming) = request.into_parts();
+        let method = parts.method;
+        let uri = parts.uri;
+        let mut headers = parts.headers;
+        let mode = if sse::accepts_event_stream(&headers) {
+            ResponseMode::Sse
         } else {
-            format!("{}?{query}", request.path)
+            ResponseMode::Json
         };
+        // 诊断头只用于日志，不回显；Host 为客户端合成值，一并忽略。
+        let request_id = headers
+            .get(REQUEST_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| uuid::Uuid::parse_str(value).ok());
+        if let Some(id) = request_id {
+            log::debug!("远程请求 {method} {uri} x-request-id={id}");
+        }
+        // 剥离可伪造的身份头；认证凭据取出后移除，不透传给业务 handler。
+        headers.remove(DEVICE_HEADER);
+        headers.remove(REMOTE_DEVICES_HEADER);
+        let authorization = headers.remove(AUTHORIZATION);
+
+        let body = match Limited::new(incoming, BODY_LIMIT).collect().await {
+            Ok(body) => body.to_bytes().to_vec(),
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
+                return guarded(request_too_large(), (None, None));
+            }
+            Err(_) => {
+                return guarded(
+                    error(StatusCode::BAD_REQUEST, "invalid-request", "请求体读取失败"),
+                    (None, None),
+                );
+            }
+        };
+
+        let total = self.remote.total.for_mode(mode).clone().try_acquire_owned();
+        let peer = limit.for_mode(mode).clone().try_acquire_owned();
+        let (Ok(total), Ok(peer)) = (total, peer) else {
+            return guarded(too_many_requests(), (None, None));
+        };
+        let permits = (Some(total), Some(peer));
+
+        let path = uri.path();
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains(['?', '#', '\\'])
+            || path.chars().any(char::is_control)
+        {
+            return guarded(
+                error(StatusCode::BAD_REQUEST, "invalid-request", "接口路径无效"),
+                permits,
+            );
+        }
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .map(|(name, value)| QueryParameter {
+                name: name.into_owned(),
+                value: value.into_owned(),
+            })
+            .collect::<Vec<_>>();
+        let context = RequestContext {
+            request_id: uuid::Uuid::new_v4(),
+            peer_id,
+        };
+
+        if method == Method::POST && path == BINDINGS_PATH {
+            // 绑定路径特判：免 binding_token 与「已绑定」检查，但要求 relay 会话活跃。
+            return guarded(
+                self.handle_binding(session, context, headers, query, body)
+                    .await,
+                permits,
+            );
+        }
+
+        if let Err(reason) = self.authenticated_peer(session, peer_id).await {
+            return guarded(business_error(reason), permits);
+        }
+        let token = authorization
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let Some(token) = token else {
+            return guarded(business_error(NetworkError::InvalidBindingToken), permits);
+        };
+        if let Err(reason) = self.pairings.authenticate(peer_id, token).await {
+            return guarded(business_error(reason), permits);
+        }
+
         let mut probe = match Request::builder()
             .method(method.clone())
-            .uri(&uri)
+            .uri(uri.clone())
             .body(Body::empty())
         {
             Ok(probe) => probe,
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid-request", "接口路径无效"),
+            Err(_) => {
+                return guarded(
+                    error(StatusCode::BAD_REQUEST, "invalid-request", "接口路径无效"),
+                    permits,
+                );
+            }
         };
-        if request.response_mode == ResponseMode::Sse {
-            probe.extensions_mut().insert(RemoteSse);
-        }
+        *probe.headers_mut() = headers.clone();
         let authorized = self.remote.policy.clone().oneshot(probe).await.unwrap();
         if authorized.status() != StatusCode::NO_CONTENT {
-            return authorized;
+            return guarded(authorized, permits);
         }
-        let dispatcher = self
-            .remote
-            .dispatcher
-            .call(|dispatcher| dispatcher.clone())
-            .await;
-        let Some(dispatcher) = dispatcher else {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "network-not-ready",
-                "服务分发尚未就绪",
+        let Some(dispatcher) = self.dispatcher().await else {
+            return guarded(
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "network-not-ready",
+                    "服务分发尚未就绪",
+                ),
+                permits,
             );
-        };
-        let context = RequestContext {
-            request_id: uuid::Uuid::parse_str(&request.request_id).unwrap(),
-            peer_id: connection.remote_id(),
         };
         let request = DispatchRequest {
             method,
-            path: uri.split('?').next().unwrap().to_owned(),
-            query: request
-                .query
-                .into_iter()
-                .map(|q| QueryParameter {
-                    name: q.name,
-                    value: q.value,
-                })
-                .collect(),
-            body: request.body,
-            response_mode: request.response_mode,
+            path: path.to_owned(),
+            query,
+            headers,
+            body,
         };
-        dispatcher.dispatch(context, request).await
+        guarded(dispatcher.dispatch(context, request).await, permits)
     }
-}
 
-async fn send_json_response(send: &mut SendStream, request_id: Option<String>, response: Response) {
-    let (status, body) = json_body(response, JSON_BODY_LIMIT).await;
-    let encoded = serde_json::to_vec(&json!({
-        "api_version": "1", "request_id": request_id, "status": status, "body": body
-    }))
-    .unwrap();
-    if send.write_all(&encoded).await.is_ok() && send.finish().is_ok() {
-        let _ = send.stopped().await;
-    }
-}
-
-async fn send_sse_response(
-    send: &mut SendStream,
-    request_id: Option<String>,
-    mut response: Response,
-    deadline: Instant,
-) -> bool {
-    if response.status().is_success() && response.extensions().get::<FramedSse>().is_some() {
-        let header = SseResponseHead {
-            api_version: "1",
-            request_id: request_id.as_deref(),
-            status: u64::from(response.status().as_u16()),
-            content_type: sse::MEDIA_TYPE,
-            body: None,
-        };
-        let header = sse::encode_frame(&header, SSE_HEADER_LIMIT).unwrap();
-        if !timeout_at(deadline, send.write_all(&header))
-            .await
-            .is_ok_and(|result| result.is_ok())
-        {
-            return false;
+    async fn handle_binding(
+        &self,
+        session: &Arc<dyn RelaySession>,
+        context: RequestContext,
+        headers: HeaderMap,
+        query: Vec<QueryParameter>,
+        body: Vec<u8>,
+    ) -> Response {
+        // 沿用 handle_pairing 的会话检查：配置切换后的旧连接不得完成绑定。
+        if !self.session_active(session).await {
+            return business_error(NetworkError::NotReady);
         }
-        let mut frames = response.into_body().into_data_stream();
-        let mut stopped = std::pin::pin!(send.stopped());
-        loop {
-            let bytes = tokio::select! {
-                frame = frames.next() => match frame {
-                    Some(Ok(bytes)) => bytes,
-                    Some(Err(_)) => return false,
-                    None => return send.finish().is_ok(),
+        let Some(dispatcher) = self.dispatcher().await else {
+            return business_error(NetworkError::NotReady);
+        };
+        dispatcher
+            .dispatch(
+                context,
+                DispatchRequest {
+                    method: Method::POST,
+                    path: BINDINGS_PATH.to_owned(),
+                    query,
+                    headers,
+                    body,
                 },
-                _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => axum::body::Bytes::from_static(&[0; 4]),
-                _ = &mut stopped => return false,
-            };
-            if !timeout(REQUEST_TIMEOUT, send.write_all(&bytes))
-                .await
-                .is_ok_and(|result| result.is_ok())
-            {
-                return false;
-            }
-        }
+            )
+            .await
     }
-    if !(response.status().is_client_error() || response.status().is_server_error()) {
-        response = error(
-            StatusCode::BAD_GATEWAY,
-            "invalid-service-response",
-            "服务返回了无效 SSE 响应",
-        );
-    }
-    timeout_at(deadline, async {
-        let (status, body) = json_body(response, SSE_HEADER_LIMIT).await;
-        let mut header = SseResponseHead {
-            api_version: "1",
-            request_id: request_id.as_deref(),
-            status,
-            content_type: "application/json",
-            body: Some(body),
-        };
-        let frame = sse::encode_frame(&header, SSE_HEADER_LIMIT).unwrap_or_else(|| {
-            header.status = 502;
-            header.body = Some(response_too_large());
-            sse::encode_frame(&header, SSE_HEADER_LIMIT).unwrap()
-        });
-        send.write_all(&frame).await.is_ok() && send.finish().is_ok()
-    })
-    .await
-    .unwrap_or(false)
-}
 
-async fn json_body(response: Response, max_len: usize) -> (u64, Value) {
-    let status = u64::from(response.status().as_u16());
-    if status == 204 {
-        return (status, Value::Null);
+    async fn dispatcher(&self) -> Option<Arc<dyn RequestDispatcher>> {
+        self.remote
+            .dispatcher
+            .call(|dispatcher| dispatcher.clone())
+            .await
     }
-    let body = match to_bytes(response.into_body(), max_len).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            json!({
-                "api_version": "1", "status": 502,
-                "error": {"source":"services", "code":"invalid-service-response", "message":"服务返回了无效 JSON"}
-            })
-        }),
-        Err(_) => response_too_large(),
-    };
-    let status = body
-        .get("status")
-        .and_then(Value::as_u64)
-        .filter(|_| body.get("error").is_some())
-        .unwrap_or(status);
-    (status, body)
-}
-
-fn response_too_large() -> Value {
-    json!({
-        "api_version": "1", "status": 502,
-        "error": {"source":"services", "code":"response-too-large", "message":"服务响应超过大小限制"}
-    })
 }
 
 pub struct HttpDispatcher {
@@ -613,12 +605,13 @@ async fn authorize_http_route(request: Request<Body>, next: Next) -> Response {
     let api = API_DESCRIPTORS.iter().find(|api| {
         api.path == path.as_str()
             && api.method == request.method().as_str()
-            && api.access == "paired"
+            && matches!(api.access, "paired" | "pairing")
     });
     let Some(api) = api else {
         return remote_api_forbidden();
     };
-    if request.extensions().get::<RemoteSse>().is_some() && api.sse_event.is_none() {
+    // 远程通道请求 SSE 但路由未声明事件类型时拒绝，避免业务返回无法透传的格式。
+    if sse::accepts_event_stream(request.headers()) && api.sse_event.is_none() {
         return sse_not_supported();
     }
     next.run(request).await
@@ -643,29 +636,23 @@ impl RequestDispatcher for HttpDispatcher {
             } else {
                 format!("{}?{query}", request.path)
             };
-            let body = request
-                .body
-                .map(|value| serde_json::to_vec(&value).unwrap())
-                .unwrap_or_default();
             let device = HeaderValue::from_str(&context.peer_id.to_string())
                 .expect("Endpoint ID 可以作为 HTTP 请求头值");
-            let mut http = axum::http::Request::builder()
+            let mut builder = axum::http::Request::builder()
                 .method(request.method)
-                .uri(uri)
-                .header("content-type", "application/json")
-                .header(DEVICE_HEADER, device.clone())
-                .header(REMOTE_DEVICES_HEADER, device)
-                .body(axum::body::Body::from(body))
-                .unwrap();
+                .uri(uri);
+            let headers = builder.headers_mut().expect("构造中的请求头可写");
+            *headers = request.headers;
+            headers.insert(DEVICE_HEADER, device.clone());
+            headers.insert(REMOTE_DEVICES_HEADER, device);
+            let mut http = builder.body(axum::body::Body::from(request.body)).unwrap();
             http.extensions_mut().insert(crate::http::RemoteRequest);
-            if request.response_mode == ResponseMode::Sse {
-                http.headers_mut()
-                    .insert(ACCEPT, HeaderValue::from_static(sse::MEDIA_TYPE));
-                http.extensions_mut().insert(RemoteSse);
-            }
             http.extensions_mut()
                 .insert(AuthenticatedPeer(context.peer_id));
-            let router = router.layer(middleware::from_fn(authorize_http_route));
+            // 请求体已在通道层完整收集并限长，axum 层无需再次限制。
+            let router = router
+                .layer(middleware::from_fn(authorize_http_route))
+                .layer(axum::extract::DefaultBodyLimit::disable());
             router.oneshot(http).await.unwrap()
         })
     }
@@ -675,7 +662,7 @@ impl RequestDispatcher for HttpDispatcher {
 mod tests {
     use super::*;
 
-    // 每个手机的 JSON 与 SSE 并发额度均为 8，第 9 个同类许可获取失败，handle_request 据此返回 429。
+    // 每个手机的 JSON 与 SSE 并发额度均为 8，第 9 个同类许可获取失败，handle_one 据此返回 429。
     #[tokio::test]
     async fn peer_limit_allows_eight_json_and_eight_sse_requests() {
         let gateway = Gateway::new();
@@ -685,8 +672,20 @@ mod tests {
         let mut json = Vec::new();
         let mut sse = Vec::new();
         for _ in 0..8 {
-            json.push(limit.for_mode(ResponseMode::Json).try_acquire().unwrap());
-            sse.push(limit.for_mode(ResponseMode::Sse).try_acquire().unwrap());
+            json.push(
+                limit
+                    .for_mode(ResponseMode::Json)
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap(),
+            );
+            sse.push(
+                limit
+                    .for_mode(ResponseMode::Sse)
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap(),
+            );
         }
         assert!(limit.for_mode(ResponseMode::Json).try_acquire().is_err());
         assert!(limit.for_mode(ResponseMode::Sse).try_acquire().is_err());

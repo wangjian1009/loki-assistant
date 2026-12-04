@@ -2,10 +2,14 @@ use crate::{
     actor::Actor,
     error::{InvalidRequestReason, NetworkReason, ResponsError},
     network::{
-        Network, QueryParameter, RequestConnection, RequestHandle, RequestOptions, ServiceRequest,
+        HeaderField, Network, QueryParameter, RequestBody, RequestConnection, RequestHandle,
+        RequestOptions, ServiceRequest, ServiceResponse,
     },
 };
-use http::{Method, Request, Response, StatusCode, header, uri::PathAndQuery};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header,
+    uri::PathAndQuery,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Bytes, Incoming},
@@ -216,25 +220,32 @@ async fn request_http(
     network: Arc<Network>,
     ui: Arc<HttpBridge>,
 ) -> Result<HttpResponse, Infallible> {
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
     let response = if let Some(path) = path
         .strip_prefix("/service/")
         .filter(|path| !path.is_empty())
+        .map(str::to_owned)
     {
-        if request.method() == Method::GET {
-            let mut query = ServiceRequest::get(format!("/{path}"));
-            query.query =
-                url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
-                    .map(|(name, value)| QueryParameter {
-                        name: name.into_owned(),
-                        value: value.into_owned(),
-                    })
-                    .collect();
-            query_service(&network, query).await
-        } else {
-            method_not_allowed("GET")
-        }
-    } else if let Some(route) = ui.routes.find(path) {
+        // 透传调试：任意方法、请求头与原始请求体都转发给电脑，响应原样返回。
+        let (parts, body) = request.into_parts();
+        let body = match read_raw_body(body, &parts.method).await {
+            Ok(body) => body,
+            Err(response) => return Ok(response),
+        };
+        let query = ServiceRequest {
+            method: parts.method,
+            path: format!("/{path}"),
+            query: url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
+                .map(|(name, value)| QueryParameter {
+                    name: name.into_owned(),
+                    value: value.into_owned(),
+                })
+                .collect(),
+            headers: forward_headers(&parts.headers),
+            body,
+        };
+        query_service(&network, query).await
+    } else if let Some(route) = ui.routes.find(&path) {
         if route.methods.contains(request.method()) {
             let method = request.method().clone();
             match read_body(request).await {
@@ -285,16 +296,16 @@ async fn read_body(request: Request<Incoming>) -> Result<String, HttpResponse> {
     }
 }
 
-async fn query_service(network: &Network, request: ServiceRequest) -> HttpResponse {
+async fn query_service(network: &Network, request: ServiceRequest<RequestBody>) -> HttpResponse {
     let (sender, receiver) = oneshot::channel();
-    let _cancel = CancelOnDrop(network.request_for::<Value>(
+    let _cancel = CancelOnDrop(network.request_raw_for(
         None,
         request,
         RequestOptions::default(),
         RequestConnection::Dial,
         move |result| {
             let response = match result {
-                Ok(response) => json_response(response.status, response.data),
+                Ok(response) => passthrough_response(response),
                 Err(failure) => request_error(failure),
             };
             let _ = sender.send(response);
@@ -307,6 +318,87 @@ async fn query_service(network: &Network, request: ServiceRequest) -> HttpRespon
             "服务请求已停止",
         )
     })
+}
+
+/// 逐跳头与成帧头由本地 hyper 管理，不转发给电脑。
+const HOP_BY_HOP_HEADERS: [&str; 10] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+];
+
+fn forward_headers(headers: &HeaderMap) -> Vec<HeaderField> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            if HOP_BY_HOP_HEADERS.contains(&name.as_str()) {
+                return None;
+            }
+            Some(HeaderField {
+                name: name.as_str().to_owned(),
+                value: value.to_str().ok()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// 读取原始请求体（4 MiB 限额内）；GET/HEAD 无请求体。
+async fn read_raw_body(
+    body: Incoming,
+    method: &Method,
+) -> Result<Option<RequestBody>, HttpResponse> {
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(None);
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        Limited::new(body, 4_194_304).collect(),
+    )
+    .await;
+    match result {
+        Ok(Ok(body)) => Ok(Some(RequestBody::Raw(body.to_bytes().to_vec()))),
+        Ok(Err(failure)) if failure.is::<http_body_util::LengthLimitError>() => Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalidInput",
+            "请求过大",
+        )),
+        Ok(Err(_)) => Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalidInput",
+            "读取请求体失败",
+        )),
+        Err(_) => Err(error(
+            StatusCode::REQUEST_TIMEOUT,
+            "unavailable",
+            "读取请求体超时",
+        )),
+    }
+}
+
+/// 把电脑的原始响应（状态、响应头、正文）原样透传给本地调试调用者。
+fn passthrough_response(response: ServiceResponse<Vec<u8>>) -> HttpResponse {
+    let mut builder = Response::builder().status(response.status);
+    for field in &response.headers {
+        if HOP_BY_HOP_HEADERS.contains(&field.name.as_str()) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(field.name.as_bytes()),
+            HeaderValue::from_str(&field.value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+        .body(Full::new(Bytes::from(response.data)))
+        .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "unavailable", "电脑响应无法透传"))
 }
 
 fn request_error(failure: ResponsError) -> HttpResponse {

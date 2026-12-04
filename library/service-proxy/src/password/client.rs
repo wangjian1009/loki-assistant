@@ -134,6 +134,7 @@ pub(crate) async fn upload_file(
         method: Method::PUT,
         path: format!("/password/sync/files/{}", encode_path(file)),
         query: vec![],
+        headers: vec![],
         body: Some(serde_json::json!({
             "data_base64": STANDARD.encode(bytes),
             "if_none_match": if_none_match,
@@ -156,6 +157,7 @@ pub(crate) async fn export_keys(
         method: Method::POST,
         path: "/password/key/export".into(),
         query: vec![],
+        headers: vec![],
         body: Some(serde_json::json!({ "passphrase": passphrase })),
     };
     let data: KeyExportWire = proxy.request(generation, request).await?.data;

@@ -3,9 +3,8 @@ use std::{future::pending, sync::Arc, time::Duration};
 use axum::{
     Router,
     body::{Body, BodyDataStream, to_bytes},
-    http::{Method, Request, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header::ACCEPT},
 };
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 use tower::ServiceExt;
@@ -189,7 +188,7 @@ async fn composed_services_register_alert_routes_and_keep_invalid_requests_out_o
 #[tokio::test]
 async fn paired_status_stream_includes_all_active_alert_summaries() {
     use crate::modules::network::remote::{
-        DispatchRequest, HttpDispatcher, RequestContext, RequestDispatcher, ResponseMode,
+        DispatchRequest, HttpDispatcher, RequestContext, RequestDispatcher,
     };
 
     let (sent, _notifications) = mpsc::unbounded_channel();
@@ -212,15 +211,19 @@ async fn paired_status_stream_includes_all_active_alert_summaries() {
                 method: Method::GET,
                 path: "/status".into(),
                 query: Vec::new(),
-                body: None,
-                response_mode: ResponseMode::Sse,
+                headers: HeaderMap::from_iter([(
+                    ACCEPT,
+                    HeaderValue::from_static("text/event-stream"),
+                )]),
+                body: Vec::new(),
             },
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut frames = response.into_body().into_data_stream();
+    let mut buffer = String::new();
     assert_eq!(
-        remote_alert_status(&mut frames).await,
+        remote_alert_status(&mut frames, &mut buffer).await,
         json!({"active_summaries":[]})
     );
 
@@ -263,7 +266,7 @@ async fn paired_status_stream_includes_all_active_alert_summaries() {
         );
     }
     assert_eq!(
-        remote_alert_status(&mut frames).await,
+        remote_alert_status(&mut frames, &mut buffer).await,
         json!({"active_summaries": summaries})
     );
     assert_eq!(
@@ -278,8 +281,8 @@ async fn paired_status_stream_includes_all_active_alert_summaries() {
                 method: Method::GET,
                 path: "/status/alert/active/2/callback_url".into(),
                 query: Vec::new(),
-                body: None,
-                response_mode: ResponseMode::Json,
+                headers: HeaderMap::new(),
+                body: Vec::new(),
             },
         )
         .await;
@@ -289,20 +292,17 @@ async fn paired_status_stream_includes_all_active_alert_summaries() {
         assert!(alerts.clear(id).await.unwrap());
     }
     assert_eq!(
-        remote_alert_status(&mut frames).await,
+        remote_alert_status(&mut frames, &mut buffer).await,
         json!({"active_summaries":[]})
     );
 }
 
-async fn remote_alert_status(frames: &mut BodyDataStream) -> Value {
-    let frame = timeout(Duration::from_secs(1), frames.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let event: Value = serde_json::from_slice(&frame[4..]).unwrap();
-    assert_eq!(event["event"], "status");
-    event["data"]["status"]["alert"].clone()
+async fn remote_alert_status(frames: &mut BodyDataStream, buffer: &mut String) -> Value {
+    use crate::http::sse::test_util::next_sse_event;
+
+    let (event, data) = next_sse_event(frames, buffer).await;
+    assert_eq!(event, "status");
+    data["status"]["alert"].clone()
 }
 
 async fn request(app: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {

@@ -143,6 +143,15 @@ impl NetworkService {
         self.pairings.list().await
     }
 
+    /// 远程通道绑定入口；会话活跃性由 remote 分发器在特判分支检查。
+    pub(super) async fn bind(
+        &self,
+        remote: iroh::EndpointId,
+        request: super::protocol::BindRequest,
+    ) -> Result<super::protocol::BoundResponse, super::protocol::NetworkError> {
+        self.pairings.bind(remote, request).await
+    }
+
     pub async fn remove_peer(
         &self,
         id: iroh::EndpointId,
@@ -370,11 +379,7 @@ impl RelayContext {
                                 _ => return,
                             };
                             service.pairings.track(connection.clone()).await;
-                            if connection.alpn() == super::protocol::SERVICES_ALPN {
-                                service.clone().handle_remote(&session, &connection).await;
-                            } else {
-                                let _ = tokio::time::timeout(Duration::from_secs(15), service.handle_pairing(&session, &connection)).await;
-                            }
+                            service.clone().handle_remote(&session, &connection).await;
                             service.pairings.untrack(connection.stable_id()).await;
                             connection.close(0u32.into(), b"finished");
                         });
@@ -386,105 +391,17 @@ impl RelayContext {
         }
     }
 
-    async fn handle_pairing(
-        &self,
-        session: &Arc<dyn RelaySession>,
-        connection: &iroh::endpoint::Connection,
-    ) -> Result<(), ()> {
-        use super::protocol::{BindRequest, DEVICE_STATUS_ALPN, DeviceStatusRequest, NetworkError};
-        let local_id = session.endpoint().ok_or(())?.id();
-        let (mut send, mut recv) = connection.accept_bi().await.map_err(|_| ())?;
-        let result =
-            match recv.read_to_end(16_384).await {
-                Ok(data) if connection.alpn() == DEVICE_STATUS_ALPN => {
-                    match serde_json::from_slice::<DeviceStatusRequest>(&data) {
-                        Ok(request)
-                            if request.api_version == "1" && request.kind == "device.status" =>
-                        {
-                            let session = session.clone();
-                            let remote = connection.remote_id();
-                            let service = self.clone();
-                            self.state
-                                .with(move |state| {
-                                    Box::pin(async move {
-                                        if !state.active.as_ref().is_some_and(|active| {
-                                            Arc::ptr_eq(&active.session, &session)
-                                        }) {
-                                            Err(NetworkError::NotReady)
-                                        } else {
-                                            match service
-                                .pairings
-                                .authenticate(remote, &request.binding_token)
-                                .await
-                            {
-                                Err(error) => Err(error),
-                                Ok(()) => service.pairings.list().await.and_then(|peers| {
-                                    let peer = peers
-                                        .iter()
-                                        .find(|peer| {
-                                            peer.endpoint_id == remote.to_string()
-                                        })
-                                        .ok_or(NetworkError::PeerNotBound)?;
-                                    Ok(serde_json::json!({
-                                        "api_version": "1", "type": "device.status",
-                                        "endpoint_id": local_id.to_string(),
-                                        "status": "online", "bound_at": peer.bound_at,
-                                    }))
-                                }),
-                            }
-                                        }
-                                    })
-                                })
-                                .await
-                        }
-                        _ => Err(NetworkError::InvalidRequest),
-                    }
-                }
-                Ok(data) => match serde_json::from_slice::<BindRequest>(&data) {
-                    Ok(request) => {
-                        let session = session.clone();
-                        let remote = connection.remote_id();
-                        let service = self.clone();
-                        self.state
-                            .with(move |state| {
-                                Box::pin(async move {
-                                    if !state.active.as_ref().is_some_and(|active| {
-                                        Arc::ptr_eq(&active.session, &session)
-                                    }) {
-                                        Err(NetworkError::NotReady)
-                                    } else {
-                                        service.pairings.bind(remote, request).await.map(
-                                            |response| {
-                                                serde_json::to_value(response)
-                                                    .expect("绑定响应可序列化")
-                                            },
-                                        )
-                                    }
-                                })
-                            })
-                            .await
-                    }
-                    Err(_) => Err(NetworkError::InvalidRequest),
-                },
-                Err(_) => Err(NetworkError::InvalidRequest),
-            };
-        let response = match result {
-            Ok(response) => serde_json::to_vec(&response).map_err(|_| ())?,
-            Err(error) => serde_json::to_vec(&crate::http::error::ApiErrorResponse {
-                api_version: super::protocol::API_VERSION.to_owned(),
-                status: error.status(),
-                error: crate::http::error::ApiError {
-                    source: crate::http::error::ErrorSource::Business,
-                    code: error.code().to_owned(),
-                    message: error.to_string(),
-                },
+    /// 连接所属会话是否仍是当前活动中转会话；配置切换后的旧连接不得完成绑定。
+    pub(super) async fn session_active(&self, session: &Arc<dyn RelaySession>) -> bool {
+        let session = session.clone();
+        self.state
+            .call(move |state| {
+                state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(&active.session, &session))
             })
-            .map_err(|_| ())?,
-        };
-        send.write_all(&response).await.map_err(|_| ())?;
-        send.finish().map_err(|_| ())?;
-        let _ = send.stopped().await;
-        Ok(())
+            .await
     }
 
     pub(super) async fn authenticated_peer(

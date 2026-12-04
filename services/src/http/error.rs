@@ -24,7 +24,6 @@ pub struct ApiError {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ApiErrorResponse {
-    pub api_version: String,
     pub status: u16,
     pub error: ApiError,
 }
@@ -38,7 +37,6 @@ pub fn response(
     (
         status,
         Json(ApiErrorResponse {
-            api_version: API_VERSION.to_owned(),
             status: status.as_u16(),
             error: ApiError {
                 source,

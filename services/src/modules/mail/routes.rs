@@ -20,9 +20,9 @@ use super::{MailService, progress::Snapshot, sync::IndexUpdate};
 use crate::{
     http::{
         error::{API_VERSION, ErrorSource, response},
-        sse::{self, RemoteSse, SseEvent},
+        sse::{self, SseEvent},
     },
-    modules::emacs::error_response,
+    modules::{emacs::error_response, network::remote::AuthenticatedPeer},
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -90,12 +90,12 @@ async fn index_result(
 )]
 async fn start_sync(
     State(service): State<Arc<MailService>>,
-    remote: Option<Extension<RemoteSse>>,
+    peer: Option<Extension<AuthenticatedPeer>>,
     headers: HeaderMap,
 ) -> Response {
     let (initial, updates) = service.sync_progress.request().await;
     let body = if sse::accepts_event_stream(&headers) {
-        let local = remote.is_none();
+        let local = peer.is_none();
         let updates = stream::unfold(updates, |mut updates| async {
             updates.changed().await.ok()?;
             let sync = updates.borrow_and_update().clone();
@@ -108,7 +108,7 @@ async fn start_sync(
                 sync
             })
         });
-        sse::response(events, remote.map(|Extension(remote)| remote))
+        sse::response(events)
     } else {
         Json(SyncAccepted {
             api_version: API_VERSION,

@@ -49,11 +49,12 @@ struct MailActionResponse {
 pub struct MailSyncRequest;
 
 impl MailSyncRequest {
-    fn request() -> ServiceRequest<()> {
+    fn request() -> ServiceRequest {
         ServiceRequest {
             method: http::Method::POST,
             path: SYNC_PATH.into(),
             query: Vec::new(),
+            headers: vec![],
             body: None,
         }
     }
@@ -263,6 +264,7 @@ impl Mail {
             method: http::Method::POST,
             path: format!("{MESSAGE_PATH}/action"),
             query: vec![],
+            headers: vec![],
             body: Some(serde_json::json!({ "message_id": message_id, "action": action })),
         };
         let response = self

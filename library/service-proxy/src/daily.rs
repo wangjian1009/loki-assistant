@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     network::{
-        InvalidRequestReason, NetworkReason, Outcome, QueryParameter, RequestHandle, ResponsError,
-        ServiceRequest, ServicesFailure, ServicesReason, SseEvent, SseUpdate,
+        InvalidRequestReason, NetworkReason, Outcome, QueryParameter, RequestBody, RequestHandle,
+        ResponsError, ServiceRequest, ServicesFailure, ServicesReason, SseEvent, SseUpdate,
     },
     service_proxy::ServiceProxy,
 };
@@ -98,7 +98,7 @@ pub struct Update {
 }
 
 impl Update {
-    fn into_request(self, date: &str) -> Result<ServiceRequest<Self>, ResponsError> {
+    fn into_request(self, date: &str) -> Result<ServiceRequest<RequestBody>, ResponsError> {
         if date.len() != 10
             || !date.bytes().enumerate().all(|(index, byte)| match index {
                 4 | 7 => byte == b'-',
@@ -111,7 +111,8 @@ impl Update {
             method: Method::PATCH,
             path: format!("/doc/daily/{date}/blocks"),
             query: Vec::new(),
-            body: Some(self),
+            headers: vec![],
+            body: Some(RequestBody::json(self)?),
         })
     }
 }
@@ -278,7 +279,7 @@ impl Daily {
     fn request(
         &self,
         endpoint: &str,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         mut received: impl FnMut(&str, Block) + Send + 'static,
         ended: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> Result<RequestHandle, ResponsError> {
@@ -454,8 +455,11 @@ mod tests {
         assert_eq!(request.method, Method::PATCH);
         assert_eq!(request.path, "/doc/daily/2026-12-01/blocks");
         assert!(request.query.is_empty());
+        let RequestBody::Json(body) = request.body.unwrap() else {
+            panic!("Update 请求体应为 JSON");
+        };
         assert_eq!(
-            serde_json::to_value(request.body.unwrap()).unwrap(),
+            body,
             json!({"blocks": [raw_block.clone()], "previous_blocks": [raw_block.clone()]})
         );
         assert!(update.into_request("../article").is_err());

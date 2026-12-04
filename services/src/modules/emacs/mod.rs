@@ -50,6 +50,12 @@ impl Module {
         }
     }
 
+    /// 注入替身 gateway 的测试构造。
+    #[cfg(test)]
+    pub fn with_service(service: Arc<EmacsService>) -> Self {
+        Self { service }
+    }
+
     pub fn service(&self) -> Arc<EmacsService> {
         Arc::clone(&self.service)
     }

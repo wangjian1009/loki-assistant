@@ -16,7 +16,7 @@ use super::{
     peers::{self, StoredPeer},
     protocol::{
         API_VERSION, BindRequest, BindingToken, BoundResponse, CreatePairingResponse, NetworkError,
-        PAIRING_ALPN, PairingResponse, PairingStatus, Peer, QrPayload,
+        PairingResponse, PairingStatus, Peer, QrPayload,
     },
 };
 
@@ -121,12 +121,11 @@ impl PairingService {
                     let id = uuid::Uuid::new_v4().to_string();
                     let expires_at = now() + INVITATION_LIFETIME.as_secs();
                     let qr_payload = QrPayload {
-                        version: 1,
+                        version: 2,
                         pairing_id: id.clone(),
                         endpoint_id: endpoint_id.clone(),
                         relay_url,
                         relay_token,
-                        alpn: String::from_utf8_lossy(PAIRING_ALPN).into_owned(),
                         pairing_token: token.clone(),
                         expires_at,
                     };
@@ -281,10 +280,7 @@ impl PairingService {
         remote: EndpointId,
         request: BindRequest,
     ) -> Result<BoundResponse, NetworkError> {
-        if request.api_version != API_VERSION
-            || request.kind != "pairing.bind"
-            || !peers::valid_name(&request.device_name)
-        {
+        if !peers::valid_name(&request.device_name) {
             return Err(NetworkError::InvalidRequest);
         }
         if request.pairing_token.len() != 64 {
@@ -333,8 +329,6 @@ impl PairingService {
                     let endpoint_id = invitation.endpoint_id.clone();
                     state.finish(invitation, PairingStatus::Completed, Some(peer.public()));
                     Ok(BoundResponse {
-                        api_version: API_VERSION.to_owned(),
-                        kind: "pairing.bound".to_owned(),
                         endpoint_id,
                         bound_at: peer.bound_at,
                         binding_token: peer.binding_token.unwrap(),

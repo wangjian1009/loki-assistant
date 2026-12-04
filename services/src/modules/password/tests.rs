@@ -535,7 +535,6 @@ async fn converts_exit_status_and_invalid_outputs_without_echoing_secrets() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(body["api_version"], "1");
     assert_eq!(body["status"], 502);
     assert_eq!(body["error"]["source"], "services");
     assert_eq!(body["error"]["code"], "pass-command-failed");
@@ -1112,7 +1111,6 @@ async fn key_export_route_reports_exporting_conflict_then_serves_the_cache() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(body["api_version"], "1");
     assert_eq!(body["status"], 409);
     assert_eq!(body["error"]["source"], "business");
     assert_eq!(body["error"]["code"], "password-key-exporting");

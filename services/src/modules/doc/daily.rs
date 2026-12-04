@@ -12,7 +12,7 @@ use self::files::{
     query::{self, Expression, Filters, PropertyFilter},
 };
 use axum::{
-    Extension, Json,
+    Json,
     extract::{
         Path as AxumPath, RawQuery, State,
         rejection::{JsonRejection, PathRejection},
@@ -35,7 +35,7 @@ use super::{
 use crate::{
     http::{
         error::{self, ErrorSource},
-        sse::{self, RemoteSse, SseEvent},
+        sse::{self, SseEvent},
     },
     modules::emacs::service::EmacsError,
 };
@@ -246,15 +246,9 @@ impl DailyQuery {
     }
 }
 
-fn require_sse(
-    headers: &HeaderMap,
-    remote: Option<Extension<RemoteSse>>,
-) -> Result<Option<RemoteSse>, DailyError> {
-    if let Some(Extension(remote)) = remote {
-        return Ok(Some(remote));
-    }
+fn require_sse(headers: &HeaderMap) -> Result<(), DailyError> {
     if sse::accepts_event_stream(headers) {
-        return Ok(None);
+        return Ok(());
     }
     Err(DailyError {
         status: StatusCode::NOT_ACCEPTABLE,
@@ -277,13 +271,12 @@ fn require_sse(
 )]
 async fn query_daily_blocks(
     State(service): State<DocService>,
-    remote: Option<Extension<RemoteSse>>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Result<Response, DailyError> {
-    let remote = require_sse(&headers, remote)?;
+    require_sse(&headers)?;
     let query = DailyQuery::parse(query.as_deref().unwrap_or_default())?;
-    Ok(start_stream(remote, |sender| async move {
+    Ok(start_stream(|sender| async move {
         query_days(service, query, sender).await
     }))
 }
@@ -301,12 +294,11 @@ async fn query_daily_blocks(
 )]
 async fn patch_daily_blocks(
     State(service): State<DocService>,
-    remote: Option<Extension<RemoteSse>>,
     headers: HeaderMap,
     date: Result<AxumPath<String>, PathRejection>,
     update: Result<Json<DailyUpdate>, JsonRejection>,
 ) -> Result<Response, DailyError> {
-    let remote = require_sse(&headers, remote)?;
+    require_sse(&headers)?;
     let AxumPath(date) = date.map_err(|_| INVALID)?;
     parse_date(&date).map_err(|_| INVALID)?;
     let Json(update) = update.map_err(|_| INVALID)?;
@@ -314,7 +306,7 @@ async fn patch_daily_blocks(
         return Err(INVALID);
     }
 
-    Ok(start_stream(remote, |sender| async move {
+    Ok(start_stream(|sender| async move {
         let expected = update.blocks.len();
         let saved: SavedBlocks = service
             .call(Request::PatchDailyBlocks {
@@ -331,7 +323,7 @@ async fn patch_daily_blocks(
     }))
 }
 
-fn start_stream<F, Fut>(remote: Option<RemoteSse>, run: F) -> Response
+fn start_stream<F, Fut>(run: F) -> Response
 where
     F: FnOnce(mpsc::Sender<DailyEvent>) -> Fut,
     Fut: Future<Output = Result<(), DailyError>> + Send + 'static,
@@ -348,7 +340,7 @@ where
     let events = stream::unfold(receiver, |mut receiver| async {
         receiver.recv().await.map(|event| (event, receiver))
     });
-    sse::response(events, remote)
+    sse::response(events)
 }
 
 async fn query_days(

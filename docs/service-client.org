@@ -15,7 +15,7 @@
 | ~HttpDispatcher~ | 电脑端将认证后的通用请求转为进程内 HTTP 调用 |
 | NAPI | 由 Rust 宏导出对象和方法，转换参数与返回值并转发回调 |
 
-手机业务 → ServiceProxy → Network → iroh → 电脑身份与凭据校验 → 进程内 Axum Router → 业务 handler。
+手机业务 → ServiceProxy → Network → iroh QUIC 双向流上的 HTTP/1.1 请求 → 电脑身份与凭据校验 → 进程内 Axum Router → 业务 handler。
 
 * 创建、绑定与恢复
 
@@ -84,7 +84,7 @@ Network 不读写多设备列表；应用保留完整配置和随机手机身份
 
 * 异步请求与取消
 
-Rust ~network.request(request, options, on_success, on_error)~ 立即返回 ~RequestHandle~ ，异步触发一个成功或错误回调。~ServiceRequest<B>~ 包含 method、path、query 和可经 Serde 编码的 body，成功回调接收 ~ServiceResponse<T>~ 。业务模块定义 ~B~ 和 ~T~ ，Network 使用当前绑定的目标及凭据。
+Rust ~network.request(request, options, on_success, on_error)~ 立即返回 ~RequestHandle~ ，异步触发一个成功或错误回调。~ServiceRequest<B>~ 包含 method、path、query、自定义 headers 和 body，成功回调接收含 status、headers、data 与目标代次的 ~ServiceResponse<T>~ 。请求体有两种形态：~RequestBody::Json~ 由 Serde 编码并强制 ~Content-Type: application/json~ ， ~RequestBody::Raw~ 透传原始字节、媒体类型由自定义 headers 给出。业务模块定义 ~B~ 和 ~T~ ，Network 使用当前绑定的目标及凭据。
 
 #+begin_src typescript
 const handle = workspace.network().request({
@@ -97,9 +97,9 @@ const handle = workspace.network().request({
 handle.cancel()
 #+end_src
 
-~path~ 为以单个 ~/~ 开头的资源路径，不含 scheme、host、query、fragment 或反斜杠。动态路径段由调用方编码；query 的值由网络适配器编码并允许重复键。~body: None~ 表示无请求体，~Some(Value::Null)~ 表示显式 JSON null。
+~path~ 为以单个 ~/~ 开头的资源路径，不含 scheme、host、query、fragment 或反斜杠。动态路径段由调用方编码；query 的值由网络适配器编码并允许重复键。~body: None~ 表示无请求体， ~RequestBody::Json(Value::Null)~ 表示显式 JSON null；请求体超过 4 MiB 在本机拒绝为 ~request_too_large~ 。~headers~ 只承载业务自定义头：Host、Content-Length、Connection、Accept、Authorization、 ~X-Request-Id~ 等逐跳与通道管理头传入即被忽略，鉴权凭据由 Network 注入；头名或头值非法返回 ~invalid_header~ 。
 
-2xx 触发成功回调，保留 201、202 等状态；204 对应 JSON null。非 2xx 返回 Services 错误及 HTTP status/source/code/message；403 ~peer-not-bound~ 和 ~invalid-binding-token~ 映射为未绑定分支。Rust 通过 Serde 解码业务 DTO；响应结构错误归入网络错误原因 ~invalid_response~ 。
+2xx 触发成功回调，保留 201、202、206 等真实状态与响应头；204 对应 JSON null。非 2xx 返回 Services 错误及 HTTP status/source/code/message；403 ~peer-not-bound~ 和 ~invalid-binding-token~ 映射为未绑定分支。Rust 通过 Serde 解码业务 DTO；响应结构错误归入网络错误原因 ~invalid_response~ 。JSON 响应读取限额 4 MiB，超限为 ~response_too_large~ 。
 
 默认超时 10 秒，可设置 1 至 30 秒，覆盖连接、发送和读取。~RequestHandle.cancel()~ 显式取消，丢弃句柄不取消。NAPI 取消只投递信号，不等待异步线程空闲；停止时同样先发出关闭信号，再等待回调完成并释放 runtime。停止幂等，之后的新请求收到 ~cancelled/network_closed~ 。绑定和业务请求共用此生命周期。
 
@@ -118,10 +118,10 @@ type ResponsError = NotConfiguredError | NotBoundError | NetworkFailure |
 |------+--------------------+----------|
 | ~not_configured~ | ~service_not_set~ | 尚未设置任何 Service |
 | ~not_bound~ | ~binding_required~ 、~binding_revoked~ 、~invalid_credential~ | 缺少凭据、授权已撤销或凭据被拒绝 |
-| ~network~ | ~connect_failed~ 、~connect_timeout~ 、~send_failed~ 、~receive_failed~ 、~request_timeout~ 、~invalid_response~ 、~response_too_large~ | 连接、传输、超时与协议失败 |
+| ~network~ | ~connect_failed~ 、~connect_timeout~ 、~connection_lost~ 、~send_failed~ 、~receive_failed~ 、~request_timeout~ 、~invalid_response~ 、~response_too_large~ | 连接、传输、超时与协议失败 |
 | ~cancelled~ | ~user_requested~ 、~service_changed~ 、~network_closed~ | 调用者取消、目标替换、模块关闭 |
 | ~services~ | ~rejected~ | 电脑返回的 ~status/source/code/message~ |
-| ~invalid_request~ | ~invalid_method~ 、~invalid_body~ 、~invalid_query~ 、~invalid_path~ 、~invalid_timeout~ 、~request_too_large~ 、~invalid_service~ 、~invalid_device_name~ 、~invalid_invitation~ 、~expired_invitation~ 、~invitation_target_mismatch~ | 本机参数校验失败 |
+| ~invalid_request~ | ~invalid_method~ 、~invalid_body~ 、~invalid_header~ 、~invalid_query~ 、~invalid_path~ 、~invalid_timeout~ 、~request_too_large~ 、~invalid_service~ 、~invalid_device_name~ 、~invalid_invitation~ 、~expired_invitation~ 、~invitation_target_mismatch~ | 本机参数校验失败 |
 
 各分支还包含面向用户的 ~message~ 、可选 ~request_id~ 和 ~outcome~ 。~outcome~ 为 ~not_sent~ 、~rejected~ 或 ~unknown~ ，分别表示尚未发送、收到有效拒绝、已发送但结果未知。收到拒绝不自动保证无副作用，重试由业务决定。
 
@@ -141,13 +141,8 @@ pub struct DispatchRequest {
     pub method: http::Method,
     pub path: String,
     pub query: Vec<QueryParameter>,
-    pub body: Option<serde_json::Value>,
-    pub response_mode: ResponseMode,
-}
-
-pub enum ResponseMode {
-    Json,
-    Sse,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
 }
 
 pub type DispatchFuture = Pin<Box<dyn Future<Output = axum::response::Response> + Send>>;
@@ -156,7 +151,7 @@ pub trait RequestDispatcher: Send + Sync {
 }
 #+end_src
 
-HttpDispatcher 构造 HTTP request，编码 query 和 body，将认证后的设备 Endpoint ID 注入 Axum 请求扩展以及 ~x-loki-device~ 和 ~x-loki-remote-devices~ 请求头，再调用 Router。Network 按响应模式写回普通 JSON 或事件帧。
+~headers~ 是通道剥离保留头之后的真实 HTTP 请求头，SSE 由 ~Accept: text/event-stream~ 推导，不再有独立的响应模式字段；~body~ 是通道层已限长收集的原始请求体字节。HttpDispatcher 构造 HTTP request，编码 query，将认证后的设备 Endpoint ID 注入 Axum 请求扩展以及 ~x-loki-device~ 和 ~x-loki-remote-devices~ 请求头，再调用 Router。Network 将响应的状态码、真实响应头和流式响应体写回同一 stream。
 
 Services 组合根通过 ~attach_remote~ 注入基于 Weak 引用的 Router 工厂。请求使用现有业务实例，不形成 Network → Router → Services 的永久循环持有，也不复制 handler。~peer_id~ 只来自 iroh 已认证连接，不能从请求 JSON 或 HTTP header 伪造。
 
@@ -204,19 +199,20 @@ impl Network {
 
 ~on_end~ 恰好调用一次。正常结束传入 ~Ok(())~ ，HTTP 拒绝、异常断开、超时或显式取消传入现有的 ~ResponsError~ 。~RequestHandle.cancel()~ 取消该条流，切换目标与 ~Workspace.stop()~ 取消该目标的在途流。ArkTS Workspace 保留回调顺序，业务按 ~generation~ 丢弃旧目标的事件。业务负责决定是否重新订阅。
 
-** iroh 帧
+** iroh HTTP 隧道
 
-~loki-assistant/services/1~ 的请求 JSON 用可选字段 ~response_mode: "sse"~ 选择 SSE，缺省为单次 JSON 响应。流式请求复用原有 QUIC 连接，每次申请一条双向 stream。请求发完后关闭手机到电脑的送端，电脑通过该 stream 的反向送端返回响应。
+~loki-assistant/services/1~ 上每个请求独占一条双向 stream，并在该 stream 上完成一次真实的 HTTP/1.1 交换：请求携带 ~Connection: close~ ，电脑端用 hyper 的单连接 HTTP/1 服务处理，没有自定义 JSON 信封或长度前缀帧。SSE 通过 ~Accept: text/event-stream~ 请求头声明，缺省为单次 JSON 响应。请求发完后关闭手机到电脑的送端，电脑通过该 stream 的反向送端返回完整 HTTP 响应。
 
-电脑验证 Endpoint ID、绑定凭据、HTTP 方法和路由访问范围。路由同时声明 ~access = "paired"~ 和 SSE 事件类型时，服务端生成 ~Accept: text/event-stream~ 并调用现有 Axum Router。手机可通过 ~GET /discover/modules/{module_id}~ 查询路由元数据。 [[file:core-module-interface.org::*模块与 API 元数据][API 元数据]]
+电脑剥离 ~x-loki-device~ 、 ~x-loki-remote-devices~ 和 ~authorization~ 请求头后，验证 Endpoint ID、~Bearer~ 绑定凭据、HTTP 方法和路由访问范围。路由声明 ~access = "paired"~ 且带 SSE 事件类型时接受事件流订阅并调用现有 Axum Router。手机可通过 ~GET /discover/modules/{module_id}~ 查询路由元数据。 [[file:core-module-interface.org::*模块与 API 元数据][API 元数据]]
 
-每帧包含 4 字节大端长度和对应长度的 UTF-8 JSON。首帧包含 ~api_version~ 、 ~request_id~ 、 ~status~ 和 ~content_type~ 。成功时 ~content_type~ 为 ~text/event-stream~ ，后续每帧含事件名 ~event~ 、JSON 数据 ~data~ 和可选的事件标识 ~id~ 。失败时 ~content_type~ 为 ~application/json~ ，首帧中的 ~body~ 包含标准错误对象，随后由 FIN 结束。QUIC 数据块可以跨越 JSON 帧边界。
+响应透传业务 HTTP 状态码、真实响应头与响应体。SSE 成功响应为 ~Content-Type: text/event-stream~ 的流式正文，事件按标准 ~event:/data:~ 帧编码，与本机 loopback HTTP 完全一致；失败响应为统一错误壳 JSON。请求 ID 由电脑生成并通过 ~X-Request-Id~ 响应头回传，仅用于日志关联。
 
-#+begin_src json
-{"event":"sync","data":{"api_version":"1","sync":{"id":"550e8400-e29b-41d4-a716-446655440000","phase":"queued","messages":[],"error":null}}}
+#+begin_src text
+event:sync
+data:{"api_version":"1","sync":{"id":"550e8400-e29b-41d4-a716-446655440000","phase":"queued","messages":[],"error":null}}
 #+end_src
 
-~open_timeout~ 默认 10 秒，覆盖发起请求到读取首帧。~idle_timeout~ 默认 40 秒，限制两次收到数据的间隔。持续无事件时，电脑每隔 15 秒发送一个零长度帧作为心跳。响应头上限 16 KiB，事件帧上限 1 MiB。电脑通过 FIN 正常结束响应，编码或写入失败时 reset stream。取消或解绑时关闭订阅流并释放额度。慢客户端依赖 QUIC 背压，邮件服务合并缓冲中的最新快照。 [[file:control-center-services.org::*通用 services 请求通道][请求额度与错误]]
+~open_timeout~ 默认 10 秒，覆盖发起请求到读取响应头。~idle_timeout~ 默认 40 秒，限制两次收到数据的间隔。持续无事件时，电脑每 15 秒发送一个 SSE 注释帧作为心跳。请求头上限 64 KiB，单条编码事件上限 1 MiB，响应体流式透传不设总大小限制；电脑响应头发送超时 30 秒，超时或写入失败时 reset stream。取消或解绑时关闭订阅流并释放额度。慢客户端依赖 QUIC 背压，邮件服务合并缓冲中的最新快照。 [[file:control-center-services.org::*通用 services 请求通道][请求额度与错误]]
 
 ** 日记块查询与更新
 

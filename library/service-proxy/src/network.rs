@@ -1,27 +1,67 @@
 use futures_util::future::BoxFuture;
-use http::{Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::{Bytes, Incoming},
+    client::conn::http1 as client_http1,
+};
+use hyper_util::rt::TokioIo;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, Watcher,
-    endpoint::{Connection, RecvStream, presets},
+    endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    io,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 use uuid::Uuid;
 
-pub(crate) const PAIR_ALPN: &[u8] = b"loki-assistant/pair/1";
 const SERVICES_ALPN: &[u8] = b"loki-assistant/services/1";
+/// 合成 Host 头；服务端忽略其取值。
+const SYNTHETIC_HOST: &str = "loki.assistant.local";
+/// 请求头（含请求行）序列化上限，超出在手机端提前拒绝。
+const HEADER_LIMIT: usize = 16_384;
+/// 请求体上限，与服务端一致。
+const REQUEST_BODY_LIMIT: usize = 4_194_304;
+/// 响应体读取上限，与请求体一致。
+const RESPONSE_BODY_LIMIT: usize = 4_194_304;
+/// SSE 单事件缓冲上限。
+const SSE_EVENT_LIMIT: usize = 1_048_576;
+/// 绑定请求路径：远程通道内特判，免绑定凭据、免已绑定检查。
+const BINDINGS_PATH: &str = "/network/bindings";
+
+/// 通道统一管理的请求头：调用者提供时静默丢弃（含禁发设备身份头）。
+const MANAGED_HEADERS: [&str; 15] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+    "accept",
+    "authorization",
+    "x-request-id",
+    "x-loki-device",
+    "x-loki-remote-devices",
+];
 
 pub use crate::error::*;
 use crate::pairing::Invitation;
@@ -120,11 +160,43 @@ pub struct QueryParameter {
     pub name: String,
     pub value: String,
 }
+/// 业务可自定义的 HTTP 头；通道管理的头（鉴权、Host 等）不在此列。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderField {
+    pub name: String,
+    pub value: String,
+}
+/// 请求体两种形态：JSON 值或原始字节（附件、密码库文件等透传场景）。
+#[derive(Clone, Debug)]
+pub enum RequestBody {
+    Json(Value),
+    Raw(Vec<u8>),
+}
+impl RequestBody {
+    /// 把可序列化值转换为 JSON 请求体。
+    pub fn json<T: Serialize>(value: T) -> Result<Self, ResponsError> {
+        serde_json::to_value(value)
+            .map(Self::Json)
+            .map_err(|_| InvalidRequestReason::InvalidBody.into())
+    }
+}
+impl From<Value> for RequestBody {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
+    }
+}
+impl From<Vec<u8>> for RequestBody {
+    fn from(value: Vec<u8>) -> Self {
+        Self::Raw(value)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ServiceRequest<B = Value> {
     pub method: Method,
     pub path: String,
     pub query: Vec<QueryParameter>,
+    pub headers: Vec<HeaderField>,
     pub body: Option<B>,
 }
 impl ServiceRequest {
@@ -133,6 +205,7 @@ impl ServiceRequest {
             method: Method::GET,
             path: path.into(),
             query: vec![],
+            headers: vec![],
             body: None,
         }
     }
@@ -152,6 +225,8 @@ impl Default for RequestOptions {
 pub struct ServiceResponse<T> {
     pub request_id: Uuid,
     pub status: StatusCode,
+    /// 电脑返回的真实响应头（ETag、Content-Type、Location 等）。
+    pub headers: Vec<HeaderField>,
     pub data: T,
     pub generation: u64,
 }
@@ -193,115 +268,296 @@ pub trait SseEventType: DeserializeOwned {
 
 impl<T: DeserializeOwned> SseEventType for SseEvent<T> {}
 
+/// 旧接口响应 body 内的版本标记；随后续接口 RESTful 化逐模块删除。
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum ApiVersion {
     #[serde(rename = "1")]
     V1,
 }
 
-#[derive(Serialize)]
-struct WireRequest<'a, B> {
-    api_version: ApiVersion,
-    request_id: Uuid,
-    binding_token: &'a str,
-    method: &'a str,
-    path: &'a str,
-    query: &'a [QueryParameter],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<&'a B>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    response_mode: Option<ResponseMode>,
+/// 把 iroh 双向流的收发两半组合为 hyper 可驱动的单个 IO 对象。
+struct StreamIo {
+    send: SendStream,
+    recv: RecvStream,
 }
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ResponseMode {
-    Sse,
+// SendStream/RecvStream 存在同名 inherent 方法，必须全限定调用 tokio trait 版本。
+impl AsyncRead for StreamIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
+    }
 }
-
-#[derive(Deserialize)]
-struct WireResponse {
-    #[serde(rename = "api_version")]
-    _api_version: ApiVersion,
-    request_id: Uuid,
-    status: u16,
-    body: Value,
-}
-
-#[derive(Deserialize)]
-struct SseResponseHead {
-    #[serde(rename = "api_version")]
-    _api_version: ApiVersion,
-    request_id: Uuid,
-    status: u16,
-    content_type: StreamContentType,
-    body: Option<Value>,
-}
-
-#[derive(Deserialize)]
-enum StreamContentType {
-    #[serde(rename = "text/event-stream")]
-    Events,
-    #[serde(rename = "application/json")]
-    Json,
-}
-
-impl SseResponseHead {
-    fn status(self, id: Uuid) -> Result<StatusCode, ResponsError> {
-        if self.request_id != id {
-            return Err(NetworkReason::InvalidResponse.into());
-        }
-        let status = StatusCode::from_u16(self.status)
-            .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?;
-        match self.content_type {
-            StreamContentType::Events if status.is_success() && self.body.is_none() => Ok(status),
-            StreamContentType::Json if status.is_client_error() || status.is_server_error() => {
-                Err(ResponsError::api(
-                    &self.body.ok_or(NetworkReason::InvalidResponse)?,
-                    self.status,
-                )?)
-            }
-            _ => Err(NetworkReason::InvalidResponse.into()),
-        }
+impl AsyncWrite for StreamIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
     }
 }
 
-async fn read_frame(
-    recv: &mut RecvStream,
-    limit: usize,
-    idle: Duration,
-) -> Result<Option<Vec<u8>>, ResponsError> {
-    async fn fill(
-        recv: &mut RecvStream,
-        mut buffer: &mut [u8],
-        idle: Duration,
-        mut at_boundary: bool,
-    ) -> Result<bool, ResponsError> {
-        while !buffer.is_empty() {
-            match tokio::time::timeout(idle, recv.read(buffer)).await {
-                Ok(Ok(Some(n))) => {
-                    at_boundary = false;
-                    buffer = &mut buffer[n..];
+/// 已校验、可直接写入 HTTP/1.1 请求行的完整请求。
+struct BuiltRequest {
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+fn build_request<B>(
+    request: ServiceRequest<B>,
+    id: Uuid,
+    sse: bool,
+    credential: Option<&BindingCredential>,
+) -> Result<BuiltRequest, ResponsError>
+where
+    B: Into<RequestBody>,
+{
+    if !request.path.starts_with('/')
+        || request.path.starts_with("//")
+        || request.path.contains(['?', '#', '\\'])
+        || request.path.chars().any(char::is_control)
+    {
+        return Err(InvalidRequestReason::InvalidPath.into());
+    }
+    let mut target = request.path.clone();
+    if !request.query.is_empty() {
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(
+                request
+                    .query
+                    .iter()
+                    .map(|parameter| (parameter.name.as_str(), parameter.value.as_str())),
+            )
+            .finish();
+        target.push('?');
+        target.push_str(&query);
+    }
+    let uri = target
+        .parse::<Uri>()
+        .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidPath))?;
+
+    let (body, json_body) = match request.body.map(Into::into) {
+        None => (Vec::new(), false),
+        Some(RequestBody::Json(value)) => (
+            serde_json::to_vec(&value)
+                .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidBody))?,
+            true,
+        ),
+        Some(RequestBody::Raw(bytes)) => (bytes, false),
+    };
+    if body.len() > REQUEST_BODY_LIMIT {
+        return Err(InvalidRequestReason::RequestTooLarge.into());
+    }
+
+    let mut headers = HeaderMap::new();
+    let mut size = request.method.as_str().len() + target.len() + 11;
+    for field in &request.headers {
+        let name = HeaderName::from_bytes(field.name.as_bytes())
+            .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidHeader))?;
+        if MANAGED_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        let value = HeaderValue::from_str(&field.value)
+            .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidHeader))?;
+        size += name.as_str().len() + value.len() + 4;
+        headers.append(name, value);
+    }
+    let mut managed = |name: HeaderName, value: &str| -> Result<(), ResponsError> {
+        let value = HeaderValue::from_str(value)
+            .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidHeader))?;
+        size += name.as_str().len() + value.len() + 4;
+        headers.insert(name, value);
+        Ok(())
+    };
+    managed(http::header::HOST, SYNTHETIC_HOST)?;
+    managed(http::header::CONNECTION, "close")?;
+    managed(HeaderName::from_static("x-request-id"), &id.to_string())?;
+    if let Some(credential) = credential {
+        managed(
+            http::header::AUTHORIZATION,
+            &format!("Bearer {}", credential.token),
+        )?;
+    }
+    if sse {
+        managed(http::header::ACCEPT, "text/event-stream")?;
+    }
+    if json_body {
+        // JSON 请求体强制标准 Content-Type，覆盖调用者提供的值。
+        managed(http::header::CONTENT_TYPE, "application/json")?;
+    }
+    if size > HEADER_LIMIT {
+        return Err(InvalidRequestReason::RequestTooLarge.into());
+    }
+    Ok(BuiltRequest {
+        method: request.method,
+        uri,
+        headers,
+        body,
+    })
+}
+
+/// 在新的 QUIC 双向流上完成一次 HTTP/1.1 交换；Connection: close，不做连接复用。
+async fn exchange_http(
+    connection: &Connection,
+    built: BuiltRequest,
+    sent: &AtomicBool,
+) -> Result<Response<Incoming>, ResponsError> {
+    let (send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
+    sent.store(true, Ordering::SeqCst);
+    let (mut sender, driver) = client_http1::Builder::new()
+        .handshake::<_, Full<Bytes>>(TokioIo::new(StreamIo { send, recv }))
+        .await
+        .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
+    tokio::spawn(async move {
+        let _ = driver.await;
+    });
+    let mut request = Request::new(Full::<Bytes>::from(built.body));
+    *request.method_mut() = built.method;
+    *request.uri_mut() = built.uri;
+    *request.headers_mut() = built.headers;
+    sender
+        .send_request(request)
+        .await
+        .map_err(|_| ResponsError::from(NetworkReason::SendFailed))
+}
+
+/// 读取完整响应体（限额内），返回状态、真实响应头与原始字节。
+async fn read_body(
+    response: Response<Incoming>,
+) -> Result<(StatusCode, Vec<HeaderField>, Vec<u8>), ResponsError> {
+    let (parts, body) = response.into_parts();
+    let headers = header_fields(&parts.headers);
+    let bytes = Limited::new(body, RESPONSE_BODY_LIMIT)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                ResponsError::from(NetworkReason::ResponseTooLarge)
+            } else {
+                ResponsError::from(NetworkReason::ReceiveFailed)
+            }
+        })?
+        .to_bytes()
+        .to_vec();
+    Ok((parts.status, headers, bytes))
+}
+
+fn header_fields(headers: &HeaderMap) -> Vec<HeaderField> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some(HeaderField {
+                name: name.as_str().to_owned(),
+                value: value.to_str().ok()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// 解码 JSON 响应：4xx/5xx 按错误壳解析为 ResponsError，2xx/3xx 返回 JSON 正文。
+fn decode_json(
+    status: StatusCode,
+    headers: Vec<HeaderField>,
+    bytes: Vec<u8>,
+) -> Result<(StatusCode, Vec<HeaderField>, Value), ResponsError> {
+    let value: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?
+    };
+    if status.is_client_error() || status.is_server_error() {
+        return Err(ResponsError::api(&value, status.as_u16())?);
+    }
+    if !status.is_success() {
+        return Err(NetworkReason::InvalidResponse.into());
+    }
+    if status == StatusCode::NO_CONTENT && !value.is_null() {
+        return Err(NetworkReason::InvalidResponse.into());
+    }
+    Ok((status, headers, value))
+}
+
+/// text/event-stream 增量解析器：按行切分并派发事件，注释行仅作心跳保活。
+#[derive(Default)]
+struct SseParser {
+    buffer: Vec<u8>,
+    event: Option<String>,
+    id: Option<String>,
+    data: Vec<u8>,
+}
+
+impl SseParser {
+    /// 喂入新收到的字节，返回本次解析出的完整事件（SseEvent 的 JSON 形态）。
+    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Value>, ResponsError> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() > SSE_EVENT_LIMIT {
+            return Err(NetworkReason::ResponseTooLarge.into());
+        }
+        let mut events = Vec::new();
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let raw: Vec<u8> = self.buffer.drain(..=position).collect();
+            let line = raw.strip_suffix(b"\n").unwrap_or(raw.as_slice());
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    let data: Value = serde_json::from_slice(&self.data)
+                        .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?;
+                    let mut event = json!({
+                        "event": self.event.take().unwrap_or_else(|| "message".to_owned()),
+                        "data": data,
+                    });
+                    if let Some(id) = self.id.take() {
+                        event["id"] = Value::String(id);
+                    }
+                    events.push(event);
                 }
-                Ok(Ok(None)) if at_boundary => return Ok(false),
-                Ok(_) => return Err(NetworkReason::ReceiveFailed.into()),
-                Err(_) => return Err(NetworkReason::RequestTimeout.into()),
+                self.event = None;
+                self.id = None;
+                self.data.clear();
+            } else if line.starts_with(b":") {
+                // 心跳注释行：刷新空闲计时即可，不产生事件。
+            } else {
+                let (field, value) = match line.iter().position(|byte| *byte == b':') {
+                    Some(position) => {
+                        let value = &line[position + 1..];
+                        let value = value.strip_prefix(b" ").unwrap_or(value);
+                        (&line[..position], value)
+                    }
+                    None => (line, &[][..]),
+                };
+                match field {
+                    b"event" => self.event = Some(String::from_utf8_lossy(value).into_owned()),
+                    b"id" => self.id = Some(String::from_utf8_lossy(value).into_owned()),
+                    b"data" => {
+                        if !self.data.is_empty() {
+                            self.data.push(b'\n');
+                        }
+                        self.data.extend_from_slice(value);
+                        if self.data.len() > SSE_EVENT_LIMIT {
+                            return Err(NetworkReason::ResponseTooLarge.into());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        Ok(true)
+        Ok(events)
     }
-
-    let mut length = [0; 4];
-    if !fill(recv, &mut length, idle, true).await? {
-        return Ok(None);
-    }
-    let length = u32::from_be_bytes(length) as usize;
-    if length > limit {
-        return Err(NetworkReason::ResponseTooLarge.into());
-    }
-    let mut bytes = vec![0; length];
-    fill(recv, &mut bytes, idle, false).await?;
-    Ok(Some(bytes))
 }
 
 /// 与当前电脑的连接状态；由 Network 维护，界面订阅后驱动全部显示。
@@ -435,41 +691,31 @@ impl Target {
         {
             return Err(InvalidRequestReason::InvitationTargetMismatch.into());
         }
-        let connection = self.connect(endpoint, PAIR_ALPN).await?;
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
-        let request = json!({"api_version":"1","type":"pairing.bind","pairing_id":invitation.pairing_id,"pairing_token":invitation.pairing_token,"device_name":device_name,"device_type":"mobile"});
-        sent.store(true, Ordering::SeqCst);
-        send.write_all(&serde_json::to_vec(&request).unwrap())
-            .await
-            .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
-        send.finish()
-            .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
+        let request = ServiceRequest {
+            method: Method::POST,
+            path: BINDINGS_PATH.to_owned(),
+            query: vec![],
+            headers: vec![],
+            body: Some(json!({
+                "pairing_id": invitation.pairing_id,
+                "pairing_token": invitation.pairing_token,
+                "device_name": device_name,
+                "device_type": "mobile",
+            })),
+        };
+        let built = build_request(request, Uuid::new_v4(), false, None)?;
+        let connection = self.connect(endpoint, SERVICES_ALPN).await?;
+        let response = exchange_http(&connection, built, sent).await;
         let result = async {
-            let bytes = recv
-                .read_to_end(16_384)
-                .await
-                .map_err(|_| ResponsError::from(NetworkReason::ReceiveFailed))?;
-            let reply: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?;
-            if let Some(status) = reply["status"].as_u64() {
-                let status = u16::try_from(status)
-                    .ok()
-                    .filter(|s| (400..600).contains(s))
-                    .ok_or_else(|| ResponsError::from(NetworkReason::InvalidResponse))?;
-                return Err(ResponsError::api(&reply, status)?);
-            }
-            if reply["api_version"] != "1"
-                || reply["type"] != "pairing.bound"
-                || reply["endpoint_id"] != self.id.to_string()
-            {
+            let (status, _headers, bytes) = read_body(response?).await?;
+            let (_status, _headers, value) = decode_json(status, Vec::new(), bytes)?;
+            if value["endpoint_id"] != self.id.to_string() {
                 return Err(NetworkReason::InvalidResponse.into());
             }
-            let credential: BindingCredential = serde_json::from_value(
-                json!({"token":reply["binding_token"],"bound_at":reply["bound_at"]}),
-            )
+            let credential: BindingCredential = serde_json::from_value(json!({
+                "token": value["binding_token"],
+                "bound_at": value["bound_at"],
+            }))
             .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?;
             Ok(credential)
         }
@@ -477,93 +723,6 @@ impl Target {
         connection.close(0u32.into(), b"finished");
         result
     }
-}
-
-fn encode_request(
-    credential: &BindingCredential,
-    request: &ServiceRequest<impl Serialize>,
-    id: Uuid,
-    response_mode: Option<ResponseMode>,
-) -> Result<Vec<u8>, ResponsError> {
-    if !request.path.starts_with('/')
-        || request.path.starts_with("//")
-        || request.path.contains(['?', '#', '\\'])
-        || request.path.chars().any(char::is_control)
-    {
-        return Err(InvalidRequestReason::InvalidPath.into());
-    }
-    let bytes = serde_json::to_vec(&WireRequest {
-        api_version: ApiVersion::V1,
-        request_id: id,
-        binding_token: &credential.token,
-        method: request.method.as_str(),
-        path: &request.path,
-        query: &request.query,
-        body: request.body.as_ref(),
-        response_mode,
-    })
-    .map_err(|_| ResponsError::from(InvalidRequestReason::InvalidBody))?;
-    let upload = response_mode.is_none()
-        && request.method == Method::POST
-        && request
-            .path
-            .strip_prefix("/agent-shell/sessions/")
-            .and_then(|rest| rest.strip_suffix("/attachments"))
-            .is_some_and(|session| !session.is_empty() && !session.contains('/'));
-    let limit = if upload { 3_145_728 } else { 1_048_576 };
-    if bytes.len() > limit {
-        return Err(InvalidRequestReason::RequestTooLarge.into());
-    }
-    Ok(bytes)
-}
-
-async fn send_request(
-    connection: &Connection,
-    bytes: &[u8],
-    sent: &AtomicBool,
-) -> Result<RecvStream, ResponsError> {
-    let (mut send, recv) = connection
-        .open_bi()
-        .await
-        .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
-    sent.store(true, Ordering::SeqCst);
-    send.write_all(bytes)
-        .await
-        .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
-    send.finish()
-        .map_err(|_| ResponsError::from(NetworkReason::SendFailed))?;
-    Ok(recv)
-}
-
-async fn read_response(
-    mut recv: RecvStream,
-    id: Uuid,
-) -> Result<(StatusCode, Value), ResponsError> {
-    let bytes = recv
-        .read_to_end(4_194_304)
-        .await
-        .map_err(|error| match error {
-            iroh::endpoint::ReadToEndError::TooLong => {
-                ResponsError::from(NetworkReason::ResponseTooLarge)
-            }
-            _ => ResponsError::from(NetworkReason::ReceiveFailed),
-        })?;
-    let reply: WireResponse = serde_json::from_slice(&bytes)
-        .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?;
-    if reply.request_id != id {
-        return Err(NetworkReason::InvalidResponse.into());
-    }
-    let status = StatusCode::from_u16(reply.status)
-        .ok()
-        .filter(|s| s.is_success() || s.is_client_error() || s.is_server_error())
-        .ok_or_else(|| ResponsError::from(NetworkReason::InvalidResponse))?;
-    if !status.is_success() {
-        return Err(ResponsError::api(&reply.body, status.as_u16())?);
-    }
-    if status == StatusCode::NO_CONTENT && !reply.body.is_null() {
-        return Err(NetworkReason::InvalidResponse.into());
-    }
-    Ok((status, reply.body))
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1331,7 +1490,7 @@ impl Network {
 
     pub fn request<T, OnSuccess, OnError>(
         &self,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         options: RequestOptions,
         on_success: OnSuccess,
         on_error: OnError,
@@ -1356,7 +1515,7 @@ impl Network {
     pub(crate) fn request_for<T: DeserializeOwned + Send + 'static>(
         &self,
         expected: Option<u64>,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         options: RequestOptions,
         connection_policy: RequestConnection,
         on_end: impl FnOnce(Result<ServiceResponse<T>, ResponsError>) + Send + 'static,
@@ -1366,15 +1525,47 @@ impl Network {
             connection_policy,
             move |exchange| async move {
                 validate_timeout(options.timeout)?;
-                let id = exchange.id;
                 let deadline = exchange.deadline(options.timeout);
-                let recv = exchange.open(&request, None, options.timeout).await?;
-                let (status, data) = tokio::time::timeout_at(deadline, read_response(recv, id))
-                    .await
-                    .map_err(|_| NetworkReason::RequestTimeout)??;
+                let (status, headers, data) =
+                    tokio::time::timeout_at(deadline, exchange.send_json(request))
+                        .await
+                        .map_err(|_| NetworkReason::RequestTimeout)??;
                 let data =
                     serde_json::from_value(data).map_err(|_| NetworkReason::InvalidResponse)?;
-                Ok((status, data))
+                Ok(RawOutcome {
+                    status,
+                    headers,
+                    data,
+                })
+            },
+            on_end,
+        )
+    }
+
+    /// 原始字节透传请求：不做 JSON 解码，原样返回状态、真实响应头与正文。
+    pub(crate) fn request_raw_for(
+        &self,
+        expected: Option<u64>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
+        options: RequestOptions,
+        connection_policy: RequestConnection,
+        on_end: impl FnOnce(Result<ServiceResponse<Vec<u8>>, ResponsError>) + Send + 'static,
+    ) -> RequestHandle {
+        self.execute(
+            expected,
+            connection_policy,
+            move |exchange| async move {
+                validate_timeout(options.timeout)?;
+                let deadline = exchange.deadline(options.timeout);
+                let (status, headers, data) =
+                    tokio::time::timeout_at(deadline, exchange.send_raw(request))
+                        .await
+                        .map_err(|_| NetworkReason::RequestTimeout)??;
+                Ok(RawOutcome {
+                    status,
+                    headers,
+                    data,
+                })
             },
             on_end,
         )
@@ -1382,7 +1573,7 @@ impl Network {
 
     pub fn request_sse<T: SseEventType + Send + 'static>(
         &self,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         options: SseRequestOptions,
         on_update: impl FnMut(SseUpdate<T>) + Send + 'static,
         on_end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
@@ -1400,63 +1591,105 @@ impl Network {
     pub(crate) fn request_sse_for<T: SseEventType + Send + 'static>(
         &self,
         expected: Option<u64>,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         options: SseRequestOptions,
         connection_policy: RequestConnection,
         mut on_update: impl FnMut(SseUpdate<T>) + Send + 'static,
         on_end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> RequestHandle {
         let watch_link = matches!(connection_policy, RequestConnection::Monitor);
-        self.execute(expected, connection_policy, move |exchange| async move {
-            validate_timeout(options.open_timeout)?;
-            if options.idle_timeout.is_zero() {
-                return Err(InvalidRequestReason::InvalidTimeout.into());
-            }
-            let id = exchange.id;
-            let generation = exchange.generation;
-            let deadline = exchange.deadline(options.open_timeout);
-            let mut recv = exchange.open(&request, Some(ResponseMode::Sse), options.open_timeout).await?;
-            let head = tokio::time::timeout_at(
-                deadline, read_frame(&mut recv, 16_384, options.open_timeout),
-            ).await.map_err(|_| NetworkReason::RequestTimeout)??.ok_or(NetworkReason::InvalidResponse)?;
-            let head = serde_json::from_slice::<SseResponseHead>(&head).map_err(|_| NetworkReason::InvalidResponse)?;
-            let status = head.status(id)?;
-            on_update(SseUpdate::Opened(ServiceResponse {
-                request_id: id,
-                status,
-                generation,
-                data: (),
-            }));
-            let mut received = false;
-            loop {
-                let frame = if watch_link && !received {
-                    tokio::time::timeout_at(deadline, read_frame(&mut recv, 1_048_576, options.idle_timeout))
-                        .await.map_err(|_| NetworkReason::ConnectionLost)?
-                } else {
-                    read_frame(&mut recv, 1_048_576, options.idle_timeout).await
-                };
-                let frame = frame.map_err(|error| {
-                    if watch_link && matches!(&error, ResponsError::Network(failure)
-                        if matches!(failure.reason, NetworkReason::ReceiveFailed | NetworkReason::RequestTimeout)) {
-                        NetworkReason::ConnectionLost.into()
-                    } else {
-                        error
-                    }
-                })?;
-                let Some(frame) = frame else {
-                    return if watch_link { Err(NetworkReason::ConnectionLost.into()) } else { Ok((status, ())) };
-                };
-                if !frame.is_empty() {
-                    let event: T = serde_json::from_slice(&frame).map_err(|_| NetworkReason::InvalidResponse)?;
-                    if event.supported() {
-                        received = true;
-                        on_update(SseUpdate::Event(event));
-                    }
+        self.execute(
+            expected,
+            connection_policy,
+            move |exchange| async move {
+                validate_timeout(options.open_timeout)?;
+                if options.idle_timeout.is_zero() {
+                    return Err(InvalidRequestReason::InvalidTimeout.into());
                 }
-                // 即使接收缓冲区已有数据，也允许取消信号优先处理。
-                tokio::task::yield_now().await;
-            }
-        }, move |result| on_end(result.map(|_| ())))
+                let id = exchange.id;
+                let generation = exchange.generation;
+                let deadline = exchange.deadline(options.open_timeout);
+                let response = tokio::time::timeout_at(deadline, exchange.open(request, true))
+                    .await
+                    .map_err(|_| ResponsError::from(NetworkReason::RequestTimeout))??;
+                let (parts, mut body) = response.into_parts();
+                let status = parts.status;
+                let headers = header_fields(&parts.headers);
+                if !status.is_success() {
+                    // 非成功响应按错误壳解析后返回业务错误。
+                    let bytes = Limited::new(body, RESPONSE_BODY_LIMIT)
+                        .collect()
+                        .await
+                        .map_err(|_| ResponsError::from(NetworkReason::ReceiveFailed))?
+                        .to_bytes()
+                        .to_vec();
+                    let value: Value = if bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&bytes)
+                            .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?
+                    };
+                    return Err(ResponsError::api(&value, status.as_u16())?);
+                }
+                if !headers.iter().any(|field| {
+                    field.name == "content-type" && field.value.starts_with("text/event-stream")
+                }) {
+                    return Err(NetworkReason::InvalidResponse.into());
+                }
+                on_update(SseUpdate::Opened(ServiceResponse {
+                    request_id: id,
+                    status,
+                    headers,
+                    generation,
+                    data: (),
+                }));
+                let mut parser = SseParser::default();
+                let mut received = false;
+                loop {
+                    // 监测模式下首个事件到来前，任何读取失败都视为链路断开。
+                    let strict = watch_link && !received;
+                    let frame = if strict {
+                        tokio::time::timeout_at(deadline, body.frame()).await
+                    } else {
+                        tokio::time::timeout(options.idle_timeout, body.frame()).await
+                    };
+                    let frame = match frame {
+                        Ok(Some(Ok(frame))) => frame,
+                        Ok(Some(Err(_))) | Ok(None) if strict => {
+                            return Err(NetworkReason::ConnectionLost.into());
+                        }
+                        Ok(Some(Err(_))) => return Err(NetworkReason::ReceiveFailed.into()),
+                        Ok(None) => {
+                            return if watch_link {
+                                Err(NetworkReason::ConnectionLost.into())
+                            } else {
+                                Ok(RawOutcome {
+                                    status,
+                                    headers: Vec::new(),
+                                    data: (),
+                                })
+                            };
+                        }
+                        Err(_) if strict => return Err(NetworkReason::ConnectionLost.into()),
+                        Err(_) => return Err(NetworkReason::RequestTimeout.into()),
+                    };
+                    let Some(bytes) = frame.into_data().ok() else {
+                        continue;
+                    };
+                    for value in parser.feed(&bytes)? {
+                        let event: T = serde_json::from_value(value)
+                            .map_err(|_| ResponsError::from(NetworkReason::InvalidResponse))?;
+                        if event.supported() {
+                            received = true;
+                            on_update(SseUpdate::Event(event));
+                        }
+                    }
+                    // 即使接收缓冲区已有数据，也允许取消信号优先处理。
+                    tokio::task::yield_now().await;
+                }
+            },
+            move |result| on_end(result.map(|_| ())),
+        )
     }
 
     fn execute<T, Work, Operation>(
@@ -1469,7 +1702,7 @@ impl Network {
     where
         T: Send + 'static,
         Work: FnOnce(Exchange) -> Operation + Send + 'static,
-        Operation: Future<Output = Result<(StatusCode, T), ResponsError>> + Send,
+        Operation: Future<Output = Result<RawOutcome<T>, ResponsError>> + Send,
     {
         let id = Uuid::new_v4();
         let commands = self.commands.downgrade();
@@ -1530,11 +1763,12 @@ impl Network {
                     result
                 };
                 let result = result
-                    .map(|(status, data)| ServiceResponse {
+                    .map(|outcome| ServiceResponse {
                         request_id: id,
-                        status,
+                        status: outcome.status,
+                        headers: outcome.headers,
                         generation,
-                        data,
+                        data: outcome.data,
                     })
                     .map_err(|error| request_context(error, id, &sent));
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_end(result)));
@@ -1595,28 +1829,58 @@ struct Exchange {
     started: tokio::time::Instant,
 }
 
+/// 传输层返回的中间结果：状态、真实响应头与解码后的正文。
+struct RawOutcome<T> {
+    status: StatusCode,
+    headers: Vec<HeaderField>,
+    data: T,
+}
+
 impl Exchange {
     fn deadline(&self, timeout: Duration) -> tokio::time::Instant {
         self.started + timeout
     }
 
-    async fn open(
+    /// 获取连接并发送 HTTP 请求，返回响应（正文为流式，由调用方决定读取方式）。
+    async fn open<B>(
         self,
-        request: &ServiceRequest<impl Serialize>,
-        mode: Option<ResponseMode>,
-        timeout: Duration,
-    ) -> Result<RecvStream, ResponsError> {
-        let deadline = self.deadline(timeout);
-        let bytes = encode_request(&self.credential, request, self.id, mode)?;
-        tokio::time::timeout_at(deadline, async {
-            let (reply, result) = oneshot::channel();
-            notify(&self.commands, Command::Acquire(self.id, reply));
-            let connection = result.await.map_err(|_| CancelledReason::NetworkClosed)??;
-            let _ = self.connection.send(connection.clone());
-            send_request(&connection, &bytes, &self.sent).await
-        })
-        .await
-        .map_err(|_| NetworkReason::RequestTimeout)?
+        request: ServiceRequest<B>,
+        sse: bool,
+    ) -> Result<Response<Incoming>, ResponsError>
+    where
+        B: Into<RequestBody>,
+    {
+        let built = build_request(request, self.id, sse, Some(&self.credential))?;
+        let (reply, result) = oneshot::channel();
+        notify(&self.commands, Command::Acquire(self.id, reply));
+        let connection = result.await.map_err(|_| CancelledReason::NetworkClosed)??;
+        let _ = self.connection.send(connection.clone());
+        exchange_http(&connection, built, &self.sent).await
+    }
+
+    /// 发送 JSON 请求并读取完整响应后解码。
+    async fn send_json<B>(
+        self,
+        request: ServiceRequest<B>,
+    ) -> Result<(StatusCode, Vec<HeaderField>, Value), ResponsError>
+    where
+        B: Into<RequestBody>,
+    {
+        let response = self.open(request, false).await?;
+        let (status, headers, bytes) = read_body(response).await?;
+        decode_json(status, headers, bytes)
+    }
+
+    /// 原始透传：不解码错误壳，原样返回状态、响应头与正文字节。
+    async fn send_raw<B>(
+        self,
+        request: ServiceRequest<B>,
+    ) -> Result<(StatusCode, Vec<HeaderField>, Vec<u8>), ResponsError>
+    where
+        B: Into<RequestBody>,
+    {
+        let response = self.open(request, false).await?;
+        read_body(response).await
     }
 }
 

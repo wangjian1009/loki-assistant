@@ -142,6 +142,7 @@ impl Dy {
             method: Method::POST,
             path: path.into(),
             query: vec![],
+            headers: vec![],
             body: Some(serde_json::json!({ "id": id })),
         };
         Ok(self.proxy.request(generation, request).await?.data)

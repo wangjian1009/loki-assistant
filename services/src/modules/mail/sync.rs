@@ -430,6 +430,7 @@ pub(super) mod tests {
         alert::AlertService,
         config::service::ConfigService,
         emacs::{config::EmacsConfig, service::EmacsService},
+        network::remote::AuthenticatedPeer,
         notification::NotificationService,
         status::StatusService,
     };
@@ -481,17 +482,6 @@ pub(super) mod tests {
         serde_json::from_str(data).unwrap()
     }
 
-    async fn next_remote_sync_event(events: &mut BodyDataStream) -> serde_json::Value {
-        let frame = time::timeout(Duration::from_secs(2), events.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
-        assert_eq!(frame.len() - 4, length);
-        serde_json::from_slice(&frame[4..]).unwrap()
-    }
-
     #[tokio::test]
     async fn start_sync_shares_download_and_index_progress() {
         let service = test_service(Arc::new(ConfigService::from_registry()));
@@ -533,24 +523,18 @@ pub(super) mod tests {
             .oneshot(
                 Request::post("/mail/sync")
                     .header("accept", "text/event-stream")
-                    .extension(crate::http::sse::RemoteSse)
+                    .extension(AuthenticatedPeer::for_test(
+                        iroh::SecretKey::generate().public(),
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(remote.status(), StatusCode::ACCEPTED);
-        assert!(
-            remote
-                .extensions()
-                .get::<crate::http::sse::FramedSse>()
-                .is_some()
-        );
+        assert_eq!(remote.headers()["content-type"], "text/event-stream");
         let mut remote_events = remote.into_body().into_data_stream();
-        assert_eq!(
-            next_remote_sync_event(&mut remote_events).await,
-            json!({"event":"sync","data":initial})
-        );
+        assert_eq!(next_sync_event(&mut remote_events).await, initial);
 
         let progress = &service.sync_progress;
         progress.begin().await;
@@ -622,9 +606,8 @@ pub(super) mod tests {
                 }
             }
             loop {
-                let event = next_remote_sync_event(&mut remote_events).await;
-                assert_eq!(event["event"], "sync");
-                let snapshot = &event["data"]["sync"];
+                let event = next_sync_event(&mut remote_events).await;
+                let snapshot = &event["sync"];
                 assert_eq!(snapshot["id"], *id);
                 assert_eq!(snapshot["phase"], "downloading");
                 let messages = snapshot["messages"].as_array().unwrap();

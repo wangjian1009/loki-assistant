@@ -106,10 +106,10 @@ impl Parse for ApiArguments {
                 "mount" => mount = Some(value),
                 "mount_group" => mount_group = Some(value),
                 "access" => {
-                    if !matches!(value.value().as_str(), "local" | "paired") {
+                    if !matches!(value.value().as_str(), "local" | "paired" | "pairing") {
                         return Err(syn::Error::new(
                             value.span(),
-                            "access 只能为 local 或 paired",
+                            "access 只能为 local、paired 或 pairing",
                         ));
                     }
                     access = Some(value);

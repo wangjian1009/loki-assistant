@@ -1,11 +1,9 @@
-use crate::{
-    error::{InvalidRequestReason, ResponsError},
-    network::PAIR_ALPN,
-};
+use crate::error::{InvalidRequestReason, ResponsError};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 电脑生成的绑定二维码载荷；通道 HTTP 化后不再携带 alpn 字段。
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Invitation {
@@ -14,7 +12,6 @@ pub struct Invitation {
     pub endpoint_id: String,
     pub relay_url: String,
     pub relay_token: String,
-    pub alpn: String,
     pub pairing_token: String,
     pub expires_at: u64,
 }
@@ -43,8 +40,7 @@ impl Invitation {
             return Err(invalid());
         }
         let value: Self = serde_json::from_str(payload).map_err(|_| invalid())?;
-        if value.version != 1
-            || value.alpn.as_bytes() != PAIR_ALPN
+        if value.version != 2
             || value.endpoint_id.parse::<EndpointId>().is_err()
             || uuid::Uuid::parse_str(&value.pairing_id).is_err()
             || value.pairing_token.len() != 64

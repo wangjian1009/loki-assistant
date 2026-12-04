@@ -50,6 +50,7 @@ pub enum ServicesReason {
 pub enum InvalidRequestReason {
     InvalidMethod,
     InvalidBody,
+    InvalidHeader,
     InvalidQuery,
     InvalidPath,
     InvalidTimeout,
@@ -129,6 +130,7 @@ failures!(CancelledReason, Cancelled, {
 failures!(InvalidRequestReason, InvalidRequest, {
     InvalidMethod => "请求方法无效",
     InvalidBody => "请求体不是有效 JSON",
+    InvalidHeader => "请求头无效",
     InvalidQuery => "查询参数格式无效",
     InvalidPath => "请求路径无效",
     InvalidTimeout => "请求超时必须为 1 至 30 秒",
@@ -156,7 +158,7 @@ impl ResponsError {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(invalid)?;
-        if value["api_version"] != "1" || value["status"].as_u64() != Some(status as u64) {
+        if value["status"].as_u64() != Some(status as u64) {
             return Err(invalid());
         }
         if status == 403 && code == "peer-not-bound" {
@@ -234,7 +236,8 @@ mod tests {
 
     #[test]
     fn service_rejections_keep_their_own_reason_and_details() {
-        let response = json!({"api_version":"1","status":409,"error":{"source":"business","code":"busy","message":"服务忙"}});
+        let response =
+            json!({"status":409,"error":{"source":"business","code":"busy","message":"服务忙"}});
         let error = ResponsError::api(&response, 409).unwrap();
         let value = serde_json::to_value(error).unwrap();
         assert_eq!(value["kind"], "services");
@@ -246,7 +249,7 @@ mod tests {
             ("peer-not-bound", "binding_revoked"),
             ("invalid-binding-token", "invalid_credential"),
         ] {
-            let error=ResponsError::api(&json!({"api_version":"1","status":403,"error":{"source":"business","code":code,"message":"授权失败"}}),403).unwrap();
+            let error=ResponsError::api(&json!({"status":403,"error":{"source":"business","code":code,"message":"授权失败"}}),403).unwrap();
             let value = serde_json::to_value(error).unwrap();
             assert_eq!(value["kind"], "not_bound");
             assert_eq!(value["reason"], reason);

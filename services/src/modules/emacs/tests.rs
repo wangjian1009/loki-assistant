@@ -369,7 +369,7 @@ async fn agent_shell_stream_sends_snapshot_increment_and_closure() {
         .oneshot(
             Request::builder()
                 .uri(format!("/agent-shell/sessions/{encoded}/events"))
-                .extension(crate::http::sse::RemoteSse)
+                .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -378,27 +378,20 @@ async fn agent_shell_stream_sends_snapshot_increment_and_closure() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["content-type"], "text/event-stream");
-    let frames = to_bytes(response.into_body(), 4096).await.unwrap();
-    let mut remaining = &frames[..];
-    let mut messages = Vec::new();
-    while !remaining.is_empty() {
-        let length = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
-        let (json, tail) = remaining[4..].split_at(length);
-        messages.push(serde_json::from_slice::<Value>(json).unwrap());
-        remaining = tail;
-    }
+    let frames = to_bytes(response.into_body(), 65536).await.unwrap();
+    let messages = crate::http::sse::test_util::parse_sse_frames(&frames);
     assert_eq!(messages.len(), 3);
-    assert!(messages.iter().all(|event| event["event"] == "agent-shell"));
+    assert!(messages.iter().all(|(event, _)| event == "agent-shell"));
     assert_eq!(
-        messages[0]["data"],
+        messages[0].1,
         json!({
             "api_version": "1", "session_id": session_id,
             "kind": "snapshot", "revision": 0, "blocks": [group]
         })
     );
-    assert_eq!(messages[1]["data"]["kind"], "update");
-    assert_eq!(messages[1]["data"]["blocks"], update);
-    assert_eq!(messages[2]["data"]["kind"], "closed");
+    assert_eq!(messages[1].1["kind"], "update");
+    assert_eq!(messages[1].1["blocks"], update);
+    assert_eq!(messages[2].1["kind"], "closed");
     let calls = runner.calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
     let lisp_argument = STANDARD.encode(session_id);
@@ -441,7 +434,7 @@ async fn agent_shell_stream_forwards_pending_permission_blocks() {
         .oneshot(
             Request::builder()
                 .uri("/agent-shell/sessions/session/events")
-                .extension(crate::http::sse::RemoteSse)
+                .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -449,22 +442,15 @@ async fn agent_shell_stream_forwards_pending_permission_blocks() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let frames = to_bytes(response.into_body(), 65536).await.unwrap();
-    let mut remaining = &frames[..];
-    let mut messages = Vec::new();
-    while !remaining.is_empty() {
-        let length = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
-        let (json, tail) = remaining[4..].split_at(length);
-        messages.push(serde_json::from_slice::<Value>(json).unwrap());
-        remaining = tail;
-    }
+    let messages = crate::http::sse::test_util::parse_sse_frames(&frames);
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["data"]["blocks"], blocks);
-    let forwarded = &messages[0]["data"]["blocks"];
+    assert_eq!(messages[0].1["blocks"], blocks);
+    let forwarded = &messages[0].1["blocks"];
     assert_eq!(forwarded[0]["permission"], permission);
     assert_eq!(forwarded[1]["permission"], minimal);
     assert_eq!(forwarded[1]["permission"].as_object().unwrap().len(), 2);
     assert!(!forwarded[2].as_object().unwrap().contains_key("permission"));
-    assert_eq!(messages[1]["data"]["kind"], "closed");
+    assert_eq!(messages[1].1["kind"], "closed");
     assert_eq!(runner.calls.lock().unwrap().len(), 2);
 }
 
@@ -538,7 +524,7 @@ async fn agent_shell_stream_forwards_pushed_history_boundary_updates_and_closure
         .oneshot(
             Request::builder()
                 .uri("/agent-shell/sessions/session/events")
-                .extension(crate::http::sse::RemoteSse)
+                .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -547,17 +533,17 @@ async fn agent_shell_stream_forwards_pushed_history_boundary_updates_and_closure
     assert_eq!(response.status(), StatusCode::OK);
     let mut frames = response.into_body().into_data_stream();
     let snapshot = frames.next().await.unwrap().unwrap();
-    let snapshot: Value = serde_json::from_slice(&snapshot[4..]).unwrap();
-    assert_eq!(snapshot["data"]["snapshot_end_revision"], 11);
+    let (_, snapshot) = crate::http::sse::test_util::parse_sse_frame(&snapshot);
+    assert_eq!(snapshot["snapshot_end_revision"], 11);
     let replay = frames.next().await.unwrap().unwrap();
-    let replay: Value = serde_json::from_slice(&replay[4..]).unwrap();
-    assert_eq!(replay["data"]["revision"], 11);
+    let (_, replay) = crate::http::sse::test_util::parse_sse_frame(&replay);
+    assert_eq!(replay["revision"], 11);
     publish.send(()).unwrap();
     for (kind, revision) in [("update", 12), ("closed", 12)] {
         let update = frames.next().await.unwrap().unwrap();
-        let update: Value = serde_json::from_slice(&update[4..]).unwrap();
-        assert_eq!(update["data"]["kind"], kind);
-        assert_eq!(update["data"]["revision"], revision);
+        let (_, update) = crate::http::sse::test_util::parse_sse_frame(&update);
+        assert_eq!(update["kind"], kind);
+        assert_eq!(update["revision"], revision);
     }
     assert!(frames.next().await.is_none());
 }
@@ -625,7 +611,7 @@ async fn agent_shell_stream_resume_opens_before_next_update() {
         routes::router(emacs).oneshot(
             Request::builder()
                 .uri("/agent-shell/sessions/session/events?after=12")
-                .extension(crate::http::sse::RemoteSse)
+                .header("accept", "text/event-stream")
                 .body(Body::empty())
                 .unwrap(),
         ),
@@ -638,9 +624,9 @@ async fn agent_shell_stream_resume_opens_before_next_update() {
     let mut frames = response.into_body().into_data_stream();
     for kind in ["update", "closed"] {
         let frame = frames.next().await.unwrap().unwrap();
-        let data: Value = serde_json::from_slice(&frame[4..]).unwrap();
-        assert_eq!(data["data"]["kind"], kind);
-        assert_eq!(data["data"]["revision"], 13);
+        let (_, data) = crate::http::sse::test_util::parse_sse_frame(&frame);
+        assert_eq!(data["kind"], kind);
+        assert_eq!(data["revision"], 13);
     }
     assert!(frames.next().await.is_none());
 }
@@ -1763,7 +1749,6 @@ async fn http_maps_errors_to_stable_json_codes() {
     let (status, body) =
         request(service.clone(), "POST", "/emacs/eval", json!({"script":42})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["api_version"], "1");
     assert_eq!(body["error"]["code"], "invalid-request");
     let (status, body) = request(
         service,
@@ -2065,7 +2050,7 @@ async fn failed_receipt_preserves_details_and_rejects_unknown_or_invalid_results
     ] {
         let (status, body) = request(service.clone(), "POST", &path, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["api_version"], "1");
+        assert_eq!(body["error"]["code"], "invalid-request");
     }
     let receipt = json!({"status":"failed", "code":"permission-denied", "message":"请允许通知"});
     for _ in 0..2 {
@@ -2501,7 +2486,6 @@ async fn open_app_rejects_invalid_and_unknown_identifiers_without_execution() {
     ] {
         let (status, body) = request(service.clone(), "POST", path, Value::Null).await;
         assert_eq!(status, expected);
-        assert_eq!(body["api_version"], "1");
         assert_eq!(body["error"]["code"], code);
         assert!(!body["error"]["message"].as_str().unwrap().is_empty());
     }
@@ -2728,7 +2712,6 @@ async fn external_status_schema_errors_return_paths_and_preserve_the_entire_snap
     ] {
         let (code, body) = request(service.clone(), "POST", "/emacs/receiver/status", values).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
-        assert_eq!(body["api_version"], "1");
         assert_eq!(body["error"]["code"], "invalid-request");
         assert!(
             body["error"]["message"]

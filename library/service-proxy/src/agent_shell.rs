@@ -1,6 +1,6 @@
 use crate::network::{
-    InvalidRequestReason, Outcome, QueryParameter, RequestConnection, RequestHandle, ResponsError,
-    ServiceRequest, ServiceResponse, SseEvent, SseUpdate,
+    InvalidRequestReason, Outcome, QueryParameter, RequestBody, RequestConnection, RequestHandle,
+    ResponsError, ServiceRequest, ServiceResponse, SseEvent, SseUpdate,
 };
 use crate::service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription};
 use http::Method;
@@ -204,7 +204,7 @@ impl AgentShell {
     async fn request<T: DeserializeOwned + Send + 'static>(
         &self,
         generation: u64,
-        request: ServiceRequest<impl Serialize + Clone + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
     ) -> Result<ServiceResponse<T>, ResponsError> {
         loop {
             self.wait_for_connection(generation).await?;
@@ -246,6 +246,7 @@ impl AgentShell {
             method: Method::PUT,
             path: format!("{}/model", Self::session_path(session_id)?),
             query: vec![],
+            headers: vec![],
             body: Some(serde_json::json!({ "model_id": model_id })),
         };
         self.request::<AgentShellSessionMetadata>(generation, request)
@@ -264,6 +265,7 @@ impl AgentShell {
             method: Method::PUT,
             path: format!("{}/mode", Self::session_path(session_id)?),
             query: vec![],
+            headers: vec![],
             body: Some(serde_json::json!({ "mode_id": mode_id })),
         };
         self.request::<AgentShellSessionMetadata>(generation, request)
@@ -313,6 +315,7 @@ impl AgentShell {
             method: Method::POST,
             path: "/agent-shell/sessions".into(),
             query: vec![],
+            headers: vec![],
             body: Some(body),
         };
         let response = self
@@ -455,6 +458,7 @@ impl AgentShell {
             method: Method::POST,
             path: format!("{}/messages", Self::session_path(session_id)?),
             query: vec![],
+            headers: vec![],
             body: Some(body),
         };
         self.request::<serde_json::Value>(generation, request)
@@ -495,7 +499,8 @@ impl AgentShell {
             method: Method::POST,
             path: format!("{}/attachments", Self::session_path(session_id)?),
             query: vec![],
-            body: Some(upload),
+            headers: vec![],
+            body: Some(RequestBody::json(upload)?),
         };
         self.request::<AgentShellUpload>(generation, request)
             .await
@@ -517,6 +522,7 @@ impl AgentShell {
             method: Method::DELETE,
             path,
             query: vec![],
+            headers: vec![],
             body: None,
         };
         self.request::<serde_json::Value>(generation, request)
@@ -546,6 +552,7 @@ impl AgentShell {
                 Self::path_segment(permission_id)?
             ),
             query: vec![],
+            headers: vec![],
             body: Some(serde_json::json!({ "option_id": option_id })),
         };
         self.request::<serde_json::Value>(self.proxy.snapshot().generation, request)
@@ -575,6 +582,7 @@ impl AgentShell {
             method,
             path,
             query: vec![],
+            headers: vec![],
             body: None,
         };
         self.request::<serde_json::Value>(self.proxy.snapshot().generation, request)

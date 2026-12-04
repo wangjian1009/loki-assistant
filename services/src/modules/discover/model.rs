@@ -41,7 +41,8 @@ pub struct ModuleSummary {
 /// 模块对外提供的一个 HTTP API 描述。
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ApiMetadata {
-    /// 访问范围。`local` 限本机，`paired` 允许本机和已绑定设备调用。
+    /// 访问范围。`local` 限本机，`paired` 允许本机和已绑定设备调用，
+    /// `pairing` 仅供远程通道上的绑定握手调用，本机返回 401。
     pub access: String,
     /// 是否支持通过 SSE 读取响应。远端还需满足访问范围。
     pub supports_sse: bool,

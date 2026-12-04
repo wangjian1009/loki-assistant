@@ -14,9 +14,9 @@ use tokio::{
 use crate::actor::Actor;
 use crate::network::{
     ApiVersion, BindingState, CancelledReason, ConnectionSnapshot, InvalidRequestReason, Network,
-    NetworkReason, NotBoundReason, NotConfiguredReason, RequestConnection, RequestHandle,
-    RequestOptions, ResponsError, ServiceRequest, ServiceResponse, SseEventType, SseRequestOptions,
-    SseUpdate,
+    NetworkReason, NotBoundReason, NotConfiguredReason, RequestBody, RequestConnection,
+    RequestHandle, RequestOptions, ResponsError, ServiceRequest, ServiceResponse, SseEventType,
+    SseRequestOptions, SseUpdate,
 };
 
 type Values = BTreeMap<String, Value>;
@@ -732,7 +732,7 @@ impl ServiceProxy {
     pub async fn request<T: DeserializeOwned + Send + 'static>(
         &self,
         generation: u64,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
     ) -> Result<ServiceResponse<T>, ResponsError> {
         self.request_with(generation, request, RequestConnection::Dial)
             .await
@@ -770,7 +770,7 @@ impl ServiceProxy {
     pub(crate) async fn request_with<T: DeserializeOwned + Send + 'static>(
         &self,
         generation: u64,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         connection_policy: RequestConnection,
     ) -> Result<ServiceResponse<T>, ResponsError> {
         let (sender, receiver) = oneshot::channel();
@@ -792,7 +792,7 @@ impl ServiceProxy {
     pub fn request_sse<T: SseEventType + Send + 'static>(
         &self,
         generation: u64,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         update: impl FnMut(SseUpdate<T>) + Send + 'static,
         end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> RequestHandle {
@@ -802,7 +802,7 @@ impl ServiceProxy {
     pub(crate) fn request_sse_with<T: SseEventType + Send + 'static>(
         &self,
         generation: u64,
-        request: ServiceRequest<impl Serialize + Send + Sync + 'static>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
         connection_policy: RequestConnection,
         update: impl FnMut(SseUpdate<T>) + Send + 'static,
         end: impl FnOnce(Result<(), ResponsError>) + Send + 'static,

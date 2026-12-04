@@ -211,9 +211,9 @@ async fn health_device_session_serializes_fragmented_readings_and_commit() {
 }
 
 fn invitation() -> Value {
-    json!({"version":1,"pairing_id":uuid::Uuid::new_v4().to_string(),
+    json!({"version":2,"pairing_id":uuid::Uuid::new_v4().to_string(),
         "endpoint_id":SecretKey::generate().public().to_string(),"relay_url":"https://relay.example/",
-        "relay_token":"relay-secret","alpn":"loki-assistant/pair/1","pairing_token":"a".repeat(64),"expires_at":now()+300})
+        "relay_token":"relay-secret","pairing_token":"a".repeat(64),"expires_at":now()+300})
 }
 fn bound() -> BindingState {
     serde_json::from_value(
@@ -334,8 +334,8 @@ fn invitation_and_bound_state_require_protocol_data() {
     let valid = invitation();
     assert!(Invitation::parse(&valid.to_string()).is_ok());
     for (key, value) in [
-        ("version", json!(2)),
-        ("alpn", json!("other/1")),
+        ("version", json!(1)),
+        ("alpn", json!("loki-assistant/pair/1")),
         ("endpoint_id", json!("invalid")),
         ("pairing_id", json!("invalid")),
         ("pairing_token", json!("A".repeat(64))),

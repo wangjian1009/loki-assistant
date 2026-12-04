@@ -1,19 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const API_VERSION: &str = "1";
-pub const PAIRING_ALPN: &[u8] = b"loki-assistant/pair/1";
-pub const DEVICE_STATUS_ALPN: &[u8] = b"loki-assistant/device-status/1";
 pub const SERVICES_ALPN: &[u8] = b"loki-assistant/services/1";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeviceStatusRequest {
-    #[serde(default)]
-    pub binding_token: String,
-    pub api_version: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,7 +47,6 @@ pub struct QrPayload {
     pub endpoint_id: String,
     pub relay_url: String,
     pub relay_token: String,
-    pub alpn: String,
     pub pairing_token: String,
     pub expires_at: u64,
 }
@@ -82,25 +69,20 @@ pub struct PairingResponse {
     pub peer: Option<Peer>,
 }
 
+/// POST /network/bindings 请求体；手机 Endpoint ID 只取自 iroh 已认证连接，不在消息中声明。
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindRequest {
-    #[serde(default)]
-    pub device_type: DeviceType,
-    pub api_version: String,
-    #[serde(rename = "type")]
-    pub kind: String,
     pub pairing_id: String,
     pub pairing_token: String,
     pub device_name: String,
+    #[serde(default)]
+    pub device_type: DeviceType,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BoundResponse {
     pub binding_token: BindingToken,
-    pub api_version: String,
-    #[serde(rename = "type")]
-    pub kind: String,
     pub endpoint_id: String,
     pub bound_at: u64,
 }

@@ -36,7 +36,7 @@ use crate::{
     },
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
-        InvalidRequestReason, Network as RustNetwork, QueryParameter,
+        HeaderField, InvalidRequestReason, Network as RustNetwork, QueryParameter,
         RequestHandle as RustRequestHandle, RequestOptions as RustRequestOptions, ResponsError,
         ServiceRequest as RustServiceRequest,
     },
@@ -619,6 +619,7 @@ impl Network {
                 let response = serde_json::json!({
                     "request_id": response.request_id,
                     "status": response.status.as_u16(),
+                    "headers": response.headers,
                     "data": response.data,
                     "generation": response.generation
                 });
@@ -647,6 +648,7 @@ fn parse_request(request: Object<'_>) -> Result<Option<RustServiceRequest>> {
         .get("path")?
         .ok_or_else(|| Error::from_reason("请求路径无效"))?;
     let query: Vec<Query> = request.get("query")?.unwrap_or_default();
+    let headers: Vec<Header> = request.get("headers")?.unwrap_or_default();
     Ok(Some(RustServiceRequest {
         method,
         path,
@@ -657,12 +659,25 @@ fn parse_request(request: Object<'_>) -> Result<Option<RustServiceRequest>> {
                 value: item.value,
             })
             .collect(),
+        headers: headers
+            .into_iter()
+            .map(|item| HeaderField {
+                name: item.name,
+                value: item.value,
+            })
+            .collect(),
         body: request.get("body")?,
     }))
 }
 
 #[napi(object, js_name = "QueryParameter")]
 pub struct Query {
+    pub name: String,
+    pub value: String,
+}
+
+#[napi(object, js_name = "HeaderField")]
+pub struct Header {
     pub name: String,
     pub value: String,
 }
