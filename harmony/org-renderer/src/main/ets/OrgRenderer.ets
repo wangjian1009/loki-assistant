@@ -1,5 +1,6 @@
 import { webview } from '@kit.ArkWeb'
 import { fileIo } from '@kit.CoreFileKit'
+import { ApplicationStateChangeCallback, common } from '@kit.AbilityKit'
 
 const ATTACHMENT_PREFIX: string = 'https://loki-attachment.invalid/'
 const OPEN_ATTACHMENT_PREFIX: string = ATTACHMENT_PREFIX + 'open/'
@@ -85,10 +86,33 @@ export struct OrgRenderer {
   private attached: boolean = false
   private laidOut: boolean = false
   private pendingLoad: boolean = false
+  // 页面隐藏或应用退后台时布局宽度仍在，但 Web 没有有效绘制表面，此时加载会得到错误的 viewport 与缩放。
+  private offScreen: boolean = false
+  private backgrounded: boolean = false
+  private repairLoad: boolean = false
+  private appContext?: common.ApplicationContext
+  private appStateCallback?: ApplicationStateChangeCallback
   private activeLink: string = ''
   private attachmentIssue?: AttachmentOpenIssue
 
-  aboutToDisappear(): void { this.attached = false }
+  aboutToAppear(): void {
+    const context = this.getUIContext().getHostContext()
+    if (!context) return
+    this.appContext = context.getApplicationContext()
+    this.appStateCallback = {
+      onApplicationForeground: () => {
+        this.backgrounded = false
+        this.resumeLoad()
+      },
+      onApplicationBackground: () => { this.backgrounded = true }
+    }
+    this.appContext.on('applicationStateChange', this.appStateCallback)
+  }
+
+  aboutToDisappear(): void {
+    this.attached = false
+    if (this.appContext && this.appStateCallback) this.appContext.off('applicationStateChange', this.appStateCallback)
+  }
 
   private openAttachment(url: string): void {
     const source = decodeURIComponent(url.substring(OPEN_ATTACHMENT_PREFIX.length).split('?')[0])
@@ -141,10 +165,18 @@ export struct OrgRenderer {
     return response
   }
 
+  private notVisible(): boolean {
+    return this.offScreen || this.backgrounded
+  }
+
+  private resumeLoad(): void {
+    if (this.pendingLoad || this.repairLoad) this.loadContent()
+  }
+
   private loadContent(): void {
     if (!this.attached) return
-    if (!this.laidOut) {
-      // 组件还没有宽度（例如所在页面被隐藏）。此时加载会按 0 宽度计算 viewport，恢复显示后页面缩放异常。
+    if (!this.laidOut || this.notVisible()) {
+      // 组件还没有宽度，或不在可见状态（页面隐藏、应用退后台）。此时加载会按错误宽度计算 viewport，恢复显示后页面缩放异常。
       this.pendingLoad = true
       return
     }
@@ -161,6 +193,7 @@ export struct OrgRenderer {
         '</body></html>',
         'text/html', 'UTF-8', 'https://localhost/')
       this.pendingLoad = false
+      this.repairLoad = false
     } catch (_) {
       this.failed = true
     }
@@ -191,7 +224,11 @@ export struct OrgRenderer {
           }
           return url !== 'about:blank' && url !== 'https://localhost/' && !url.startsWith('data:text/html')
         })
-        .onPageEnd(() => { this.onContentReady() })
+        .onPageEnd(() => {
+          // 加载完成时已不可见（例如加载刚开始就退后台）则缩放可能已错，恢复可见后重载一次自愈。
+          if (this.notVisible()) this.repairLoad = true
+          this.onContentReady()
+        })
         .onControllerAttached(() => {
           this.attached = true
           this.loadContent()
@@ -200,7 +237,13 @@ export struct OrgRenderer {
           const laidOut = Number(newValue.width) > 0
           if (laidOut === this.laidOut) return
           this.laidOut = laidOut
-          if (laidOut && this.pendingLoad) this.loadContent()
+          if (laidOut) this.resumeLoad()
+        })
+        .onVisibleAreaChange([0.0, 1.0], (_isVisible: boolean, ratio: number) => {
+          const offScreen = ratio <= 0
+          if (offScreen === this.offScreen) return
+          this.offScreen = offScreen
+          if (!offScreen) this.resumeLoad()
         })
     }
   }
