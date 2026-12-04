@@ -17,6 +17,10 @@ struct Health {
   @State private trends: MetricTrend[] = []
   /** 全量步数记录，步数详情与对照页数据源 */
   @State private stepRecords: MetricRecord[] = []
+  /** 详情默认插件的选中指标 */
+  @State private detailMetric: Metric = Metric.UricAcid
+  /** 选中指标的全量记录，详情默认插件数据源 */
+  @State private detailRecords: MetricRecord[] = []
   /** 已绑定测量设备，首页设备条数据源 */
   @State private devices: DeviceRecord[] = []
   @State private importing: boolean = false
@@ -60,16 +64,20 @@ struct Health {
     const request = ++this.historyRequest
     this.loading = true
     this.historyError = ''
+    // 处于详情页时同步刷新其全量记录，设备同步完成后详情随之更新
+    const detail = this.page === HealthPage.Metric ? this.detailMetric : undefined
     try {
       const health = await this.module()
       const records = await health.query({ perMetricLimit: 1 })
       const trends = await health.trends()
       const stepRecords = await health.query({ metric: Metric.Steps })
+      const detailRecords = detail === undefined ? [] : await health.query({ metric: detail })
       const devices = await health.devices()
       if (request === this.historyRequest) {
         this.records = records
         this.trends = trends
         this.stepRecords = stepRecords
+        if (detail !== undefined) { this.detailRecords = detailRecords }
         this.devices = devices
       }
     } catch (_) {
@@ -77,6 +85,13 @@ struct Health {
     } finally {
       if (request === this.historyRequest) { this.loading = false }
     }
+  }
+
+  /** 打开指标详情默认插件：切页后由 refresh 取该指标全量记录 */
+  private async openMetric(metric: Metric): Promise<void> {
+    this.detailMetric = metric
+    this.page = HealthPage.Metric
+    await this.refresh()
   }
 
   private async importSteps(): Promise<void> {
@@ -103,6 +118,8 @@ struct Health {
         trends: this.trends,
         stepRecords: this.stepRecords,
         devices: this.devices,
+        detailMetric: this.detailMetric,
+        detailRecords: this.detailRecords,
         importing: this.importing,
         notice: this.notice,
         historyError: this.historyError,
@@ -112,7 +129,8 @@ struct Health {
         onNavigate: (page: HealthPage) => { this.page = page },
         onBack: () => { this.onBackPress() },
         onImport: () => { this.importSteps() },
-        onRetry: () => { this.refresh() }
+        onRetry: () => { this.refresh() },
+        onOpenMetric: (metric: Metric) => { this.openMetric(metric) }
       })
     }.width('100%').height('100%')
   }

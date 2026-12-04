@@ -1,14 +1,15 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { DeviceRecord, Metric, MetricRecord, MetricTrend, SourceKind,
-  TrendDirection } from 'liblokiworkspace.so'
+import { DeviceRecord, Metric, MetricRecord, MetricTrend, TrendDirection } from 'liblokiworkspace.so'
 import { DeviceSection } from './DeviceSection'
 import { HealthButton } from './HealthButton'
 import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BAR, HEALTH_BORDER, HEALTH_DANGER,
   HEALTH_DISABLED, HEALTH_MUTED, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
+import { MetricDetailPlugin } from './details/MetricDetailPlugin'
+import { metricName, metricUnit, metricValue, recordTime,
+  sourceName as recordSourceName } from './details/MetricMeta'
 import { DeviceRunner } from './importers/device/DeviceRunner'
 import { DeviceSync } from './importers/device/DeviceSync'
-import { deviceTypeNameText } from './importers/device/DeviceAppearance'
 
 /** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
 const HEALTH_PINK: string = '#FF2D55'
@@ -16,6 +17,7 @@ const HEALTH_PINK: string = '#FF2D55'
 export enum HealthPage {
   Overview,
   Steps,
+  Metric,
   Compare,
   Devices,
   Huawei
@@ -31,6 +33,10 @@ export struct HealthScreen {
   @Prop stepRecords: MetricRecord[] = []
   /** 已绑定测量设备 */
   @Prop devices: DeviceRecord[] = []
+  /** 详情默认插件的选中指标，由 pages/Health.ets 注入 */
+  @Prop detailMetric: Metric = Metric.UricAcid
+  /** 选中指标的全量记录，详情默认插件数据源 */
+  @Prop detailRecords: MetricRecord[] = []
   @Prop importing: boolean = false
   @Prop notice: string = ''
   @Prop historyError: string = ''
@@ -42,6 +48,8 @@ export struct HealthScreen {
   onBack: () => void = () => {}
   onImport: () => void = () => {}
   onRetry: () => void = () => {}
+  /** 打开指标详情默认插件，由 pages/Health.ets 切页并取全量记录 */
+  onOpenMetric: (metric: Metric) => void = () => {}
   @State private search: string = ''
   @State private range: number = 30
   @State private showRecords: boolean = false
@@ -49,14 +57,8 @@ export struct HealthScreen {
   @State private compareDay: number = 6
 
   // ── 指标与记录的展示映射 ──────────────────────────────────
-
-  private metricName(metric: Metric): string {
-    if (metric === Metric.Steps) { return '步数' }
-    if (metric === Metric.SleepDuration) { return '睡眠时长' }
-    if (metric === Metric.BodyWeight) { return '体重' }
-    if (metric === Metric.BloodGlucose) { return '血糖' }
-    return '尿酸'
-  }
+  // 共享映射（名称、单位、数值、时间、来源）在 details/MetricMeta.ets，
+  // 首页与详情默认插件共用；这里只保留首页特有的图标映射。
 
   private metricIcon(metric: Metric): Resource {
     if (metric === Metric.Steps) { return $r('sys.symbol.steps') }
@@ -75,35 +77,8 @@ export struct HealthScreen {
     return '#AF52DE'                                          // systemPurple，尿酸
   }
 
-  private metricUnit(metric: Metric): string {
-    if (metric === Metric.Steps) { return '步' }
-    if (metric === Metric.SleepDuration) { return '分钟' }
-    if (metric === Metric.BodyWeight) { return 'kg' }
-    if (metric === Metric.BloodGlucose) { return 'mmol/L' }
-    return 'µmol/L'
-  }
-
-  /** 数值文案：体重、血糖保留一位小数，其余取整 */
-  private metricValue(record: MetricRecord): string {
-    if (record.metric === Metric.BodyWeight || record.metric === Metric.BloodGlucose) {
-      return record.value.toFixed(1)
-    }
-    return Math.round(record.value).toLocaleString()
-  }
-
-  /** 平台来源只显示日期，设备与手动来源到分钟；测量时刻缺失时用接收时间兜底 */
-  private recordTime(record: MetricRecord): string {
-    if (record.source.kind === SourceKind.HuaweiHealth) { return dayLabel(record.date) }
-    const date = new Date(record.measuredAtMs ?? record.receivedAtMs)
-    return (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
-      date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
-  }
-
   private sourceName(record: MetricRecord): string {
-    if (record.source.kind === SourceKind.HuaweiHealth) { return '华为运动健康' }
-    if (record.source.kind === SourceKind.Manual) { return '手动记录' }
-    return deviceTypeNameText(this.getUIContext().getHostContext(), record.source.deviceType) ??
-      '测量设备'
+    return recordSourceName(this.getUIContext().getHostContext(), record)
   }
 
   private trendOf(metric: Metric): TrendDirection | undefined {
@@ -130,19 +105,30 @@ export struct HealthScreen {
   /** 首页行排序：可判定趋势的行按时间倒序在前，记录不足的行在后 */
   private visibleRows(): MetricRecord[] {
     const keyword = this.search.trim()
-    const rows = this.records.filter(record => this.metricName(record.metric).includes(keyword))
+    const rows = this.records.filter(record => metricName(record.metric).includes(keyword))
     const trended = rows.filter(record => this.trendOf(record.metric) !== undefined)
     const lacking = rows.filter(record => this.trendOf(record.metric) === undefined)
     trended.sort((a, b) => this.rowTime(b) - this.rowTime(a))
     return trended.concat(lacking)
   }
 
+  /** 有详情入口的指标：步数走独立设计的步数页，Instant 粒度指标走默认插件；睡眠暂不接入 */
+  private hasDetail(metric: Metric): boolean {
+    return metric === Metric.Steps || metric === Metric.BodyWeight ||
+      metric === Metric.BloodGlucose || metric === Metric.UricAcid
+  }
+
+  private rowDetailText(metric: Metric): string {
+    if (metric === Metric.Steps) { return '，查看趋势' }
+    return this.hasDetail(metric) ? '，查看详情' : ''
+  }
+
   private rowAccessibility(record: MetricRecord): string {
     const trend = this.trendOf(record.metric)
     const trendText = trend === undefined ? '记录不足' : this.trendLabel(trend)
-    return this.metricName(record.metric) + '，' + this.metricValue(record) + ' ' +
-      this.metricUnit(record.metric) + '，' + this.sourceName(record) + ' ' + this.recordTime(record) +
-      '，' + trendText + (record.metric === Metric.Steps ? '，查看趋势' : '')
+    return metricName(record.metric) + '，' + metricValue(record) + ' ' +
+      metricUnit(record.metric) + '，' + this.sourceName(record) + ' ' + recordTime(record) +
+      '，' + trendText + this.rowDetailText(record.metric)
   }
 
   private openSteps(): void {
@@ -221,13 +207,13 @@ export struct HealthScreen {
             .accessibilityLevel('no')
         }.width(34).height(34).borderRadius(10).backgroundColor(this.metricColor(record.metric))
         Column({ space: 3 }) {
-          Text(this.metricName(record.metric)).fontSize(14).fontWeight(FontWeight.Medium)
+          Text(metricName(record.metric)).fontSize(14).fontWeight(FontWeight.Medium)
             .fontColor(HEALTH_TEXT).maxLines(1)
           Row({ space: 6 }) {
             Text(this.sourceName(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
               .padding({ left: 6, right: 6, top: 2, bottom: 2 })
               .borderRadius(6).backgroundColor(HEALTH_SHADE)
-            Text(this.recordTime(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
+            Text(recordTime(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Column({ space: 4 }) {
@@ -241,12 +227,12 @@ export struct HealthScreen {
               .accessibilityText(this.trendLabel(this.trendOf(record.metric) as TrendDirection))
           }
           Row({ space: 3 }) {
-            Text(this.metricValue(record)).fontSize(22).minFontSize(14).maxFontSize(22)
+            Text(metricValue(record)).fontSize(22).minFontSize(14).maxFontSize(22)
               .maxLines(1).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-            Text(this.metricUnit(record.metric)).fontSize(11).fontColor(HEALTH_MUTED)
+            Text(metricUnit(record.metric)).fontSize(11).fontColor(HEALTH_MUTED)
           }.alignItems(VerticalAlign.Bottom)
         }.alignItems(HorizontalAlign.End)
-        if (record.metric === Metric.Steps) {
+        if (this.hasDetail(record.metric)) {
           SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([HEALTH_DISABLED])
             .accessibilityLevel('no')
         }
@@ -255,7 +241,12 @@ export struct HealthScreen {
       .backgroundColor(Color.Transparent)
       .accessibilityText(this.rowAccessibility(record))
       .onClick(() => {
-        if (record.metric === Metric.Steps) { this.openSteps() }
+        if (record.metric === Metric.Steps) {
+          this.openSteps()
+        } else if (this.hasDetail(record.metric)) {
+          // Instant 粒度指标（体重/血糖/尿酸）进详情默认插件，睡眠暂不给入口
+          this.onOpenMetric(record.metric)
+        }
       })
   }
 
@@ -510,6 +501,15 @@ export struct HealthScreen {
     }.width('100%')
   }
 
+  /** 指标详情默认插件页：体重、血糖、尿酸等无独立设计详情的指标 */
+  @Builder
+  private metricDetail() {
+    Column({ space: 14 }) {
+      this.backHeader(metricName(this.detailMetric))
+      MetricDetailPlugin({ metric: this.detailMetric, records: this.detailRecords })
+    }.width('100%')
+  }
+
   build() {
     Scroll() {
       Column() {
@@ -519,6 +519,8 @@ export struct HealthScreen {
           this.huawei()
         } else if (this.page === HealthPage.Steps) {
           this.steps()
+        } else if (this.page === HealthPage.Metric) {
+          this.metricDetail()
         } else if (this.page === HealthPage.Devices) {
           this.devicePage()
         } else {

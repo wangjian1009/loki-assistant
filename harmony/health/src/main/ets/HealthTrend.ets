@@ -1,4 +1,6 @@
 import { dayLabel, StepDay } from './HealthSteps'
+import { MetricStatus } from './details/MetricMeta'
+import { ChartColumn } from './details/MetricPeriod'
 
 // 配色对齐 Apple「健康」与 iOS 浅色系统色板：
 // 页面底 systemGroupedBackground，卡片白底无边框，交互元素 systemBlue。
@@ -22,6 +24,24 @@ export const HEALTH_SHADE: string = '#E5E5EA'
 export const HEALTH_DISABLED: string = '#C7C7CC'
 // 错误与失败提示 systemRed
 export const HEALTH_DANGER: string = '#FF3B30'
+// 状态色系独立于强调色：绿色只表示动作与品牌，不表示「正常」，
+// 阈值判断（偏高／正常／偏低）专用以下三色（docs 视觉规范）
+export const HEALTH_HIGH: string = '#FF3B30'   // systemRed 偏高
+export const HEALTH_NORMAL: string = '#00C7BE' // systemTeal 正常
+export const HEALTH_LOW: string = '#FF9500'    // systemOrange 偏低
+
+/** 状态色；无阈值（undefined）时退到次文字色 */
+export function healthStatusColor(status: MetricStatus | undefined): string {
+  if (status === MetricStatus.High) { return HEALTH_HIGH }
+  if (status === MetricStatus.Low) { return HEALTH_LOW }
+  if (status === MetricStatus.Normal) { return HEALTH_NORMAL }
+  return HEALTH_MUTED
+}
+
+/** 状态标签浅底：状态色约 10% 透明度；ArkUI 八位十六进制为 #AARRGGBB，透明度位在前 */
+export function healthStatusFill(status: MetricStatus | undefined): string {
+  return '#1A' + healthStatusColor(status).slice(1)
+}
 
 @Component
 export struct DailyBars {
@@ -90,5 +110,59 @@ export struct DailyBars {
         .linearGradient({ angle: 0, colors: this.barColors(index) })
         .accessibilityLevel('no')
     }
+  }
+}
+
+/**
+ * 状态散点图：y 轴从 0 起，刻度由调用方用 columnScale 取整；
+ * 点色按列状态着色，无阈值时用次文字色；选中列以浅底高亮并回调。
+ */
+@Component
+export struct PointChart {
+  @Prop columns: ChartColumn[] = []
+  @Prop maximum: number = 1
+  @Prop graphHeight: number = 132
+  @Prop selected: number = -1
+  onSelect?: (index: number) => void
+
+  /** 列多时缩小点径，保证点不重叠 */
+  private pointSize(): number {
+    return this.columns.length > 16 ? 5 : 7
+  }
+
+  /** 点中心离底线的高度，按值占刻度的比例定位 */
+  private pointBottom(value: number): number {
+    return 2 + value / this.maximum * (this.graphHeight - 12)
+  }
+
+  private label(column: ChartColumn): string {
+    const value = column.value === null ? '无记录' : column.value.toString()
+    return column.label + '，' + value
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Divider().color(HEALTH_BORDER).strokeWidth(1).width('100%')
+      Row({ space: 2 }) {
+        ForEach(this.columns, (column: ChartColumn, index: number) => {
+          Button({ type: ButtonType.Normal }) {
+            Stack({ alignContent: Alignment.Bottom }) {
+              if (this.selected === index) {
+                Column().width('100%').height('100%').borderRadius(4)
+                  .backgroundColor(HEALTH_SHADE).accessibilityLevel('no')
+              }
+              if (column.value !== null) {
+                Circle().width(this.pointSize()).height(this.pointSize())
+                  .fill(healthStatusColor(column.status))
+                  .margin({ bottom: this.pointBottom(column.value) })
+                  .accessibilityLevel('no')
+              }
+            }.width('100%').height('100%')
+          }.layoutWeight(1).height('100%').padding(0).backgroundColor(Color.Transparent)
+            .accessibilityText(this.label(column))
+            .onClick(() => { this.onSelect?.(index) })
+        }, (column: ChartColumn) => column.key + '|' + column.value)
+      }.width('100%').height('100%')
+    }.width('100%').height(this.graphHeight)
   }
 }
