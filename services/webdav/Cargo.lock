@@ -1705,27 +1705,16 @@ dependencies = [
  "dav-server",
  "futures-util",
  "getrandom 0.4.3",
- "iroh",
- "loki-webdav-protocol",
- "notify",
- "tempfile",
- "tokio",
- "xmltree",
-]
-
-[[package]]
-name = "loki-webdav-protocol"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cap-std",
  "hex",
  "hmac",
  "iroh",
+ "notify",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "xmltree",
 ]
 
 [[package]]

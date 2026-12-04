@@ -2708,6 +2708,8 @@ dependencies = [
  "chrono",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
+ "hmac",
  "image",
  "iroh",
  "iroh-relay",
@@ -2717,7 +2719,6 @@ dependencies = [
  "log",
  "loki-mobile-network",
  "loki-services-macros",
- "loki-webdav-protocol",
  "md-5",
  "notify",
  "percent-encoding",
@@ -2758,21 +2759,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "loki-webdav-protocol"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cap-std",
- "hex",
- "hmac",
- "iroh",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
 ]
 
 [[package]]

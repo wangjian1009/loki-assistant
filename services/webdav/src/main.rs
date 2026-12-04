@@ -1,4 +1,5 @@
 mod locks;
+mod protocol;
 mod storage;
 
 use std::{
@@ -31,11 +32,11 @@ use iroh::{
     endpoint::{Connection, SendStream},
 };
 use locks::Locks;
-use loki_webdav_protocol::{
+use notify::{RecursiveMode, Watcher};
+use protocol::{
     ALPN, Announcement, ConnectionInfo, Directory, DirectoryChanged, Node, Request, Response,
     SERVICE_TYPE, controller_key, endpoint, open_dir, read_frame, valid_name, write_frame,
 };
-use notify::{RecursiveMode, Watcher};
 use storage::{Staged, Storage};
 use tokio::{
     net::TcpListener,

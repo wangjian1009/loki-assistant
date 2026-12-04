@@ -1,8 +1,8 @@
 use std::{collections::BTreeSet, fs, io, path::Path, sync::Arc, time::Duration};
 
+use super::protocol::{Entry, Inventory, digest, inventory, open_dir, valid_path};
 use anyhow::{Context, Result, bail, ensure};
 use cap_std::fs::{Dir, OpenOptions};
-use loki_webdav_protocol::{Entry, Inventory, digest, inventory, open_dir, valid_path};
 use notify::{RecursiveMode, Watcher};
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Method, Response, StatusCode, Url, header};

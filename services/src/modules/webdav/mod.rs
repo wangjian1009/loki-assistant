@@ -1,4 +1,5 @@
 mod config;
+mod protocol;
 mod registration;
 mod status;
 mod sync;
@@ -17,7 +18,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::Router;
-use loki_webdav_protocol::{Client, Directory};
+use protocol::{Client, Directory};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{

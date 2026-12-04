@@ -9,7 +9,7 @@ Loki WebDAV 是独立 Rust 节点。节点在部署主机上生成和保存身�
 * 代码目录与技术选型
 
 - ~services/webdav/~ 是独立 Cargo 工作区，输出 ~loki-webdav~ 。 ~axum~ 和 ~tokio~ 承载 HTTP 与 iroh， ~dav-server~ 处理 WebDAV， ~cap-std~ 限制文件访问，SHA-256 生成文件 ~ETag~ ， ~notify~ 监听导出目录的磁盘变化。
-- ~library/webdav-protocol/~ 定义 iroh ALPN ~loki-assistant/webdav/2~ 、上线声明、目录变更通知和配置下发。
+- iroh ALPN ~loki-assistant/webdav/2~ 、上线声明、目录变更通知和配置下发在 ~services/webdav/src/protocol.rs~ 与 ~services/src/modules/webdav/protocol.rs~ 各存一份，两份逐字节相同。 ~protocol_conformance~ 测试在两侧固定同一组期望值，任一侧单独改动编码或判定规则都会挂掉该侧测试。
 - ~services/src/modules/webdav/~ 登记已认证的节点并维护 iroh 控制连接。同步任务为每个目录保存上次成功同步的内容指纹。
 - ~services/webdav/deploy/~ 提供 Linux 用户级 systemd unit 和安装脚本。WebDAV 节点的构建、运行和配置操作见使用说明。 [[file:../services/webdav/README.org][WebDAV 使用说明]]
 

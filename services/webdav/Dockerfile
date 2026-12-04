@@ -1,7 +1,6 @@
 ARG RUST_IMAGE=rust:1.92.0-bullseye
 FROM ${RUST_IMAGE} AS builder
 WORKDIR /workspace
-COPY library/webdav-protocol library/webdav-protocol
 COPY services/webdav/Cargo.toml services/webdav/Cargo.lock services/webdav/
 COPY services/webdav/src services/webdav/src
 RUN cargo build --release --locked --manifest-path services/webdav/Cargo.toml

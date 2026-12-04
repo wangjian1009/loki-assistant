@@ -5,6 +5,7 @@ use std::{
     time::SystemTime,
 };
 
+use crate::protocol::{digest, valid_path};
 use bytes::{Buf, Bytes};
 use cap_std::fs::{Dir, OpenOptions as FileOptions};
 use dav_server::{
@@ -14,7 +15,6 @@ use dav_server::{
         OpenOptions, ReadDirMeta,
     },
 };
-use loki_webdav_protocol::{digest, valid_path};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::mpsc,

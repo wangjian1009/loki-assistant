@@ -1,6 +1,6 @@
 use super::*;
+use crate::protocol::Client;
 use axum::body::to_bytes;
-use loki_webdav_protocol::Client;
 
 fn fixture(directory: &Path) -> Arc<Server> {
     Arc::new(Server::new(

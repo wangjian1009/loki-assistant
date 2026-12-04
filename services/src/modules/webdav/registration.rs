@@ -5,14 +5,14 @@ use std::{
     time::Duration,
 };
 
+use super::protocol::{
+    Announcement, DirectoryChanged, Node, Response, controller_key, endpoint, read_frame,
+    valid_name, write_frame,
+};
 use anyhow::{Context, Result};
 use iroh::{
     Endpoint, EndpointId, RelayUrl,
     endpoint::{Connection, Incoming},
-};
-use loki_webdav_protocol::{
-    Announcement, DirectoryChanged, Node, Response, controller_key, endpoint, read_frame,
-    valid_name, write_frame,
 };
 use serde_json::json;
 use tokio::{

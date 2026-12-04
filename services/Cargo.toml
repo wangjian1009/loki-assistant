@@ -19,6 +19,8 @@ cbc = { version = "0.1", features = ["alloc"] }
 cap-std = "4"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
+hex = "0.4"
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 lexpr = "0.2"
 linkme = "0.3"
@@ -26,7 +28,6 @@ libc = "0.2"
 log = { version = "0.4", features = ["std"] }
 md-5 = "0.10"
 loki-services-macros = { path = "macros" }
-loki-webdav-protocol = { path = "../library/webdav-protocol" }
 notify = "8"
 percent-encoding = "2"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }

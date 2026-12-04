@@ -324,13 +324,13 @@ async fn missing_local_directory_alerts_cover_failed_edits_and_saved_paths() {
 
 #[tokio::test]
 async fn remote_events_trigger_download_and_local_changes_upload() {
+    use super::protocol::digest;
     use axum::{
         extract::State,
         http::header,
         response::{IntoResponse, Response},
         routing::any,
     };
-    use loki_webdav_protocol::digest;
     use tokio::sync::{Mutex, broadcast, mpsc};
 
     type Upload = (Option<String>, Vec<u8>);
@@ -467,15 +467,15 @@ async fn remote_events_trigger_download_and_local_changes_upload() {
 
 #[tokio::test]
 async fn online_nodes_register_reconnect_clear_conflicts_and_switch() {
+    use super::protocol::{
+        ALPN, Announcement, ConnectionInfo, Directory, Node, Request, Response, SERVICE_TYPE,
+        controller_key, endpoint, read_frame, write_frame,
+    };
     use iroh::{
         EndpointAddr, RelayUrl, SecretKey,
         endpoint::{Connection, SendStream},
     };
     use iroh_relay::server::{RelayConfig, Server, ServerConfig};
-    use loki_webdav_protocol::{
-        ALPN, Announcement, ConnectionInfo, Directory, Node, Request, Response, SERVICE_TYPE,
-        controller_key, endpoint, read_frame, write_frame,
-    };
 
     async fn wait_for(mut check: impl AsyncFnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(12), async {

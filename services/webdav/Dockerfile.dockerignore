@@ -1,9 +1,4 @@
 **
-!library/
-!library/webdav-protocol/
-!library/webdav-protocol/Cargo.toml
-!library/webdav-protocol/src/
-!library/webdav-protocol/src/**
 !services/
 !services/webdav/
 !services/webdav/Cargo.toml

@@ -15,9 +15,13 @@ cap-std = "4"
 dav-server = { version = "0.12", default-features = false, features = ["memfs"] }
 futures-util = "0.3"
 getrandom = "0.4"
+hex = "0.4"
+hmac = "0.12"
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
-loki-webdav-protocol = { path = "../../library/webdav-protocol" }
 notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 xmltree = "0.12"
