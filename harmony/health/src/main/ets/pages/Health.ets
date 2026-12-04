@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit'
 import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend } from 'liblokiworkspace.so'
 import { HealthPage, HealthScreen } from '../HealthScreen'
+import { DeviceRunner } from '../importers/device/DeviceRunner'
 import { HuaweiSteps } from '../importers/huawei/HuaweiSteps'
 
 export interface HealthHost {
@@ -16,7 +17,6 @@ struct Health {
   @State private trends: MetricTrend[] = []
   /** 全量步数记录，步数详情与对照页数据源 */
   @State private stepRecords: MetricRecord[] = []
-  @State private pending: number = 0
   /** 已绑定测量设备，首页设备条数据源 */
   @State private devices: DeviceRecord[] = []
   @State private importing: boolean = false
@@ -25,18 +25,24 @@ struct Health {
   @State private loading: boolean = true
   @State private page: HealthPage = HealthPage.Overview
   private historyRequest: number = 0
+  /** 页面级同步控制器：首页设备区与设备页共用，切页不中断同步 */
+  private runner: DeviceRunner = new DeviceRunner({
+    openHealth: () => this.module(),
+    context: () => this.context(),
+    onDeviceChange: () => { this.refresh() }
+  })
 
   onPageShow(): void {
     this.refresh()
   }
 
+  aboutToDisappear(): void {
+    this.runner.dispose()
+  }
+
   onBackPress(): boolean {
     if (this.page === HealthPage.Overview) { return false }
-    if (this.page === HealthPage.Authorization || this.page === HealthPage.Devices) {
-      this.page = HealthPage.Sources
-    } else {
-      this.page = HealthPage.Overview
-    }
+    this.page = HealthPage.Overview
     return true
   }
 
@@ -59,13 +65,11 @@ struct Health {
       const records = await health.query({ perMetricLimit: 1 })
       const trends = await health.trends()
       const stepRecords = await health.query({ metric: Metric.Steps })
-      const pending = await health.pendingCount()
       const devices = await health.devices()
       if (request === this.historyRequest) {
         this.records = records
         this.trends = trends
         this.stepRecords = stepRecords
-        this.pending = pending
         this.devices = devices
       }
     } catch (_) {
@@ -98,18 +102,17 @@ struct Health {
         records: this.records,
         trends: this.trends,
         stepRecords: this.stepRecords,
-        pending: this.pending,
         devices: this.devices,
         importing: this.importing,
         notice: this.notice,
         historyError: this.historyError,
         loading: this.loading,
         page: this.page,
+        runner: this.runner,
         onNavigate: (page: HealthPage) => { this.page = page },
         onBack: () => { this.onBackPress() },
         onImport: () => { this.importSteps() },
-        onRetry: () => { this.refresh() },
-        openHealth: () => this.module()
+        onRetry: () => { this.refresh() }
       })
     }.width('100%').height('100%')
   }

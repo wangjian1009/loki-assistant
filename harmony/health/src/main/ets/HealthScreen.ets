@@ -1,30 +1,24 @@
-import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend, SourceKind,
+import { SymbolGlyphModifier } from '@kit.ArkUI'
+import { DeviceRecord, Metric, MetricRecord, MetricTrend, SourceKind,
   TrendDirection } from 'liblokiworkspace.so'
+import { DeviceSection } from './DeviceSection'
 import { HealthButton } from './HealthButton'
 import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BAR, HEALTH_BORDER, HEALTH_DANGER,
-  HEALTH_DISABLED, HEALTH_FILL, HEALTH_MUTED, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
+  HEALTH_DISABLED, HEALTH_MUTED, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
+import { DeviceRunner } from './importers/device/DeviceRunner'
 import { DeviceSync } from './importers/device/DeviceSync'
-import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './importers/device/DeviceAppearance'
+import { deviceTypeNameText } from './importers/device/DeviceAppearance'
 
 /** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
 const HEALTH_PINK: string = '#FF2D55'
 
 export enum HealthPage {
   Overview,
-  Sources,
-  Authorization,
   Steps,
   Compare,
-  Devices
-}
-
-/** 设备条上的上次同步时间文案 */
-function chipSyncLabel(lastSyncMs: number): string {
-  if (lastSyncMs === 0) { return '尚未同步' }
-  const date = new Date(lastSyncMs)
-  return '同步于 ' + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
-    date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
+  Devices,
+  Huawei
 }
 
 @Component
@@ -35,7 +29,6 @@ export struct HealthScreen {
   @Prop trends: MetricTrend[] = []
   /** 全量步数记录 */
   @Prop stepRecords: MetricRecord[] = []
-  @Prop pending: number = 0
   /** 已绑定测量设备 */
   @Prop devices: DeviceRecord[] = []
   @Prop importing: boolean = false
@@ -43,21 +36,17 @@ export struct HealthScreen {
   @Prop historyError: string = ''
   @Prop loading: boolean = false
   @Prop page: HealthPage = HealthPage.Overview
+  /** 页面级同步控制器，由 pages/Health.ets 注入，首页设备区与设备页共用 */
+  runner: DeviceRunner | null = null
   onNavigate: (page: HealthPage) => void = () => {}
   onBack: () => void = () => {}
   onImport: () => void = () => {}
   onRetry: () => void = () => {}
-  /** 本机健康数据入口，供测量设备同步使用 */
-  openHealth: () => Promise<NativeHealth> = async () => {
-    throw new Error('无法连接健康数据')
-  }
   @State private search: string = ''
   @State private range: number = 30
   @State private showRecords: boolean = false
   @State private selectedDay: number = -1
   @State private compareDay: number = 6
-  /** 点击首页设备条后，进入设备页要自动同步的设备 */
-  @State private autoDevice: DeviceRecord | null = null
 
   // ── 指标与记录的展示映射 ──────────────────────────────────
 
@@ -165,18 +154,29 @@ export struct HealthScreen {
 
   // ── 首页 ─────────────────────────────────────────────────
 
+  /** 页头「…」菜单项图标 */
+  private menuIcon(icon: Resource): SymbolGlyphModifier {
+    return new SymbolGlyphModifier(icon).fontSize(18).fontColor([HEALTH_TEXT])
+  }
+
   @Builder
-  private headerAction(label: string, icon: Resource, selected: boolean, action: () => void) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 5 }) {
-        SymbolGlyph(icon).fontSize(16).fontColor([HEALTH_ACCENT])
-          .accessibilityLevel('no')
-        Text(label).fontSize(15).fontWeight(FontWeight.Medium).maxLines(1)
-          .fontColor(HEALTH_ACCENT)
+  private headerMenu() {
+    Menu() {
+      if (this.stepRecords.length > 0) {
+        MenuItem({ content: '对照查看', symbolStartIcon: this.menuIcon($r('sys.symbol.histogram')) })
+          .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
+          .onClick(() => {
+            this.compareDay = 6
+            this.onNavigate(HealthPage.Compare)
+          })
       }
-    }.height(44).padding({ left: 10, right: 10 }).borderRadius(10)
-      .backgroundColor(selected ? HEALTH_FILL : Color.Transparent)
-      .accessibilityText(label).onClick(action)
+      MenuItem({ content: '设备', symbolStartIcon: this.menuIcon($r('sys.symbol.bluetooth')) })
+        .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
+        .onClick(() => { this.onNavigate(HealthPage.Devices) })
+      MenuItem({ content: '运动健康', symbolStartIcon: this.menuIcon($r('sys.symbol.steps')) })
+        .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
+        .onClick(() => { this.onNavigate(HealthPage.Huawei) })
+    }.backgroundColor(Color.White).radius(14)
   }
 
   @Builder
@@ -184,16 +184,12 @@ export struct HealthScreen {
     Row({ space: 8 }) {
       Text('健康概览').fontSize(34).minFontSize(20).maxFontSize(34).maxLines(1)
         .fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
-      if (this.records.length > 0) {
-        this.headerAction('数据来源', $r('sys.symbol.slider_horizontal_2'), false,
-          () => { this.onNavigate(HealthPage.Sources) })
-      }
-      if (this.stepRecords.length > 0) {
-        this.headerAction('对照查看', $r('sys.symbol.histogram'), true, () => {
-          this.compareDay = 6
-          this.onNavigate(HealthPage.Compare)
-        })
-      }
+      Button({ type: ButtonType.Normal }) {
+        SymbolGlyph($r('sys.symbol.more')).fontSize(21).fontColor([HEALTH_ACCENT])
+          .accessibilityLevel('no')
+      }.width(44).height(44).padding(0).borderRadius(12).backgroundColor(Color.Transparent)
+        .accessibilityText('更多')
+        .bindMenu(this.headerMenu(), { placement: Placement.BottomRight })
     }.width('100%').height(52)
   }
 
@@ -214,47 +210,6 @@ export struct HealthScreen {
       }
     }.width('100%').height(40).padding({ left: 12, right: 4 }).borderRadius(10)
       .backgroundColor(HEALTH_SHADE)
-  }
-
-  @Builder
-  private deviceChips() {
-    Scroll() {
-      Row({ space: 8 }) {
-        ForEach(this.devices, (device: DeviceRecord) => {
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 6 }) {
-              if (deviceTypeIcon(device.deviceType) !== null) {
-                Image(deviceTypeIcon(device.deviceType) as Resource)
-                  .width(16).height(16).borderRadius(5).accessibilityLevel('no')
-              }
-              Column({ space: 1 }) {
-                Text(deviceTypeName(device.deviceType) ?? device.name)
-                  .fontSize(13).fontWeight(FontWeight.Medium)
-                  .fontColor(HEALTH_TEXT).maxLines(1)
-                Text(chipSyncLabel(device.lastSyncMs)).fontSize(10).fontColor(HEALTH_MUTED).maxLines(1)
-              }.alignItems(HorizontalAlign.Start)
-            }
-          }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor(Color.White).borderRadius(10)
-            .accessibilityText((deviceTypeNameText(this.getUIContext().getHostContext(),
-              device.deviceType) ?? device.name) + '，' +
-              chipSyncLabel(device.lastSyncMs) + '，点按同步')
-            .onClick(() => {
-              this.autoDevice = device
-              this.onNavigate(HealthPage.Devices)
-            })
-        }, (device: DeviceRecord) => device.deviceId + '|' + device.lastSyncMs)
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 5 }) {
-            SymbolGlyph($r('sys.symbol.plus')).fontSize(13).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
-            Text('添加设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT).maxLines(1)
-          }
-        }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor(Color.White).borderRadius(10)
-          .accessibilityText('添加设备').onClick(() => { this.onNavigate(HealthPage.Devices) })
-      }
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-      .width('100%').align(Alignment.Start)
   }
 
   @Builder
@@ -321,8 +276,6 @@ export struct HealthScreen {
           this.emptyState(this.historyError, $r('sys.symbol.exclamationmark_circle'), '', HEALTH_DANGER)
           Row({ space: 8 }) {
             HealthButton({ label: '重试', primary: true, action: () => { this.onRetry() } })
-            HealthButton({ label: '数据来源', active: false,
-              action: () => { this.onNavigate(HealthPage.Sources) } })
           }
         }.width('100%')
       } else if (this.records.length === 0) {
@@ -330,10 +283,9 @@ export struct HealthScreen {
           this.emptyState('暂无健康记录', $r('sys.symbol.heart'),
             '连接数据来源后，各指标的最新值与趋势会显示在这里。', HEALTH_PINK)
           this.sourceRow('华为运动健康', '导入每日步数', $r('sys.symbol.steps'), '连接', true, () => {
-            this.onNavigate(HealthPage.Authorization)
+            this.onNavigate(HealthPage.Huawei)
           })
           this.sourceRow('蓝牙测量设备', '绑定设备并读取历史记录', $r('sys.symbol.bluetooth'), '添加', true, () => {
-            this.autoDevice = null
             this.onNavigate(HealthPage.Devices)
           })
         }.width('100%')
@@ -345,7 +297,8 @@ export struct HealthScreen {
       } else {
         if (this.devices.length > 0) {
           this.sectionHead('测量设备', '点按同步')
-          this.deviceChips()
+          DeviceSection({ devices: this.devices, runner: this.runner,
+            onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
         }
         this.sectionHead('健康指标', '各指标最新值')
         this.metricCards()
@@ -399,10 +352,7 @@ export struct HealthScreen {
       Button({ type: ButtonType.Normal }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([HEALTH_ACCENT])
       }.width(44).height(44).padding(0).borderRadius(14).backgroundColor(Color.Transparent)
-        .accessibilityText('返回').onClick(() => {
-          this.autoDevice = null
-          this.onBack()
-        })
+        .accessibilityText('返回').onClick(() => { this.onBack() })
       Text(title).fontSize(34).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
     }.width('100%').height(52).margin({ bottom: 4 })
   }
@@ -430,56 +380,36 @@ export struct HealthScreen {
       .accessibilityText(title + '，' + detail + '，' + actionLabel).onClick(action)
   }
 
+  /** 运动健康页：未连接时说明读取范围并授权，已连接时显示导入状态并触发导入。 */
   @Builder
-  private dataSources() {
-    Column({ space: 20 }) {
-      this.backHeader('数据来源')
-      Column({ space: 8 }) {
-        Text('平台导入').width('100%').fontSize(14).fontColor(HEALTH_MUTED).fontWeight(FontWeight.Medium)
-        this.sourceRow('华为运动健康', '导入每日步数', $r('sys.symbol.cloud'),
-          this.importing ? '导入中…' : (this.stepRecords.length > 0 ? '导入' : '连接'), !this.importing, () => {
-            if (this.stepRecords.length > 0) {
-              this.onImport()
-            } else {
-              this.onNavigate(HealthPage.Authorization)
-            }
-          })
-        if (this.notice.length > 0) {
-          Text(this.notice).fontSize(13).fontColor(HEALTH_MUTED).width('100%')
-        }
-        if (this.pending > 0) {
-          Text(this.pending.toString() + ' 条记录待同步').width('100%').fontSize(13).fontColor(HEALTH_MUTED)
-        }
-      }.width('100%')
-      Column({ space: 8 }) {
-        Text('测量设备').width('100%').fontSize(14).fontColor(HEALTH_MUTED).fontWeight(FontWeight.Medium)
-        this.sourceRow('蓝牙测量设备',
-          this.devices.length > 0 ? '已绑定 ' + this.devices.length.toString() + ' 台' : '绑定设备并读取历史记录',
-          $r('sys.symbol.bluetooth'), this.devices.length > 0 ? '管理' : '添加', true, () => {
-            this.autoDevice = null
-            this.onNavigate(HealthPage.Devices)
-          })
-      }.width('100%')
-    }.width('100%')
-  }
-
-  @Builder
-  private authorize() {
+  private huawei() {
     Column({ space: 16 }) {
-      this.backHeader('华为运动健康')
-      Column({ space: 10 }) {
-        Text('读取范围').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-        Text('读取最近 30 天的每日步数，用于健康概览和趋势，并保存在手机上。')
-          .fontSize(14).fontColor(HEALTH_MUTED).lineHeight(22)
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(10)
-        .backgroundColor(Color.White)
-      Row() {
-        Blank()
-        HealthButton({ label: '继续授权', primary: true, disabled: this.importing, action: () => {
-          this.onNavigate(HealthPage.Sources)
-          this.onImport()
-        } })
-      }.width('100%')
+      this.backHeader('运动健康')
+      if (this.stepRecords.length > 0) {
+        Column({ space: 10 }) {
+          Text('导入状态').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+          Text(this.notice.length > 0 ? this.notice : '从华为运动健康导入最近 30 天的每日步数，保存在手机上。')
+            .fontSize(14).fontColor(HEALTH_MUTED).lineHeight(22)
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(10)
+          .backgroundColor(Color.White)
+        Row() {
+          Blank()
+          HealthButton({ label: this.importing ? '导入中…' : '立即导入', primary: true,
+            disabled: this.importing, action: () => { this.onImport() } })
+        }.width('100%')
+      } else {
+        Column({ space: 10 }) {
+          Text('读取范围').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+          Text('读取最近 30 天的每日步数，用于健康概览和趋势，并保存在手机上。')
+            .fontSize(14).fontColor(HEALTH_MUTED).lineHeight(22)
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(10)
+          .backgroundColor(Color.White)
+        Row() {
+          Blank()
+          HealthButton({ label: '继续授权', primary: true, disabled: this.importing,
+            action: () => { this.onImport() } })
+        }.width('100%')
+      }
     }.width('100%')
   }
 
@@ -576,7 +506,7 @@ export struct HealthScreen {
   private devicePage() {
     Column({ space: 14 }) {
       this.backHeader('测量设备')
-      DeviceSync({ openHealth: this.openHealth, autoDevice: this.autoDevice, onDeviceChange: this.onRetry })
+      DeviceSync({ runner: this.runner })
     }.width('100%')
   }
 
@@ -585,10 +515,8 @@ export struct HealthScreen {
       Column() {
         if (this.page === HealthPage.Overview) {
           this.overview()
-        } else if (this.page === HealthPage.Sources) {
-          this.dataSources()
-        } else if (this.page === HealthPage.Authorization) {
-          this.authorize()
+        } else if (this.page === HealthPage.Huawei) {
+          this.huawei()
         } else if (this.page === HealthPage.Steps) {
           this.steps()
         } else if (this.page === HealthPage.Devices) {
