@@ -20,7 +20,7 @@ use super::{
     routes,
     service::{
         CommandFuture, CommandOutput, CommandRunner, PasswordEnvironment, PasswordError,
-        PasswordService, ProcessCommandRunner, store_path,
+        PasswordService, ProcessCommandRunner, SYNC_UPLOAD_LIMIT, store_path,
     },
 };
 
@@ -579,13 +579,16 @@ async fn registers_discovery_and_routes_without_password_configuration() {
         let body: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert_eq!(body["apis"].as_array().unwrap().len(), 2);
-        assert!(
-            body["apis"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|api| api["method"] == "GET")
+        let apis = body["apis"].as_array().unwrap();
+        assert_eq!(apis.len(), 6);
+        // 两条本机只读查询保持 local；四条同步/导出接口对已绑定设备开放。
+        assert_eq!(
+            apis.iter().filter(|api| api["access"] == "local").count(),
+            2
+        );
+        assert_eq!(
+            apis.iter().filter(|api| api["access"] == "paired").count(),
+            4
         );
         let entry = body["apis"]
             .as_array()
@@ -600,4 +603,301 @@ async fn registers_discovery_and_routes_without_password_configuration() {
     let (status, body) = request(app, "GET", "/password/entries").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["code"], "password-not-configured");
+}
+
+#[tokio::test]
+async fn syncs_ciphertext_with_conditional_writes_and_rejects_internal_prefixes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let fixture = Fixture::new();
+    fixture.entry("example.com/alice.gpg");
+    fixture.entry("loki-assistant/network/identity.gpg");
+    fixture.entry("loki-assistant/WEBDAV/directories/notes.gpg");
+    fixture.entry(".hidden/secret.gpg");
+    std::fs::write(fixture.0.join(".gpg-id"), "recipient@example.org\n").unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let service = configured(&fixture, Arc::clone(&runner));
+
+    // 清单包含普通条目与收件人文件，排除内部前缀（含大小写变体）和隐藏目录。
+    let manifest = service.sync_manifest().await.unwrap();
+    assert_eq!(manifest.recipients, ["recipient@example.org"]);
+    assert!(manifest.generated_at > 0);
+    let paths: Vec<&str> = manifest
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, [".gpg-id", "example.com/alice.gpg"]);
+    let data = std::fs::read(fixture.0.join("example.com/alice.gpg")).unwrap();
+    assert_eq!(manifest.files[1].size, data.len() as u64);
+    assert_eq!(manifest.files[1].sha256.len(), 64);
+
+    // 下载返回 base64 密文与摘要；内部前缀按不存在处理。
+    let file = service.sync_read("example.com/alice.gpg").await.unwrap();
+    assert_eq!(STANDARD.decode(&file.data_base64).unwrap(), data);
+    assert_eq!(file.sha256, manifest.files[1].sha256);
+    for internal in [
+        "loki-assistant/network/identity.gpg",
+        "loki-assistant/WEBDAV/directories/notes.gpg",
+    ] {
+        assert!(
+            matches!(
+                service.sync_read(internal).await,
+                Err(PasswordError::EntryNotFound)
+            ),
+            "{internal}"
+        );
+    }
+
+    // 条件新建成功后，重复新建或按错误摘要覆盖都冲突；正确摘要可覆盖。
+    let created = service
+        .sync_write("mobile/new.gpg", b"cipher-new", true, None)
+        .await
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(created.size, 10);
+    assert_eq!(
+        std::fs::read(fixture.0.join("mobile/new.gpg")).unwrap(),
+        b"cipher-new"
+    );
+    assert_eq!(
+        std::fs::metadata(fixture.0.join("mobile/new.gpg"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(matches!(
+        service.sync_write("mobile/new.gpg", b"x", true, None).await,
+        Err(PasswordError::SyncConflict)
+    ));
+    assert!(matches!(
+        service
+            .sync_write("mobile/new.gpg", b"x", false, Some(&"0".repeat(64)))
+            .await,
+        Err(PasswordError::SyncConflict)
+    ));
+    // 目标不存在时 if_match 同样冲突，防止把新建当成覆盖。
+    assert!(matches!(
+        service
+            .sync_write("mobile/absent.gpg", b"x", false, Some(&created.sha256))
+            .await,
+        Err(PasswordError::SyncConflict)
+    ));
+    let updated = service
+        .sync_write("mobile/new.gpg", b"cipher-v2", false, Some(&created.sha256))
+        .await
+        .unwrap();
+    assert!(!updated.created);
+    assert_ne!(updated.sha256, created.sha256);
+    assert_eq!(
+        std::fs::read(fixture.0.join("mobile/new.gpg")).unwrap(),
+        b"cipher-v2"
+    );
+
+    // 拒绝内部前缀、无条件请求、非法摘要与超限密文。
+    assert!(matches!(
+        service
+            .sync_write("loki-assistant/network/evil.gpg", b"x", true, None)
+            .await,
+        Err(PasswordError::InvalidPath)
+    ));
+    assert!(matches!(
+        service
+            .sync_write("mobile/other.gpg", b"x", false, None)
+            .await,
+        Err(PasswordError::InvalidRequest)
+    ));
+    assert!(matches!(
+        service
+            .sync_write("mobile/other.gpg", b"x", false, Some("不是摘要"))
+            .await,
+        Err(PasswordError::InvalidRequest)
+    ));
+    assert!(matches!(
+        service
+            .sync_write(
+                "mobile/other.gpg",
+                &vec![0; SYNC_UPLOAD_LIMIT + 1],
+                true,
+                None
+            )
+            .await,
+        Err(PasswordError::InvalidRequest)
+    ));
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn serves_sync_and_key_export_routes_with_conflict_and_not_found_codes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join(".gpg-id"), "recipient@example.org\n").unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    runner.output(Some(2), "");
+    let service = configured(&fixture, Arc::clone(&runner));
+    let app = routes::router(service);
+
+    let upload = |body: Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/password/sync/files/mobile/new.gpg")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+    };
+    let body = |response: axum::response::Response| async {
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let status = response.status();
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        (status, value)
+    };
+
+    let (status, created) = body(
+        upload(json!({"data_base64":STANDARD.encode(b"cipher"),"if_none_match":true}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["action"], "create");
+    assert_eq!(created["file"], "mobile/new.gpg");
+    assert_eq!(created["size"], 6);
+
+    let (status, conflict) = body(
+        upload(json!({"data_base64":STANDARD.encode(b"cipher"),"if_none_match":true}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "password-sync-conflict");
+    assert_eq!(conflict["error"]["source"], "business");
+
+    let (status, updated) = body(
+        upload(json!({"data_base64":STANDARD.encode(b"cipher-v2"),"if_match":created["sha256"]}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["action"], "update");
+
+    // base64 非法与缺少条件都在进入密码库前拒绝。
+    for invalid in [
+        json!({"data_base64":"不是 base64!","if_none_match":true}),
+        json!({"data_base64":STANDARD.encode(b"x")}),
+    ] {
+        let (status, error) = body(upload(invalid).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"]["code"], "invalid-request");
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/password/key/export")
+                .header("content-type", "application/json")
+                .body(Body::from("{\"passphrase\":\"秘密口令\"}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, error) = body(response).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"]["code"], "password-key-not-found");
+    // 错误回显不包含口令。
+    assert!(!error.to_string().contains("秘密口令"));
+
+    let (status, manifest) = request(app.clone(), "GET", "/password/sync/manifest").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(manifest["recipients"], json!(["recipient@example.org"]));
+    assert_eq!(
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [".gpg-id", "mobile/new.gpg"]
+    );
+
+    let (status, file) = request(app, "GET", "/password/sync/files/mobile/new.gpg").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        STANDARD
+            .decode(file["data_base64"].as_str().unwrap())
+            .unwrap(),
+        b"cipher-v2"
+    );
+    assert_eq!(file["sha256"], updated["sha256"]);
+}
+
+#[tokio::test]
+async fn exports_secret_keys_through_the_agent_or_a_loopback_passphrase() {
+    use zeroize::Zeroizing;
+
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join(".gpg-id"), "recipient@example.org\n").unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let listing = "sec:u:4096:1:DEADBEEFDEADBEEF:1700000000:::u:::sc::::::23::0:\n\
+                   fpr:::::::::0123456789abcdef0123456789abcdef01234567:\n";
+    // 无口令导出：list-secret-keys 定位指纹后走 agent 缓存导出 armor。
+    runner.output(Some(0), listing);
+    runner.output(
+        Some(0),
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nfake-armor\n",
+    );
+    // 口令导出：loopback pinentry 经 stdin 收到口令。
+    runner.output(Some(0), listing);
+    runner.output(
+        Some(0),
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nwith-pass\n",
+    );
+    // 私钥缺失：list-secret-keys 非零退出映射为 KeyNotFound。
+    runner.output(Some(2), "");
+    let service = configured(&fixture, Arc::clone(&runner));
+
+    let keys = service.export_keys(None).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(
+        keys[0].fingerprint,
+        "0123456789ABCDEF0123456789ABCDEF01234567"
+    );
+    assert!(keys[0].armor.contains("fake-armor"));
+    let keys = service
+        .export_keys(Some(Zeroizing::new("口令".to_owned())))
+        .await
+        .unwrap();
+    assert!(keys[0].armor.contains("with-pass"));
+    assert!(matches!(
+        service.export_keys(None).await,
+        Err(PasswordError::KeyNotFound)
+    ));
+
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    for index in [0, 1] {
+        let list = &calls[index * 2];
+        assert!(list.iter().any(|arg| arg == "--list-secret-keys"));
+        assert_eq!(list.last().unwrap(), "recipient@example.org");
+        let export = &calls[index * 2 + 1];
+        assert!(export.iter().any(|arg| arg == "--export-secret-keys"));
+        assert!(export.iter().any(|arg| arg == "--armor"));
+        // 仅口令路径附加 loopback pinentry；口令走 stdin，不出现在参数中。
+        assert_eq!(
+            export.iter().any(|arg| arg == "--pinentry-mode"),
+            index == 1
+        );
+        assert!(export.iter().all(|arg| arg != "口令"));
+    }
+    assert!(calls[4].iter().any(|arg| arg == "--list-secret-keys"));
 }

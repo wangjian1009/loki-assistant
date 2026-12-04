@@ -12,9 +12,19 @@ use time::{OffsetDateTime, format_description::well_known::Iso8601};
 
 const MAX_ENTRIES: usize = 500;
 const SYNC_TARGET: &str = "loki_services::webdav_sync";
+/// 密码更新审计日志 target，写入追加式的 password.log。
+pub const PASSWORD_UPDATES_TARGET: &str = "loki_services::password_updates";
+
+/// 日志行归属的目标文件。
+enum LogKind {
+    Services,
+    Sync,
+    /// 审计日志只追加、永不裁剪，豁免 MAX_ENTRIES 轮转。
+    Password,
+}
 
 struct Entry {
-    sync: bool,
+    kind: LogKind,
     line: String,
 }
 
@@ -45,8 +55,15 @@ impl Log for FileLogger {
             let thread = thread::current();
             let thread = single_line(thread.name().unwrap_or("worker")).replace(']', "_");
             let message = single_line(&record.args().to_string());
+            let kind = if record.target() == SYNC_TARGET {
+                LogKind::Sync
+            } else if record.target() == PASSWORD_UPDATES_TARGET {
+                LogKind::Password
+            } else {
+                LogKind::Services
+            };
             let _ = self.0.send(Some(Entry {
-                sync: record.target() == SYNC_TARGET,
+                kind,
                 line: format!(
                     "{timestamp} [{thread}] {} services.{} - {message}",
                     record.level().as_str(),
@@ -92,17 +109,35 @@ impl Drop for LogWorker {
 
 fn write_logs(services_path: &Path, receiver: mpsc::Receiver<Option<Entry>>) {
     let sync_path = services_path.with_file_name("sync.log");
+    let password_path = services_path.with_file_name("password.log");
     while let Ok(Some(entry)) = receiver.recv() {
-        let path = if entry.sync {
-            &sync_path
-        } else {
-            services_path
+        let (path, result) = match entry.kind {
+            LogKind::Services => (services_path, write_entry(services_path, &entry.line)),
+            LogKind::Sync => (sync_path.as_path(), write_entry(&sync_path, &entry.line)),
+            LogKind::Password => (
+                password_path.as_path(),
+                append_entry(&password_path, &entry.line),
+            ),
         };
-        if let Err(error) = write_entry(path, &entry.line) {
-            eprintln!("写入 services 日志失败：{error}");
+        if let Err(error) = result {
+            eprintln!("写入 {} 日志失败：{error}", path.display());
             eprintln!("{}", entry.line);
         }
     }
+}
+
+/// 审计日志以 O_APPEND 追加写入，不读取旧内容、不裁剪历史。
+fn append_entry(path: &Path, entry: &str) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(path.parent().expect("日志路径包含目录"))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    writeln!(file, "{entry}")
 }
 
 fn single_line(text: &str) -> String {
@@ -202,5 +237,42 @@ mod tests {
         assert_eq!(lines[0], "记录 1");
         assert!(lines[MAX_ENTRIES - 1].ends_with("INFO services.webdav_sync - 已同步 目录"));
         assert_eq!(fs::read_to_string(services).unwrap(), ordinary);
+    }
+
+    #[test]
+    fn appends_password_audit_entries_without_trimming_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = directory.path().join("services.log");
+        let password = directory.path().join("password.log");
+
+        // 预置超过轮转上限的历史，审计日志必须原样保留。
+        let previous = (0..MAX_ENTRIES + 10)
+            .map(|index| format!("历史 {index}\n"))
+            .collect::<String>();
+        fs::write(&password, previous).unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let logger = FileLogger(sender);
+        logger.log(
+            &Record::builder()
+                .level(Level::Info)
+                .target(PASSWORD_UPDATES_TARGET)
+                .args(format_args!(
+                    "action=create file=example.com/alice.gpg sha256=ab device=local"
+                ))
+                .build(),
+        );
+        logger.0.send(None).unwrap();
+        write_logs(&services, receiver);
+
+        let history = fs::read_to_string(&password).unwrap();
+        let lines: Vec<_> = history.lines().collect();
+        assert_eq!(lines.len(), MAX_ENTRIES + 11);
+        assert_eq!(lines[0], "历史 0");
+        assert_eq!(lines[MAX_ENTRIES + 9], "历史 509");
+        assert!(lines[MAX_ENTRIES + 10].ends_with(
+            "INFO services.password_updates - action=create file=example.com/alice.gpg sha256=ab device=local"
+        ));
+        assert!(!services.exists());
     }
 }

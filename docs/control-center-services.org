@@ -28,7 +28,7 @@
 | ~modules/network~                | 本地身份、中转注册、绑定邀请和设备绑定                      | 已实现                           |
 | ~modules/webdav~                 | 登记 WebDAV 节点、管理目录配置并同步本机文件                 | 已实现节点登记与目录同步         |
 | ~modules/service~                | 配置 HTTP 监听端口，发布本机名称、设备类型和进程启动时间    | 已实现                           |
-| ~modules/password~               | 枚举本地密码库条目并解密 OpenPGP 文件                       | 已实现，只读                     |
+| ~modules/password~               | 枚举本地密码库条目并解密 OpenPGP 文件，向绑定设备同步密文与导出私钥 | 已实现，本机只读、绑定设备密文同步 |
 | [[file:slack.org][modules/slack]]                    | 工作区注册、实时消息接收、提及和私信通知、消息查询和发送    | 已实现首期与网页会话接入         |
 | ~modules/notification~           | 通用系统通知、应用内跳转封装和提交回执                      | 已实现                           |
 | ~modules/health~                 | 服务健康检查                                                | 已实现                           |
@@ -130,8 +130,12 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | GET | ~/emacs/receiver/notification/{id}~ | 系统通知状态查询的兼容入口 |
 | POST | ~/emacs/receiver/notification/{id}/receipt~ | 系统通知回执的兼容入口 |
 | GET | ~/emacs/buffers~ | 查询当前 Emacs buffer 列表 |
-| GET | ~/password/entries~ | 查询密码条目，可选 query 按路径过滤 |
-| GET | ~/password/entries/{*file}~ | 按相对 .gpg 路径读取单条密码原文 |
+| GET | ~/password/entries~ | 本机查询密码条目，可选 query 按路径过滤 |
+| GET | ~/password/entries/{*file}~ | 本机按相对 .gpg 路径读取单条密码原文 |
+| GET | ~/password/sync/manifest~ | 已绑定设备获取密文同步清单与生效收件人 |
+| GET | ~/password/sync/files/{*file}~ | 已绑定设备下载单个 base64 密文文件 |
+| PUT | ~/password/sync/files/{*file}~ | 已绑定设备按 ETag 条件上传密文文件 |
+| POST | ~/password/key/export~ | 已绑定设备导出收件人 GPG 私钥 armor |
 | GET | ~/slack/users~ | 本机一次读取 Slack 用户目录，支持按 ID 批量筛选。见 [[file:slack-services.org::*用户目录][Slack 用户目录接口]] |
 | GET | ~/slack/users/{id}~ | 本机按复合用户 ID 读取完整 Slack 用户资料，包含配置中的昵称。见 [[file:slack-services.org::*用户目录][Slack 用户目录接口]] |
 | DELETE | ~/slack/teams/{team_id}/cache/tasks~ | 本机取消对应工作区的下载和缓存清理。见 [[file:slack-services.org::*附件原件下载与进度查询][下载管理]] |
@@ -806,7 +810,7 @@ services 在 =~/.assistant/xbloom-brews.json= 保存冲煮日志，按 UUID 去�
 | ~list~ | 列出每个库的相对 .gpg 文件路径，不解密 | GET /password/entries，枚举密码库中的文件 |
 | ~fetch~ | 按 storeId 与相对文件路径调用 GPG，返回完整 contents | GET /password/entries/{*file}，通过 GPG 获取完整 contents |
 | ~tree~ | 列出目录，供新增或编辑条目选择保存位置 | 查询流程不需要，未实现 |
-| ~save~ 、 ~delete~ | 加密写入、删除文件及清理空目录 | 未实现 |
+| ~save~ 、 ~delete~ | 加密写入、删除文件及清理空目录 | 不提供明文写入与删除；已绑定设备可将客户端加密的密文经同步接口按文件级条件上传 |
 | ~echo~ | 原样返回请求中的 echoResponse，供通信诊断 | 使用现有健康接口，未实现此 action |
 
 ~src/helpers/base.js~ 中的 ~prepareLogins~ 、 ~pathToInfo~ 和 ~filterSortLogins~ 在插件端完成域名匹配、过滤和排序。
@@ -824,7 +828,7 @@ OTP 参数解析和 TOTP 计算、剪贴板、最近使用记录、页面填充�
 - 新建和更新条目时使用 ~PASSWORD_STORE_KEY~ 指定的收件人。该变量为空时向上查找最近的 ~.gpg-id~ 。设置 ~PASSWORD_STORE_SIGNING_KEY~ 时会验证 ~.gpg-id~ 的签名。GPG 生成密文后，服务通过同目录临时文件原子替换目标。
 - 密码主控通过支持 ~--show-only-session-key~ 的 GnuPG 向 ~gpg-agent~ 取得会话密钥。会话密钥按密文摘要缓存于进程内，最多 64 项，有效期 5 分钟。文件解密任务由 rPGP 并行执行，使用同一份密文快照。条目列表直接遍历目录。GnuPG 命令限时 30 秒。密码库的 Git 工作区记录密文变更，提交由用户管理。
 
-密码和解密结果不持久化、不进入日志、通知、状态中心或发现元数据；GPG 的原始标准错误和失败时的标准输出不回显到 HTTP，失败只提供稳定错误码、中文说明和退出码。密码接口的成功和错误响应均带 ~Cache-Control: no-store~ ，不启用 CORS，沿用服务的 loopback 监听边界。
+密码和解密结果不持久化、不进入日志、通知、状态中心或发现元数据；GPG 的原始标准错误和失败时的标准输出不回显到 HTTP，失败只提供稳定错误码、中文说明和退出码。密码接口的成功和错误响应均带 ~Cache-Control: no-store~ ，不启用 CORS。明文查询沿用服务的 loopback 监听边界；密文同步与私钥导出仅经 Network 绑定通道对已绑定设备开放。同步写入成功路径记入独立审计日志，见[[*更新审计日志][审计日志小节]]。
 
 ** 查询接口
 
@@ -846,7 +850,7 @@ GET /password/entries/example.com/alice.gpg
 
 ~file~ 是列表返回的相对路径，保留 ~.gpg~ 后缀。调用方按 URL 路径规则编码中文、空格、~#~、~?~ 和 ~%~ 等字符，目录分隔符可保留；服务端解码后检查路径。拒绝绝对路径、空路径分量、~.~ / ~..~ / 隐藏路径、反斜杠、控制字符，以及实际目标在库外的符号链接。列表同样排除这些条目。不存在或并非普通文件的目标返回 404；名称以 ~-~ 开头的普通条目仍可查询，GnuPG 通过固定参数读取服务创建的密文快照。
 
-当前密码业务接口只提供 GET 查询；POST、PUT、PATCH 和 DELETE 请求返回 405 ~method-not-allowed~ ，沿用统一 JSON 错误外壳及禁止缓存响应头。请求不能指定其他库目录、程序、命令或新增内容；模块不提供密码新增、修改、删除、剪贴板或 OTP 接口。密码库位置取自服务的启动环境。
+本机明文查询只提供 GET；~/password/entries~ 路径上的 POST、PUT、PATCH 和 DELETE 请求返回 405 ~method-not-allowed~ ，沿用统一 JSON 错误外壳及禁止缓存响应头。请求不能指定其他库目录、程序或命令。HTTP 不提供明文密码写入：新增密码由客户端自行加密后经同步接口按密文文件级条件上传（见[[*同步与密钥导出][同步与密钥导出]]），模块不提供删除、剪贴板或 OTP 接口。密码库位置取自服务的启动环境。
 
 错误采用统一的 ~api_version/status/error{source,code,message}~ 外壳：
 
@@ -855,13 +859,41 @@ GET /password/entries/example.com/alice.gpg
 | 400 | ~invalid-request~ | ~business~ | 无效查询参数、未知参数或错误类型 |
 | 400 | ~invalid-password-path~ | ~business~ | 条目路径不符合约定或实际目标越出密码库 |
 | 404 | ~password-entry-not-found~ | ~business~ | 条目不存在或不是普通文件 |
+| 404 | ~password-key-not-found~ | ~business~ | 收件人 GPG 私钥不存在或无法导出 |
 | 405 | ~method-not-allowed~ | ~services~ | 密码业务接口不接受该 HTTP 方法 |
+| 409 | ~password-sync-conflict~ | ~business~ | 条件更新前置不符，目标已在电脑端变化 |
 | 503 | ~password-not-configured~ | ~business~ | 服务启动环境未提供可解析的密码库路径 |
 | 503 | ~password-store-unavailable~ | ~business~ | 密码库不可访问 |
 | 502 | ~pass-unavailable~ | ~services~ | 无法启动 GPG |
 | 502 | ~pass-command-failed~ | ~services~ | GPG 非零退出或被信号终止，包括 GPG 解密失败 |
 | 502 | ~invalid-pass-response~ | ~services~ | 解密结果不是 UTF-8 |
 | 504 | ~pass-timeout~ | ~services~ | GPG 操作超过 30 秒 |
+
+** 同步与密钥导出
+
+四个 ~paired~ 接口供已绑定手机做密文镜像与离线解密，仅经 Network 绑定通道（携带 ~binding_token~）访问，全部响应带 ~Cache-Control: no-store~ 。原有两条 GET 明文查询保持 ~local~ ，绑定设备调用返回 403 ~remote-api-forbidden~ ；远端发现目录只列出这四个 ~paired~ 接口。
+
+~GET /password/sync/manifest~ 返回同步清单： ~generated_at~ 为 Unix 秒， ~recipients~ 为当前生效的 GPG 收件人（ ~PASSWORD_STORE_KEY~ 优先，否则库根 ~.gpg-id~ ，签名校验规则与写入一致）， ~files~ 为按路径排序的可同步文件，每项含相对路径 ~path~ 、 ~sha256~ 和字节数 ~size~ 。清单覆盖全部非隐藏的 ~.gpg~ 条目以及 ~.gpg-id~ / ~.gpg-id.sig~ ；内部前缀 ~loki-assistant/network/~ 与 ~loki-assistant/webdav/~ 下的条目（大小写不敏感，含符号链接别名）和隐藏目录不下发。
+
+#+begin_src json
+{"api_version":"1","generated_at":1795074000,"recipients":["alice@example.org"],"files":[{"path":".gpg-id","sha256":"…","size":22},{"path":"example.com/alice.gpg","sha256":"…","size":612}]}
+#+end_src
+
+~GET /password/sync/files/{*file}~ 下载单个密文，返回 ~sha256~ 、 ~size~ 与 ~data_base64~ （标准 base64 的原始密文），服务端不解密、不修改内容。路径规则与查询接口一致；内部前缀条目按不存在处理，返回 404 ~password-entry-not-found~ 。
+
+~PUT /password/sync/files/{*file}~ 条件上传，请求体为：
+
+#+begin_src json
+{"data_base64":"…","if_none_match":false,"if_match":"<64 位十六进制 sha256>"}
+#+end_src
+
+~if_none_match~ 为 ~true~ 时仅在目标不存在时新建； ~if_match~ 携带清单或上次写入响应给出的 64 位十六进制 sha256，与目标当前摘要一致（大小写不敏感）才覆盖。两个条件必须且只能提供一个，否则返回 400 ~invalid-request~ 。前置条件不符——目标已存在、目标不存在或摘要不匹配——一律返回 409 ~password-sync-conflict~ ，客户端应重新获取清单后重试或改名。base64 解码后的密文不超过 64 KiB。仅接受 ~*.gpg~ 路径， ~.gpg-id~ 等收件人文件留在电脑端维护；内部前缀路径返回 400 ~invalid-password-path~ 。写入按路径排队，经与本机写入相同的路径边界检查后通过同目录临时文件原子落盘（0600），失败保留原密文。成功响应返回 ~action~ （ ~create~ / ~update~ ）及新内容的 ~sha256~ 与 ~size~ 。
+
+~POST /password/key/export~ 导出全部生效收件人的私钥，响应为 ~keys[{fingerprint,armor}]~ ， ~armor~ 为 ~gpg --export-secret-keys --armor~ 的原文， ~fingerprint~ 为主密钥指纹（大写十六进制）。请求体可携带可选 ~passphrase~ ：省略时依赖 ~gpg-agent~ 缓存静默导出，提供时经 ~--pinentry-mode loopback --passphrase-fd 0~ 由 stdin 传入解锁。多个收件人共用同一私钥时只导出一次。私钥不存在、口令错误或导出失败统一返回 404 ~password-key-not-found~ ，不回显 GPG 细节；GnuPG 命令沿用 30 秒超时。私钥 armor 与口令绝不进入日志、通知、状态、发现元数据或错误信息。
+
+** 更新审计日志
+
+~PUT /password/sync/files/{*file}~ 成功写入后，以 ~loki_services::password_updates~ 为 target 追加一条审计记录，落盘到 ~~/.assistant/logs/password.log~ 。审计日志只追加、永不裁剪，不受普通日志 500 条轮转上限约束；行格式（时间戳、级别、线程）与 services 日志一致。字段为 ~action~ （ ~create~ / ~update~ ）、 ~file~ （库内相对路径）、 ~sha256~ （新密文摘要）与 ~device~ （ ~x-loki-device~ 请求头中的绑定设备 Endpoint ID，本机 loopback 调用记为 ~local~ ）。审计记录不包含明文、密文或密钥材料；失败请求与条件冲突不记录。Emacs ~loki-assistant-logs~ 为统一查看入口。
 
 * 状态中心
 

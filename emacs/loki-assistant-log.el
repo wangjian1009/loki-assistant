@@ -39,11 +39,13 @@ Logview 识别日志格式后，按 n 或 p 导航，按 l 后选择日志级别
           "日志类型："
           '(("s 服务日志" "services" "services fuwu")
             ("c 托盘日志" "center" "center tuopan")
-            ("t 同步历史" "sync" "sync tongbu")))))
+            ("t 同步历史" "sync" "sync tongbu")
+            ("p 密码更新" "password" "password mima")))))
   (let* ((filename (pcase source
                      ("services" "services.log")
                      ("center" "center.log")
                      ("sync" "sync.log")
+                     ("password" "password.log")
                      (_ (user-error "未知日志来源"))))
          (path (expand-file-name filename "~/.assistant/logs/"))
          (buffer (find-file-noselect path)))

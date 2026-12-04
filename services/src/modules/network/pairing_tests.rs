@@ -470,6 +470,36 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         "* 散步 :exercise:\n42 分钟\n* 晚餐\n喝汤\n",
     )
     .unwrap();
+    let password_store = tempfile::tempdir().unwrap();
+    fs::create_dir_all(password_store.path().join("example.com")).unwrap();
+    fs::write(
+        password_store.path().join("example.com/alice.gpg"),
+        b"cipher-alice",
+    )
+    .unwrap();
+    fs::write(
+        password_store.path().join(".gpg-id"),
+        "recipient@example.org\n",
+    )
+    .unwrap();
+    fs::create_dir_all(password_store.path().join("loki-assistant/network")).unwrap();
+    fs::write(
+        password_store
+            .path()
+            .join("loki-assistant/network/identity.gpg"),
+        b"internal-secret",
+    )
+    .unwrap();
+    let password_service = Arc::new(
+        crate::modules::password::service::PasswordService::with_runner(
+            Some(crate::modules::password::service::PasswordEnvironment::new(
+                "/bin/echo".into(),
+                password_store.path().to_path_buf(),
+            )),
+            Arc::new(PasswordKeyRunner),
+            Duration::from_secs(30),
+        ),
+    );
     let routes = remote_config
         .router()
         .merge(crate::modules::discover::Module::new().router())
@@ -477,7 +507,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         .merge(dy.router(downloads.clone()))
         .merge(fixture.status.router())
         .merge(crate::modules::mail::relay_test_sync_router())
-        .merge(crate::modules::password::Module::new(None).router())
+        .merge(crate::modules::password::Module::with_service(password_service).router())
         .merge(crate::modules::doc::relay_test_daily_router(
             daily_directory.path().to_path_buf(),
         ))
@@ -916,6 +946,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     }
     check_remote_metadata_and_permissions(network.clone(), &fixture, &remote_config_service).await;
     check_bound_daily_queries(network.clone()).await;
+    check_bound_password(network.clone(), password_store.path()).await;
     check_service_proxy(network.clone(), &fixture, &relay_settings, &address).await;
     check_remote_sse(&network).await;
     let missing = channel_request(network.clone(), ServiceRequest::get("/missing"))
@@ -1337,6 +1368,180 @@ async fn check_bound_daily_queries(network: Arc<loki_mobile_network::network::Ne
     .unwrap();
 }
 
+/// gpg 进程替身：只应答私钥定位与导出，不接触真实密钥。
+#[derive(Debug)]
+struct PasswordKeyRunner;
+
+impl crate::modules::password::service::CommandRunner for PasswordKeyRunner {
+    fn run<'a>(
+        &'a self,
+        _program: &'a str,
+        args: &'a [String],
+        _input: Option<&'a [u8]>,
+    ) -> crate::modules::password::service::CommandFuture<'a> {
+        use crate::modules::password::service::CommandOutput;
+        Box::pin(async move {
+            if args.iter().any(|arg| arg == "--list-secret-keys") {
+                return Ok(CommandOutput {
+                    status: Some(0),
+                    stdout: b"fpr:::::::::0123456789abcdef0123456789abcdef01234567:\n".to_vec(),
+                });
+            }
+            Ok(CommandOutput {
+                status: Some(0),
+                stdout: b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nfake-armor\n".to_vec(),
+            })
+        })
+    }
+}
+
+async fn check_bound_password(
+    network: Arc<loki_mobile_network::network::Network>,
+    store: &std::path::Path,
+) {
+    use loki_mobile_network::network::{ResponsError, ServiceRequest};
+    use sha2::{Digest, Sha256};
+
+    let hex = |data: &[u8]| {
+        Sha256::digest(data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+
+    // 清单：内部前缀不下发，.gpg-id 与生效收件人随清单交付。
+    let manifest = channel_request(
+        network.clone(),
+        ServiceRequest::get("/password/sync/manifest"),
+    )
+    .await
+    .unwrap()
+    .data;
+    assert_eq!(manifest["api_version"], "1");
+    assert_eq!(manifest["recipients"], json!(["recipient@example.org"]));
+    let files = manifest["files"].as_array().unwrap();
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [".gpg-id", "example.com/alice.gpg"]);
+    assert_eq!(files[1]["sha256"], hex(b"cipher-alice"));
+    assert_eq!(files[1]["size"], 12);
+
+    // 下载：base64 密文与摘要一致。
+    let download = channel_request(
+        network.clone(),
+        ServiceRequest::get("/password/sync/files/example.com/alice.gpg"),
+    )
+    .await
+    .unwrap()
+    .data;
+    assert_eq!(
+        STANDARD
+            .decode(download["data_base64"].as_str().unwrap())
+            .unwrap(),
+        b"cipher-alice"
+    );
+    assert_eq!(download["sha256"], hex(b"cipher-alice"));
+
+    let put = |file: &str, body: Value| {
+        let mut request = ServiceRequest::get(file);
+        request.method = axum::http::Method::PUT;
+        request.body = Some(body);
+        channel_request(network.clone(), request)
+    };
+    let upload = |data: &[u8], condition: Value| {
+        let mut body = json!({"data_base64": STANDARD.encode(data)});
+        body.as_object_mut()
+            .unwrap()
+            .extend(condition.as_object().unwrap().clone());
+        put("/password/sync/files/mobile/new.gpg", body)
+    };
+
+    // 条件新建成功后按摘要覆盖；重复新建与错误摘要均 409。
+    let created = upload(b"cipher-new", json!({"if_none_match": true}))
+        .await
+        .unwrap();
+    assert_eq!(created.status, 200);
+    assert_eq!(created.data["action"], "create");
+    assert_eq!(created.data["file"], "mobile/new.gpg");
+    assert_eq!(
+        fs::read(store.join("mobile/new.gpg")).unwrap(),
+        b"cipher-new"
+    );
+    let conflict = upload(b"cipher-new", json!({"if_none_match": true}))
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, ResponsError::Services(error)
+        if error.status == 409 && error.code == "password-sync-conflict"));
+    let stale = upload(b"cipher-v2", json!({"if_match": "0".repeat(64)}))
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, ResponsError::Services(error)
+        if error.status == 409 && error.code == "password-sync-conflict"));
+    let updated = upload(
+        b"cipher-v2",
+        json!({"if_match": created.data["sha256"].as_str().unwrap()}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated.data["action"], "update");
+    assert_eq!(
+        fs::read(store.join("mobile/new.gpg")).unwrap(),
+        b"cipher-v2"
+    );
+
+    // 内部前缀：写入 400，读取按不存在处理。
+    let rejected = put(
+        "/password/sync/files/loki-assistant/network/evil.gpg",
+        json!({"data_base64": STANDARD.encode(b"x"), "if_none_match": true}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(rejected, ResponsError::Services(error)
+        if error.status == 400 && error.code == "invalid-password-path"));
+    let hidden = channel_request(
+        network.clone(),
+        ServiceRequest::get("/password/sync/files/loki-assistant/network/identity.gpg"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(hidden, ResponsError::Services(error)
+        if error.status == 404 && error.code == "password-entry-not-found"));
+
+    // 私钥导出：armor 与指纹交付绑定设备；口令可选。
+    let mut export = ServiceRequest::get("/password/key/export");
+    export.method = axum::http::Method::POST;
+    export.body = Some(json!({}));
+    let keys = channel_request(network.clone(), export).await.unwrap().data;
+    assert_eq!(keys["api_version"], "1");
+    assert_eq!(
+        keys["keys"][0]["fingerprint"],
+        "0123456789ABCDEF0123456789ABCDEF01234567"
+    );
+    assert!(
+        keys["keys"][0]["armor"]
+            .as_str()
+            .unwrap()
+            .contains("fake-armor")
+    );
+
+    // 原只读查询接口保持 local，绑定设备仍被拒绝。
+    for path in [
+        "/password/entries",
+        "/password/entries/example.com/alice.gpg",
+    ] {
+        let forbidden = channel_request(network.clone(), ServiceRequest::get(path))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(forbidden, ResponsError::Services(error)
+            if error.status == 403 && error.code == "remote-api-forbidden"),
+            "{path}"
+        );
+    }
+}
+
 async fn check_remote_sse(network: &loki_mobile_network::network::Network) {
     use loki_mobile_network::network::{
         ResponsError, ServiceRequest, SseEvent, SseRequestOptions, SseUpdate,
@@ -1478,9 +1683,15 @@ async fn check_remote_metadata_and_permissions(
     let error = get("/doc/daily/blocks").await.unwrap_err();
     assert!(matches!(error, ResponsError::Services(error)
         if error.status == 406 && error.code == "sse-required"));
-    let error = get("/discover/modules/password").await.unwrap_err();
+    // password 开放 paired 同步/导出后进入远端目录，只读查询仍不下发。
+    let password = get("/discover/modules/password").await.unwrap().data;
+    let password_apis = password["apis"].as_array().unwrap();
+    assert_eq!(password_apis.len(), 4);
+    assert!(password_apis.iter().all(|api| api["access"] == "paired"));
     assert!(
-        matches!(error, ResponsError::Services(error) if error.status == 404 && error.code == "module-not-found")
+        password_apis
+            .iter()
+            .all(|api| api["path"].as_str().unwrap() != "/password/entries")
     );
     assert_eq!(
         get("/data/network").await.unwrap().data["values"],

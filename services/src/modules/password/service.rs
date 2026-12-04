@@ -10,10 +10,11 @@ use std::{
     pin::Pin,
     process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::payload;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use zeroize::Zeroizing;
@@ -180,6 +181,47 @@ pub enum PasswordError {
     InvalidOutput,
     #[error("无法确定或验证密码条目的 GPG 收件人。")]
     Recipients,
+    #[error("同步目标已在电脑端变化，请重新获取清单后重试。")]
+    SyncConflict,
+    #[error("收件人的 GPG 私钥不存在或无法导出。")]
+    KeyNotFound,
+}
+
+/// 同步上传解码后的密文上限。
+pub(crate) const SYNC_UPLOAD_LIMIT: usize = 64 * 1024;
+
+/// manifest 中的单个可同步文件。
+pub(crate) struct SyncEntry {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+}
+
+/// 密文库同步清单数据。
+pub(crate) struct SyncManifest {
+    pub(crate) generated_at: u64,
+    pub(crate) recipients: Vec<String>,
+    pub(crate) files: Vec<SyncEntry>,
+}
+
+// 不派生 Debug，避免诊断输出包含密文数据。
+pub(crate) struct SyncFile {
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+    pub(crate) data_base64: String,
+}
+
+/// 条件写入结果；created 表示写入前目标不存在。
+pub(crate) struct SyncWriteOutcome {
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+    pub(crate) created: bool,
+}
+
+// 不派生 Debug，避免诊断输出包含私钥 armor。
+pub(crate) struct ExportedSecretKey {
+    pub(crate) fingerprint: String,
+    pub(crate) armor: String,
 }
 
 #[derive(Debug)]
@@ -435,6 +477,56 @@ impl PasswordService {
         paths: HashSet<String>,
     ) -> Result<HashSet<String>, PasswordError> {
         self.store.missing_entries(paths).await
+    }
+
+    pub(crate) async fn sync_manifest(&self) -> Result<SyncManifest, PasswordError> {
+        self.store.sync_manifest().await
+    }
+
+    pub(crate) async fn sync_read(&self, file: &str) -> Result<SyncFile, PasswordError> {
+        self.store.sync_read(file).await
+    }
+
+    /// 条件写入密文：仅允许 `*.gpg` 路径，按路径排队后原子写入。
+    pub(crate) async fn sync_write(
+        &self,
+        file: &str,
+        ciphertext: &[u8],
+        if_none_match: bool,
+        if_match: Option<&str>,
+    ) -> Result<SyncWriteOutcome, PasswordError> {
+        if if_none_match && if_match.is_some() {
+            return Err(PasswordError::InvalidRequest);
+        }
+        if ciphertext.len() > SYNC_UPLOAD_LIMIT {
+            return Err(PasswordError::InvalidRequest);
+        }
+        // validate_file 只接受 .gpg 路径，.gpg-id 等收件人文件留在电脑端维护。
+        validate_file(file)?;
+        if internal_relative(Path::new(file)) {
+            return Err(PasswordError::InvalidPath);
+        }
+        let writer = self.writer(file).await?;
+        let store = self.store.clone();
+        let (file, ciphertext) = (file.to_owned(), ciphertext.to_vec());
+        let if_match = if_match.map(str::to_owned);
+        let keep_alive = writer.clone();
+        writer
+            .run(async move {
+                let _writer = keep_alive;
+                store
+                    .sync_write(&file, &ciphertext, if_none_match, if_match.as_deref())
+                    .await
+            })
+            .await
+    }
+
+    /// 导出全部生效收件人的私钥；passphrase 仅用于本次 gpg 调用。
+    pub(crate) async fn export_keys(
+        &self,
+        passphrase: Option<Zeroizing<String>>,
+    ) -> Result<Vec<ExportedSecretKey>, PasswordError> {
+        self.store.export_keys(passphrase.as_ref()).await
     }
 }
 
@@ -748,6 +840,240 @@ impl Store {
         .await
         .map_err(|_| PasswordError::StoreUnavailable)
     }
+
+    /// 枚举可同步的密文文件，并一次性下发生效的 GPG 收件人。
+    async fn sync_manifest(&self) -> Result<SyncManifest, PasswordError> {
+        let store = self.store().await?;
+        let recipients = self.recipients(&store, Some(store.join(".gpg-id"))).await?;
+        let scan = store.clone();
+        let files = tokio::task::spawn_blocking(move || list_sync_files(&scan))
+            .await
+            .map_err(|_| PasswordError::StoreUnavailable)??;
+        let generated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| PasswordError::StoreUnavailable)?
+            .as_secs();
+        Ok(SyncManifest {
+            generated_at,
+            recipients,
+            files,
+        })
+    }
+
+    /// 读取单个密文文件，返回 base64 内容与 sha256；内部凭据按不存在处理。
+    async fn sync_read(&self, file: &str) -> Result<SyncFile, PasswordError> {
+        validate_file(file)?;
+        if internal_relative(Path::new(file)) {
+            return Err(PasswordError::EntryNotFound);
+        }
+        let store = self.store().await?;
+        let file = file.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let path = checked_file(&store, &file)?;
+            if internal_path(&store, &path) {
+                return Err(PasswordError::EntryNotFound);
+            }
+            let data = fs::read(&path).map_err(|_| PasswordError::StoreUnavailable)?;
+            Ok(SyncFile {
+                sha256: hex_sha256(&data),
+                size: data.len() as u64,
+                data_base64: STANDARD.encode(&data),
+            })
+        })
+        .await
+        .map_err(|_| PasswordError::StoreUnavailable)?
+    }
+
+    /// 校验条件前缀后原子写入密文；前置状态不符一律返回 SyncConflict。
+    async fn sync_write(
+        &self,
+        file: &str,
+        ciphertext: &[u8],
+        if_none_match: bool,
+        if_match: Option<&str>,
+    ) -> Result<SyncWriteOutcome, PasswordError> {
+        // 必须携带且只携带一个条件：if_none_match 新建，if_match 按摘要覆盖。
+        if !if_none_match && !valid_etag(if_match) {
+            return Err(PasswordError::InvalidRequest);
+        }
+        let store = self.store().await?;
+        let (file, ciphertext) = (file.to_owned(), ciphertext.to_vec());
+        let if_match = if_match.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            check_write_path(&store, &file)?;
+            let destination = store.join(&file);
+            let existing = match fs::metadata(&destination) {
+                Ok(metadata) if metadata.is_file() => Some(destination),
+                Ok(_) => return Err(PasswordError::InvalidPath),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(_) => return Err(PasswordError::StoreUnavailable),
+            };
+            let created = existing.is_none();
+            match (&existing, if_none_match, if_match.as_deref()) {
+                (Some(_), true, _) => return Err(PasswordError::SyncConflict),
+                (None, _, Some(_)) => return Err(PasswordError::SyncConflict),
+                (Some(path), false, Some(etag)) => {
+                    let data = fs::read(path).map_err(|_| PasswordError::StoreUnavailable)?;
+                    if !hex_sha256(&data).eq_ignore_ascii_case(etag) {
+                        return Err(PasswordError::SyncConflict);
+                    }
+                }
+                _ => {}
+            }
+            write_ciphertext(&store, &file, &ciphertext)?;
+            Ok(SyncWriteOutcome {
+                sha256: hex_sha256(&ciphertext),
+                size: ciphertext.len() as u64,
+                created,
+            })
+        })
+        .await
+        .map_err(|_| PasswordError::StoreUnavailable)?
+    }
+
+    /// 依次导出生效收件人的私钥；同一私钥只导出一次。
+    async fn export_keys(
+        &self,
+        passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<Vec<ExportedSecretKey>, PasswordError> {
+        let store = self.store().await?;
+        let recipients = self.recipients(&store, Some(store.join(".gpg-id"))).await?;
+        let mut keys: Vec<ExportedSecretKey> = Vec::new();
+        for recipient in &recipients {
+            let fingerprint = self.secret_key_fingerprint(recipient).await?;
+            if keys.iter().any(|key| key.fingerprint == fingerprint) {
+                continue;
+            }
+            let mut operation = vec!["--export-secret-keys".into(), "--armor".into()];
+            if passphrase.is_some() {
+                operation.extend([
+                    "--pinentry-mode".into(),
+                    "loopback".into(),
+                    "--passphrase-fd".into(),
+                    "0".into(),
+                ]);
+            }
+            operation.extend(["--".into(), fingerprint.clone()]);
+            // 私钥缺失与口令错误统一按找不到密钥处理，不回显 GPG 细节。
+            let armor = self
+                .run(operation, passphrase.map(|value| value.as_bytes()))
+                .await
+                .map_err(|error| match error {
+                    PasswordError::Timeout
+                    | PasswordError::Process
+                    | PasswordError::NotConfigured => error,
+                    _ => PasswordError::KeyNotFound,
+                })?;
+            let armor = String::from_utf8(armor).map_err(|_| PasswordError::KeyNotFound)?;
+            if armor.trim().is_empty() {
+                return Err(PasswordError::KeyNotFound);
+            }
+            keys.push(ExportedSecretKey { fingerprint, armor });
+        }
+        Ok(keys)
+    }
+
+    /// 查询收件人对应的私钥指纹；无私钥时返回 KeyNotFound。
+    async fn secret_key_fingerprint(&self, recipient: &str) -> Result<String, PasswordError> {
+        let listing = self
+            .run(
+                vec![
+                    "--list-secret-keys".into(),
+                    "--with-colons".into(),
+                    "--".into(),
+                    recipient.to_owned(),
+                ],
+                None,
+            )
+            .await
+            .map_err(|_| PasswordError::KeyNotFound)?;
+        let listing = String::from_utf8(listing).map_err(|_| PasswordError::KeyNotFound)?;
+        listing
+            .lines()
+            .find_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.first() != Some(&"fpr") {
+                    return None;
+                }
+                let fingerprint = fields.get(9)?;
+                (!fingerprint.is_empty()
+                    && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then(|| fingerprint.to_uppercase())
+            })
+            .ok_or(PasswordError::KeyNotFound)
+    }
+}
+
+/// etag 必须是 64 位十六进制的 sha256 摘要。
+fn valid_etag(etag: Option<&str>) -> bool {
+    match etag {
+        Some(etag) => etag.len() == 64 && etag.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+fn hex_sha256(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 枚举可同步文件：非隐藏的 .gpg 条目（内部前缀除外）与 .gpg-id / .gpg-id.sig。
+fn list_sync_files(store: &Path) -> Result<Vec<SyncEntry>, PasswordError> {
+    let mut files = Vec::new();
+    let mut directories = vec![store.to_owned()];
+    while let Some(directory) = directories.pop() {
+        let entries = fs::read_dir(directory).map_err(|_| PasswordError::StoreUnavailable)?;
+        for entry in entries {
+            let entry = entry.map_err(|_| PasswordError::StoreUnavailable)?;
+            let path = entry.path();
+            let Some(relative) = path.strip_prefix(store).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let file_type = entry
+                .file_type()
+                .map_err(|_| PasswordError::StoreUnavailable)?;
+            if file_type.is_dir() {
+                // 隐藏目录与符号链接目录不遍历，与查询接口一致。
+                if !name.starts_with('.') {
+                    directories.push(path);
+                }
+                continue;
+            }
+            let recipient_file = name == ".gpg-id" || name == ".gpg-id.sig";
+            let target = if recipient_file {
+                // 收件人文件只同步普通文件，符号链接不下发。
+                if !file_type.is_file() {
+                    continue;
+                }
+                path.clone()
+            } else {
+                if !name.ends_with(".gpg") || relative.split('/').any(|part| part.starts_with('.'))
+                {
+                    continue;
+                }
+                match checked_file(store, relative) {
+                    Ok(target) if !internal_path(store, &target) => target,
+                    Ok(_) => continue,
+                    Err(PasswordError::InvalidPath | PasswordError::EntryNotFound) => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            let data = fs::read(&target).map_err(|_| PasswordError::StoreUnavailable)?;
+            files.push(SyncEntry {
+                path: relative.to_owned(),
+                sha256: hex_sha256(&data),
+                size: data.len() as u64,
+            });
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
 }
 
 fn gpg_path(path: &Path) -> Result<String, PasswordError> {
@@ -909,21 +1235,24 @@ pub(crate) fn remove_migrated_ciphertext(
     Ok(())
 }
 
-fn internal_path(store: &Path, path: &Path) -> bool {
-    path.strip_prefix(store).is_ok_and(|relative| {
-        [SYSTEM_PASSWORD_PREFIX, WEBDAV_PASSWORD_PREFIX]
-            .into_iter()
-            .any(|prefix| {
-                let mut components = relative.iter();
-                Path::new(prefix).iter().all(|part| {
-                    components.next().is_some_and(|component| {
-                        component
-                            .as_encoded_bytes()
-                            .eq_ignore_ascii_case(part.as_encoded_bytes())
-                    })
+/// 检查相对路径是否命中内部凭据前缀（大小写不敏感）。
+fn internal_relative(relative: &Path) -> bool {
+    [SYSTEM_PASSWORD_PREFIX, WEBDAV_PASSWORD_PREFIX]
+        .into_iter()
+        .any(|prefix| {
+            let mut components = relative.iter();
+            Path::new(prefix).iter().all(|part| {
+                components.next().is_some_and(|component| {
+                    component
+                        .as_encoded_bytes()
+                        .eq_ignore_ascii_case(part.as_encoded_bytes())
                 })
             })
-    })
+        })
+}
+
+fn internal_path(store: &Path, path: &Path) -> bool {
+    path.strip_prefix(store).is_ok_and(internal_relative)
 }
 
 fn list_files(store: &Path, query: &str) -> Result<Vec<String>, PasswordError> {

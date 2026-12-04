@@ -59,7 +59,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 
 [dev-dependencies]
-loki-mobile-network = { path = "../harmony/assistant/entry/src/main/rust" }
+# pairing_tests 覆盖 Dy 播放等 private 变体能力，测试构建固定启用 assistant_private。
+loki-mobile-network = { path = "../harmony/assistant/entry/src/main/rust", features = ["assistant_private"] }
 quircs = "0.10"
 iroh-relay = { version = "=1.4.1", default-features = false, features = ["server"] }
 tokio = { version = "1", features = ["test-util"] }

@@ -34,6 +34,12 @@ impl Module {
         }
     }
 
+    /// 测试注入：允许以进程替身构造的 PasswordService 挂载路由。
+    #[cfg(test)]
+    pub(crate) fn with_service(service: Arc<PasswordService>) -> Self {
+        Self { service }
+    }
+
     pub fn service(&self) -> Arc<PasswordService> {
         Arc::clone(&self.service)
     }
