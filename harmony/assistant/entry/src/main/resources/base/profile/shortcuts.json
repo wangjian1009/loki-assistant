@@ -17,6 +17,14 @@
       ]
     },
     {
+      "shortcutId": "password",
+      "label": "$string:password_title",
+      "icon": "$media:password_icon",
+      "wants": [
+        { "bundleName": "cc.github.wangjian1009.assistant", "moduleName": "entry", "abilityName": "PasswordAbility" }
+      ]
+    },
+    {
       "shortcutId": "agent-viewer",
       "label": "$string:agent_viewer_title",
       "icon": "$media:agent_viewer_icon",

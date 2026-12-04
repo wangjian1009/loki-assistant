@@ -103,7 +103,7 @@ def main() -> None:
                        staging / destinations["harmony_app_media"])
         entry_media = staging / destinations["harmony_entry_media"]
         entry_media.mkdir(parents=True)
-        for app in ("health", "coffee", "agent-viewer"):
+        for app in ("health", "coffee", "agent-viewer", "password"):
             render(sources / f"{app}.svg", entry_media / f"{app.replace('-', '_')}_icon.png", 384)
         # 设备类型图标由健康 HAR 自用，按列表行尺寸导出
         device_media = staging / destinations["harmony_health_media"]

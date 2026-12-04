@@ -375,3 +375,47 @@ export interface DyOfflineLibrary {
   tasks: DyDownloadTask[]
   error: string | null
 }
+
+export type KeyState = 'unlocked' | 'wrapped' | 'absent'
+export interface OtpParameters {
+  secret: string
+  algorithm: string
+  digits: number
+  period_seconds: number
+  label?: string
+}
+export interface PasswordEntry {
+  file: string
+  password: string
+  login?: string
+  url?: string
+  otp?: OtpParameters
+  notes: string
+}
+export interface TotpCode {
+  code: string
+  remaining_seconds: number
+}
+export interface CreateEntryRequest {
+  file: string
+  password: string
+  login?: string | null
+  url?: string | null
+  otp?: string | null
+  notes?: string | null
+}
+export interface PendingSummary {
+  count: number
+  conflicts: string[]
+}
+export interface SyncReport {
+  downloaded: number
+  deleted: number
+  uploaded: number
+  conflicts: string[]
+  total_files: number
+}
+export interface ExportedKey {
+  fingerprint: string
+  armor: string
+}

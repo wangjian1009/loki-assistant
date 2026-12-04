@@ -95,6 +95,33 @@ function fixture(initial = {}, modules = {}) {
             };
           },
           alert() { return { watchStatus(send) { return watchStatus(handle, 'alert', send); } }; },
+          // 密码模块替身：行为经 control 注入，默认空镜像与 absent 钥匙状态
+          password() {
+            return {
+              sync(endpoint, success) {
+                control.passwordSyncs = (control.passwordSyncs ?? []).concat([endpoint]);
+                success(control.passwordReport ?? { downloaded: 0, deleted: 0, uploaded: 0, conflicts: [], total_files: 0 });
+              },
+              fetchKey(endpoint, passphrase, success, failure) {
+                if (control.passwordKeys) success(control.passwordKeys);
+                else failure(error('services', 'password-key-not-found'));
+              },
+              async unlockKey() { control.passwordUnlocks = (control.passwordUnlocks ?? 0) + 1; },
+              lock() {},
+              keyState() { return control.passwordKeyState ?? 'absent'; },
+              keyFingerprint() { return null; },
+              entries() { return control.passwordEntries ?? []; },
+              async readEntry(file) {
+                const entry = (control.passwordEntryData ?? {})[file];
+                if (!entry) throw new Error('条目不存在 ' + file);
+                return entry;
+              },
+              async createEntry(request) { control.passwordCreates = (control.passwordCreates ?? []).concat([request]); },
+              pending() { return control.passwordPending ?? { count: 0, conflicts: [] }; },
+              discardPending(file) { control.passwordDiscards = (control.passwordDiscards ?? []).concat([file]); },
+              totpCode() { return control.passwordTotp ?? null; }
+            };
+          },
           async shutdown() { invoke(handle, 'stop'); }
         };
       }
@@ -1011,4 +1038,50 @@ test('重复 attach 只保留一份订阅，detach 注销监听并释放', async
     f.publish(); await f.advance(1000);
     assert.equal(f.record.starts, 1, 'detach 后不应再申请');
   } finally { f.restore(); }
+});
+
+// 密码库纯函数模型：目录树、应用匹配、搜索与展示格式。
+const passwordModel = fixture().load(path.resolve(__dirname, '../../password/src/main/ets/PasswordModel.ets'));
+
+test('密码库目录树：目录在前，条目计数递归', () => {
+  const entries = ['微信/微信.gpg', '微信/小程序.gpg', 'github.com/user.gpg', 'top.gpg'];
+  assert.equal(passwordModel.entryTitle('微信/微信.gpg'), '微信');
+  assert.equal(passwordModel.entryTitle('top.gpg'), 'top');
+  assert.equal(passwordModel.directoryOf('微信/微信.gpg'), '微信');
+  assert.equal(passwordModel.directoryOf('top.gpg'), '');
+  assert.equal(passwordModel.isAppName('微信'), true);
+  assert.equal(passwordModel.isAppName('github.com'), false);
+
+  const root = passwordModel.listItems(entries, '');
+  assert.deepEqual(root.map(item => item.directory), [true, true, false]);
+  const weixin = root.find(item => item.name === '微信');
+  assert.equal(weixin.entryCount, 2);
+  assert.equal(weixin.path, '微信');
+  const sub = passwordModel.listItems(entries, '微信');
+  assert.equal(sub.length, 2);
+  assert.deepEqual(sub.map(item => item.path).sort(), ['微信/微信.gpg', '微信/小程序.gpg'].sort());
+  assert.equal(passwordModel.listItems(entries, 'github.com').length, 1);
+});
+
+test('应用匹配：精确命中排前，chips 按命中数降序', () => {
+  const entries = ['微信/微信.gpg', '微信/小程序.gpg', '钉钉/钉钉.gpg', 'github.com/user.gpg'];
+  assert.deepEqual(passwordModel.appChips(entries), ['微信', '钉钉']);
+  const hits = passwordModel.matchEntries(entries, '微信');
+  assert.deepEqual(hits.map(hit => hit.file), ['微信/微信.gpg', '微信/小程序.gpg']);
+  assert.deepEqual(hits.map(hit => hit.kind), ['exact', 'directory']);
+  assert.deepEqual(passwordModel.matchEntries(entries, '不存在'), []);
+  assert.deepEqual(passwordModel.appChips(['github.com/user.gpg']), [], '纯 ASCII 顶层目录不视为应用');
+});
+
+test('搜索、掩码与 TOTP 展示格式', () => {
+  const entries = ['github.com/User.gpg', '微信/微信.gpg'];
+  assert.deepEqual(passwordModel.filterEntries(entries, 'user'), ['github.com/User.gpg']);
+  assert.deepEqual(passwordModel.filterEntries(entries, ''), [], '空查询不走搜索');
+  assert.equal(passwordModel.maskPassword(), '••••••••••••');
+  assert.equal(passwordModel.formatOtp('592841'), '592 841');
+  const map = passwordModel.digestMap([
+    { file: 'a.gpg', login: 'first', hasOtp: true },
+    { file: 'a.gpg', login: 'second', hasOtp: false }
+  ]);
+  assert.equal(map.get('a.gpg').login, 'first', '同路径保留先解出的摘要');
 });

@@ -377,6 +377,50 @@ export interface DyOfflineLibrary {
   error: string | null
 }
 
+export type KeyState = 'unlocked' | 'wrapped' | 'absent'
+export interface OtpParameters {
+  secret: string
+  algorithm: string
+  digits: number
+  period_seconds: number
+  label?: string
+}
+export interface PasswordEntry {
+  file: string
+  password: string
+  login?: string
+  url?: string
+  otp?: OtpParameters
+  notes: string
+}
+export interface TotpCode {
+  code: string
+  remaining_seconds: number
+}
+export interface CreateEntryRequest {
+  file: string
+  password: string
+  login?: string | null
+  url?: string | null
+  otp?: string | null
+  notes?: string | null
+}
+export interface PendingSummary {
+  count: number
+  conflicts: string[]
+}
+export interface SyncReport {
+  downloaded: number
+  deleted: number
+  uploaded: number
+  conflicts: string[]
+  total_files: number
+}
+export interface ExportedKey {
+  fingerprint: string
+  armor: string
+}
+
 export interface DeviceRecord {
   /** 协议定义的设备稳定身份，档案合并与读数归属都以此为准，框架不解释其内容。 */
 stableId: string
@@ -491,6 +535,7 @@ export class Workspace {
   download(): Download
   alert(): Alert
   slack(): Slack
+  password(): Promise<Password>
   agentShell(): AgentShell
   loadState(): ApplicationData
   saveState(state: Object): Promise<void>
@@ -653,6 +698,30 @@ export class Mail {
   archive(endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
   trash(endpointId: string, messageId: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
   watchStatus(changed: (snapshot: MailStatusChanged) => void): StatusSubscription
+}
+
+export class Password {
+  private constructor()
+  /** 执行一次增量同步（在线操作），报告下载/删除/上传统计与冲突列表。 */
+ sync(endpointId: string, onSuccess: (report: SyncReport) => void, onError: (error: ResponsError) => void): void
+  /** 请求电脑导出 GPG 私钥；成功回调把 armor 一次性交给 ArkTS 做 HUKS 包裹，Rust 侧已尽力解锁。 */
+ fetchKey(endpointId: string, passphrase: string | null, onSuccess: (keys: ExportedKey[]) => void, onError: (error: ResponsError) => void): void
+  /** 用 HUKS 解包出的 armor 私钥与口令解锁内存密钥库。 */
+ unlockKey(armor: string, passphrase?: string | undefined | null): Promise<void>
+  lock(): void
+  keyState(): KeyState
+  keyFingerprint(): string | null
+  /** 本地镜像中全部条目的相对路径（离线可用）。 */
+ entries(): Array<string>
+  /** 读取并解密单个条目（离线可用，须已解锁私钥）；明文只经此返回值出现。 */
+ readEntry(file: string): Promise<PasswordEntry>
+  /** 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。 */
+ createEntry(request: CreateEntryRequest): Promise<void>
+  pending(): PendingSummary
+  /** 放弃冲突条目：移出待上传队列并删除本地镜像，下次同步拉回服务端版本。 */
+ discardPending(file: string): void
+  /** 生成 TOTP 验证码（离线可用）；算法不支持或参数无效返回 null。 */
+ totpCode(otp: OtpParameters, nowMs: number): TotpCode | null
 }
 
 export class Alert {

@@ -19,13 +19,13 @@ use loki_service_proxy::{
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
     download::Download,
     mail::{Mail, MailActivity, MailStatus},
+    password::Password,
     service_proxy::{ComputerStatus, ServiceProxy, ServiceSnapshot, StatusSubscription},
     slack::SlackStatus,
 };
 use serde_json::Value;
 #[cfg(not(target_env = "ohos"))]
 use serde_json::json;
-#[cfg(feature = "assistant_private")]
 use std::sync::OnceLock;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{runtime::Runtime, sync::watch};
@@ -102,6 +102,8 @@ pub struct Workspace {
     dy_library: OnceLock<DyLibrary>,
     #[cfg(feature = "assistant_private")]
     dy_directory: PathBuf,
+    password: OnceLock<Password>,
+    password_directory: PathBuf,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
     storage: Actor<WorkspaceStorage>,
@@ -247,6 +249,8 @@ impl Workspace {
             dy_library: OnceLock::new(),
             #[cfg(feature = "assistant_private")]
             dy_directory: options.directory.join("dy"),
+            password: OnceLock::new(),
+            password_directory: options.directory.join("password"),
             storage,
             lifecycle,
             executor,
@@ -359,6 +363,13 @@ impl Workspace {
     pub fn dy_library(&self) -> DyLibrary {
         self.dy_library
             .get_or_init(|| DyLibrary::new(self.proxy.clone(), self.dy_directory.clone()))
+            .clone()
+    }
+
+    /// 密码库模块：本地镜像根目录为 filesDir/password，首次调用时才创建密钥保险库线程。
+    pub fn password(&self) -> Password {
+        self.password
+            .get_or_init(|| Password::new(self.proxy.clone(), self.password_directory.clone()))
             .clone()
     }
 

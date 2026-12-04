@@ -25,6 +25,10 @@
       "value": "AI 远程对话"
     },
     {
+      "name": "password_title",
+      "value": "密码"
+    },
+    {
       "name": "agent_shell_share_title",
       "value": "Agent Shell"
     },

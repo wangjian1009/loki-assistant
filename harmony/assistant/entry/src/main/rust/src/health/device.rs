@@ -520,7 +520,10 @@ mod tests {
         assert_eq!(records.len(), 1);
         // id 代表实例，type 供页面映射图标与显示名；摘要本身不交给界面
         assert_eq!(records[0].source.id, "SN-6XP5MS01565");
-        assert_eq!(records[0].source.device_type.as_deref(), Some("sinocare_sn"));
+        assert_eq!(
+            records[0].source.device_type.as_deref(),
+            Some("sinocare_sn")
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@
     "liblokiworkspace.so": "file:./src/main/cpp/types/liblokiworkspace",
     "health": "file:../../health",
     "coffee": "file:../../coffee",
+    "password": "file:../../password",
     "dy": "file:../../dy",
     "agent_viewer": "file:../../agent-viewer",
     "app_ui": "file:../../app-ui",

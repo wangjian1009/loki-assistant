@@ -2,7 +2,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::NaiveDate;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeSet, HashMap}, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    time::Duration,
+};
 
 pub mod device;
 pub mod protocol;
@@ -454,7 +458,10 @@ impl Health {
         let device_sources: HashMap<String, (String, String)> = devices
             .into_iter()
             .map(|(stable_id, device_type)| {
-                (device::device_source_id(&stable_id), (stable_id, device_type))
+                (
+                    device::device_source_id(&stable_id),
+                    (stable_id, device_type),
+                )
             })
             .collect();
         let mut records = Vec::new();

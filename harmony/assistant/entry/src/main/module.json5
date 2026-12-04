@@ -27,6 +27,9 @@
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
       },
       {
+        "name": "ohos.permission.ACCESS_BIOMETRIC"
+      },
+      {
         "name": "ohos.permission.ACCESS_BLUETOOTH",
         "reason": "$string:bluetooth_reason",
         "usedScene": {
@@ -86,6 +89,17 @@
         "label": "$string:coffee_title",
         "icon": "$media:coffee_icon",
         "startWindowIcon": "$media:coffee_icon",
+        "startWindowBackground": "$color:logical_app_start_background",
+        "exported": true,
+        "removeMissionAfterTerminate": true
+      },
+      {
+        "name": "PasswordAbility",
+        "srcEntry": "./ets/entryability/PasswordAbility.ets",
+        "launchType": "singleton",
+        "label": "$string:password_title",
+        "icon": "$media:password_icon",
+        "startWindowIcon": "$media:password_icon",
         "startWindowBackground": "$color:logical_app_start_background",
         "exported": true,
         "removeMissionAfterTerminate": true

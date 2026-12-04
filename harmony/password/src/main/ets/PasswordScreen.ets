@@ -1,0 +1,821 @@
+import { CreateEntryRequest, PasswordEntry } from 'liblokiworkspace.so'
+import { formatOtp, maskPassword } from './PasswordModel'
+import { PASSWORD_BACKGROUND, PASSWORD_DIVIDER, PASSWORD_FAINT, PASSWORD_FIELD, PASSWORD_ICON_FIELD,
+  PASSWORD_LOCK_BACKGROUND, PASSWORD_LOCK_MUTED, PASSWORD_MUTED, PASSWORD_ONLINE, PASSWORD_ONLINE_FIELD,
+  PASSWORD_OTP_FIELD, PASSWORD_OTP_RING, PASSWORD_OTP_TEXT, PASSWORD_PRIMARY, PASSWORD_SURFACE,
+  PASSWORD_TEXT, PASSWORD_TINT } from './PasswordTheme'
+
+export enum PasswordView {
+  Lock,
+  KeySetup,
+  Home,
+  Directory,
+  Detail,
+  Create
+}
+
+/** 首页/目录列表中的一行：目录或条目 */
+export interface PasswordRow {
+  path: string
+  name: string
+  subtitle: string
+  directory: boolean
+  count: number
+  /** 条目含 TOTP（解密摘要得知），行尾显示验证码标签 */
+  otp: boolean
+  /** 应用名条目/目录，图标块按名称着色 */
+  tinted: boolean
+}
+
+/** 应用匹配面板中的一行 */
+export interface MatchRow {
+  file: string
+  name: string
+  subtitle: string
+  tag: string
+  tinted: boolean
+}
+
+/** 应用图标块颜色：按名称哈希取固定色板，同一应用颜色稳定 */
+const APP_TINTS = ['#3D6EE7', '#C0562F', '#A63C3C', '#2E6B4F', '#7A4FBF', '#B7862A']
+
+export function appTint(name: string): string {
+  let hash = 0
+  for (const ch of name) {
+    hash = (hash * 31 + (ch.codePointAt(0) ?? 0)) % 100000
+  }
+  return APP_TINTS[hash % APP_TINTS.length]
+}
+
+@Component
+export struct PasswordScreen {
+  @Prop view: PasswordView = PasswordView.Lock
+  @Prop online: boolean = false
+  /** 连接 pill 与锁屏副标题共用的状态文案 */
+  @Prop statusLabel: string = ''
+  @Prop notice: string = ''
+  @Prop syncing: boolean = false
+  @Prop lastSyncLabel: string = ''
+  @Prop totalCount: number = 0
+  @Prop chips: string[] = []
+  @Prop rows: PasswordRow[] = []
+  @Prop query: string = ''
+  @Prop dirTitle: string = ''
+  @Prop dirPath: string = ''
+  @Prop dirRows: PasswordRow[] = []
+  @Prop entry: PasswordEntry | null = null
+  @Prop revealed: boolean = false
+  @Prop otpCode: string = ''
+  @Prop otpRemaining: number = 0
+  @Prop copiedLabel: string = ''
+  @Prop matchApp: string = ''
+  @Prop matchRows: MatchRow[] = []
+  @Prop keyNotice: string = ''
+  @Prop fetchingKey: boolean = false
+  @Prop conflicts: string[] = []
+  @Prop createDirs: string[] = []
+  onBiometric: () => void = () => {}
+  onMaster: () => void = () => {}
+  onFetchKey: (passphrase: string | null) => void = () => {}
+  onQuery: (query: string) => void = () => {}
+  onSync: () => void = () => {}
+  onOpen: (path: string, directory: boolean) => void = () => {}
+  onCopyRow: (file: string) => void = () => {}
+  onBack: () => void = () => {}
+  onReveal: () => void = () => {}
+  onCopyField: (field: string) => void = () => {}
+  onOpenUrl: () => void = () => {}
+  onCopyPassword: () => void = () => {}
+  onMatch: (app: string) => void = () => {}
+  onCloseMatch: () => void = () => {}
+  onMatchSelect: (file: string) => void = () => {}
+  onCreate: () => void = () => {}
+  onSaveCreate: (request: CreateEntryRequest) => void = () => {}
+  onDiscard: (file: string) => void = () => {}
+  @State private passphrase: string = ''
+  @State private showPassphrase: boolean = false
+  @State private createDir: string = ''
+  @State private createName: string = ''
+  @State private createPassword: string = ''
+  @State private createLogin: string = ''
+  @State private createUrl: string = ''
+  @State private createOtp: string = ''
+  @State private createNotes: string = ''
+
+  // ── 展示映射 ──────────────────────────────────────────
+
+  private viewTitle(): string {
+    if (this.view === PasswordView.Home) { return '密码' }
+    if (this.view === PasswordView.Directory) { return this.dirTitle }
+    if (this.view === PasswordView.Detail) { return this.entry?.file.split('/').pop()?.replace('.gpg', '') ?? '' }
+    if (this.view === PasswordView.Create) { return '新建密码' }
+    if (this.view === PasswordView.KeySetup) { return '设置解密钥匙' }
+    return ''
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column() {
+        if (this.view === PasswordView.Lock) {
+          this.lockView()
+        } else if (this.view === PasswordView.KeySetup) {
+          this.keySetupView()
+        } else {
+          this.contentView()
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.view === PasswordView.Lock ? PASSWORD_LOCK_BACKGROUND : PASSWORD_BACKGROUND)
+      if (this.matchApp !== '') {
+        this.matchSheet()
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  // ── 锁屏 ──────────────────────────────────────────────
+
+  @Builder
+  lockView() {
+    Column() {
+      Blank()
+      Stack() {
+        RoundedRectangleShape()
+      }
+      .width(96)
+      .height(96)
+      Column() {
+        Text('密码库已锁定')
+          .fontSize(26)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Color.White)
+        Text(this.statusLabel)
+          .fontSize(15)
+          .fontColor(PASSWORD_LOCK_MUTED)
+          .margin({ top: 12 })
+      }
+      .margin({ top: 28 })
+      Blank()
+      Button() {
+        Text('生物识别解锁').fontSize(17).fontColor(Color.White)
+      }
+      .width('100%')
+      .height(56)
+      .backgroundColor('#34518F')
+      .borderRadius(14)
+      .enabled(!this.syncing)
+      .onClick(() => this.onBiometric())
+      Text('输入主密码')
+        .fontSize(15)
+        .fontColor(PASSWORD_LOCK_MUTED)
+        .margin({ top: 20 })
+        .onClick(() => this.onMaster())
+      Blank()
+        .height(40)
+      if (this.notice !== '') {
+        Text(this.notice).fontSize(13).fontColor(PASSWORD_LOCK_MUTED).margin({ bottom: 16 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 28, right: 28, bottom: 24 })
+  }
+
+  // ── 首次取钥 ──────────────────────────────────────────
+
+  @Builder
+  keySetupView() {
+    Column() {
+      Text('设置解密钥匙')
+        .fontSize(28)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(PASSWORD_TEXT)
+        .width('100%')
+        .margin({ top: 24 })
+      Text('本机只保存密文镜像。解密需要电脑 pass 库的 GPG 私钥：获取后由系统指纹门禁包裹保存，之后冷启动只需刷一次指纹。')
+        .fontSize(14)
+        .fontColor(PASSWORD_MUTED)
+        .width('100%')
+        .margin({ top: 12 })
+      if (this.showPassphrase) {
+        TextInput({ text: this.passphrase, placeholder: '电脑 GPG 私钥口令' })
+          .type(InputType.Password)
+          .margin({ top: 24 })
+          .onChange((value: string) => { this.passphrase = value })
+        Button() {
+          Text(this.fetchingKey ? '获取中…' : '解锁并保存').fontSize(16).fontColor(Color.White)
+        }
+        .width('100%')
+        .height(52)
+        .backgroundColor(PASSWORD_PRIMARY)
+        .borderRadius(12)
+        .margin({ top: 16 })
+        .enabled(!this.fetchingKey)
+        .onClick(() => this.onFetchKey(this.passphrase))
+      } else {
+        Button() {
+          Text(this.fetchingKey ? '获取中…' : '从电脑获取').fontSize(16).fontColor(Color.White)
+        }
+        .width('100%')
+        .height(52)
+        .backgroundColor(PASSWORD_PRIMARY)
+        .borderRadius(12)
+        .margin({ top: 24 })
+        .enabled(!this.fetchingKey && this.online)
+        .onClick(() => this.onFetchKey(null))
+        if (!this.online) {
+          Text('需要先连接电脑').fontSize(13).fontColor(PASSWORD_FAINT).margin({ top: 12 })
+        }
+      }
+      if (!this.showPassphrase) {
+        Text('需要口令？手动输入')
+          .fontSize(14)
+          .fontColor(PASSWORD_PRIMARY)
+          .margin({ top: 20 })
+          .onClick(() => { this.showPassphrase = true })
+      }
+      if (this.keyNotice !== '') {
+        Text(this.keyNotice)
+          .fontSize(13)
+          .fontColor(PASSWORD_OTP_TEXT)
+          .width('100%')
+          .margin({ top: 20 })
+      }
+      Blank()
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 28, right: 28, bottom: 32 })
+  }
+
+  // ── 主内容（首页/目录/详情/新建） ─────────────────────
+
+  @Builder
+  contentView() {
+    Column() {
+      this.header()
+      Scroll() {
+        Column() {
+          if (this.view === PasswordView.Home) {
+            this.homeBody()
+          } else if (this.view === PasswordView.Directory) {
+            this.directoryBody()
+          } else if (this.view === PasswordView.Detail) {
+            this.detailBody()
+          } else {
+            this.createBody()
+          }
+        }
+        .width('100%')
+        .padding({ bottom: 32 })
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      if (this.view === PasswordView.Detail && this.entry) {
+        Button() {
+          Row() {
+            Text('复制密码').fontSize(17).fontColor(Color.White)
+          }
+          .justifyContent(FlexAlign.Center)
+          .width('100%')
+        }
+        .width('100%')
+        .height(56)
+        .backgroundColor(PASSWORD_PRIMARY)
+        .borderRadius(14)
+        .onClick(() => this.onCopyPassword())
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 20, right: 20, bottom: this.view === PasswordView.Detail ? 20 : 0 })
+  }
+
+  @Builder
+  header() {
+    Row() {
+      if (this.view !== PasswordView.Home) {
+        Row() {
+          Image($r('sys.symbol.chevron_left')).width(20).height(20).fillColor(PASSWORD_TEXT)
+        }
+        .width(44)
+        .height(44)
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(12)
+        .justifyContent(FlexAlign.Center)
+        .onClick(() => this.onBack())
+        .margin({ right: 12 })
+      }
+      Text(this.viewTitle())
+        .fontSize(this.view === PasswordView.Home ? 30 : 24)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(PASSWORD_TEXT)
+        .layoutWeight(1)
+      if (this.view === PasswordView.Home) {
+        Row() {
+          Circle().width(8).height(8).fill(this.online ? PASSWORD_ONLINE : PASSWORD_FAINT)
+          Text(this.statusLabel)
+            .fontSize(14)
+            .fontColor(this.online ? PASSWORD_ONLINE : PASSWORD_MUTED)
+            .margin({ left: 8 })
+        }
+        .height(40)
+        .padding({ left: 16, right: 16 })
+        .backgroundColor(this.online ? PASSWORD_ONLINE_FIELD : PASSWORD_FIELD)
+        .borderRadius(20)
+      } else if (this.view === PasswordView.Detail) {
+        Row() {
+          Image($r('sys.symbol.ellipsis_bubble')).width(20).height(20).fillColor(PASSWORD_MUTED)
+        }
+        .width(44)
+        .height(44)
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(12)
+        .justifyContent(FlexAlign.Center)
+      }
+    }
+    .width('100%')
+    .margin({ top: 16, bottom: 16 })
+  }
+
+  @Builder
+  homeBody() {
+    Column() {
+      Row() {
+        Image($r('sys.symbol.magnifyingglass')).width(18).height(18).fillColor(PASSWORD_FAINT)
+        TextInput({ text: this.query, placeholder: '搜索条目、目录或应用名' })
+          .placeholderColor(PASSWORD_FAINT)
+          .backgroundColor(Color.Transparent)
+          .layoutWeight(1)
+          .margin({ left: 8 })
+          .onChange((value: string) => this.onQuery(value))
+      }
+      .width('100%')
+      .height(52)
+      .backgroundColor(PASSWORD_SURFACE)
+      .borderRadius(14)
+      .padding({ left: 16, right: 16 })
+      if (this.notice !== '') {
+        Text(this.notice).fontSize(13).fontColor(PASSWORD_OTP_TEXT).width('100%').margin({ top: 12 })
+      }
+      if (this.conflicts.length > 0) {
+        Column() {
+          Text('以下条目与电脑版本冲突，已保留本地：' + this.conflicts.join('、'))
+            .fontSize(13)
+            .fontColor(PASSWORD_OTP_TEXT)
+            .width('100%')
+          ForEach(this.conflicts, (file: string) => {
+            Text('放弃本地修改 ' + file)
+              .fontSize(13)
+              .fontColor(PASSWORD_PRIMARY)
+              .margin({ top: 8 })
+              .onClick(() => this.onDiscard(file))
+          }, (file: string) => 'conflict-' + file)
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor(PASSWORD_OTP_FIELD)
+        .borderRadius(12)
+        .margin({ top: 12 })
+        .alignItems(HorizontalAlign.Start)
+      }
+      if (this.chips.length > 0 && this.query === '') {
+        this.sectionHeader('应用匹配', '已安装应用 · ' + this.chips.length.toString() + ' 个命中')
+        Scroll() {
+          Row() {
+            ForEach(this.chips, (app: string) => {
+              Row() {
+                this.tintIcon(app, app.substring(0, 1), 32)
+                Text(app).fontSize(15).fontColor(PASSWORD_TEXT).margin({ left: 10 })
+              }
+              .height(52)
+              .padding({ left: 10, right: 18 })
+              .backgroundColor(PASSWORD_SURFACE)
+              .borderRadius(26)
+              .margin({ right: 10 })
+              .onClick(() => this.onMatch(app))
+            }, (app: string) => 'chip-' + app)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+      }
+      this.sectionHeader('密码库',
+        this.totalCount.toString() + ' 个条目 · ' + (this.syncing ? '同步中' : this.lastSyncLabel))
+      this.rowCard(this.rows, true)
+      Text('数据来自电脑上的 pass 密码库 · 解锁后按需解密')
+        .fontSize(13)
+        .fontColor(PASSWORD_FAINT)
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .margin({ top: 24 })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  directoryBody() {
+    Column() {
+      Text('密码库 / ' + this.dirPath)
+        .fontSize(14)
+        .fontColor(PASSWORD_MUTED)
+        .width('100%')
+      Row() {
+        Text('~/.password-store/' + this.dirPath + '/')
+          .fontSize(14)
+          .fontColor(PASSWORD_MUTED)
+          .layoutWeight(1)
+        Text(this.dirRows.length.toString() + ' 个条目').fontSize(14).fontColor(PASSWORD_FAINT)
+      }
+      .width('100%')
+      .padding(16)
+      .backgroundColor(PASSWORD_FIELD)
+      .borderRadius(14)
+      .margin({ top: 12 })
+      this.rowCard(this.dirRows, false)
+      Text('轻触条目查看详情 · 点按复制直接取密码')
+        .fontSize(13)
+        .fontColor(PASSWORD_FAINT)
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .margin({ top: 24 })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  detailBody() {
+    Column() {
+      if (this.entry) {
+        Row() {
+          this.tintIcon(this.entry.file, this.entry.file.split('/').pop()?.substring(0, 1) ?? '?', 56)
+          Column() {
+            Text(this.entry.file.split('/').pop()?.replace('.gpg', '') ?? '')
+              .fontSize(22)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(PASSWORD_TEXT)
+            Text('~/.password-store/' + this.entry.file)
+              .fontSize(13)
+              .fontColor(PASSWORD_MUTED)
+              .margin({ top: 6 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .margin({ left: 16 })
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .padding(20)
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(16)
+        if (this.copiedLabel !== '') {
+          Row() {
+            Image($r('sys.symbol.checkmark_circle')).width(18).height(18).fillColor(PASSWORD_PRIMARY)
+            Text(this.copiedLabel + ' · 剪贴板 60 秒后自动清除')
+              .fontSize(14)
+              .fontColor(PASSWORD_PRIMARY)
+              .margin({ left: 10 })
+          }
+          .width('100%')
+          .padding(14)
+          .backgroundColor(PASSWORD_TINT)
+          .borderRadius(12)
+          .margin({ top: 16 })
+        }
+        Column() {
+          if (this.entry.login) {
+            this.fieldRow('用户名', this.entry.login, false, true)
+          }
+          this.fieldRow('密码', this.revealed ? this.entry.password : maskPassword(), true, true)
+          if (this.otpCode !== '') {
+            this.otpRow()
+          }
+          if (this.entry.url) {
+            this.fieldRow('网址', this.entry.url, false, true, true)
+          }
+        }
+        .width('100%')
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(16)
+        .margin({ top: 16 })
+        if (this.entry.notes !== '') {
+          Column() {
+            Text('备注').fontSize(13).fontColor(PASSWORD_MUTED).width('100%')
+            Text(this.entry.notes)
+              .fontSize(15)
+              .fontColor(PASSWORD_TEXT)
+              .width('100%')
+              .margin({ top: 10 })
+          }
+          .width('100%')
+          .padding(18)
+          .backgroundColor(PASSWORD_SURFACE)
+          .borderRadius(16)
+          .margin({ top: 24 })
+          .alignItems(HorizontalAlign.Start)
+        }
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  fieldRow(label: string, value: string, secret: boolean, copyable: boolean, link: boolean = false) {
+    Column() {
+      Row() {
+        Column() {
+          Text(label).fontSize(13).fontColor(PASSWORD_MUTED)
+          Text(value)
+            .fontSize(secret && !this.revealed ? 18 : 17)
+            .fontColor(link ? PASSWORD_PRIMARY : PASSWORD_TEXT)
+            .margin({ top: 8 })
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        if (secret) {
+          Text(this.revealed ? '隐藏' : '显示')
+            .fontSize(14)
+            .fontColor(PASSWORD_MUTED)
+            .margin({ right: 16 })
+            .onClick(() => this.onReveal())
+        }
+        if (copyable) {
+          Text('复制').fontSize(14).fontColor(PASSWORD_PRIMARY).onClick(() => this.onCopyField(label))
+        }
+        if (link) {
+          Image($r('sys.symbol.link')).width(18).height(18).fillColor(PASSWORD_MUTED).margin({ left: 16 })
+            .onClick(() => this.onOpenUrl())
+        }
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 16, bottom: 16 })
+      Divider().color(PASSWORD_DIVIDER).margin({ left: 18, right: 18 })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  otpRow() {
+    Column() {
+      Row() {
+        Column() {
+          Text('验证码 (TOTP)').fontSize(13).fontColor(PASSWORD_MUTED)
+          Text(formatOtp(this.otpCode))
+            .fontSize(32)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PASSWORD_PRIMARY)
+            .margin({ top: 8 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        Stack() {
+          Circle().width(44).height(44).stroke(PASSWORD_OTP_RING).strokeWidth(3).fill(Color.Transparent)
+          Text(this.otpRemaining.toString()).fontSize(14).fontColor(PASSWORD_OTP_TEXT)
+        }
+        .margin({ right: 16 })
+        Text('复制').fontSize(14).fontColor(PASSWORD_PRIMARY).onClick(() => this.onCopyField('验证码 (TOTP)'))
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 16, bottom: 16 })
+      Divider().color(PASSWORD_DIVIDER).margin({ left: 18, right: 18 })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  createBody() {
+    Column() {
+      Text('保存目录').fontSize(13).fontColor(PASSWORD_MUTED).width('100%')
+      Select(this.createDirs.map((dir: string) => ({ value: dir === '' ? '（顶层）' : dir } as SelectOption)))
+        .selected(this.createDirs.indexOf(this.createDir))
+        .value(this.createDir === '' ? '（顶层）' : this.createDir)
+        .onSelect((index: number) => { this.createDir = this.createDirs[index] })
+        .width('100%')
+        .margin({ top: 8 })
+      this.createField('名称', this.createName, (value: string) => { this.createName = value })
+      this.createField('密码', this.createPassword, (value: string) => { this.createPassword = value })
+      this.createField('用户名（可选）', this.createLogin, (value: string) => { this.createLogin = value })
+      this.createField('网址（可选）', this.createUrl, (value: string) => { this.createUrl = value })
+      this.createField('otpauth 或 base32（可选）', this.createOtp, (value: string) => { this.createOtp = value })
+      this.createField('备注（可选）', this.createNotes, (value: string) => { this.createNotes = value })
+      Button() {
+        Text('加密并保存').fontSize(16).fontColor(Color.White)
+      }
+      .width('100%')
+      .height(52)
+      .backgroundColor(PASSWORD_PRIMARY)
+      .borderRadius(12)
+      .margin({ top: 24 })
+      .onClick(() => {
+        const file = (this.createDir === '' ? '' : this.createDir + '/') + this.createName.trim() + '.gpg'
+        this.onSaveCreate({
+          file,
+          password: this.createPassword,
+          login: this.createLogin === '' ? null : this.createLogin,
+          url: this.createUrl === '' ? null : this.createUrl,
+          otp: this.createOtp === '' ? null : this.createOtp,
+          notes: this.createNotes === '' ? null : this.createNotes
+        })
+      })
+      if (this.notice !== '') {
+        Text(this.notice).fontSize(13).fontColor(PASSWORD_OTP_TEXT).width('100%').margin({ top: 12 })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  createField(placeholder: string, value: string, onChange: (value: string) => void) {
+    TextInput({ text: value, placeholder })
+      .placeholderColor(PASSWORD_FAINT)
+      .backgroundColor(PASSWORD_SURFACE)
+      .borderRadius(12)
+      .margin({ top: 12 })
+      .onChange(onChange)
+  }
+
+  // ── 列表行 ────────────────────────────────────────────
+
+  @Builder
+  sectionHeader(title: string, trailing: string) {
+    Row() {
+      Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
+      Blank()
+      Row() {
+        if (title === '密码库') {
+          Image($r('sys.symbol.arrow_clockwise'))
+            .width(15)
+            .height(15)
+            .fillColor(PASSWORD_MUTED)
+            .margin({ right: 6 })
+            .onClick(() => this.onSync())
+          Image($r('sys.symbol.plus')).width(15).height(15).fillColor(PASSWORD_MUTED).margin({ right: 10 })
+            .onClick(() => this.onCreate())
+        }
+        Text(trailing).fontSize(13).fontColor(PASSWORD_MUTED)
+      }
+    }
+    .width('100%')
+    .margin({ top: 24, bottom: 12 })
+  }
+
+  @Builder
+  rowCard(rows: PasswordRow[], showCount: boolean) {
+    Column() {
+      ForEach(rows, (row: PasswordRow) => {
+        Row() {
+          if (row.directory) {
+            Row() {
+              Image($r('sys.symbol.folder')).width(22).height(22).fillColor(PASSWORD_PRIMARY)
+            }
+            .width(48)
+            .height(48)
+            .backgroundColor(PASSWORD_ICON_FIELD)
+            .borderRadius(12)
+            .justifyContent(FlexAlign.Center)
+          } else {
+            this.tintIcon(row.path, row.name.substring(0, 1), 48)
+          }
+          Column() {
+            Text(row.name).fontSize(17).fontColor(PASSWORD_TEXT)
+            Text(row.subtitle).fontSize(14).fontColor(PASSWORD_MUTED).margin({ top: 4 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          .margin({ left: 14 })
+          if (row.otp) {
+            Text('验证码')
+              .fontSize(13)
+              .fontColor(PASSWORD_OTP_TEXT)
+              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+              .backgroundColor(PASSWORD_OTP_FIELD)
+              .borderRadius(12)
+              .margin({ right: 10 })
+          }
+          if (!row.directory) {
+            Text('复制').fontSize(13).fontColor(PASSWORD_PRIMARY).margin({ right: 12 })
+              .onClick(() => this.onCopyRow(row.path))
+          }
+          Image($r('sys.symbol.chevron_right')).width(16).height(16).fillColor(PASSWORD_FAINT)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 14, bottom: 14 })
+        .onClick(() => this.onOpen(row.path, row.directory))
+        Divider().color(PASSWORD_DIVIDER).margin({ left: 14, right: 14 })
+      }, (row: PasswordRow) => row.path)
+    }
+    .width('100%')
+    .backgroundColor(PASSWORD_SURFACE)
+    .borderRadius(16)
+  }
+
+  @Builder
+  tintIcon(seed: string, text: string, size: number) {
+    Row() {
+      Text(text).fontSize(size * 0.42).fontColor(Color.White).fontWeight(FontWeight.Medium)
+    }
+    .width(size)
+    .height(size)
+    .backgroundColor(appTint(seed))
+    .borderRadius(size * 0.25)
+    .justifyContent(FlexAlign.Center)
+  }
+
+  // ── 应用匹配面板 ──────────────────────────────────────
+
+  @Builder
+  matchSheet() {
+    Column() {
+      Row() {
+        Text('为「' + this.matchApp + '」选择密码')
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(PASSWORD_TEXT)
+          .layoutWeight(1)
+        Image($r('sys.symbol.xmark')).width(18).height(18).fillColor(PASSWORD_FAINT)
+          .onClick(() => this.onCloseMatch())
+      }
+      .width('100%')
+      Text('按应用名匹配到 ' + this.matchRows.length.toString() + ' 个条目 · 目录 ' + this.matchApp + '/')
+        .fontSize(13)
+        .fontColor(PASSWORD_MUTED)
+        .width('100%')
+        .margin({ top: 8 })
+      Column() {
+        ForEach(this.matchRows, (row: MatchRow) => {
+          Row() {
+            this.tintIcon(row.file, row.name.substring(0, 1), 44)
+            Column() {
+              Text(row.name).fontSize(16).fontColor(PASSWORD_TEXT)
+              Row() {
+                Text(row.subtitle).fontSize(13).fontColor(PASSWORD_MUTED)
+                if (row.tag !== '') {
+                  Text(row.tag)
+                    .fontSize(12)
+                    .fontColor(PASSWORD_PRIMARY)
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                    .backgroundColor(PASSWORD_TINT)
+                    .borderRadius(10)
+                    .margin({ left: 8 })
+                }
+              }
+              .margin({ top: 4 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            .margin({ left: 12 })
+            Text('复制').fontSize(14).fontColor(PASSWORD_PRIMARY).onClick(() => this.onMatchSelect(row.file))
+          }
+          .width('100%')
+          .padding(14)
+          Divider().color(PASSWORD_DIVIDER)
+        }, (row: MatchRow) => row.file)
+      }
+      .width('100%')
+      .backgroundColor(PASSWORD_FIELD)
+      .borderRadius(14)
+      .margin({ top: 16 })
+      Text('密码仅填充到当前应用 · 剪贴板 60 秒后自动清除')
+        .fontSize(12)
+        .fontColor(PASSWORD_FAINT)
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .margin({ top: 16 })
+    }
+    .width('100%')
+    .padding(24)
+    .backgroundColor(PASSWORD_SURFACE)
+    .borderRadius({ topLeft: 24, topRight: 24 })
+  }
+}
+
+/** 锁屏中央的锁形图标：圆角边框内用形状拼出锁体与锁梁 */
+@Component
+struct RoundedRectangleShape {
+  build() {
+    Stack() {
+      Row()
+        .width(72)
+        .height(72)
+        .border({ width: 2, color: PASSWORD_LOCK_MUTED, radius: 22 })
+      Column() {
+        Row()
+          .width(18)
+          .height(12)
+          .border({ width: 2, color: PASSWORD_LOCK_MUTED, radius: { topLeft: 9, topRight: 9 } })
+          .borderWidth({ left: 2, right: 2, top: 2, bottom: 0 })
+        Row()
+          .width(26)
+          .height(20)
+          .backgroundColor(PASSWORD_LOCK_MUTED)
+          .borderRadius(5)
+      }
+      .margin({ top: 6 })
+    }
+  }
+}

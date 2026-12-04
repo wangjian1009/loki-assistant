@@ -1,0 +1,9 @@
+{
+  "module": {
+    "name": "password",
+    "type": "har",
+    "deviceTypes": [
+      "phone"
+    ]
+  }
+}

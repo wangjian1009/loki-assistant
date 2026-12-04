@@ -1,0 +1,9 @@
+{
+  "name": "password",
+  "version": "1.0.0",
+  "description": "密码管理",
+  "main": "Index.ets",
+  "dependencies": {
+    "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
+  }
+}

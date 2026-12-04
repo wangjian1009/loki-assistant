@@ -14,6 +14,8 @@ function createAppLaunchers(): AppLauncherRegistry {
     label: $r('app.string.health_title'), icon: $r('app.media.health_icon') })
   apps.register({ id: 'coffee', ability: 'CoffeeAbility', labelResource: 'coffee_title', iconResource: 'coffee_icon',
     label: $r('app.string.coffee_title'), icon: $r('app.media.coffee_icon') })
+  apps.register({ id: 'password', ability: 'PasswordAbility', labelResource: 'password_title',
+    iconResource: 'password_icon', label: $r('app.string.password_title'), icon: $r('app.media.password_icon') })
   apps.register({ id: 'agent-viewer', ability: 'AgentViewerAbility', labelResource: 'agent_viewer_title',
     iconResource: 'agent_viewer_icon', label: $r('app.string.agent_viewer_title'), icon: $r('app.media.agent_viewer_icon') })
   return apps

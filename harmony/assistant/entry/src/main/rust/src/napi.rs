@@ -8,6 +8,10 @@ use loki_service_proxy::dy::{
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
     download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
+    password::{
+        CreateEntryRequest as RustCreateEntryRequest, OtpParameters as RustOtpParameters,
+        Password as RustPassword,
+    },
 };
 use napi_derive_ohos::napi;
 use napi_ohos::{
@@ -194,6 +198,17 @@ impl Workspace {
         Slack {
             inner: self.inner.slack(),
         }
+    }
+
+    #[napi]
+    pub async fn password(&self) -> Result<Password> {
+        let workspace = self.inner.clone();
+        blocking(move || {
+            Ok(Password {
+                inner: workspace.password(),
+            })
+        })
+        .await
     }
 
     #[napi]
@@ -1054,6 +1069,127 @@ impl Mail {
     #[napi(ts_args_type = "changed: (snapshot: MailStatusChanged) => void")]
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe::<MailStatusChanged>(changed, |changed| self.inner.watch_status(changed))
+    }
+}
+
+#[napi]
+pub struct Password {
+    inner: RustPassword,
+}
+
+#[napi]
+impl Password {
+    /// 执行一次增量同步（在线操作），报告下载/删除/上传统计与冲突列表。
+    #[napi(
+        ts_args_type = "endpointId: string, onSuccess: (report: SyncReport) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn sync(
+        &self,
+        endpoint_id: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let password = self.inner.clone();
+        forward_request(
+            async move { password.sync(&endpoint_id).await },
+            on_success,
+            on_error,
+        )
+    }
+
+    /// 请求电脑导出 GPG 私钥；成功回调把 armor 一次性交给 ArkTS 做 HUKS 包裹，Rust 侧已尽力解锁。
+    #[napi(
+        ts_args_type = "endpointId: string, passphrase: string | null, onSuccess: (keys: ExportedKey[]) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn fetch_key(
+        &self,
+        endpoint_id: String,
+        passphrase: Option<String>,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let password = self.inner.clone();
+        forward_request(
+            async move {
+                password
+                    .fetch_key(&endpoint_id, passphrase.as_deref())
+                    .await
+            },
+            on_success,
+            on_error,
+        )
+    }
+
+    /// 用 HUKS 解包出的 armor 私钥与口令解锁内存密钥库。
+    #[napi]
+    pub async fn unlock_key(&self, armor: String, passphrase: Option<String>) -> Result<()> {
+        let password = self.inner.clone();
+        blocking(move || password.unlock_key(&armor, passphrase.as_deref())).await
+    }
+
+    #[napi]
+    pub fn lock(&self) {
+        self.inner.lock();
+    }
+
+    #[napi(ts_return_type = "KeyState")]
+    pub fn key_state(&self) -> Result<Value> {
+        js_value(self.inner.key_state())
+    }
+
+    #[napi]
+    pub fn key_fingerprint(&self) -> Option<String> {
+        self.inner.key_fingerprint()
+    }
+
+    /// 本地镜像中全部条目的相对路径（离线可用）。
+    #[napi]
+    pub fn entries(&self) -> Result<Vec<String>> {
+        self.inner.entries().map_err(Error::from_reason)
+    }
+
+    /// 读取并解密单个条目（离线可用，须已解锁私钥）；明文只经此返回值出现。
+    #[napi(ts_return_type = "Promise<PasswordEntry>")]
+    pub async fn read_entry(&self, file: String) -> Result<Value> {
+        let password = self.inner.clone();
+        let entry = blocking(move || password.read_entry(&file)).await?;
+        js_value(entry)
+    }
+
+    /// 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。
+    #[napi(ts_args_type = "request: CreateEntryRequest")]
+    pub async fn create_entry(&self, request: Value) -> Result<()> {
+        let request: RustCreateEntryRequest =
+            serde_json::from_value(request).map_err(|_| Error::from_reason("创建请求格式无效"))?;
+        let password = self.inner.clone();
+        blocking(move || password.create_entry(&request)).await
+    }
+
+    #[napi(ts_return_type = "PendingSummary")]
+    pub fn pending(&self) -> Result<Value> {
+        js_value(self.inner.pending())
+    }
+
+    /// 放弃冲突条目：移出待上传队列并删除本地镜像，下次同步拉回服务端版本。
+    #[napi]
+    pub fn discard_pending(&self, file: String) -> Result<()> {
+        self.inner
+            .discard_pending(&file)
+            .map_err(Error::from_reason)
+    }
+
+    /// 生成 TOTP 验证码（离线可用）；算法不支持或参数无效返回 null。
+    #[napi(
+        ts_args_type = "otp: OtpParameters, nowMs: number",
+        ts_return_type = "TotpCode | null"
+    )]
+    pub fn totp_code(&self, otp: Value, now_ms: f64) -> Result<Value> {
+        let otp: RustOtpParameters =
+            serde_json::from_value(otp).map_err(|_| Error::from_reason("TOTP 参数格式无效"))?;
+        if !now_ms.is_finite() || now_ms < 0.0 {
+            return Err(Error::from_reason("时间戳须为非负数"));
+        }
+        js_value(self.inner.totp_code(&otp, now_ms as u64))
     }
 }
 
