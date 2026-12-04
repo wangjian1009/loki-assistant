@@ -2,10 +2,13 @@ import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend
   TrendDirection } from 'liblokiworkspace.so'
 import { HealthButton } from './HealthButton'
 import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
-import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL,
-  HEALTH_MUTED, HEALTH_OUTLINE, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
+import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BAR, HEALTH_BORDER, HEALTH_DANGER,
+  HEALTH_DISABLED, HEALTH_FILL, HEALTH_MUTED, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
 import { DeviceSync } from './importers/device/DeviceSync'
 import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './importers/device/DeviceAppearance'
+
+/** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
+const HEALTH_PINK: string = '#FF2D55'
 
 export enum HealthPage {
   Overview,
@@ -72,6 +75,15 @@ export struct HealthScreen {
     if (metric === Metric.BodyWeight) { return $r('sys.symbol.body_fat_scale') }
     if (metric === Metric.BloodGlucose) { return $r('sys.symbol.blood_glucose') }
     return $r('sys.symbol.drop')
+  }
+
+  /** 指标图标底色，对齐 Apple 健康各类别图标的着色：实心色块配白色符号 */
+  private metricColor(metric: Metric): string {
+    if (metric === Metric.Steps) { return '#007AFF' }         // systemBlue
+    if (metric === Metric.SleepDuration) { return '#5856D6' } // systemIndigo
+    if (metric === Metric.BodyWeight) { return '#FF9500' }    // systemOrange
+    if (metric === Metric.BloodGlucose) { return HEALTH_PINK }
+    return '#AF52DE'                                          // systemPurple，尿酸
   }
 
   private metricUnit(metric: Metric): string {
@@ -159,19 +171,18 @@ export struct HealthScreen {
       Row({ space: 5 }) {
         SymbolGlyph(icon).fontSize(16).fontColor([HEALTH_ACCENT])
           .accessibilityLevel('no')
-        Text(label).fontSize(13).fontWeight(FontWeight.Medium).maxLines(1)
+        Text(label).fontSize(15).fontWeight(FontWeight.Medium).maxLines(1)
           .fontColor(HEALTH_ACCENT)
       }
-    }.height(44).padding({ left: 10, right: 10 })
-      .backgroundColor(selected ? HEALTH_FILL : Color.White)
-      .border({ width: 1, color: HEALTH_OUTLINE, radius: 14 })
+    }.height(44).padding({ left: 10, right: 10 }).borderRadius(10)
+      .backgroundColor(selected ? HEALTH_FILL : Color.Transparent)
       .accessibilityText(label).onClick(action)
   }
 
   @Builder
   private overviewHeader() {
     Row({ space: 8 }) {
-      Text('健康概览').fontSize(28).minFontSize(16).maxFontSize(28).maxLines(1)
+      Text('健康概览').fontSize(34).minFontSize(20).maxFontSize(34).maxLines(1)
         .fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
       if (this.records.length > 0) {
         this.headerAction('数据来源', $r('sys.symbol.slider_horizontal_2'), false,
@@ -183,26 +194,26 @@ export struct HealthScreen {
           this.onNavigate(HealthPage.Compare)
         })
       }
-    }.width('100%').height(44)
+    }.width('100%').height(52)
   }
 
   @Builder
   private searchField() {
     Row({ space: 8 }) {
-      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(19).fontColor([HEALTH_MUTED])
+      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(17).fontColor([HEALTH_MUTED])
         .accessibilityLevel('no')
       TextInput({ placeholder: '搜索指标', text: this.search })
         .fontSize(15).fontColor(HEALTH_TEXT).placeholderColor(HEALTH_MUTED).padding(0)
-        .backgroundColor(Color.Transparent).height(46).layoutWeight(1)
+        .backgroundColor(Color.Transparent).height(38).layoutWeight(1)
         .accessibilityText('搜索指标').onChange((value: string) => { this.search = value })
       if (this.search.length > 0) {
         Button({ type: ButtonType.Normal }) {
           SymbolGlyph($r('sys.symbol.xmark')).fontSize(15).fontColor([HEALTH_MUTED])
-        }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
+        }.width(36).height(36).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText('清除搜索').onClick(() => { this.search = '' })
       }
-    }.width('100%').height(48).padding({ left: 14, right: 6 }).borderRadius(15)
-      .border({ width: 1, color: HEALTH_OUTLINE }).backgroundColor(Color.White)
+    }.width('100%').height(40).padding({ left: 12, right: 4 }).borderRadius(10)
+      .backgroundColor(HEALTH_SHADE)
   }
 
   @Builder
@@ -224,7 +235,7 @@ export struct HealthScreen {
               }.alignItems(HorizontalAlign.Start)
             }
           }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 11 })
+            .backgroundColor(Color.White).borderRadius(10)
             .accessibilityText((deviceTypeNameText(this.getUIContext().getHostContext(),
               device.deviceType) ?? device.name) + '，' +
               chipSyncLabel(device.lastSyncMs) + '，点按同步')
@@ -239,7 +250,7 @@ export struct HealthScreen {
             Text('添加设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT).maxLines(1)
           }
         }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER, radius: 11 })
+          .backgroundColor(Color.White).borderRadius(10)
           .accessibilityText('添加设备').onClick(() => { this.onNavigate(HealthPage.Devices) })
       }
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
@@ -251,9 +262,9 @@ export struct HealthScreen {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 10 }) {
         Stack() {
-          SymbolGlyph(this.metricIcon(record.metric)).fontSize(18).fontColor([HEALTH_ACCENT])
+          SymbolGlyph(this.metricIcon(record.metric)).fontSize(18).fontColor([Color.White])
             .accessibilityLevel('no')
-        }.width(34).height(34).borderRadius(10).backgroundColor(HEALTH_FILL)
+        }.width(34).height(34).borderRadius(10).backgroundColor(this.metricColor(record.metric))
         Column({ space: 3 }) {
           Text(this.metricName(record.metric)).fontSize(14).fontWeight(FontWeight.Medium)
             .fontColor(HEALTH_TEXT).maxLines(1)
@@ -275,13 +286,13 @@ export struct HealthScreen {
               .accessibilityText(this.trendLabel(this.trendOf(record.metric) as TrendDirection))
           }
           Row({ space: 3 }) {
-            Text(this.metricValue(record)).fontSize(20).minFontSize(14).maxFontSize(20)
+            Text(this.metricValue(record)).fontSize(22).minFontSize(14).maxFontSize(22)
               .maxLines(1).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
             Text(this.metricUnit(record.metric)).fontSize(11).fontColor(HEALTH_MUTED)
           }.alignItems(VerticalAlign.Bottom)
         }.alignItems(HorizontalAlign.End)
         if (record.metric === Metric.Steps) {
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([HEALTH_MUTED])
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([HEALTH_DISABLED])
             .accessibilityLevel('no')
         }
       }.width('100%')
@@ -307,7 +318,7 @@ export struct HealthScreen {
         }.width('100%').margin({ top: 84 })
       } else if (this.historyError.length > 0 && this.records.length === 0) {
         Column({ space: 14 }) {
-          this.emptyState(this.historyError, $r('sys.symbol.exclamationmark_circle'))
+          this.emptyState(this.historyError, $r('sys.symbol.exclamationmark_circle'), '', HEALTH_DANGER)
           Row({ space: 8 }) {
             HealthButton({ label: '重试', primary: true, action: () => { this.onRetry() } })
             HealthButton({ label: '数据来源', active: false,
@@ -316,7 +327,8 @@ export struct HealthScreen {
         }.width('100%')
       } else if (this.records.length === 0) {
         Column({ space: 12 }) {
-          this.emptyState('暂无健康记录', $r('sys.symbol.heart'), '连接数据来源后，各指标的最新值与趋势会显示在这里。')
+          this.emptyState('暂无健康记录', $r('sys.symbol.heart'),
+            '连接数据来源后，各指标的最新值与趋势会显示在这里。', HEALTH_PINK)
           this.sourceRow('华为运动健康', '导入每日步数', $r('sys.symbol.steps'), '连接', true, () => {
             this.onNavigate(HealthPage.Authorization)
           })
@@ -326,7 +338,7 @@ export struct HealthScreen {
           })
         }.width('100%')
       } else if (this.visibleRows().length === 0) {
-        this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'))
+        this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'), '', HEALTH_MUTED)
       } else if (this.search.trim().length > 0) {
         this.sectionHead('搜索结果', '')
         this.metricCards()
@@ -345,7 +357,7 @@ export struct HealthScreen {
   @Builder
   private sectionHead(title: string, detail: string) {
     Row() {
-      Text(title).fontSize(14).fontColor(HEALTH_ACCENT).fontWeight(FontWeight.Medium)
+      Text(title).fontSize(13).fontColor(HEALTH_MUTED)
       Blank()
       if (detail.length > 0) {
         Text(detail).fontSize(12).fontColor(HEALTH_MUTED)
@@ -358,19 +370,20 @@ export struct HealthScreen {
   private metricCards() {
     Column() {
       ForEach(this.visibleRows(), (record: MetricRecord, index: number) => {
-        if (index > 0) { Divider().color(HEALTH_BORDER).margin({ left: 12, right: 12 }) }
+        // iOS 分组列表式分隔线：左端内缩到正文，右端到卡片边
+        if (index > 0) { Divider().color(HEALTH_BORDER).margin({ left: 56 }) }
         this.metricRow(record)
       }, (record: MetricRecord) => record.metric + '|' + record.date + '|' + record.source.id + '|' + record.value)
-    }.width('100%').borderRadius(14).backgroundColor(Color.White)
-      .border({ width: 1, color: HEALTH_BORDER })
+    }.width('100%').borderRadius(10).backgroundColor(Color.White)
   }
 
   @Builder
-  private emptyState(label: string, icon: Resource, detail: string = '') {
+  private emptyState(label: string, icon: Resource, detail: string = '',
+    color: ResourceColor = HEALTH_ACCENT) {
     Column({ space: 10 }) {
       Stack() {
-        SymbolGlyph(icon).fontSize(21).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
-      }.width(48).height(48).borderRadius(14).backgroundColor(HEALTH_FILL)
+        SymbolGlyph(icon).fontSize(21).fontColor([Color.White]).accessibilityLevel('no')
+      }.width(48).height(48).borderRadius(14).backgroundColor(color)
       Text(label).fontSize(16).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Bold)
       if (detail.length > 0) {
         Text(detail).fontSize(13).lineHeight(19).fontColor(HEALTH_MUTED).textAlign(TextAlign.Center)
@@ -390,8 +403,8 @@ export struct HealthScreen {
           this.autoDevice = null
           this.onBack()
         })
-      Text(title).fontSize(24).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
-    }.width('100%').height(44).margin({ bottom: 4 })
+      Text(title).fontSize(34).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
+    }.width('100%').height(52).margin({ bottom: 4 })
   }
 
   @Builder
@@ -400,20 +413,20 @@ export struct HealthScreen {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
         Stack() {
-          SymbolGlyph(icon).fontSize(20).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
-        }.width(42).height(42).borderRadius(13).backgroundColor(HEALTH_FILL)
+          SymbolGlyph(icon).fontSize(20).fontColor([Color.White]).accessibilityLevel('no')
+        }.width(42).height(42).borderRadius(13).backgroundColor(HEALTH_ACCENT)
         Column({ space: 3 }) {
           Text(title).fontSize(16).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium).width('100%')
           Text(detail).fontSize(13).fontColor(HEALTH_MUTED).lineHeight(18).width('100%')
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Text(actionLabel).fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT)
         if (enabled) {
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([HEALTH_MUTED])
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([HEALTH_DISABLED])
             .accessibilityLevel('no')
         }
       }.width('100%')
-    }.width('100%').padding(14).borderRadius(17).backgroundColor(Color.White)
-      .border({ width: 1, color: HEALTH_BORDER }).enabled(enabled)
+    }.width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
+      .enabled(enabled)
       .accessibilityText(title + '，' + detail + '，' + actionLabel).onClick(action)
   }
 
@@ -458,8 +471,8 @@ export struct HealthScreen {
         Text('读取范围').fontSize(18).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
         Text('读取最近 30 天的每日步数，用于健康概览和趋势，并保存在手机上。')
           .fontSize(14).fontColor(HEALTH_MUTED).lineHeight(22)
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(17)
-        .backgroundColor(Color.White).border({ width: 1, color: HEALTH_BORDER })
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(10)
+        .backgroundColor(Color.White)
       Row() {
         Blank()
         HealthButton({ label: '继续授权', primary: true, disabled: this.importing, action: () => {
@@ -479,7 +492,7 @@ export struct HealthScreen {
         Text('最高刻度 ' + stepScale(days).toLocaleString()).fontSize(12).fontColor(HEALTH_MUTED)
       }.width('100%')
       DailyBars({ days, maximum: stepScale(days), graphHeight: 132, selected: this.selectedDay,
-        onSelect: (index: number) => { this.selectedDay = index } })
+        gradient: true, onSelect: (index: number) => { this.selectedDay = index } })
       Row() {
         Text(dayLabel(days[0].date)).fontSize(12).fontColor(HEALTH_MUTED)
         Blank()
@@ -488,7 +501,7 @@ export struct HealthScreen {
       if (this.selectedDay >= 0 && this.selectedDay < days.length) {
         Text(this.dayValue(days[this.selectedDay])).fontSize(14).fontColor(HEALTH_TEXT).width('100%')
       }
-    }.width('100%').padding(16).backgroundColor(Color.White).borderRadius(17)
+    }.width('100%').padding(16).backgroundColor(Color.White).borderRadius(10)
   }
 
   private dayValue(day: StepDay): string {
@@ -528,7 +541,7 @@ export struct HealthScreen {
             Blank()
             Text(Math.round(record.value).toLocaleString() + ' 步').fontSize(16)
               .fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium)
-          }.width('100%').padding(14).borderRadius(14).backgroundColor(Color.White)
+          }.width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
         }, (record: MetricRecord) => record.date + '|' + record.source.id + '|' + record.value)
       } else {
         this.stepChart(stepDays(this.stepRecords, this.range))
@@ -537,14 +550,14 @@ export struct HealthScreen {
   }
 
   @Builder
-  private comparisonChart(days: StepDay[], color: string, scale: number) {
+  private comparisonChart(days: StepDay[], color: string, scale: number, gradient: boolean) {
     Column({ space: 10 }) {
       Text(dayLabel(days[0].date) + ' – ' + dayLabel(days[days.length - 1].date)).width('100%')
         .fontSize(14).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-      DailyBars({ days, color, maximum: scale, graphHeight: 94, selected: this.compareDay,
+      DailyBars({ days, color, gradient, maximum: scale, graphHeight: 94, selected: this.compareDay,
         onSelect: (index: number) => { this.compareDay = index } })
       Text(this.dayValue(days[this.compareDay])).width('100%').fontSize(13).fontColor(HEALTH_MUTED)
-    }.width('100%').padding(14).borderRadius(16).backgroundColor(Color.White)
+    }.width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
   }
 
   @Builder
@@ -553,8 +566,8 @@ export struct HealthScreen {
       this.backHeader('对照查看')
       Text('步数 · 两段各 7 天').width('100%').fontSize(16).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT)
       if (current.length > 0) {
-        this.comparisonChart(current, HEALTH_ACCENT, stepScale(current.concat(previous)))
-        this.comparisonChart(previous, HEALTH_PREVIOUS, stepScale(current.concat(previous)))
+        this.comparisonChart(current, HEALTH_BAR, stepScale(current.concat(previous)), true)
+        this.comparisonChart(previous, HEALTH_PREVIOUS, stepScale(current.concat(previous)), false)
       }
     }.width('100%')
   }

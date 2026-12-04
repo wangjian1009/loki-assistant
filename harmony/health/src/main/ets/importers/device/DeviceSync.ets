@@ -544,11 +544,11 @@ export struct DeviceSync {
     Row({ space: 12 }) {
       Stack() {
         if (this.scanning) {
-          LoadingProgress().width(22).height(22).color(HEALTH_ACCENT).accessibilityLevel('no')
+          LoadingProgress().width(22).height(22).color(Color.White).accessibilityLevel('no')
         } else {
-          SymbolGlyph($r('sys.symbol.bluetooth')).fontSize(21).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
+          SymbolGlyph($r('sys.symbol.bluetooth')).fontSize(21).fontColor([Color.White]).accessibilityLevel('no')
         }
-      }.width(38).height(38).borderRadius(11).backgroundColor(HEALTH_FILL)
+      }.width(38).height(38).borderRadius(11).backgroundColor(HEALTH_ACCENT)
       Column({ space: 3 }) {
         Text(this.scanning ? '正在扫描附近设备' : (this.bleEnabled ? '蓝牙已开启' : '蓝牙已关闭'))
           .fontSize(14).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
@@ -566,8 +566,7 @@ export struct DeviceSync {
       } else {
         this.action('开启蓝牙', true, !this.busy, () => { this.enableBluetooth() })
       }
-    }.width('100%').padding(12).borderRadius(14).backgroundColor(Color.White)
-      .border({ width: 1, color: HEALTH_BORDER })
+    }.width('100%').padding(12).borderRadius(10).backgroundColor(Color.White)
   }
 
   @Builder
@@ -585,7 +584,8 @@ export struct DeviceSync {
 
   @Builder
   private deviceDivider() {
-    Divider().color(HEALTH_BORDER).margin({ left: 14, right: 14 })
+    // iOS 分组列表式分隔线：左端内缩到正文，右端到卡片边
+    Divider().color(HEALTH_BORDER).margin({ left: 58 })
   }
 
   @Builder
@@ -625,8 +625,7 @@ export struct DeviceSync {
               this.sync(device.deviceId, device.name, device.deviceType, device.stableId)
             })
         }, (device: DeviceRecord) => device.stableId)
-      }.width('100%').borderRadius(14).backgroundColor(Color.White)
-        .border({ width: 1, color: HEALTH_BORDER })
+      }.width('100%').borderRadius(10).backgroundColor(Color.White)
     }.width('100%')
   }
 
@@ -664,8 +663,7 @@ export struct DeviceSync {
               }.width('100%').constraintSize({ minHeight: 56 })
                 .padding({ left: 12, right: 12, top: 10, bottom: 10 })
             }).key((device: DiscoveredDevice) => device.deviceId)
-          }.width('100%').borderRadius(14).backgroundColor(Color.White)
-            .border({ width: 1, color: HEALTH_BORDER })
+          }.width('100%').borderRadius(10).backgroundColor(Color.White)
         }
       }.width('100%')
     }
