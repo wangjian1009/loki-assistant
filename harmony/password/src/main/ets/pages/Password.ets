@@ -11,7 +11,10 @@ import { BusinessError } from '@kit.BasicServicesKit'
 
 export interface PasswordDevice {
   endpointId: string
-  online: boolean
+  /** app_ui ComputerConnection 消费的统一连接状态 */
+  status: string
+  reconnecting: boolean
+  detail: string
 }
 
 export interface PasswordSubscription {
@@ -20,6 +23,7 @@ export interface PasswordSubscription {
 
 export interface PasswordHost {
   openPassword(): Promise<Password>
+  reconnect(endpointId: string): Promise<void>
   watchDevice(changed: (device: PasswordDevice | undefined) => void,
     failed: (message: string) => void): Promise<PasswordSubscription>
 }
@@ -35,6 +39,9 @@ function clockLabel(): string {
 struct PasswordPage {
   @State private view: PasswordView = PasswordView.Lock
   @State private online: boolean = false
+  @State private deviceStatus: string = 'checking'
+  @State private deviceReconnecting: boolean = false
+  @State private deviceDetail: string = ''
   @State private notice: string = ''
   @State private syncing: boolean = false
   @State private lastSyncLabel: string = ''
@@ -56,8 +63,8 @@ struct PasswordPage {
   @State private fetchingKey: boolean = false
   @State private conflicts: string[] = []
   @State private createDirs: string[] = []
-  @State private statusLabel: string = '离线'
   private computer: PasswordDevice | undefined = undefined
+  private host?: PasswordHost
   private observer?: PasswordSubscription
   private module?: Password
   private keyStore?: PasswordKeyStore
@@ -117,12 +124,15 @@ struct PasswordPage {
     const context = this.getUIContext().getHostContext()
     const host = this.getUIContext().getSharedLocalStorage()?.get<PasswordHost>('passwordHost')
     if (!host || !context) {
+      this.deviceStatus = 'unavailable'
+      this.deviceDetail = '无法打开密码库'
       this.notice = '无法打开密码库'
       return
     }
     try {
       const module = await host.openPassword()
       if (lifetime !== this.lifetime) return
+      this.host = host
       this.module = module
       this.keyStore = new PasswordKeyStore(context.filesDir + '/password')
       let initial = true
@@ -131,13 +141,19 @@ struct PasswordPage {
         this.updateComputer(device, initial)
         initial = false
       }, (message: string) => {
-        if (lifetime === this.lifetime) this.notice = message
+        if (lifetime !== this.lifetime) return
+        this.deviceStatus = 'unavailable'
+        this.deviceReconnecting = false
+        this.deviceDetail = message
       })
       if (lifetime === this.lifetime) this.observer = observer
       else observer.cancel()
       this.restore(lifetime)
     } catch (_) {
-      if (lifetime === this.lifetime) this.notice = '无法打开密码库'
+      if (lifetime !== this.lifetime) return
+      this.deviceStatus = 'unavailable'
+      this.deviceDetail = '无法打开密码库'
+      this.notice = '无法打开密码库'
     }
   }
 
@@ -162,8 +178,10 @@ struct PasswordPage {
   private updateComputer(computer: PasswordDevice | undefined, initial: boolean): void {
     const changed = computer?.endpointId !== this.computer?.endpointId
     this.computer = computer
-    this.online = computer?.online ?? false
-    this.statusLabel = this.online ? '已连接' : '离线'
+    this.deviceStatus = computer?.status ?? 'no_device'
+    this.deviceReconnecting = computer?.reconnecting ?? false
+    this.deviceDetail = computer?.detail ?? ''
+    this.online = this.deviceStatus === 'online'
     if (changed) {
       this.syncing = false
       this.notice = ''
@@ -175,6 +193,13 @@ struct PasswordPage {
     } else if (this.online && initial && this.module?.keyState() === 'unlocked') {
       this.sync()
     }
+  }
+
+  private reconnect(): void {
+    const host = this.host
+    const endpointId = this.computer?.endpointId
+    if (!host || !endpointId) return
+    host.reconnect(endpointId).catch((error: BusinessError) => { this.notice = error.message })
   }
 
   // ── 解锁与取钥 ────────────────────────────────────────
@@ -535,7 +560,8 @@ struct PasswordPage {
   build() {
     Column() {
       PasswordScreen({
-        view: this.view, online: this.online, statusLabel: this.statusLabel, notice: this.notice,
+        view: this.view, online: this.online, notice: this.notice,
+        deviceStatus: this.deviceStatus, deviceReconnecting: this.deviceReconnecting, deviceDetail: this.deviceDetail,
         syncing: this.syncing, lastSyncLabel: this.lastSyncLabel, totalCount: this.totalCount,
         chips: this.chips, rows: this.rows, query: this.query,
         dirTitle: this.dirTitle, dirPath: this.dirPath, dirRows: this.dirRows,
@@ -553,6 +579,7 @@ struct PasswordPage {
           }
         },
         onFetchKey: (passphrase: string | null) => { this.fetchKey(passphrase) },
+        onReconnect: () => { this.reconnect() },
         onQuery: (query: string) => {
           this.query = query
           this.reload()

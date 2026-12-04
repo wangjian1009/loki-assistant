@@ -16,11 +16,16 @@ class ApplicationPasswordHost implements PasswordHost {
     return (await this.application.workspace.open()).password()
   }
 
+  reconnect(endpointId: string): Promise<void> {
+    return this.application.reconnect(endpointId)
+  }
+
   watchDevice(changed: (device: PasswordDevice | undefined) => void,
     failed: (message: string) => void): Promise<PasswordSubscription> {
     return this.application.watchDevices(devices => {
       const active = devices.find(device => device.active)
-      changed(active ? { endpointId: active.endpoint_id, online: active.status === 'online' } : undefined)
+      changed(active ? { endpointId: active.endpoint_id, status: active.status,
+        reconnecting: active.reconnecting, detail: active.detail } : undefined)
     }, failed)
   }
 }

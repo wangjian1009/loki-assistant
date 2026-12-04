@@ -1,7 +1,8 @@
 import { CreateEntryRequest, PasswordEntry } from 'liblokiworkspace.so'
+import { ComputerConnection, computerConnectionLabel } from 'app_ui'
 import { formatOtp, maskPassword } from './PasswordModel'
 import { PASSWORD_BACKGROUND, PASSWORD_DIVIDER, PASSWORD_FAINT, PASSWORD_FIELD, PASSWORD_ICON_FIELD,
-  PASSWORD_LOCK_BACKGROUND, PASSWORD_LOCK_MUTED, PASSWORD_MUTED, PASSWORD_ONLINE, PASSWORD_ONLINE_FIELD,
+  PASSWORD_LOCK_BACKGROUND, PASSWORD_LOCK_MUTED, PASSWORD_MUTED,
   PASSWORD_OTP_FIELD, PASSWORD_OTP_RING, PASSWORD_OTP_TEXT, PASSWORD_PRIMARY, PASSWORD_SURFACE,
   PASSWORD_TEXT, PASSWORD_TINT } from './PasswordTheme'
 
@@ -51,8 +52,10 @@ export function appTint(name: string): string {
 export struct PasswordScreen {
   @Prop view: PasswordView = PasswordView.Lock
   @Prop online: boolean = false
-  /** 连接 pill 与锁屏副标题共用的状态文案 */
-  @Prop statusLabel: string = ''
+  /** 底层透传的统一连接状态，由 app_ui ComputerConnection 消费 */
+  @Prop deviceStatus: string = 'checking'
+  @Prop deviceReconnecting: boolean = false
+  @Prop deviceDetail: string = ''
   @Prop notice: string = ''
   @Prop syncing: boolean = false
   @Prop lastSyncLabel: string = ''
@@ -77,6 +80,7 @@ export struct PasswordScreen {
   onBiometric: () => void = () => {}
   onMaster: () => void = () => {}
   onFetchKey: (passphrase: string | null) => void = () => {}
+  onReconnect: () => void = () => {}
   onQuery: (query: string) => void = () => {}
   onSync: () => void = () => {}
   onOpen: (path: string, directory: boolean) => void = () => {}
@@ -151,7 +155,7 @@ export struct PasswordScreen {
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .fontColor(Color.White)
-        Text(this.statusLabel)
+        Text(computerConnectionLabel(this.deviceStatus, this.deviceReconnecting))
           .fontSize(15)
           .fontColor(PASSWORD_LOCK_MUTED)
           .margin({ top: 12 })
@@ -188,12 +192,17 @@ export struct PasswordScreen {
   @Builder
   keySetupView() {
     Column() {
-      Text('设置解密钥匙')
-        .fontSize(28)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(PASSWORD_TEXT)
-        .width('100%')
-        .margin({ top: 24 })
+      Row() {
+        Text('设置解密钥匙')
+          .fontSize(28)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(PASSWORD_TEXT)
+          .layoutWeight(1)
+        ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
+          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
+      }
+      .width('100%')
+      .margin({ top: 24 })
       Text('本机只保存密文镜像。解密需要电脑 pass 库的 GPG 私钥：获取后由系统指纹门禁包裹保存，之后冷启动只需刷一次指纹。')
         .fontSize(14)
         .fontColor(PASSWORD_MUTED)
@@ -314,17 +323,8 @@ export struct PasswordScreen {
         .fontColor(PASSWORD_TEXT)
         .layoutWeight(1)
       if (this.view === PasswordView.Home) {
-        Row() {
-          Circle().width(8).height(8).fill(this.online ? PASSWORD_ONLINE : PASSWORD_FAINT)
-          Text(this.statusLabel)
-            .fontSize(14)
-            .fontColor(this.online ? PASSWORD_ONLINE : PASSWORD_MUTED)
-            .margin({ left: 8 })
-        }
-        .height(40)
-        .padding({ left: 16, right: 16 })
-        .backgroundColor(this.online ? PASSWORD_ONLINE_FIELD : PASSWORD_FIELD)
-        .borderRadius(20)
+        ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
+          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
       } else if (this.view === PasswordView.Detail) {
         Row() {
           Image($r('sys.symbol.ellipsis_bubble')).width(20).height(20).fillColor(PASSWORD_MUTED)

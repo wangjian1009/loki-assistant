@@ -37,6 +37,12 @@ function deviceConnectionAppearance(status: string): DeviceConnectionAppearance 
   }
 }
 
+/** 连接状态的统一展示文案，与 ComputerConnection 控件同源 */
+export function computerConnectionLabel(status: string, reconnecting: boolean = false): string {
+  if (reconnecting && status !== 'checking') return '正在重新连接电脑'
+  return deviceConnectionAppearance(reconnecting ? 'checking' : status).label
+}
+
 const ERROR_DISPLAY_MS: number = 2000
 const COMPACT_WIDTH: number = 28
 
@@ -59,7 +65,7 @@ export struct ComputerConnection {
   }
 
   private label(): string {
-    return this.reconnecting && this.status !== 'checking' ? '正在重新连接电脑' : this.appearance().label
+    return computerConnectionLabel(this.status, this.reconnecting)
   }
 
   private clearErrorTimer(): void {

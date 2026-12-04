@@ -4,6 +4,7 @@
   "description": "密码管理",
   "main": "Index.ets",
   "dependencies": {
+    "app_ui": "file:../app-ui",
     "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
   }
 }
