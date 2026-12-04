@@ -192,6 +192,11 @@ async fn health_device_session_serializes_fragmented_readings_and_commit() {
     assert!(session.feed(summary[..9].to_vec()).unwrap().is_empty());
     assert_eq!(session.commit().await.unwrap(), 0);
     assert!(session.feed(summary[9..].to_vec()).unwrap().is_empty());
+    // 概要给出血糖与尿酸两个槽位，按设备回报顺序先回溯血糖
+    assert!(matches!(session.step().unwrap(), SessionAction::Write(_))); // 血糖序号 29 详情查询
+
+    // 血糖槽位没有效记录，转入尿酸槽位而不是收尾
+    assert!(session.feed(exhausted.to_vec()).unwrap().is_empty());
     assert!(matches!(session.step().unwrap(), SessionAction::Write(_))); // 序号 54 详情查询
 
     assert_eq!(session.feed(detail.to_vec()).unwrap().len(), 1);

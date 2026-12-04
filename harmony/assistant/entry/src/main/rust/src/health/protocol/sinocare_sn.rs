@@ -17,9 +17,12 @@
 //! 概要响应按槽位各回报一条 7 字节记录：2 字节槽位标识（`00 00` 血糖、
 //! `00 01` 尿酸）、4 字节固定标志（抓包恒为 `04 00 01 00`，含义未确认）、
 //! 1 字节该槽位累计测量次数（即最新一条的序号）。详情查询按槽位与序号回报
-//! 单次测量的时刻和读数，序号在各槽位内独立递增。
+//! 单次测量的时刻和读数，序号在各槽位内独立递增；详情响应回显 2 字节序号与
+//! 2 字节槽位标识，读数归属由响应自证。
 //!
 //! 时间戳为 `YY MM DD HH MM SS` 各一字节二进制，设备本地时间、不含时区。
+
+use std::collections::VecDeque;
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
 
@@ -47,13 +50,62 @@ const SUB_DETAIL: u8 = 0x02;
 const SUMMARY_ARGS: [u8; 4] = [SUB_SUMMARY, 0x00, 0x00, 0x00];
 /// 概要响应中每条槽位记录的字节数。
 const RECORD_LEN: usize = 7;
-/// 尿酸槽位标识，取自抓包。血糖槽位 `00 00` 的详情读数编码未验证，暂不读取。
-const SLOT_URIC_ACID: [u8; 2] = [0x00, 0x01];
 /// 详情响应 ARGS 中测量时刻的字节偏移，由 2026-12-03 抓包样本确认。
 const DETAIL_TIME_OFFSET: usize = 3;
+/// 详情响应 ARGS 中槽位标识回显的字节偏移，由 2026-12-04 血糖与尿酸样本
+/// 对照确认：血糖响应回显 `00 00`，尿酸响应回显 `00 01`。
+const DETAIL_SLOT_OFFSET: usize = 14;
 /// 详情响应 ARGS 中读数的字节偏移，由 2026-12-03 尿酸 278 µmol/L 样本与
 /// 小程序显示值对照确认。
 const DETAIL_VALUE_OFFSET: usize = 16;
+
+/// 血糖槽位标识，取自抓包。
+const SLOT_BLOOD_GLUCOSE: [u8; 2] = [0x00, 0x00];
+/// 尿酸槽位标识，取自抓包。
+const SLOT_URIC_ACID: [u8; 2] = [0x00, 0x01];
+
+/// 一个已登记槽位的解码参数。
+struct SlotSpec {
+    /// 概要与详情响应中的槽位标识。
+    slot: [u8; 2],
+    metric: Metric,
+    /// 详情响应原始读数放大到 `Metric::scaled_unit` 的倍数。
+    scale: i64,
+    /// 原始读数还原为显示单位读数时的小数位。
+    decimals: u32,
+}
+
+/// 已登记的槽位，设备回报其他槽位时不读取。
+///
+/// 血糖原始读数以 0.1 mmol/L 编码，按 2026-12-04 真机样本（序号 30、
+/// 09:41:39、原始值 70）与小程序显示值 7.0 mmol/L 对照确认；存储单位为
+/// 0.001 mmol/L，故放大 100 倍。尿酸原始读数已按存储单位 µmol/L 编码。
+const SLOT_SPECS: &[SlotSpec] = &[
+    SlotSpec {
+        slot: SLOT_BLOOD_GLUCOSE,
+        metric: Metric::BloodGlucose,
+        scale: 100,
+        decimals: 1,
+    },
+    SlotSpec {
+        slot: SLOT_URIC_ACID,
+        metric: Metric::UricAcid,
+        scale: 1,
+        decimals: 0,
+    },
+];
+
+/// 按槽位标识取解码参数。
+fn slot_spec(slot: [u8; 2]) -> Option<&'static SlotSpec> {
+    SLOT_SPECS.iter().find(|spec| spec.slot == slot)
+}
+
+/// 一个待回溯的槽位及下一条要查询的序号。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotHistory {
+    slot: [u8; 2],
+    next_seq: u32,
+}
 
 /// 收发数据的 GATT 服务，抓包所见属性为写无响应 + 通知。
 const SERVICE_UUID: u16 = 0xffb0;
@@ -90,10 +142,10 @@ fn build_frame(cmd: u8, args: &[u8]) -> Vec<u8> {
 }
 
 /// 组装详情查询请求。序号为 3 字节大端，末尾固定填充取自抓包。
-fn build_detail_request(seq: u32) -> Vec<u8> {
+fn build_detail_request(slot: [u8; 2], seq: u32) -> Vec<u8> {
     let mut args = Vec::with_capacity(8);
     args.push(SUB_DETAIL);
-    args.extend_from_slice(&SLOT_URIC_ACID);
+    args.extend_from_slice(&slot);
     args.extend_from_slice(&seq.to_be_bytes()[1..]);
     args.extend_from_slice(&[0x00, 0x00]);
     build_frame(CMD_HISTORY, &args)
@@ -182,11 +234,11 @@ fn drain(buffer: &mut Vec<u8>) -> Result<Vec<Frame>, String> {
     }
 }
 
-/// 解析概要响应，返回尿酸槽位的最新测量序号。
+/// 解析概要响应，返回各已登记槽位的最新测量序号，保持设备回报顺序。
 ///
 /// 概要不含读数与时刻，末字节计数随每次新测量递增（2026-12-02 与 12-03
-/// 两日抓包对照确认）。无尿酸槽位记录时返回 `None`。
-fn parse_summary(args: &[u8]) -> Result<Option<u32>, String> {
+/// 两日抓包对照确认）。未登记的槽位与计数为 0 的槽位都不产出。
+fn parse_summary(args: &[u8]) -> Result<Vec<SlotHistory>, String> {
     if args.len() < 2 {
         return Err(format!("概要响应过短：{} 字节", args.len()));
     }
@@ -202,32 +254,46 @@ fn parse_summary(args: &[u8]) -> Result<Option<u32>, String> {
     }
     Ok(body[..count * RECORD_LEN]
         .chunks_exact(RECORD_LEN)
-        .find(|record| record[..2] == SLOT_URIC_ACID)
-        .map(|record| u32::from(record[RECORD_LEN - 1])))
+        .filter_map(|record| {
+            let slot = [record[0], record[1]];
+            let next_seq = u32::from(record[RECORD_LEN - 1]);
+            (slot_spec(slot).is_some() && next_seq > 0).then_some(SlotHistory { slot, next_seq })
+        })
+        .collect())
 }
 
-/// 解析详情响应，返回序号 `seq` 对应的尿酸读数。
+/// 按槽位的小数位把原始读数还原为来源显示的读数文案。
+fn original_value(spec: &SlotSpec, raw: u16) -> String {
+    let decimals = spec.decimals as usize;
+    format!(
+        "{:.*}",
+        decimals,
+        f64::from(raw) / 10f64.powi(spec.decimals as i32)
+    )
+}
+
+/// 解析详情响应，返回序号 `seq` 对应的读数。
 ///
-/// 时刻无效或读数为 0 视为设备中已无该序号的记录，返回 `None`，
-/// 由时序按读完收尾而不是报错。
+/// 指标取自响应回显的槽位标识，未登记的槽位、时刻无效或读数为 0 都视为
+/// 设备中已无该序号的记录，返回 `None`，由时序按该槽位读完处理而不是报错。
 fn parse_detail(args: &[u8], seq: u32) -> Option<Reading> {
     if args.first() != Some(&SUB_DETAIL) || args.len() < DETAIL_VALUE_OFFSET + 2 {
         return None;
     }
+    let spec = slot_spec([args[DETAIL_SLOT_OFFSET], args[DETAIL_SLOT_OFFSET + 1]])?;
     let measured_at_ms = decode_timestamp(&args[DETAIL_TIME_OFFSET..DETAIL_TIME_OFFSET + 6])?;
-    let value = u16::from_be_bytes([args[DETAIL_VALUE_OFFSET], args[DETAIL_VALUE_OFFSET + 1]]);
-    if value == 0 {
+    let raw = u16::from_be_bytes([args[DETAIL_VALUE_OFFSET], args[DETAIL_VALUE_OFFSET + 1]]);
+    if raw == 0 {
         return None;
     }
     Some(Reading {
-        // 序号在各槽位内独立递增，拼接槽位字节避免与将来的血糖序号冲突
-        measurement_id: format!("{}-{}", SLOT_URIC_ACID[1], seq),
-        metric: Metric::UricAcid,
+        // 序号在各槽位内独立递增，拼接槽位低位字节避免跨指标冲突
+        measurement_id: format!("{}-{}", spec.slot[1], seq),
+        metric: spec.metric,
         measured_at_ms: Some(measured_at_ms),
-        // 存储单位为 µmol/L，详情响应读数已按该单位编码
-        value_scaled: i64::from(value),
-        original_value: value.to_string(),
-        original_unit: "µmol/L".to_owned(),
+        value_scaled: i64::from(raw) * spec.scale,
+        original_value: original_value(spec, raw),
+        original_unit: spec.metric.unit().to_owned(),
     })
 }
 
@@ -257,8 +323,11 @@ pub struct SinocareSession {
     stage: Stage,
     /// 通知字节缓冲，跨 `feed` 调用保留未完成帧
     buffer: Vec<u8>,
-    /// 待查询详情的测量序号，概要响应后自最新一条递减
-    pending_seq: u32,
+    /// 正在回溯的槽位，其序号自最新一条递减；`QueryDetail` 与 `AwaitDetail`
+    /// 阶段必然为 `Some`
+    current: Option<SlotHistory>,
+    /// 概要响应给出、尚未开始回溯的槽位，按设备回报顺序排列
+    pending_slots: VecDeque<SlotHistory>,
 }
 
 impl SinocareSession {
@@ -266,7 +335,25 @@ impl SinocareSession {
         Self {
             stage: Stage::QueryTime,
             buffer: Vec::new(),
-            pending_seq: 0,
+            current: None,
+            pending_slots: VecDeque::new(),
+        }
+    }
+
+    /// 转入下一个待回溯槽位，没有则结束时序。
+    ///
+    /// 一个槽位读到序号 1，或设备对该槽位回报无效详情，都按该槽位读完处理，
+    /// 不影响其余槽位。
+    fn advance_slot(&mut self) {
+        match self.pending_slots.pop_front() {
+            Some(slot) => {
+                self.current = Some(slot);
+                self.stage = Stage::QueryDetail;
+            }
+            None => {
+                self.current = None;
+                self.stage = Stage::Finished;
+            }
         }
     }
 }
@@ -291,8 +378,9 @@ impl Session for SinocareSession {
                 SessionAction::Write(build_frame(CMD_HISTORY, &SUMMARY_ARGS))
             }
             Stage::QueryDetail => {
+                let slot = self.current.expect("QueryDetail 阶段应有当前槽位");
                 self.stage = Stage::AwaitDetail;
-                SessionAction::Write(build_detail_request(self.pending_seq))
+                SessionAction::Write(build_detail_request(slot.slot, slot.next_seq))
             }
             Stage::Finished => SessionAction::Done,
         }
@@ -306,27 +394,26 @@ impl Session for SinocareSession {
             match (self.stage, frame.cmd) {
                 (Stage::AwaitDeviceTime, CMD_TIME_QUERY) => self.stage = Stage::SetClock,
                 (Stage::AwaitClockAck, CMD_TIME_SET) => self.stage = Stage::RequestSummary,
-                (Stage::AwaitSummary, CMD_HISTORY) => match parse_summary(&frame.args)? {
-                    Some(seq) if seq > 0 => {
-                        self.pending_seq = seq;
-                        self.stage = Stage::QueryDetail;
-                    }
-                    // 设备尚无尿酸测量
-                    _ => self.stage = Stage::Finished,
-                },
+                // 设备尚无已登记槽位的测量时，待回溯列表为空，直接收尾
+                (Stage::AwaitSummary, CMD_HISTORY) => {
+                    self.pending_slots = parse_summary(&frame.args)?.into();
+                    self.advance_slot();
+                }
                 (Stage::AwaitDetail, CMD_HISTORY) => {
-                    match parse_detail(&frame.args, self.pending_seq) {
+                    let mut slot = self.current.expect("AwaitDetail 阶段应有当前槽位");
+                    match parse_detail(&frame.args, slot.next_seq) {
                         Some(reading) => {
                             readings.push(reading);
-                            self.pending_seq -= 1;
-                            self.stage = if self.pending_seq == 0 {
-                                Stage::Finished
+                            slot.next_seq -= 1;
+                            self.current = Some(slot);
+                            if slot.next_seq == 0 {
+                                self.advance_slot();
                             } else {
-                                Stage::QueryDetail
-                            };
+                                self.stage = Stage::QueryDetail;
+                            }
                         }
-                        // 无效详情视为设备中已无更早记录，保留已取得的读数
-                        None => self.stage = Stage::Finished,
+                        // 无效详情视为该槽位已无更早记录，保留已取得的读数
+                        None => self.advance_slot(),
                     }
                 }
                 // 未识别命令与乱序帧不推进时序，留待后续补充语义
@@ -486,6 +573,34 @@ mod tests {
         0x24,
     ];
 
+    /// 2026-12-04 抓包帧：概要响应，血糖计数 30、尿酸计数 55，两槽位均有新增。
+    const SUMMARY_TWO_SLOTS: &[u8] = &[
+        0x53, 0x4e, 0x14, 0x20, 0x02, 0x05, 0x01, 0x02, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x1e,
+        0x00, 0x01, 0x04, 0x00, 0x01, 0x00, 0x37, 0x9e,
+    ];
+    /// 2026-12-04 抓包帧：手机 → 设备，详情查询血糖槽位序号 30。
+    const GLUCOSE_30_REQUEST: &[u8] = &[
+        0x53, 0x4e, 0x0c, 0x20, 0x00, 0x05, 0x02, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x51,
+    ];
+    /// 2026-12-04 抓包帧：设备 → 手机，血糖序号 30 的详情响应，
+    /// 2026-12-04 09:41:39，原始读数 70 即 7.0 mmol/L，已与小程序显示值核对。
+    const GLUCOSE_30_RESPONSE: &[u8] = &[
+        0x53, 0x4e, 0x1c, 0x20, 0x02, 0x05, 0x02, 0x00, 0x1e, 0x1a, 0x0c, 0x04, 0x09, 0x29, 0x27,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x46, 0x10, 0x00, 0xf2, 0x26, 0x02, 0x1e,
+        0x75,
+    ];
+    /// 2026-12-04 抓包帧：手机 → 设备，详情查询尿酸槽位序号 55。
+    const URIC_ACID_55_REQUEST: &[u8] = &[
+        0x53, 0x4e, 0x0c, 0x20, 0x00, 0x05, 0x02, 0x00, 0x01, 0x00, 0x00, 0x37, 0x00, 0x00, 0x6b,
+    ];
+    /// 2026-12-04 抓包帧：设备 → 手机，尿酸序号 55 的详情响应，
+    /// 2026-12-04 09:41:53，300 µmol/L，与血糖相差 14 秒。
+    const URIC_ACID_55_RESPONSE: &[u8] = &[
+        0x53, 0x4e, 0x1c, 0x20, 0x02, 0x05, 0x02, 0x00, 0x37, 0x1a, 0x0c, 0x04, 0x09, 0x29, 0x35,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x01, 0x2c, 0x00, 0x02, 0xf0, 0x24, 0x02, 0x0d,
+        0x61,
+    ];
+
     /// 改写抓包帧字节并重算校验和。
     fn recalculate(mut frame: Vec<u8>) -> Vec<u8> {
         let sum: u32 = frame[2..frame.len() - 1]
@@ -508,6 +623,11 @@ mod tests {
             SUMMARY_FRAME,
             DETAIL_REQUEST,
             DETAIL_RESPONSE,
+            SUMMARY_TWO_SLOTS,
+            GLUCOSE_30_REQUEST,
+            GLUCOSE_30_RESPONSE,
+            URIC_ACID_55_REQUEST,
+            URIC_ACID_55_RESPONSE,
         ];
         for frame in frames {
             let mut buffer = frame.to_vec();
@@ -527,7 +647,18 @@ mod tests {
             build_frame(CMD_HISTORY, &SUMMARY_ARGS),
             CAPTURED[3].to_vec()
         );
-        assert_eq!(build_detail_request(54), DETAIL_REQUEST.to_vec());
+        assert_eq!(
+            build_detail_request(SLOT_URIC_ACID, 54),
+            DETAIL_REQUEST.to_vec()
+        );
+        assert_eq!(
+            build_detail_request(SLOT_BLOOD_GLUCOSE, 30),
+            GLUCOSE_30_REQUEST.to_vec()
+        );
+        assert_eq!(
+            build_detail_request(SLOT_URIC_ACID, 55),
+            URIC_ACID_55_REQUEST.to_vec()
+        );
     }
 
     #[test]
@@ -562,26 +693,103 @@ mod tests {
         assert!(buffer.is_empty());
     }
 
+    /// 把会话直接置于等待某个槽位详情响应的状态。
+    fn awaiting_detail(slot: [u8; 2], next_seq: u32) -> SinocareSession {
+        SinocareSession {
+            stage: Stage::AwaitDetail,
+            buffer: Vec::new(),
+            current: Some(SlotHistory { slot, next_seq }),
+            pending_slots: VecDeque::new(),
+        }
+    }
+
+    /// 把响应帧的时刻改为全零并重算校验和，模拟设备对已无记录的序号的回报。
+    fn exhausted(frame: &[u8]) -> Vec<u8> {
+        let mut frame = frame.to_vec();
+        frame[6 + DETAIL_TIME_OFFSET..6 + DETAIL_TIME_OFFSET + 6].copy_from_slice(&[0u8; 6]);
+        recalculate(frame)
+    }
+
     #[test]
-    fn 概要响应提取尿酸序号且不产出读数() {
+    fn 概要响应按设备回报顺序排队各槽位() {
         let mut session = SinocareSession::new();
         session.stage = Stage::AwaitSummary;
-        let readings = session.feed(SUMMARY_FRAME).expect("概要帧应可解析");
+        let readings = session.feed(SUMMARY_TWO_SLOTS).expect("概要帧应可解析");
         assert!(readings.is_empty(), "概要响应不含读数");
-        assert_eq!(session.pending_seq, 54);
+        // 设备先报血糖槽位，故先回溯血糖
+        assert_eq!(
+            session.current,
+            Some(SlotHistory {
+                slot: SLOT_BLOOD_GLUCOSE,
+                next_seq: 30
+            })
+        );
+        assert_eq!(
+            session.pending_slots.iter().collect::<Vec<_>>(),
+            vec![&SlotHistory {
+                slot: SLOT_URIC_ACID,
+                next_seq: 55
+            }]
+        );
         assert_eq!(session.stage, Stage::QueryDetail);
-        // 下一步发出序号 54 的详情查询，与抓包帧逐字节一致
+        // 下一步发出血糖序号 30 的详情查询，与抓包帧逐字节一致
         assert_eq!(
             session.step(),
-            SessionAction::Write(DETAIL_REQUEST.to_vec())
+            SessionAction::Write(GLUCOSE_30_REQUEST.to_vec())
         );
     }
 
     #[test]
-    fn 详情响应解码出时刻与尿酸读数() {
+    fn 概要槽位计数为零时不排队() {
+        // 血糖计数改为 0，只剩尿酸槽位待回溯
+        let mut frame = SUMMARY_TWO_SLOTS.to_vec();
+        frame[14] = 0x00;
+        let frame = recalculate(frame);
         let mut session = SinocareSession::new();
-        session.stage = Stage::AwaitDetail;
-        session.pending_seq = 54;
+        session.stage = Stage::AwaitSummary;
+        assert!(session.feed(&frame).unwrap().is_empty());
+        assert_eq!(
+            session.current,
+            Some(SlotHistory {
+                slot: SLOT_URIC_ACID,
+                next_seq: 55
+            })
+        );
+        assert!(session.pending_slots.is_empty());
+    }
+
+    #[test]
+    fn 血糖详情响应解码出时刻与读数() {
+        let mut session = awaiting_detail(SLOT_BLOOD_GLUCOSE, 30);
+        let readings = session.feed(GLUCOSE_30_RESPONSE).expect("详情帧应可解析");
+        assert_eq!(readings.len(), 1);
+        let reading = &readings[0];
+        assert_eq!(reading.metric, Metric::BloodGlucose);
+        assert_eq!(reading.measurement_id, "0-30");
+        // 原始读数 70 以 0.1 mmol/L 编码，与小程序显示的 7.0 mmol/L 一致
+        assert_eq!(reading.original_value, "7.0");
+        assert_eq!(reading.original_unit, "mmol/L");
+        // 存储单位为 0.001 mmol/L
+        assert_eq!(reading.value_scaled, 7000);
+        let expected = Local
+            .with_ymd_and_hms(2026, 12, 4, 9, 41, 39)
+            .single()
+            .expect("样本时刻应有效");
+        assert_eq!(reading.measured_at_ms, Some(expected.timestamp_millis()));
+        // 有效响应后递减序号，继续回溯更早的测量
+        assert_eq!(
+            session.current,
+            Some(SlotHistory {
+                slot: SLOT_BLOOD_GLUCOSE,
+                next_seq: 29
+            })
+        );
+        assert_eq!(session.stage, Stage::QueryDetail);
+    }
+
+    #[test]
+    fn 详情响应解码出时刻与尿酸读数() {
+        let mut session = awaiting_detail(SLOT_URIC_ACID, 54);
         let readings = session.feed(DETAIL_RESPONSE).expect("详情帧应可解析");
         assert_eq!(readings.len(), 1);
         let reading = &readings[0];
@@ -596,53 +804,106 @@ mod tests {
             .expect("样本时刻应有效");
         assert_eq!(reading.measured_at_ms, Some(expected.timestamp_millis()));
         // 有效响应后递减序号，继续回溯更早的测量
-        assert_eq!(session.pending_seq, 53);
+        assert_eq!(
+            session.current,
+            Some(SlotHistory {
+                slot: SLOT_URIC_ACID,
+                next_seq: 53
+            })
+        );
         assert_eq!(session.stage, Stage::QueryDetail);
     }
 
     #[test]
-    fn 无效详情响应终止时序并保留已有读数() {
-        let mut session = SinocareSession::new();
-        session.stage = Stage::AwaitDetail;
-        session.pending_seq = 54;
-        assert_eq!(session.feed(DETAIL_RESPONSE).unwrap().len(), 1);
-        session.step(); // 发出序号 53 的详情查询
+    fn 指标取自详情响应回显的槽位而非请求的槽位() {
+        // 会话在回溯血糖，但设备回报的是尿酸槽位的响应
+        let mut session = awaiting_detail(SLOT_BLOOD_GLUCOSE, 55);
+        let readings = session.feed(URIC_ACID_55_RESPONSE).expect("详情帧应可解析");
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].metric, Metric::UricAcid);
+        assert_eq!(readings[0].measurement_id, "1-55");
+    }
+
+    #[test]
+    fn 一个槽位读到序号一时转入下一个槽位() {
+        let mut session = awaiting_detail(SLOT_BLOOD_GLUCOSE, 1);
+        session.pending_slots.push_back(SlotHistory {
+            slot: SLOT_URIC_ACID,
+            next_seq: 55,
+        });
+        let readings = session.feed(GLUCOSE_30_RESPONSE).expect("详情帧应可解析");
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].measurement_id, "0-1");
+        // 血糖槽位读完，转入尿酸槽位而不是结束
+        assert_eq!(
+            session.current,
+            Some(SlotHistory {
+                slot: SLOT_URIC_ACID,
+                next_seq: 55
+            })
+        );
+        assert!(session.pending_slots.is_empty());
+        assert_eq!(
+            session.step(),
+            SessionAction::Write(URIC_ACID_55_REQUEST.to_vec())
+        );
+    }
+
+    #[test]
+    fn 无效详情只结束当前槽位并保留已有读数() {
+        let mut session = awaiting_detail(SLOT_BLOOD_GLUCOSE, 30);
+        session.pending_slots.push_back(SlotHistory {
+            slot: SLOT_URIC_ACID,
+            next_seq: 55,
+        });
+        assert_eq!(session.feed(GLUCOSE_30_RESPONSE).unwrap().len(), 1);
+        session.step(); // 发出血糖序号 29 的详情查询
         assert_eq!(session.stage, Stage::AwaitDetail);
         // 设备对已无记录的序号回报时刻全零的响应
-        let mut exhausted = DETAIL_RESPONSE.to_vec();
-        exhausted[9..15].copy_from_slice(&[0u8; 6]);
-        let exhausted = recalculate(exhausted);
-        assert!(session.feed(&exhausted).unwrap().is_empty());
+        assert!(
+            session
+                .feed(&exhausted(GLUCOSE_30_RESPONSE))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            session.current,
+            Some(SlotHistory {
+                slot: SLOT_URIC_ACID,
+                next_seq: 55
+            })
+        );
+        assert_eq!(session.stage, Stage::QueryDetail);
+    }
+
+    #[test]
+    fn 详情响应读数为零时结束当前槽位() {
+        let mut frame = GLUCOSE_30_RESPONSE.to_vec();
+        frame[6 + DETAIL_VALUE_OFFSET] = 0;
+        frame[6 + DETAIL_VALUE_OFFSET + 1] = 0;
+        let frame = recalculate(frame);
+        let mut session = awaiting_detail(SLOT_BLOOD_GLUCOSE, 30);
+        assert!(session.feed(&frame).unwrap().is_empty());
+        // 没有其余槽位，时序收尾
         assert_eq!(session.stage, Stage::Finished);
         assert_eq!(session.step(), SessionAction::Done);
     }
 
     #[test]
-    fn 详情响应读数为零时终止() {
-        let mut frame = DETAIL_RESPONSE.to_vec();
-        frame[6 + DETAIL_VALUE_OFFSET] = 0;
-        frame[6 + DETAIL_VALUE_OFFSET + 1] = 0;
-        let frame = recalculate(frame);
-        let mut session = SinocareSession::new();
-        session.stage = Stage::AwaitDetail;
-        session.pending_seq = 54;
-        assert!(session.feed(&frame).unwrap().is_empty());
-        assert_eq!(session.stage, Stage::Finished);
-    }
-
-    #[test]
-    fn 概要无尿酸槽位时结束时序() {
-        // 只保留血糖槽位记录：LEN 收窄，条数改为 1
+    fn 概要无已登记槽位时结束时序() {
+        // 只保留一条记录且槽位改为未登记的 `00 02`：LEN 收窄，条数改为 1
         let mut frame = SUMMARY_FRAME[..8].to_vec();
         frame[2] = 0x0d;
         frame[7] = 0x01;
         frame.extend_from_slice(&SUMMARY_FRAME[8..15]);
+        frame[9] = 0x02;
         frame.push(0);
         let frame = recalculate(frame);
         let mut session = SinocareSession::new();
         session.stage = Stage::AwaitSummary;
         assert!(session.feed(&frame).unwrap().is_empty());
         assert_eq!(session.stage, Stage::Finished);
+        assert_eq!(session.step(), SessionAction::Done);
     }
 
     #[test]
@@ -665,23 +926,47 @@ mod tests {
         session.feed(CAPTURED[4]).unwrap();
         assert_eq!(session.step(), SessionAction::Write(CAPTURED[3].to_vec()));
         assert_eq!(session.step(), SessionAction::Wait);
-        // 概要响应给出尿酸序号，从最新一条开始逐条查询详情
-        session.feed(SUMMARY_FRAME).unwrap();
+        // 概要响应给出两个槽位，按设备回报顺序先回溯血糖
+        session.feed(SUMMARY_TWO_SLOTS).unwrap();
         assert_eq!(
             session.step(),
-            SessionAction::Write(DETAIL_REQUEST.to_vec())
+            SessionAction::Write(GLUCOSE_30_REQUEST.to_vec())
         );
         assert_eq!(session.step(), SessionAction::Wait);
-        assert_eq!(session.feed(DETAIL_RESPONSE).unwrap().len(), 1);
-        // 设备对更早的序号回报无效响应后，按读完收尾
-        let mut exhausted = DETAIL_RESPONSE.to_vec();
-        exhausted[9..15].copy_from_slice(&[0u8; 6]);
-        let exhausted = recalculate(exhausted);
+        let readings = session.feed(GLUCOSE_30_RESPONSE).unwrap();
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].metric, Metric::BloodGlucose);
+        // 血糖槽位读到无效响应后转入尿酸槽位，不是收尾
         assert_eq!(
             session.step(),
-            SessionAction::Write(build_detail_request(53))
+            SessionAction::Write(build_detail_request(SLOT_BLOOD_GLUCOSE, 29))
         );
-        assert!(session.feed(&exhausted).unwrap().is_empty());
+        assert!(
+            session
+                .feed(&exhausted(GLUCOSE_30_RESPONSE))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            session.step(),
+            SessionAction::Write(URIC_ACID_55_REQUEST.to_vec())
+        );
+        assert_eq!(session.step(), SessionAction::Wait);
+        let readings = session.feed(URIC_ACID_55_RESPONSE).unwrap();
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].metric, Metric::UricAcid);
+        assert_eq!(readings[0].value_scaled, 300);
+        // 尿酸槽位也读到无效响应后没有其余槽位，时序收尾
+        assert_eq!(
+            session.step(),
+            SessionAction::Write(build_detail_request(SLOT_URIC_ACID, 54))
+        );
+        assert!(
+            session
+                .feed(&exhausted(URIC_ACID_55_RESPONSE))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(session.step(), SessionAction::Done);
     }
 
@@ -701,6 +986,8 @@ mod tests {
         // ATT 载荷为 MTU - 1，抓包中最大的响应帧须一次送达而不被分片
         assert!(SUMMARY_FRAME.len() <= (MTU - 1) as usize);
         assert!(DETAIL_RESPONSE.len() <= (MTU - 1) as usize);
+        assert!(GLUCOSE_30_RESPONSE.len() <= (MTU - 1) as usize);
+        assert!(URIC_ACID_55_RESPONSE.len() <= (MTU - 1) as usize);
     }
 
     #[test]
