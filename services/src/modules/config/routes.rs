@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{
         HeaderMap, StatusCode,
         header::{AUTHORIZATION, CONTENT_TYPE, IF_NONE_MATCH},
@@ -45,9 +45,9 @@ async fn no_store(mut response: Response) -> Response {
 #[loki_api(
     module = "config",
     mount = "Arc<ConfigService>",
-    id = "validate",
+    id = "create-validation",
     method = "POST",
-    path = "/config/validate",
+    path = "/config/validations",
     access = "paired",
     summary = "校验配置值",
     description = "校验 module_id、key 对应的 value，不修改配置；成功返回规范化 value，失败返回 valid=false 和错误说明。保存接口执行相同校验。"
@@ -205,9 +205,9 @@ async fn get_value(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PasswordTarget {
     field: Option<String>,
-    instance: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -222,25 +222,69 @@ struct PasswordUpdate {
     method = "GET",
     path = "/config/password/{module_id}/{key}",
     summary = "读取一个本机配置密码",
-    description = "按配置项、可选字段和记录主键读取单个密码。"
+    description = "按配置项和可选字段读取单个密码；记录密码使用 instances 子路径。"
 )]
 async fn read_password(
     Path((module_id, key)): Path<(String, String)>,
     State(service): State<Arc<ConfigService>>,
     peer: Option<Extension<RemoteRequest>>,
-    Query(target): Query<PasswordTarget>,
+    target: Result<Query<PasswordTarget>, QueryRejection>,
 ) -> Result<Json<Value>, Response> {
-    require_local_password(peer, &module_id, &key)?;
+    let field = password_target(target)?.field;
+    read_password_with(&service, peer, &module_id, &key, field.as_deref(), None).await
+}
+
+#[loki_api(
+    module = "config",
+    mount = "Arc<ConfigService>",
+    id = "read-password-instance",
+    method = "GET",
+    path = "/config/password/{module_id}/{key}/instances/{instance}",
+    summary = "读取一个配置记录密码",
+    description = "按配置项、记录主键和可选字段读取单个密码。"
+)]
+async fn read_password_instance(
+    Path((module_id, key, instance)): Path<(String, String, String)>,
+    State(service): State<Arc<ConfigService>>,
+    peer: Option<Extension<RemoteRequest>>,
+    target: Result<Query<PasswordTarget>, QueryRejection>,
+) -> Result<Json<Value>, Response> {
+    let field = password_target(target)?.field;
+    read_password_with(
+        &service,
+        peer,
+        &module_id,
+        &key,
+        field.as_deref(),
+        Some(&instance),
+    )
+    .await
+}
+
+async fn read_password_with(
+    service: &Arc<ConfigService>,
+    peer: Option<Extension<RemoteRequest>>,
+    module_id: &str,
+    key: &str,
+    field: Option<&str>,
+    instance: Option<&str>,
+) -> Result<Json<Value>, Response> {
+    require_local_password(peer, module_id, key)?;
     let value = service
-        .read_password(
-            &module_id,
-            &key,
-            target.field.as_deref(),
-            target.instance.as_deref(),
-        )
+        .read_password(module_id, key, field, instance)
         .await
         .map_err(error_response)?;
     Ok(Json(serde_json::json!({"value": value})))
+}
+
+fn password_target(
+    target: Result<Query<PasswordTarget>, QueryRejection>,
+) -> Result<PasswordTarget, Response> {
+    target.map(|Query(target)| target).map_err(|_| {
+        error_response(ConfigServiceError::InvalidValue(
+            "查询参数仅支持 field，记录主键已移入 instances 子路径。".into(),
+        ))
+    })
 }
 
 #[loki_api(
@@ -250,31 +294,80 @@ async fn read_password(
     method = "PUT",
     path = "/config/password/{module_id}/{key}",
     summary = "更新一个本机配置密码",
-    description = "依据元数据更新可写的密码字段，返回处理状态。"
+    description = "依据元数据更新可写的密码字段，返回处理状态；记录密码使用 instances 子路径。"
 )]
 async fn write_password(
     Path((module_id, key)): Path<(String, String)>,
     State(service): State<Arc<ConfigService>>,
     peer: Option<Extension<RemoteRequest>>,
-    Query(target): Query<PasswordTarget>,
+    target: Result<Query<PasswordTarget>, QueryRejection>,
     headers: HeaderMap,
     Json(update): Json<PasswordUpdate>,
 ) -> Result<Response, Response> {
-    require_local_password(peer, &module_id, &key)?;
-    if super::registry::item_options(&module_id, &key).requires_local_auth {
+    let field = password_target(target)?.field;
+    write_password_with(
+        &service,
+        peer,
+        &module_id,
+        &key,
+        field.as_deref(),
+        None,
+        &headers,
+        update,
+    )
+    .await
+}
+
+#[loki_api(
+    module = "config",
+    mount = "Arc<ConfigService>",
+    id = "write-password-instance",
+    method = "PUT",
+    path = "/config/password/{module_id}/{key}/instances/{instance}",
+    summary = "更新一个配置记录密码",
+    description = "按记录主键依据元数据更新可写的密码字段，返回处理状态。"
+)]
+async fn write_password_instance(
+    Path((module_id, key, instance)): Path<(String, String, String)>,
+    State(service): State<Arc<ConfigService>>,
+    peer: Option<Extension<RemoteRequest>>,
+    target: Result<Query<PasswordTarget>, QueryRejection>,
+    headers: HeaderMap,
+    Json(update): Json<PasswordUpdate>,
+) -> Result<Response, Response> {
+    let field = password_target(target)?.field;
+    write_password_with(
+        &service,
+        peer,
+        &module_id,
+        &key,
+        field.as_deref(),
+        Some(&instance),
+        &headers,
+        update,
+    )
+    .await
+}
+
+async fn write_password_with(
+    service: &Arc<ConfigService>,
+    peer: Option<Extension<RemoteRequest>>,
+    module_id: &str,
+    key: &str,
+    field: Option<&str>,
+    instance: Option<&str>,
+    headers: &HeaderMap,
+    update: PasswordUpdate,
+) -> Result<Response, Response> {
+    require_local_password(peer, module_id, key)?;
+    if super::registry::item_options(module_id, key).requires_local_auth {
         service
-            .authorize_secret_request(&module_id, &key, bearer(&headers))
+            .authorize_secret_request(module_id, key, bearer(headers))
             .await
             .map_err(error_response)?;
     }
     let pending = service
-        .write_password(
-            &module_id,
-            &key,
-            target.field.as_deref(),
-            target.instance.as_deref(),
-            update.value,
-        )
+        .write_password(module_id, key, field, instance, update.value)
         .await
         .map_err(error_response)?;
     Ok((
@@ -484,8 +577,8 @@ async fn put_value(
     method = "POST",
     path = "/editing/{module_id}/{key}",
     access = "paired",
-    summary = "部分更新配置值",
-    description = "合并字典或按元数据追加列表记录。"
+    summary = "追加配置记录",
+    description = "仅向记录型配置集合追加一条记录；合并语义唯一归 PATCH，非记录型 POST 返回 405。"
 )]
 async fn post_value(
     Path((module_id, key)): Path<(String, String)>,
@@ -538,27 +631,13 @@ async fn post_value(
         )
             .into_response());
     }
-    if service.has_notification(&module_id, &key) && service.notifications_attached() {
-        return Err(error_response(ConfigServiceError::InvalidValue(
-            "请逐条提交带通知的配置记录。".into(),
-        )));
-    }
-    service
-        .partial(&module_id, &key, value)
-        .await
-        .map(|value| {
-            let value = project_response(peer.is_some(), &module_id, &key, value);
-            Json(ValueResponse {
-                module_id,
-                key,
-                data: ConfigValue {
-                    value,
-                    source: ConfigValueSource::User,
-                },
-            })
-            .into_response()
-        })
-        .map_err(error_response)
+    // 合并语义唯一归 PATCH；非记录型值的 POST 一律 405。
+    Err(api_error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        ErrorSource::Services,
+        "method-not-allowed",
+        "该配置项不接受 POST，请改用 PATCH 合并或 PUT 覆盖。",
+    ))
 }
 
 async fn check_write_access(
@@ -791,7 +870,7 @@ async fn retry_config(
     Ok((
         write_status(pending),
         Json(serde_json::json!({
-            "api_version": "1", "status": if pending { "pending" } else { "confirmed" }
+            "status": if pending { "pending" } else { "confirmed" }
         })),
     )
         .into_response())
@@ -1226,7 +1305,7 @@ mod tests {
         for (suffix, expected) in [
             ("secret", "首行密码"),
             ("entry?field=token", "单字段密码"),
-            ("records?instance=a&field=password", "记录密码"),
+            ("records/instances/a?field=password", "记录密码"),
         ] {
             let path = format!("{prefix}/{suffix}");
             assert_eq!(
@@ -1246,6 +1325,17 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
+        // instance 已移入 instances 子路径：旧查询参数被拒绝。
+        let (status, body) = password_request(
+            &app,
+            false,
+            "GET",
+            &format!("{prefix}/records?instance=a"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid-config");
         let (status, body) = password_request(
             &app,
             false,
@@ -1376,7 +1466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_merges_dictionary_values() {
+    async fn post_rejects_non_record_values_with_method_not_allowed() {
         let config_service = service();
         json_request(
             config_service.clone(),
@@ -1385,15 +1475,32 @@ mod tests {
             json!({"a": 1}),
         )
         .await;
+        let response = router(config_service.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/editing/module_a/config_b")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"b": 2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            "method-not-allowed"
+        );
+        // 原值保持不变；合并语义唯一归 PATCH。
         let body = json_request(
             config_service,
-            "POST",
-            "/editing/module_a/config_b",
-            json!({"b": 2}),
+            "GET",
+            "/data/module_a/config_b",
+            Value::Null,
         )
         .await;
-        assert_eq!(body["value"], json!({"a": 1, "b": 2}));
-        assert_eq!(body["source"], "user");
+        assert_eq!(body["value"], json!({"a": 1}));
     }
 
     #[tokio::test]
@@ -1506,7 +1613,7 @@ mod tests {
         let body = json_request(
             service.clone(),
             "POST",
-            "/config/validate",
+            "/config/validations",
             json!({"module_id":"emacs","key":"emacsclient_path","value":"emacsclient"}),
         )
         .await;
@@ -1517,7 +1624,7 @@ mod tests {
         let body = json_request(
             service.clone(),
             "POST",
-            "/config/validate",
+            "/config/validations",
             json!({"module_id":"emacs","key":"emacsclient_path","value":42}),
         )
         .await;

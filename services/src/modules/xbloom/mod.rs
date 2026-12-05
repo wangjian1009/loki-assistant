@@ -14,6 +14,6 @@ use crate::modules::discover::registry::ModuleRegistration;
 static XBLOOM_MODULE: ModuleRegistration = ModuleRegistration {
     id: "xbloom",
     name: "xBloom",
-    description: "查询 Org 配方库和日记，并与已绑定设备同步配方和冲煮日志。",
+    description: "查询与维护 Org 配方，并与已绑定设备同步冲煮日志。",
     version: env!("CARGO_PKG_VERSION"),
 };

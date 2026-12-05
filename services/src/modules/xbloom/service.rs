@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     brew_log::BrewLog,
-    protocol::{Failure, Reply, Request, Sync, Synced, SyncedRecipes},
+    protocol::{BrewEntry, Change, Failure, Reply, Request, SyncedRecipes},
 };
 use crate::modules::emacs::{
     json_request::{self, Endpoint, RequestError},
@@ -46,30 +46,29 @@ impl XbloomService {
         }
     }
 
-    pub(super) async fn sync(&self, sync: Sync) -> Result<Synced, Error> {
-        let fingerprint = sync
-            .change
-            .as_ref()
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|_| Error::Business(Failure::InvalidRequest))?
-            .map(|change| format!("{:x}", Sha256::digest(change)));
-        let service = self.clone();
+    /// 经 sync wire 提交带乐观锁的配方替换，由 Emacs 核对 base_revision。
+    pub(super) async fn update_recipe(&self, change: Change) -> Result<SyncedRecipes, Error> {
+        let fingerprint = serde_json::to_vec(&change)
+            .map(|change| format!("{:x}", Sha256::digest(change)))
+            .map_err(|_| Error::Business(Failure::InvalidRequest))?;
+        self.call(Request::Sync {
+            change: Some(change),
+            fingerprint: Some(fingerprint),
+        })
+        .await
+    }
+
+    /// 追加（空列表则仅加载）冲煮日志并返回全量快照。
+    pub(super) async fn brew_entries(
+        &self,
+        entries: Vec<BrewEntry>,
+    ) -> Result<Vec<BrewEntry>, Error> {
         self.sync
             .with(move |log| {
                 Box::pin(async move {
-                    let pending = log.prepare(sync.entries).await?;
-                    let recipes: SyncedRecipes = service
-                        .call(Request::Sync {
-                            change: sync.change,
-                            fingerprint,
-                        })
-                        .await?;
+                    let pending = log.prepare(entries).await?;
                     log.commit(pending).await?;
-                    Ok(Synced {
-                        recipes,
-                        entries: log.snapshot(),
-                    })
+                    Ok(log.snapshot())
                 })
             })
             .await

@@ -787,19 +787,6 @@ impl ConfigService {
             .await
     }
 
-    pub async fn partial(
-        &self,
-        module_id: &str,
-        key: &str,
-        partial: Value,
-    ) -> Result<Value, ConfigServiceError> {
-        let service = self.clone();
-        let (module_id, key) = (module_id.to_owned(), key.to_owned());
-        self.commits
-            .run(async move { service.partial_inner(&module_id, &key, partial).await })
-            .await
-    }
-
     pub(super) async fn update_structure_fields(
         &self,
         module: String,
@@ -1169,67 +1156,6 @@ impl ConfigService {
                     .await?;
                 Ok(())
             })
-            .await
-    }
-
-    async fn partial_inner(
-        &self,
-        module_id: &str,
-        key: &str,
-        partial: Value,
-    ) -> Result<Value, ConfigServiceError> {
-        let metadata = self.module_metadata(module_id).await?;
-        let item = metadata
-            .item(key)
-            .ok_or_else(|| ConfigServiceError::ItemNotFound {
-                module_id: module_id.to_owned(),
-                key: key.to_owned(),
-            })?;
-        let default = self.resolve_value(item, None).await?.map(|data| data.value);
-        let values = self.stored_values().await;
-        let current = values
-            .get(module_id)
-            .and_then(|values| values.get(key))
-            .cloned()
-            .or(default);
-        let merged = match (&item.data_type, current, partial) {
-            (
-                ConfigDataType::Dictionary,
-                Some(Value::Object(mut current)),
-                Value::Object(partial),
-            ) => {
-                current.extend(partial);
-                Value::Object(current)
-            }
-            (ConfigDataType::Dictionary, None, Value::Object(partial)) => Value::Object(partial),
-            (ConfigDataType::List, Some(Value::Array(mut current)), Value::Array(partial)) => {
-                current.extend(partial);
-                Value::Array(current)
-            }
-            (ConfigDataType::List, None, Value::Array(partial)) => Value::Array(partial),
-            (ConfigDataType::Dictionary, _, _) => {
-                return Err(ConfigServiceError::InvalidValue(
-                    "字典的部分更新必须是 JSON object".to_owned(),
-                ));
-            }
-            (ConfigDataType::List, _, _) => {
-                return Err(ConfigServiceError::InvalidValue(
-                    "列表的部分更新必须是 JSON array".to_owned(),
-                ));
-            }
-            _ => {
-                return Err(ConfigServiceError::InvalidValue(
-                    "只有字典和列表支持部分更新".to_owned(),
-                ));
-            }
-        };
-        item.validate_with(&item_options(module_id, key), &merged)?;
-        let operation = if item.data_type == ConfigDataType::List {
-            ConfigChangeOperation::Append
-        } else {
-            ConfigChangeOperation::Merge
-        };
-        self.commit(values, item, module_id, key, merged, operation)
             .await
     }
 
@@ -2103,20 +2029,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn partial_update_merges_dictionary() {
-        let service = ConfigService::new(metadata());
-        service
-            .replace("module_a", "config_b", json!({"a": 1}))
-            .await
-            .unwrap();
-        let value = service
-            .partial("module_a", "config_b", json!({"b": 2}))
-            .await
-            .unwrap();
-        assert_eq!(value, json!({"a": 1, "b": 2}));
-    }
-
     #[derive(Debug, Default)]
     struct TestHandler {
         seen: std::sync::Mutex<Vec<ConfigChange>>,
@@ -2239,7 +2151,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handlers_can_read_old_values_and_reject_replace_merge_and_append() {
+    async fn handlers_can_read_old_values_and_reject_replace_and_append() {
         for data_type in [ConfigDataType::Dictionary, ConfigDataType::List] {
             let fixture = Fixture::new();
             let path = fixture.0.join("config.yml");
@@ -2275,14 +2187,14 @@ mod tests {
                 service.replace("module_a", "config_a", json!("新值")).await,
                 Err(ConfigServiceError::ChangeRejected { .. })
             ));
-            let partial = if data_type == ConfigDataType::List {
-                json!([1])
+            let merged = if data_type == ConfigDataType::List {
+                json!([0, 1])
             } else {
-                json!({"extra":1})
+                json!({"base":true,"extra":1})
             };
             assert!(matches!(
                 service
-                    .partial("module_a", "config_b", partial.clone())
+                    .replace("module_a", "config_b", merged.clone())
                     .await,
                 Err(ConfigServiceError::ChangeRejected { .. })
             ));
@@ -2298,30 +2210,28 @@ mod tests {
             assert!(changes.try_recv().is_err());
             handler.reject.store(false, Ordering::SeqCst);
             let (first, second) = tokio::join!(
-                service.partial("module_a", "config_b", partial.clone()),
-                service.partial("module_a", "config_b", partial)
+                service.replace("module_a", "config_b", merged.clone()),
+                service.replace("module_a", "config_b", merged.clone())
             );
             first.unwrap();
             second.unwrap();
-            let expected = if data_type == ConfigDataType::List {
-                json!([0, 1, 1])
-            } else {
-                json!({"base":true,"extra":1})
-            };
             assert_eq!(
                 service.value("module_a", "config_b").await.unwrap().value,
-                expected
+                merged
             );
             let seen = handler.seen.lock().unwrap();
-            assert_eq!(seen.last().unwrap().value, expected);
+            assert_eq!(seen.last().unwrap().value, merged);
+            // 并发提交按序串行化：列表首次恰好新增成员归类为 Append，第二次幂等为 Replace。
             assert_eq!(
                 seen.last().unwrap().operation,
-                if data_type == ConfigDataType::List {
-                    ConfigChangeOperation::Append
-                } else {
-                    ConfigChangeOperation::Merge
-                }
+                ConfigChangeOperation::Replace
             );
+            if data_type == ConfigDataType::List {
+                assert_eq!(
+                    seen[seen.len() - 2].operation,
+                    ConfigChangeOperation::Append
+                );
+            }
         }
     }
 
@@ -2356,8 +2266,11 @@ mod tests {
 
         let disk = fs::read(&path).unwrap();
         *handler.processed.lock().unwrap() = Some(json!("无效的处理结果"));
+        // 恰好只新增一个成员的全量替换按 Append 分发给追加处理器。
         assert!(matches!(
-            service.partial("module_a", "config_b", json!([2])).await,
+            service
+                .replace("module_a", "config_b", json!([1, 3, 2]))
+                .await,
             Err(ConfigServiceError::ChangeRejected { .. })
         ));
         assert_eq!(
@@ -2528,31 +2441,6 @@ mod tests {
         fs::write(&path, "module_a: [broken").unwrap();
         assert!(ConfigService::load_with_metadata(&path, vec![metadata()]).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "module_a: [broken");
-    }
-
-    #[tokio::test]
-    async fn partial_updates_include_defaults_and_serialize_concurrent_writes() {
-        let fixture = Fixture::new();
-        let mut metadata = metadata();
-        metadata.items[1].default = Some(json!({"base":true}));
-        let path = fixture.0.join("config.yml");
-        let service = ConfigService::load_with_metadata(&path, vec![metadata.clone()]).unwrap();
-        let (first, second) = tokio::join!(
-            service.partial("module_a", "config_b", json!({"a":1})),
-            service.partial("module_a", "config_b", json!({"b":2}))
-        );
-        first.unwrap();
-        second.unwrap();
-        let expected = json!({"base":true,"a":1,"b":2});
-        assert_eq!(
-            service.value("module_a", "config_b").await.unwrap().value,
-            expected
-        );
-        let reloaded = ConfigService::load_with_metadata(&path, vec![metadata]).unwrap();
-        assert_eq!(
-            reloaded.value("module_a", "config_b").await.unwrap().value,
-            expected
-        );
     }
 
     #[tokio::test]

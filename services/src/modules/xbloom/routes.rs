@@ -4,21 +4,25 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use loki_services_macros::loki_api;
+use serde::{Deserialize, Serialize};
 
 use uuid::Version;
 
 use super::{
     XbloomService,
-    protocol::{self, Change, Create, Failure, List, Recipe, Request, Saved, Sync, Synced, Update},
+    protocol::{
+        self, BrewEntry, Change, Create, Failure, List, Recipe, Request, Saved, SyncedRecipes,
+        Update,
+    },
     service::Error,
 };
 use crate::{
-    http::error::{API_VERSION, ErrorSource, response},
+    http::error::{ErrorSource, response},
     modules::emacs::{json_request::RequestError, service::EmacsError},
 };
 
@@ -62,12 +66,12 @@ impl XbloomService {
     path = "/xbloom/recipes",
     access = "paired",
     summary = "查询 xBloom 咖啡配方",
-    description = "协议版本 1，一次返回 Org 配方库和日记中符合 q 的全部配方。"
+    description = "一次返回 Org 配方库和日记中符合 q 的全部配方。"
 )]
 async fn list(
     State(service): State<XbloomService>,
     query: Result<Query<protocol::Query>, QueryRejection>,
-) -> Result<Json<protocol::Response<List>>, Response> {
+) -> Result<Json<List>, Response> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let q = query.q.map(|value| value.trim().to_owned());
     if q.as_ref()
@@ -80,7 +84,7 @@ async fn list(
             q: q.filter(|value| !value.is_empty()),
         })
         .await?;
-    Ok(reply(result))
+    Ok(Json(result))
 }
 
 #[loki_api(
@@ -89,20 +93,20 @@ async fn list(
     id = "create-recipe",
     method = "POST",
     path = "/xbloom/recipes",
-    access = "local",
+    access = "paired",
     summary = "在日记中新建 xBloom 配方",
-    description = "协议版本 1，把结构化配方保存到当天的 Org-roam 日记。"
+    description = "把结构化配方保存到当天的 Org-roam 日记。"
 )]
 async fn create(
     State(service): State<XbloomService>,
     body: Result<Json<Create>, JsonRejection>,
-) -> Result<(StatusCode, Json<protocol::Response<Saved>>), Response> {
+) -> Result<(StatusCode, Json<Saved>), Response> {
     let Json(info) = body.map_err(|_| invalid_request())?;
     if info.based_on_id.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(invalid_request());
     }
     let result = service.reply(Request::Create { info }).await?;
-    Ok((StatusCode::CREATED, reply(result)))
+    Ok((StatusCode::CREATED, Json(result)))
 }
 
 #[loki_api(
@@ -111,67 +115,111 @@ async fn create(
     id = "update-recipe",
     method = "PUT",
     path = "/xbloom/recipes/{id}",
-    access = "local",
+    access = "paired",
     summary = "修改日记中的 xBloom 配方",
-    description = "协议版本 1，完整替换日记配方字段并沿用 Org ID。"
+    description = "完整替换日记配方字段并沿用 Org ID；If-Match 携带 ETag 给出的 64 位十六进制修订号，修订号过期返回 409 recipe-conflict，成功响应携带新 ETag。"
 )]
 async fn update(
     State(service): State<XbloomService>,
     id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
     body: Result<Json<Update>, JsonRejection>,
-) -> Result<Json<protocol::Response<Saved>>, Response> {
+) -> Result<Response, Response> {
     let id = path_id(id)?;
     let Json(Update { recipe }) = body.map_err(|_| invalid_request())?;
-    let result: Saved = service
-        .reply(Request::Update {
+    // If-Match 必须是 ETag 形式的强校验器（64 位小写十六进制修订号）。
+    let base_revision = headers
+        .get(header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim_matches('"'))
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .ok_or_else(invalid_request)?
+        .to_owned();
+    let recipes: SyncedRecipes = service
+        .update_recipe(Change::Update {
             id: id.clone(),
+            base_revision,
             recipe,
         })
-        .await?;
-    verify_id(&result.recipe, &id)?;
-    Ok(reply(result))
+        .await
+        .map_err(error_response)?;
+    let saved = recipes
+        .recipes
+        .into_iter()
+        .find(|saved| saved.recipe.id == id)
+        .ok_or_else(invalid_reply)?;
+    verify_id(&saved.recipe, &id)?;
+    let etag =
+        HeaderValue::from_str(&format!("\"{}\"", saved.revision)).map_err(|_| invalid_reply())?;
+    Ok((StatusCode::OK, [(header::ETAG, etag)], Json(saved)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrewEntriesRequest {
+    #[serde(default)]
+    entries: Vec<BrewEntry>,
+}
+
+#[derive(Serialize)]
+struct BrewEntries {
+    entries: Vec<BrewEntry>,
 }
 
 #[loki_api(
     module = "xbloom",
     mount = "XbloomService",
-    id = "sync-recipes",
+    id = "append-brew-entries",
     method = "POST",
-    path = "/xbloom/sync",
+    path = "/xbloom/brew-entries",
     access = "paired",
-    summary = "同步咖啡配方和冲煮日志",
-    description = "同步一项配方修改与一批冲煮日志，返回电脑保存的完整配方和日志。"
+    summary = "追加冲煮日志",
+    description = "一次最多追加 50 条冲煮日志，按 ID 幂等去重；相同 ID 不同内容返回 409 brew-entry-conflict，成功返回全量日志。"
 )]
-async fn sync(
+async fn append_brew_entries(
     State(service): State<XbloomService>,
-    body: Result<Json<Sync>, JsonRejection>,
-) -> Result<Json<protocol::Response<Synced>>, Response> {
-    let Json(sync) = body.map_err(|_| invalid_request())?;
-    let change_valid = match &sync.change {
-        None => true,
-        Some(Change::Create {
-            id, based_on_id, ..
-        }) => {
-            id.get_version() == Some(Version::Random) && based_on_id.as_deref().is_none_or(valid_id)
-        }
-        Some(Change::Update {
-            id, base_revision, ..
-        }) => {
-            valid_id(id)
-                && base_revision.len() == 64
-                && base_revision
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        }
-    };
-    if !change_valid || sync.entries.len() > 50 || !sync.entries.iter().all(valid_entry) {
+    body: Result<Json<BrewEntriesRequest>, JsonRejection>,
+) -> Result<Json<BrewEntries>, Response> {
+    let Json(request) = body.map_err(|_| invalid_request())?;
+    if request.entries.is_empty()
+        || request.entries.len() > 50
+        || !request.entries.iter().all(valid_entry)
+    {
         return Err(invalid_request());
     }
-    let result = service.sync(sync).await.map_err(error_response)?;
-    Ok(reply(result))
+    let entries = service
+        .brew_entries(request.entries)
+        .await
+        .map_err(error_response)?;
+    Ok(Json(BrewEntries { entries }))
 }
 
-fn valid_entry(entry: &protocol::BrewEntry) -> bool {
+#[loki_api(
+    module = "xbloom",
+    mount = "XbloomService",
+    id = "list-brew-entries",
+    method = "GET",
+    path = "/xbloom/brew-entries",
+    access = "paired",
+    summary = "查询冲煮日志",
+    description = "返回全部冲煮日志，按冲煮时间倒序。"
+)]
+async fn list_brew_entries(
+    State(service): State<XbloomService>,
+) -> Result<Json<BrewEntries>, Response> {
+    let entries = service
+        .brew_entries(Vec::new())
+        .await
+        .map_err(error_response)?;
+    Ok(Json(BrewEntries { entries }))
+}
+
+fn valid_entry(entry: &BrewEntry) -> bool {
     entry.id.get_version() == Some(Version::Random)
         && (1..=253_402_300_799_999).contains(&entry.brewed_at)
         && entry.recipe_id.as_deref().is_none_or(valid_id)
@@ -184,13 +232,6 @@ fn valid_entry(entry: &protocol::BrewEntry) -> bool {
                     .chars()
                     .any(|c| c.is_control() && c != '\n' && c != '\t')
         })
-}
-
-fn reply<T>(result: T) -> Json<protocol::Response<T>> {
-    Json(protocol::Response {
-        api_version: API_VERSION,
-        result,
-    })
 }
 
 fn path_id(path: Result<Path<String>, PathRejection>) -> Result<String, Response> {
@@ -208,8 +249,12 @@ fn verify_id(recipe: &Recipe, id: &str) -> Result<(), Response> {
     if recipe.id == id {
         return Ok(());
     }
-    Err(crate::modules::emacs::error_response(
-        EmacsError::InvalidResponse("xBloom 响应的 Org ID 无效".into()),
+    Err(invalid_reply())
+}
+
+fn invalid_reply() -> Response {
+    crate::modules::emacs::error_response(EmacsError::InvalidResponse(
+        "xBloom 响应缺少更新后的配方或修订号".into(),
     ))
 }
 

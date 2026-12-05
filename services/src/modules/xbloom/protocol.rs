@@ -103,22 +103,10 @@ pub(super) struct Update {
     pub recipe: RecipeData,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Sync {
-    pub change: Option<Change>,
-    #[serde(default)]
-    pub entries: Vec<BrewEntry>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+/// 经 `Request::Sync` 送交 Emacs 的单项配方变更。
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Change {
-    Create {
-        id: Uuid,
-        recipe: RecipeData,
-        based_on_id: Option<String>,
-    },
     Update {
         id: String,
         base_revision: String,
@@ -145,22 +133,15 @@ enum BrewMethod {
 }
 
 #[derive(Deserialize, Serialize)]
-struct SyncedRecipe {
+pub(super) struct SyncedRecipe {
     #[serde(flatten)]
-    recipe: Recipe,
-    revision: String,
+    pub recipe: Recipe,
+    pub revision: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 pub(super) struct SyncedRecipes {
-    recipes: Vec<SyncedRecipe>,
-}
-
-#[derive(Serialize)]
-pub(super) struct Synced {
-    #[serde(flatten)]
-    pub recipes: SyncedRecipes,
-    pub entries: Vec<BrewEntry>,
+    pub recipes: Vec<SyncedRecipe>,
 }
 
 #[derive(Default, Deserialize)]
@@ -178,10 +159,6 @@ pub(super) enum Request {
     Create {
         info: Create,
     },
-    Update {
-        id: String,
-        recipe: RecipeData,
-    },
     Sync {
         change: Option<Change>,
         fingerprint: Option<String>,
@@ -197,13 +174,6 @@ pub(super) struct List {
 pub(super) struct Saved {
     pub recipe: Recipe,
     indexed: bool,
-}
-
-#[derive(Serialize)]
-pub(super) struct Response<T> {
-    pub api_version: &'static str,
-    #[serde(flatten)]
-    pub result: T,
 }
 
 #[derive(Deserialize)]
