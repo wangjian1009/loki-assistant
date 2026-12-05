@@ -92,7 +92,6 @@ export struct PasswordScreen {
   onQuery: (query: string) => void = () => {}
   onSync: () => void = () => {}
   onOpen: (path: string, directory: boolean) => void = () => {}
-  onCopyRow: (file: string) => void = () => {}
   onBack: () => void = () => {}
   onReveal: () => void = () => {}
   onCopyField: (field: string) => void = () => {}
@@ -182,12 +181,12 @@ export struct PasswordScreen {
       }
       if (this.notice !== '' && this.view !== PasswordView.Lock && this.view !== PasswordView.KeySetup) {
         Text(this.notice)
-          .fontSize(12)
+          .fontSize(13)
           .fontColor(Color.White)
-          .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
           .backgroundColor(PASSWORD_TEXT)
-          .borderRadius(16)
-          .margin({ bottom: 44 })
+          .borderRadius(18)
+          .margin({ bottom: 35 })
       }
     }
     .width('100%')
@@ -464,7 +463,7 @@ export struct PasswordScreen {
       }
       if (this.chips.length > 0 && this.query === '') {
         Row() {
-          this.tintIcon(this.chips[0], this.chips[0].substring(0, 1), 28)
+          this.tintIcon(this.chips[0], this.chips[0].substring(0, 1), 36)
           Text('应用匹配 · ' + this.chips.length.toString() + ' 个目录命中')
             .fontSize(13)
             .fontColor(PASSWORD_TEXT)
@@ -753,9 +752,9 @@ export struct PasswordScreen {
   @Builder
   sectionHeader(title: string, trailing: string) {
     Row() {
-      Text(title).fontSize(15).fontColor(PASSWORD_TEXT)
+      Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
       Blank()
-      Text(trailing).fontSize(11).fontColor(PASSWORD_MUTED)
+      Text(trailing).fontSize(12).fontColor(PASSWORD_MUTED)
     }
     .width('100%')
     .margin({ top: 12, bottom: 12 })
@@ -768,24 +767,34 @@ export struct PasswordScreen {
         Row() {
           if (row.directory) {
             Row() {
-              Image($r('sys.symbol.folder')).width(18).height(18).fillColor(PASSWORD_PRIMARY)
+              // 定稿目录图标：TINT 底上的深蓝横圆条，非系统文件夹图标
+              Row()
+                .width(16)
+                .height(11)
+                .backgroundColor(PASSWORD_PRIMARY)
+                .borderRadius(3)
             }
             .width(32)
             .height(32)
-            .backgroundColor(PASSWORD_ICON_FIELD)
+            .backgroundColor(PASSWORD_TINT)
             .borderRadius(8)
             .justifyContent(FlexAlign.Center)
           } else {
-            this.tintIcon(row.path, row.name.substring(0, 1), 32)
+            this.tintIcon(row.path, row.name.substring(0, 1), 32, row.tinted)
           }
           if (row.directory) {
-            Text(row.name).fontSize(14).fontColor(PASSWORD_TEXT).layoutWeight(1).margin({ left: 10 })
-            Text(row.count.toString()).fontSize(13).fontColor(PASSWORD_MUTED).margin({ right: 10 })
+            Text(row.name)
+              .fontSize(17)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PASSWORD_TEXT)
+              .layoutWeight(1)
+              .margin({ left: 10 })
+            Text(row.count.toString()).fontSize(17).fontColor(PASSWORD_MUTED).margin({ right: 10 })
           } else {
             Column() {
-              Text(row.name).fontSize(14).fontColor(PASSWORD_TEXT)
+              Text(row.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
               if (row.subtitle !== '') {
-                Text(row.subtitle).fontSize(11).fontColor(PASSWORD_MUTED).margin({ top: 2 })
+                Text(row.subtitle).fontSize(13).fontColor(PASSWORD_MUTED).margin({ top: 2 })
               }
             }
             .alignItems(HorizontalAlign.Start)
@@ -800,8 +809,6 @@ export struct PasswordScreen {
                 .borderRadius(12)
                 .margin({ right: 10 })
             }
-            Text('复制').fontSize(13).fontColor(PASSWORD_PRIMARY).margin({ right: 12 })
-              .onClick(() => this.onCopyRow(row.path))
           }
           Image($r('sys.symbol.chevron_right')).width(15).height(15).fillColor(PASSWORD_FAINT)
         }
@@ -815,16 +822,21 @@ export struct PasswordScreen {
     .width('100%')
     .backgroundColor(PASSWORD_SURFACE)
     .borderRadius(16)
+    .border({ width: 1, color: PASSWORD_ICON_FIELD })
   }
 
+  /** 图标块：应用条目彩底白字，普通条目 TINT 底深蓝字 */
   @Builder
-  tintIcon(seed: string, text: string, size: number) {
+  tintIcon(seed: string, text: string, size: number, tinted: boolean = true) {
     Row() {
-      Text(text).fontSize(size * 0.42).fontColor(Color.White).fontWeight(FontWeight.Medium)
+      Text(text)
+        .fontSize(size * 0.42)
+        .fontColor(tinted ? Color.White : PASSWORD_PRIMARY)
+        .fontWeight(FontWeight.Medium)
     }
     .width(size)
     .height(size)
-    .backgroundColor(appTint(seed))
+    .backgroundColor(tinted ? appTint(seed) : PASSWORD_TINT)
     .borderRadius(size * 0.25)
     .justifyContent(FlexAlign.Center)
   }

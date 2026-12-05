@@ -702,7 +702,6 @@ struct PasswordPage {
         },
         onSync: () => { this.sync() },
         onOpen: (path: string, directory: boolean) => { this.open(path, directory) },
-        onCopyRow: (file: string) => { this.copyRow(file) },
         onBack: () => { this.back() },
         onReveal: () => { this.revealed = !this.revealed },
         onCopyField: (field: string) => { this.copyField(field) },
