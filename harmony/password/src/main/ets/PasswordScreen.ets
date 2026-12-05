@@ -1,10 +1,9 @@
 import { CreateEntryRequest, PasswordEntry } from 'liblokiworkspace.so'
-import { ComputerConnection, computerConnectionLabel } from 'app_ui'
+import { ComputerConnection, ComputerConnectionColorScheme } from 'app_ui'
 import { formatOtp, maskPassword } from './PasswordModel'
 import { PASSWORD_BACKGROUND, PASSWORD_DIVIDER, PASSWORD_FAINT, PASSWORD_FIELD, PASSWORD_ICON_FIELD,
-  PASSWORD_LOCK_BACKGROUND, PASSWORD_LOCK_MUTED, PASSWORD_MUTED,
-  PASSWORD_OTP_FIELD, PASSWORD_OTP_RING, PASSWORD_OTP_TEXT, PASSWORD_PRIMARY, PASSWORD_SURFACE,
-  PASSWORD_TEXT, PASSWORD_TINT } from './PasswordTheme'
+  PASSWORD_MUTED, PASSWORD_OTP_FIELD, PASSWORD_OTP_RING, PASSWORD_OTP_TEXT, PASSWORD_PRIMARY,
+  PASSWORD_SURFACE, PASSWORD_TEXT, PASSWORD_TINT } from './PasswordTheme'
 
 export enum PasswordView {
   Lock,
@@ -164,6 +163,11 @@ export struct PasswordScreen {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(PASSWORD_BACKGROUND)
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       Column() {
         if (this.view === PasswordView.Lock) {
           this.lockView()
@@ -175,7 +179,6 @@ export struct PasswordScreen {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(this.view === PasswordView.Lock ? PASSWORD_LOCK_BACKGROUND : PASSWORD_BACKGROUND)
       if (this.matchApp !== '') {
         this.matchSheet()
       }
@@ -199,46 +202,36 @@ export struct PasswordScreen {
   lockView() {
     Column() {
       Blank()
-      Stack() {
-        RoundedRectangleShape()
-      }
-      .width(96)
-      .height(96)
-      Column() {
-        Text('密码库已锁定')
-          .fontSize(26)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(Color.White)
-        Text(computerConnectionLabel(this.deviceStatus, this.deviceReconnecting))
-          .fontSize(15)
-          .fontColor(PASSWORD_LOCK_MUTED)
-          .margin({ top: 12 })
-      }
-      .margin({ top: 28 })
+      PasswordLockIcon()
+      Text('密码库已锁定')
+        .fontSize(26)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(PASSWORD_TEXT)
+        .margin({ top: 28 })
       Blank()
       Button() {
         Text('生物识别解锁').fontSize(17).fontColor(Color.White)
       }
       .width('100%')
       .height(56)
-      .backgroundColor('#34518F')
+      .backgroundColor(PASSWORD_PRIMARY)
       .borderRadius(14)
       .enabled(!this.syncing)
       .onClick(() => this.onBiometric())
       Text('输入主密码')
         .fontSize(15)
-        .fontColor(PASSWORD_LOCK_MUTED)
+        .fontColor(PASSWORD_PRIMARY)
         .margin({ top: 20 })
         .onClick(() => this.onMaster())
       Blank()
         .height(40)
       if (this.notice !== '') {
-        Text(this.notice).fontSize(13).fontColor(PASSWORD_LOCK_MUTED).margin({ bottom: 16 })
+        Text(this.notice).fontSize(13).fontColor(PASSWORD_MUTED).margin({ bottom: 16 })
       }
     }
     .width('100%')
     .height('100%')
-    .padding({ left: 28, right: 28, bottom: 24 })
+    .padding({ left: 20, right: 20, bottom: 24 })
   }
 
   // ── 首次取钥 ──────────────────────────────────────────
@@ -255,15 +248,16 @@ export struct PasswordScreen {
     Column() {
       Row() {
         ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
-          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
+          detail: this.deviceDetail, onInit: control => control.setColorScheme(ComputerConnectionColorScheme.Light),
+          onReconnect: () => { this.onReconnect() } })
         Text('设置解密钥匙')
-          .fontSize(28)
+          .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor(PASSWORD_TEXT)
           .layoutWeight(1)
       }
       .width('100%')
-      .margin({ top: 24 })
+      .margin({ top: 16 })
       Text('本机只保存密文镜像。解密需要电脑 pass 库的 GPG 私钥：获取后由系统指纹门禁包裹保存，之后冷启动只需刷一次指纹。')
         .fontSize(14)
         .fontColor(PASSWORD_MUTED)
@@ -272,15 +266,19 @@ export struct PasswordScreen {
       // 单表单一次提交：口令可选，留空即静默取钥，提交后一次出结果
       TextInput({ text: this.passphrase, placeholder: '电脑 GPG 私钥口令（可选）' })
         .type(InputType.Password)
+        .fontColor(PASSWORD_TEXT)
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(12)
+        .border({ width: 1, color: PASSWORD_ICON_FIELD })
         .margin({ top: 24 })
         .onChange((value: string) => { this.passphrase = value })
       Button() {
         Text(this.fetchButtonLabel()).fontSize(16).fontColor(Color.White)
       }
       .width('100%')
-      .height(52)
+      .height(56)
       .backgroundColor(PASSWORD_PRIMARY)
-      .borderRadius(12)
+      .borderRadius(14)
       .margin({ top: 16 })
       .enabled(!this.fetchingKey && this.online)
       .onClick(() => this.onFetchKey(this.passphrase === '' ? null : this.passphrase))
@@ -298,7 +296,7 @@ export struct PasswordScreen {
     }
     .width('100%')
     .height('100%')
-    .padding({ left: 28, right: 28, bottom: 32 })
+    .padding({ left: 20, right: 20, bottom: 32 })
   }
 
   // ── 主内容（首页/目录/详情/新建） ─────────────────────
@@ -368,7 +366,8 @@ export struct PasswordScreen {
       }
       if (this.view === PasswordView.Home) {
         ComputerConnection({ status: this.deviceStatus, reconnecting: this.deviceReconnecting,
-          detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
+          detail: this.deviceDetail, onInit: control => control.setColorScheme(ComputerConnectionColorScheme.Light),
+          onReconnect: () => { this.onReconnect() } })
       }
       Text(this.viewTitle())
         .fontSize(this.view === PasswordView.Home ? 28 : 24)
@@ -920,28 +919,31 @@ export struct PasswordScreen {
   }
 }
 
-/** 锁屏中央的锁形图标：圆角边框内用形状拼出锁体与锁梁 */
+/** 锁屏中央的锁形图标 */
 @Component
-struct RoundedRectangleShape {
+struct PasswordLockIcon {
   build() {
     Stack() {
       Row()
         .width(72)
         .height(72)
-        .border({ width: 2, color: PASSWORD_LOCK_MUTED, radius: 22 })
+        .backgroundColor(PASSWORD_TINT)
+        .borderRadius(22)
       Column() {
         Row()
           .width(18)
           .height(12)
-          .border({ width: 2, color: PASSWORD_LOCK_MUTED, radius: { topLeft: 9, topRight: 9 } })
+          .border({ width: 2, color: PASSWORD_PRIMARY, radius: { topLeft: 9, topRight: 9 } })
           .borderWidth({ left: 2, right: 2, top: 2, bottom: 0 })
         Row()
           .width(26)
           .height(20)
-          .backgroundColor(PASSWORD_LOCK_MUTED)
+          .backgroundColor(PASSWORD_PRIMARY)
           .borderRadius(5)
       }
       .margin({ top: 6 })
     }
+    .width(96)
+    .height(96)
   }
 }

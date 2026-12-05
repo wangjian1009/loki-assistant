@@ -11,29 +11,32 @@ interface DeviceConnectionAppearance {
   badge?: Resource
 }
 
-function deviceConnectionAppearance(status: string): DeviceConnectionAppearance {
+function deviceConnectionAppearance(status: string, light: boolean = false): DeviceConnectionAppearance {
+  const errorColor = light ? '#A23835' : '#FFB4B1'
+  const neutralColor = light ? '#5D6678' : SECONDARY_TEXT
   switch (status) {
     case 'online':
-      return { label: '电脑在线', icon: $r('sys.symbol.computer'), badge: $r('sys.symbol.checkmark'), color: '#9AE2B9' }
+      return { label: '电脑在线', icon: $r('sys.symbol.computer'), badge: $r('sys.symbol.checkmark'),
+        color: light ? '#24734E' : '#9AE2B9' }
     case 'checking':
-      return { label: '正在连接电脑', icon: $r('sys.symbol.arrow_clockwise'), color: ACCENT }
+      return { label: '正在连接电脑', icon: $r('sys.symbol.arrow_clockwise'), color: light ? '#2E4A85' : ACCENT }
     case 'local_network_unavailable':
-      return { label: '本机无网络', icon: $r('sys.symbol.wifi_slash'), color: '#FFB4B1', error: true }
+      return { label: '本机无网络', icon: $r('sys.symbol.wifi_slash'), color: errorColor, error: true }
     case 'relay_unavailable':
-      return { label: '中转不可用', icon: $r('sys.symbol.icloud_slash'), color: '#FFB4B1', error: true, retry: true }
+      return { label: '中转不可用', icon: $r('sys.symbol.icloud_slash'), color: errorColor, error: true, retry: true }
     case 'computer_offline':
       return { label: '电脑连接失败', icon: $r('sys.symbol.computer'), badge: $r('sys.symbol.xmark'),
-        color: '#FFB4B1', error: true, retry: true }
+        color: errorColor, error: true, retry: true }
     case 'binding':
-      return { label: '正在绑定电脑', icon: $r('sys.symbol.link'), color: '#F5CF92' }
+      return { label: '正在绑定电脑', icon: $r('sys.symbol.link'), color: light ? '#8A591D' : '#F5CF92' }
     case 'binding_failed':
-      return { label: '电脑绑定失败', icon: $r('sys.symbol.link_slash'), color: '#FFB4B1', error: true }
+      return { label: '电脑绑定失败', icon: $r('sys.symbol.link_slash'), color: errorColor, error: true }
     case 'different_device':
-      return { label: '未选中草稿对应的电脑', icon: $r('sys.symbol.arrow_left_arrow_right'), color: SECONDARY_TEXT }
+      return { label: '未选中草稿对应的电脑', icon: $r('sys.symbol.arrow_left_arrow_right'), color: neutralColor }
     case 'unavailable':
-      return { label: '读取连接状态失败', icon: $r('sys.symbol.questionmark_circle'), color: '#FFB4B1', error: true }
+      return { label: '读取连接状态失败', icon: $r('sys.symbol.questionmark_circle'), color: errorColor, error: true }
     default:
-      return { label: '未选择电脑', icon: $r('sys.symbol.computer'), color: SECONDARY_TEXT }
+      return { label: '未选择电脑', icon: $r('sys.symbol.computer'), color: neutralColor }
   }
 }
 
@@ -45,6 +48,16 @@ export function computerConnectionLabel(status: string, reconnecting: boolean = 
 
 const ERROR_DISPLAY_MS: number = 2000
 const COMPACT_WIDTH: number = 28
+const LIGHT_SURFACE: string = '#FFFFFF'
+const LIGHT_BORDER: string = '#DCE2EC'
+const LIGHT_TEXT: string = '#1C2536'
+const LIGHT_MUTED: string = '#5D6678'
+const LIGHT_ACCENT: string = '#2E4A85'
+
+export enum ComputerConnectionColorScheme {
+  Dark,
+  Light
+}
 
 @Component
 export struct ComputerConnection {
@@ -54,14 +67,20 @@ export struct ComputerConnection {
   @Prop @Watch('connectionChanged') interactive: boolean = true
   @Prop announceErrors: boolean = true
   @Prop compact: boolean = false
+  onInit?: (control: ComputerConnection) => void
   onReconnect?: () => void
+  @State private light: boolean = false
   @State private open: boolean = false
   @State private errorStatus: string = ''
   private errorTimer: number = -1
   private announcedError: string = ''
 
+  setColorScheme(scheme: ComputerConnectionColorScheme): void {
+    this.light = scheme === ComputerConnectionColorScheme.Light
+  }
+
   private appearance(): DeviceConnectionAppearance {
-    return deviceConnectionAppearance(this.reconnecting ? 'checking' : this.status)
+    return deviceConnectionAppearance(this.reconnecting ? 'checking' : this.status, this.light)
   }
 
   private label(): string {
@@ -105,6 +124,7 @@ export struct ComputerConnection {
   }
 
   aboutToAppear(): void {
+    this.onInit?.(this)
     this.connectionChanged()
   }
 
@@ -122,7 +142,7 @@ export struct ComputerConnection {
   }
 
   private iconAppearance(popup: boolean): DeviceConnectionAppearance {
-    return popup && this.errorStatus ? deviceConnectionAppearance(this.errorStatus) : this.appearance()
+    return popup && this.errorStatus ? deviceConnectionAppearance(this.errorStatus, this.light) : this.appearance()
   }
 
   @Builder
@@ -146,23 +166,23 @@ export struct ComputerConnection {
     Column({ space: CONTENT_GAP }) {
       Row({ space: CONTENT_GAP }) {
         this.icon(true)
-        Text(this.errorStatus ? deviceConnectionAppearance(this.errorStatus).label : this.label())
-          .fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).fontWeight(FontWeight.Medium)
+        Text(this.errorStatus ? this.iconAppearance(true).label : this.label())
+          .fontSize(BODY_SIZE).fontColor(this.light ? LIGHT_TEXT : PRIMARY_TEXT).fontWeight(FontWeight.Medium)
           .layoutWeight(1)
       }.width('100%')
       if (this.detail && this.errorStatus) {
-        Text(this.detail).fontSize(META_SIZE).fontColor(SECONDARY_TEXT).width('100%')
+        Text(this.detail).fontSize(META_SIZE).fontColor(this.light ? LIGHT_MUTED : SECONDARY_TEXT).width('100%')
       }
       if (this.onReconnect && this.appearance().retry) {
-        Button('重新连接', { type: ButtonType.Normal }).fontSize(BODY_SIZE).fontColor(ACCENT_TEXT)
-          .width('100%').height(TOUCH_SIZE).borderRadius(PANEL_RADIUS).backgroundColor(ACCENT)
+        Button('重新连接', { type: ButtonType.Normal }).fontSize(BODY_SIZE).fontColor(this.light ? Color.White : ACCENT_TEXT)
+          .width('100%').height(TOUCH_SIZE).borderRadius(PANEL_RADIUS).backgroundColor(this.light ? LIGHT_ACCENT : ACCENT)
           .onClick(() => {
             this.errorStatus = ''
             this.onReconnect?.()
           })
       }
     }.width(244).padding(12).borderRadius(PANEL_RADIUS)
-      .backgroundColor(SURFACE).border({ width: 1, color: BORDER })
+      .backgroundColor(this.light ? LIGHT_SURFACE : SURFACE).border({ width: 1, color: this.light ? LIGHT_BORDER : BORDER })
   }
 
   build() {
@@ -172,12 +192,12 @@ export struct ComputerConnection {
       }.width(this.compact ? COMPACT_WIDTH : TOUCH_SIZE).height(TOUCH_SIZE).padding(0)
         .responseRegion({ x: this.compact ? (COMPACT_WIDTH - TOUCH_SIZE) / 2 : 0, y: 0,
           width: TOUCH_SIZE, height: TOUCH_SIZE })
-        .backgroundColor(this.open ? SURFACE : Color.Transparent).borderRadius(PANEL_RADIUS)
+        .backgroundColor(this.open ? (this.light ? LIGHT_SURFACE : SURFACE) : Color.Transparent).borderRadius(PANEL_RADIUS)
         .accessibilityText(this.label()).accessibilityDescription('查看电脑连接详情')
         .onClick(() => { this.toggle() })
         .bindPopup(this.open, { builder: () => { this.dropdown() }, placement: Placement.BottomLeft,
           // 弹层容器与卡片同色同圆角并关闭毛玻璃材质,避免展开动画首帧出现模糊与阴影闪烁。
-          popupColor: SURFACE, radius: PANEL_RADIUS, backgroundBlurStyle: BlurStyle.NONE,
+          popupColor: this.light ? LIGHT_SURFACE : SURFACE, radius: PANEL_RADIUS, backgroundBlurStyle: BlurStyle.NONE,
           enableArrow: false, autoCancel: true,
           onStateChange: (event) => { if (!event.isVisible) this.close() } })
     } else {

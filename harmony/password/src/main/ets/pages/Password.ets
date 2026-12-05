@@ -4,6 +4,7 @@ import { CreateEntryRequest, ExportedKey, Password, PasswordEntry, ResponsError,
   SyncReport } from 'liblokiworkspace.so'
 import { PasswordClipboard } from '../PasswordClipboard'
 import { KeyBlob, PasswordKeyStore, PasswordKeyInvalidated } from '../PasswordKeyStore'
+import { PASSWORD_BACKGROUND, PASSWORD_TEXT } from '../PasswordTheme'
 import { appChips, digestMap, directoryOf, EntryDigest, entryTitle, filterEntries, isAppName, listItems,
   matchEntries, PasswordItem } from '../PasswordModel'
 import { MatchRow, PasswordRow, PasswordScreen, PasswordView } from '../PasswordScreen'
@@ -121,10 +122,10 @@ struct PasswordPage {
   private updateSystemBars(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext
     window.getLastWindow(context).then((mainWindow) => {
-      const dark = this.view === PasswordView.Lock
+      mainWindow.setWindowBackgroundColor(PASSWORD_BACKGROUND)
       return mainWindow.setWindowSystemBarProperties({
-        statusBarColor: '#00000000', statusBarContentColor: dark ? '#FFFFFF' : '#1C2536',
-        navigationBarColor: '#00000000', navigationBarContentColor: dark ? '#FFFFFF' : '#1C2536'
+        statusBarColor: PASSWORD_BACKGROUND, statusBarContentColor: PASSWORD_TEXT,
+        navigationBarColor: PASSWORD_BACKGROUND, navigationBarContentColor: PASSWORD_TEXT
       })
     }).catch(() => {})
   }
@@ -187,7 +188,6 @@ struct PasswordPage {
     } else {
       this.view = PasswordView.KeySetup
     }
-    this.updateSystemBars()
   }
 
   private updateComputer(computer: PasswordDevice | undefined): void {
@@ -233,7 +233,6 @@ struct PasswordPage {
       if (!biometricAvailable() && this.online) {
         // 模拟器或未录入指纹：走联网取钥路径
         this.view = PasswordView.KeySetup
-        this.updateSystemBars()
       }
       return
     }
@@ -247,7 +246,6 @@ struct PasswordPage {
         await keyStore.drop()
         this.view = PasswordView.KeySetup
         this.keyNotice = '指纹已变更，本机钥匙失效；连接电脑后重新获取'
-        this.updateSystemBars()
       } else {
         console.error(`[Password] 解锁失败 code=${(error as BusinessError).code} message=${(error as Error).message}`)
         this.notice = '解锁失败，请重试'
@@ -359,7 +357,6 @@ struct PasswordPage {
 
   private enter(): void {
     this.view = PasswordView.Home
-    this.updateSystemBars()
     this.reload()
   }
 
@@ -388,7 +385,6 @@ struct PasswordPage {
       this.reload()
     } else if (this.view === PasswordView.KeySetup) {
       this.view = PasswordView.Lock
-      this.updateSystemBars()
     }
   }
 
@@ -488,7 +484,6 @@ struct PasswordPage {
       this.revealed = false
       this.copiedLabel = ''
       this.view = PasswordView.Detail
-      this.updateSystemBars()
       this.rememberDigest(entry)
       this.startOtpTimer()
     })
@@ -698,7 +693,6 @@ struct PasswordPage {
         onMaster: () => {
           if (this.online) {
             this.view = PasswordView.KeySetup
-            this.updateSystemBars()
           } else {
             this.notice = '输入主密码需要先连接电脑'
           }
