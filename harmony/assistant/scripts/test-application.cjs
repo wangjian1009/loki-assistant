@@ -10,7 +10,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const id = number => number.toString(16).padStart(64, '0');
 const credential = { token: 'b'.repeat(64), bound_at: 123 };
 const error = (kind, reason, extra = {}) => ({ kind, reason, message: reason, request_id: 'request', outcome: 'not_sent', ...extra });
-const invitation = number => ({ version: 1, pairing_id: '12345678-1234-1234-1234-123456789abc', endpoint_id: id(number), relay_url: 'https://relay.example/', relay_token: 'relay-secret', alpn: 'loki-assistant/pair/1', pairing_token: 'a'.repeat(64), expires_at: Math.floor(Date.now() / 1000) + 300 });
+const invitation = number => ({ version: 2, pairing_id: '12345678-1234-1234-1234-123456789abc', endpoint_id: id(number), relay_url: 'https://relay.example/', relay_token: 'relay-secret', pairing_token: 'a'.repeat(64), expires_at: Math.floor(Date.now() / 1000) + 300 });
 
 function fixture(initial = {}, modules = {}) {
   const control = { saved: clone(initial), calls: [], bindingError: undefined, holdBinding: false, bindingStarts: [], finishBinding: undefined, requestError: undefined, writes: 0, failSave: false };
