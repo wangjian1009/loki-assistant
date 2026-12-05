@@ -3900,7 +3900,7 @@ fn foreign_image_url_excludes_slack_owned_hosts() {
 
 #[test]
 fn blocked_ip_rejects_loopback_internal_and_reserved_addresses() {
-    use super::client::blocked_ip;
+    use crate::http::public_dns::blocked_ip;
 
     for value in [
         "127.0.0.1",
@@ -3911,19 +3911,28 @@ fn blocked_ip_rejects_loopback_internal_and_reserved_addresses() {
         "100.64.0.1",
         "0.0.0.0",
         "224.0.0.1",
+        "192.0.0.1",
         "192.0.2.1",
         "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
         "::1",
         "fc00::1",
         "fe80::1",
+        "fec0::1",
+        "2001:db8::1",
+        "3fff::1",
         "::ffff:127.0.0.1",
+        "64:ff9b::127.0.0.1",
     ] {
         assert!(blocked_ip(&value.parse().unwrap()), "{value} 应被拦截");
     }
     for value in [
         "8.8.8.8",
+        "192.0.0.9",
         "93.184.216.34",
         "2606:2800:220:1:248:1893:25c8:1946",
+        "64:ff9b::8.8.8.8",
     ] {
         assert!(!blocked_ip(&value.parse().unwrap()), "{value} 应放行");
     }
@@ -3931,7 +3940,7 @@ fn blocked_ip_rejects_loopback_internal_and_reserved_addresses() {
 
 #[tokio::test]
 async fn public_address_resolver_rejects_internal_names() {
-    use super::client::PublicAddressResolver;
+    use crate::http::public_dns::PublicAddressResolver;
     use reqwest::dns::{Name, Resolve};
 
     let name = "localhost".parse::<Name>().unwrap();

@@ -114,6 +114,17 @@ impl Playback {
         .map_err(|_| Error::Timeout)?
     }
 
+    pub(super) async fn first_segment(
+        &self,
+        upstream: &Upstream,
+        url: &Url,
+    ) -> Result<Vec<u8>, Error> {
+        let media = self
+            .load_media(upstream, url, MediaTransfer::Playback)
+            .await?;
+        self.load_segment(upstream, &media.segments[0]).await
+    }
+
     pub(super) async fn write_transport(
         &self,
         upstream: &Upstream,
@@ -664,14 +675,16 @@ mod tests {
             "https://video.tjyyjk.cn/media/keys?id=a,b"
         );
         assert!(media.segments[3].encryption.is_none());
-        assert_eq!(
-            join_media(&source, "https://example.com/content.ts"),
-            Err(Error::PlaybackUnsupported)
-        );
-        assert_eq!(
-            join_media(&source, "http://video.tjyyjk.cn/content.ts"),
-            Err(Error::PlaybackUnsupported)
-        );
+        let alternate = "https://media.example.com/content.ts";
+        assert_eq!(join_media(&source, alternate).unwrap().as_str(), alternate);
+        for url in [
+            "http://media.example.com/content.ts",
+            "https://127.0.0.1/content.ts",
+            "https://media.example.com:8443/content.ts",
+            "https://user@media.example.com/content.ts",
+        ] {
+            assert_eq!(join_media(&source, url), Err(Error::PlaybackUnsupported));
+        }
     }
 
     #[tokio::test(start_paused = true)]

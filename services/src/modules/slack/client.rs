@@ -1,10 +1,9 @@
-use crate::process::Process;
+use crate::{http::public_dns::PublicAddressResolver, process::Process};
 
-use std::{collections::HashMap, net::IpAddr, sync::LazyLock, time::Duration};
+use std::{collections::HashMap, sync::LazyLock, time::Duration};
 
 use reqwest::{
     Client, Method, RequestBuilder, StatusCode,
-    dns::{Addrs, Name, Resolve, Resolving},
     header::{ACCEPT_ENCODING, IF_RANGE, RANGE, RETRY_AFTER},
 };
 use serde_json::Value;
@@ -72,63 +71,6 @@ fn slack_bot_icon_storage(value: &str) -> bool {
 
 pub(super) fn message_icon_url(value: &str) -> bool {
     slack_image_url(value) || slack_bot_icon_storage(value)
-}
-
-// 拦截非公网地址，避免外部图片请求指向本机、内网或保留网段。
-pub(super) fn blocked_ip(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => blocked_ipv4(ip.octets()),
-        IpAddr::V6(ip) => {
-            // IPv4 映射地址按其内嵌 IPv4 判定。
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return blocked_ipv4(mapped.octets());
-            }
-            let [head, ..] = ip.segments();
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || head & 0xfe00 == 0xfc00 // fc00::/7 唯一本地地址
-                || head & 0xffc0 == 0xfe80 // fe80::/10 链路本地地址
-        }
-    }
-}
-
-fn blocked_ipv4([first, second, third, _]: [u8; 4]) -> bool {
-    matches!(first, 0 | 10 | 127) // 本网络、10/8 私有、回环
-        || first == 100 && second & 0xc0 == 0x40 // 100.64/10 运营商级 NAT
-        || first == 169 && second == 254 // 169.254/16 链路本地
-        || first == 172 && second & 0xf0 == 0x10 // 172.16/12 私有
-        || first == 192 && second == 0 && third == 2 // 192.0.2/24 文档示例
-        || first == 192 && second == 168 // 192.168/16 私有
-        || first == 198 && second & 0xfe == 18 // 198.18/15 基准测试
-        || first == 203 && second == 0 && third == 113 // 203.0.113/24 文档示例
-        || first >= 224 // 224/4 组播与 240/4 保留
-}
-
-// 只解析到公网地址的解析器，挂载在外部图片客户端上；全部地址被拦截时返回解析错误。
-#[derive(Clone, Copy)]
-pub(super) struct PublicAddressResolver;
-
-impl Resolve for PublicAddressResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let resolved = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
-            let public: Vec<_> = resolved
-                .filter(|address| !blocked_ip(&address.ip()))
-                .collect();
-            if public.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "外部图片域名没有可用的公网地址",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(public.into_iter()) as Addrs)
-        })
-    }
 }
 
 pub(super) const WEB_TOKEN_PATTERN: &str = r"^xoxc-[A-Za-z0-9_-]{1,4091}$";

@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use futures_util::StreamExt;
 use md5::Md5;
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::protocol::{Error, SearchPage, Video, VideoCategory, valid_id};
+use crate::http::public_dns::{PublicAddressResolver, resolve_public_addresses};
 
 const API_ROOT: &str = "https://api5.bf73s86z.cc/api.php";
 const PAGE_SIZE: usize = 15;
@@ -31,6 +32,7 @@ const DOWNLOAD_MEDIA_TIMEOUT: Duration = Duration::from_secs(90);
 const HLS_RETRY_DELAYS: &[u64] = &[100, 200, 300, 450, 600];
 const DOWNLOAD_RETRY_DELAYS: &[u64] = &[500, 1500, 3000];
 const IMAGE_RETRY_DELAYS: &[u64] = &[200];
+const MAX_MEDIA_ADDRESSES: usize = 8;
 const USER_AGENT: &str = "Dart/3.4 (dart:io)";
 
 #[derive(Clone, Copy)]
@@ -65,6 +67,10 @@ enum MediaReadError {
 }
 
 impl MediaReadError {
+    fn connection_failed(&self) -> bool {
+        matches!(self, Self::Network(error) if error.is_connect() && !error.is_dns())
+    }
+
     fn error(&self, fallback: Error) -> Error {
         match self {
             Self::Network(error) if error.is_timeout() => Error::Timeout,
@@ -96,6 +102,7 @@ impl MediaReadError {
 #[derive(Clone, Debug)]
 pub(super) struct Upstream {
     http: Option<Client>,
+    media_http: Option<Client>,
     #[cfg(test)]
     base_url: Option<String>,
 }
@@ -136,14 +143,8 @@ impl Upstream {
     pub(super) fn new() -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Self {
-            http: Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(8))
-                .user_agent(USER_AGENT)
-                .build()
-                .ok(),
+            http: http_client().build().ok(),
+            media_http: media_client().build().ok(),
             #[cfg(test)]
             base_url: None,
         }
@@ -351,8 +352,8 @@ impl Upstream {
             MediaTransfer::Download => ("*/*", Error::Upstream, DOWNLOAD_RETRY_DELAYS),
             MediaTransfer::Playback => ("*/*", Error::Upstream, HLS_RETRY_DELAYS),
         };
-        let client = self.http.as_ref().ok_or(fallback)?;
-        let attempt = || async {
+        let mut client = self.media_http.clone().ok_or(fallback)?;
+        let attempt = async |client: &Client| {
             let response = client
                 .get(url.clone())
                 .header(reqwest::header::ACCEPT, accept)
@@ -364,10 +365,31 @@ impl Upstream {
         };
         timeout(transfer.timeout(), async {
             let mut retries = retries.iter();
+            let mut addresses = None;
             loop {
-                match attempt().await {
+                match attempt(&client).await {
                     Ok(bytes) => return Ok(bytes),
                     Err(error) => {
+                        // TCP 已连接也可能在 TLS 握手时被 CDN 节点重置。保留 URL
+                        // 和证书校验，直接尝试同一主机的其他公网解析地址。
+                        if let Some(host) = url.domain().filter(|_| error.connection_failed()) {
+                            if addresses.is_none() {
+                                addresses = Some(
+                                    resolve_public_addresses(host)
+                                        .await
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .take(MAX_MEDIA_ADDRESSES),
+                                );
+                            }
+                            if let Some(address) = addresses.as_mut().and_then(Iterator::next) {
+                                client = media_client()
+                                    .resolve(host, address)
+                                    .build()
+                                    .map_err(|_| fallback)?;
+                                continue;
+                            }
+                        }
                         let Some(delay) = retries.next().filter(|_| error.retryable(cover)) else {
                             return Err(error.error(fallback));
                         };
@@ -385,6 +407,7 @@ impl Upstream {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Self {
             http: Some(Client::new()),
+            media_http: Some(Client::new()),
             base_url: Some(base_url),
         }
     }
@@ -437,6 +460,19 @@ fn image_type(data: &[u8]) -> Option<&'static str> {
         image::ImageFormat::Gif => Some("image/gif"),
         _ => None,
     }
+}
+
+fn http_client() -> ClientBuilder {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(MEDIA_TIMEOUT)
+        .user_agent(USER_AGENT)
+}
+
+fn media_client() -> ClientBuilder {
+    http_client().no_proxy().dns_resolver(PublicAddressResolver)
 }
 
 fn map_network(error: reqwest::Error, fallback: Error) -> Error {
@@ -553,7 +589,7 @@ fn video_page(rows: &[Value], page: u32) -> Result<SearchPage, Error> {
 fn cover_urls(value: &Value) -> Vec<Url> {
     let decoded;
     let cover = if let Some(value) = value.as_str() {
-        if let Some(url) = trusted_url(value, &[".qnlycc.cn"]) {
+        if let Some(url) = media_url(value) {
             return vec![url];
         }
         let Ok(value) = serde_json::from_str::<Value>(value) else {
@@ -566,9 +602,7 @@ fn cover_urls(value: &Value) -> Vec<Url> {
     };
     let mut urls = Vec::new();
     for size in ["360", "720", "ori"] {
-        if let Some(url) = cover[size]
-            .as_str()
-            .and_then(|value| trusted_url(value, &[".qnlycc.cn"]))
+        if let Some(url) = cover[size].as_str().and_then(media_url)
             && !urls.contains(&url)
         {
             urls.push(url);
@@ -600,17 +634,12 @@ fn full_video_url(row: &Value) -> Result<Url, Error> {
 }
 
 pub(super) fn media_url(value: &str) -> Option<Url> {
-    trusted_url(value, &[".tjyyjk.cn", ".qnlycc.cn"])
-}
-
-fn trusted_url(value: &str, domains: &[&str]) -> Option<Url> {
     let url = Url::parse(value).ok()?;
-    let domain = url.domain()?;
     (url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && domains.iter().any(|suffix| domain.ends_with(suffix)))
+        && url.domain().is_some())
     .then_some(url)
 }
 
@@ -689,11 +718,11 @@ pub(super) mod tests {
                 "/api/users/login" => json!({"status":1,"data":{"token":"fixture-token"}}),
                 "/api/search/mv" => json!({"status":1,"isLogin":true,"data":{"list":[{
                     "id":123,"title":"测试视频",
-                    "cover_thumb_url":{"360":"https://media.qnlycc.cn/cover.gif"}
+                    "cover_thumb_url":{"360":"https://cover.example.com/cover.gif"}
                 }]}}),
                 _ => json!({"status":1,"isLogin":true,"data":{"row":{
-                    "video_sources":{"url_264":"https://media.tjyyjk.cn/full.m3u8"},
-                    "cover_thumb_url":"https://media.qnlycc.cn/cover.gif"
+                    "video_sources":{"url_264":"https://playlist.example.com/full.m3u8"},
+                    "cover_thumb_url":"https://cover.example.com/cover.gif"
                 }}}),
             };
             let raw = serde_json::to_vec(&response).unwrap();
@@ -705,7 +734,9 @@ pub(super) mod tests {
             Json(json!({"errcode":0,"data":data}))
         }
 
-        const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:15\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:4.0,\nsegment.ts\n#EXT-X-ENDLIST\n";
+        const PLAYLIST: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:15\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example.com/key\"\n#EXTINF:4.0,\n\
+            https://video.example.com/segment.ts?token=fixture\n#EXT-X-ENDLIST\n";
         const KEY: [u8; 16] = [3; 16];
         let mut packet = [1; 188];
         packet[0] = 0x47;
@@ -864,13 +895,17 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn rejects_guest_results_unsafe_image_hosts_and_preview_only_media() {
+    fn rejects_guest_results_unsafe_image_urls_and_preview_only_media() {
         let response: Response = serde_json::from_value(json!({
             "status":1, "isLogin":false, "data":{"list":[]}
         }))
         .unwrap();
         assert_eq!(response.authenticated_data(), Err(Error::AuthRequired));
-        assert!(cover_urls(&json!("https://new2.qnlycc.cn.evil.example/a.webp")).is_empty());
+        assert!(cover_urls(&json!("https://[::1]/a.webp")).is_empty());
+        assert_eq!(
+            cover_urls(&json!("https://cover.example.com/a.webp")).len(),
+            1
+        );
         let preview = "https://media.tjyyjk.cn/preview.m3u8";
         let row = json!({
             "preview_sources":{"url_264":preview},

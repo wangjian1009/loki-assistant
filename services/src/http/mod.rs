@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 pub mod error;
+pub(crate) mod public_dns;
 pub mod segment;
 pub mod sse;
 

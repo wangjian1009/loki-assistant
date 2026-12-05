@@ -12,7 +12,12 @@ use axum::body::Bytes;
 use iroh::EndpointId;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
-use tokio::{io::DuplexStream, process::Command, sync::Semaphore, time::timeout};
+use tokio::{
+    io::{AsyncWriteExt, DuplexStream},
+    process::Command,
+    sync::Semaphore,
+    time::{timeout, timeout_at},
+};
 use uuid::Uuid;
 
 use super::{
@@ -25,6 +30,7 @@ use crate::{modules::config::service::ConfigService, process::Process};
 
 const THUMBNAIL_TTL: Duration = Duration::from_secs(30 * 60);
 const THUMBNAIL_LIMIT: usize = 512;
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(9);
 const PLAYBACK_CREDENTIAL_REFRESH: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
@@ -320,6 +326,7 @@ impl DyService {
         peer: Option<EndpointId>,
         id: u64,
     ) -> Result<Image, Error> {
+        let deadline = tokio::time::Instant::now() + THUMBNAIL_TIMEOUT;
         let cached = self
             .account_lookup(None, move |state| state.thumbnail(peer, id))
             .await;
@@ -345,8 +352,26 @@ impl DyService {
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::ThumbnailUpstream)?;
-        let (data, content_type) = self.upstream.first_image(&sources).await?;
-        Ok(Image { data, content_type })
+        match self.upstream.first_image(&sources).await {
+            Ok((data, content_type)) => Ok(Image { data, content_type }),
+            Err(error) => timeout_at(deadline, self.video_thumbnail(id))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(error),
+        }
+    }
+
+    async fn video_thumbnail(&self, id: u64) -> Result<Image, Error> {
+        let (url, _) = self.authorized_media(id).await?;
+        let segment = self.playback.first_segment(&self.upstream, &url).await?;
+        let data = frame_jpeg(segment)
+            .await
+            .map_err(|_| Error::ThumbnailUpstream)?;
+        Ok(Image {
+            data,
+            content_type: "image/jpeg",
+        })
     }
 
     async fn account_lookup<T: Send + 'static>(
@@ -432,6 +457,68 @@ impl Account {
             .find(|entry| entry.video_id == id && entry.peer == peer)
             .map(|entry| entry.sources.clone())
     }
+}
+
+async fn frame_jpeg(segment: Vec<u8>) -> io::Result<Vec<u8>> {
+    let mut child = Command::new("ffmpeg")
+        .env("PATH", ffmpeg_path())
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "pipe",
+            "-probesize",
+            "1048576",
+            "-analyzeduration",
+            "1000000",
+            "-threads",
+            "1",
+            "-f",
+            "mpegts",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-filter_threads",
+            "1",
+            "-vf",
+            "scale=360:360:force_original_aspect_ratio=decrease",
+            "-c:v",
+            "mjpeg",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("无法写入视频分片"))?;
+    // 首帧生成后 FFmpeg 可能提前关闭输入管道，以输出校验为准。
+    let (_, output) = tokio::join!(
+        async move { input.write_all(&segment).await },
+        child.wait_with_output()
+    );
+    let output = output?;
+    if !output.status.success()
+        || !matches!(
+            image::guess_format(&output.stdout),
+            Ok(image::ImageFormat::Jpeg)
+        )
+    {
+        return Err(io::Error::other("无法生成 Dy 视频缩略图"));
+    }
+    Ok(output.stdout)
 }
 
 fn ffmpeg_path() -> std::ffi::OsString {
