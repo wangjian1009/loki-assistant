@@ -1,7 +1,6 @@
 use std::{num::NonZeroU64, sync::Arc};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use http::Method;
+use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -49,18 +48,11 @@ pub struct Video {
     pub category: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_count: Option<u64>,
-    pub download_path: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub struct DownloadTicket {
     pub download_id: Uuid,
-}
-
-#[derive(Deserialize)]
-struct Thumbnail {
-    content_type: String,
-    data_base64: String,
 }
 
 impl Dy {
@@ -105,47 +97,48 @@ impl Dy {
         Ok(self.proxy.request(generation, request).await?.data)
     }
 
+    /// 缩略图为原始图片字节，Content-Type 必须是 image/*。
     pub async fn thumbnail(&self, endpoint: &str, id: &str) -> Result<Vec<u8>, ResponsError> {
         let video = parse_video_id(id).ok_or(InvalidRequestReason::InvalidPath)?;
         let generation = self.proxy.bound_generation(endpoint)?;
-        let result = self
+        let response = self
             .proxy
-            .request::<Thumbnail>(
+            .request_raw(
                 generation,
                 ServiceRequest::get(format!("/dy/media/{video}/thumb")),
             )
-            .await?
-            .data;
-        if !result.content_type.starts_with("image/") {
+            .await?;
+        let is_image = response
+            .headers
+            .iter()
+            .filter(|field| field.name.eq_ignore_ascii_case("content-type"))
+            .any(|field| field.value.trim().starts_with("image/"));
+        if !is_image || response.data.is_empty() || response.data.len() > 2 * 1024 * 1024 {
             return Err(NetworkReason::InvalidResponse.into());
         }
-        let bytes = STANDARD
-            .decode(result.data_base64)
-            .map_err(|_| NetworkReason::InvalidResponse)?;
-        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-            return Err(NetworkReason::InvalidResponse.into());
-        }
-        Ok(bytes)
+        Ok(response.data)
     }
 
+    /// 登记下载任务：202 受理，body 携带下载资源的 download_id。
     pub async fn start_download(
         &self,
         endpoint: &str,
-        path: &str,
         id: &str,
     ) -> Result<DownloadTicket, ResponsError> {
-        if path != "/dy/download" {
-            return Err(InvalidRequestReason::InvalidPath.into());
-        }
+        parse_video_id(id).ok_or(InvalidRequestReason::InvalidPath)?;
         let generation = self.proxy.bound_generation(endpoint)?;
         let request = ServiceRequest {
             method: Method::POST,
-            path: path.into(),
+            path: "/dy/downloads".into(),
             query: vec![],
             headers: vec![],
-            body: Some(serde_json::json!({ "id": id })),
+            body: Some(serde_json::json!({ "video_id": id })),
         };
-        Ok(self.proxy.request(generation, request).await?.data)
+        let response = self.proxy.request(generation, request).await?;
+        if response.status != StatusCode::ACCEPTED {
+            return Err(NetworkReason::InvalidResponse.into());
+        }
+        Ok(response.data)
     }
 }
 

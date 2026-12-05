@@ -12,13 +12,14 @@
 |-----------+----------+----------|
 | ~GET /dy/search?q=旅行&page=1~ | 本机、已配对手机 | ~200~ ，一页视频 |
 | ~GET /dy/authors/{author_id}/videos?page=1~ | 本机、已配对手机 | ~200~ ，一页博主视频 |
-| ~GET /dy/media/{id}/thumb~ | 本机、已配对手机 | ~200~ ，缩略图 |
+| ~GET /dy/media/{id}/thumb~ | 本机、已配对手机 | ~200~ ，缩略图原始字节 |
 | ~GET /dy/media/{id}/watch~ | 本机 | ~200~ ，播放页 |
-| ~GET /dy/media/{id}/index.m3u8~ | 本机、已配对手机 | ~200~ ，HLS 播放列表 |
+| ~POST /dy/media/{id}/sessions~ | 本机、已配对手机 | ~201~ ，播放会话标识 |
+| ~GET /dy/media/{id}/sessions/{session_id}/index.m3u8~ | 本机、已配对手机 | ~200~ ，HLS 播放列表 |
 | ~GET /dy/media/{id}/sessions/{session_id}/segments/{index}.ts~ | 本机、已配对手机 | ~200~ 或 ~206~ ，已解密分片 |
-| ~POST /dy/download~ | 本机、已配对手机 | ~202~ ，返回通用下载任务 ID |
+| ~POST /dy/downloads~ | 本机、已配对手机 | ~202~ ，返回通用下载任务 ID |
 
-有 JSON 响应体的成功响应包含字符串 ~api_version~ ，值为 ~"1"~ 。各接口沿用 services 的版本化错误外壳。
+JSON 成功响应不携带 ~api_version~ 。缩略图、播放列表和分片对本机与已配对手机一律返回原始字节。各接口沿用 services 的统一错误外壳。
 
 * 搜索
 
@@ -26,7 +27,6 @@
 
 #+begin_src json
 {
-  "api_version": "1",
   "page": 1,
   "next_page": 2,
   "items": [
@@ -37,14 +37,13 @@
       "author_id": "123",
       "duration_seconds": 95,
       "category": "vip",
-      "play_count": 12600,
-      "download_path": "/dy/download"
+      "play_count": 12600
     }
   ]
 }
 #+end_src
 
-~id~ 是十进制字符串。缺失的作者或时长使用 ~null~ 。手机通过同一台电脑的配对连接按 ~id~ 请求 ~/dy/media/{id}/thumb~ 。封面获取失败时，可继续显示对应的视频结果。 ~download_path~ 指向下载发起接口，客户端将当前视频的 ~id~ 作为请求参数。
+~id~ 是十进制字符串。缺失的作者或时长使用 ~null~ 。手机通过同一台电脑的配对连接按 ~id~ 请求 ~/dy/media/{id}/thumb~ 。封面获取失败时，可继续显示对应的视频结果。下载经 ~POST /dy/downloads~ 发起，请求体携带当前视频的 ~id~ 作为 ~video_id~ 。
 
 ~category~ 可取 ~vip~ （VIP）、 ~coins~ （金币）或 ~exclusive~ （专属），对应上游 ~is_free~ 的 1、2、3。上游分类缺失或取值未知时省略该字段。客户端可用此字段展示分类，实际播放权限由上游针对当前账号和视频返回的详情确定。
 
@@ -62,48 +61,47 @@
 
 ~GET /dy/media/{id}/thumb~ 使用与播放相同的视频 ID。services 优先使用同一调用方的搜索封面，缓存缺失或过期时通过已授权的视频详情获取封面。services 先请求 360 像素封面，失败时依次尝试同一视频的 720 像素封面和原图。视频详情缺少有效封面时返回 ~404 dy-thumbnail-not-found~ 。
 
-上游 CDN 的 ~Content-Type~ 可能和图片实际格式不同。services 解密加密的封面，根据结果中的图片格式设置 MIME。本机 HTTP 返回图片字节和实际 ~Content-Type~ 。已配对手机使用现有 JSON 转发，services 返回以下结构，手机解码 ~data_base64~ 后渲染图片。单张图片上限 2 MiB，以便编码后的响应满足 Network 4 MiB 的 JSON 限制。
-
-#+begin_src json
-{
-  "api_version": "1",
-  "content_type": "image/webp",
-  "data_base64": "<标准 Base64 编码的图片字节>"
-}
-#+end_src
+上游 CDN 的 ~Content-Type~ 可能和图片实际格式不同。services 解密加密的封面，根据结果中的图片格式设置 MIME。本机与已配对手机均返回图片原始字节，响应携带实际 ~Content-Type~ 、 ~X-Content-Type-Options: nosniff~ 和 ~Cache-Control: no-store~ 。单张图片上限 2 MiB。
 
 * 账号配置与按需登录
 
 配置中心注册模块 ~dy~ 。 ~username~ 和 ~password~ 均使用 ~Password~ 类型，共用 ~pass~ 条目 ~loki-assistant/dy/account.gpg~ 。第一行保存密码，后续的 ~login: xxxx~ 行保存用户名。本机通过现有配置中心界面或 ~/config/password/dy/{key}~ 分别读取和更新两个字段。普通配置查询只显示是否已设置。 [[file:config-module.org::*结构中的密码字段][配置中心密码字段]]
 
-services 启动时注册模块和配置，收到业务请求后按需登录上游。会话过期或被拒绝时，services 刷新一次并重试本次上游操作。同一组凭据的并发请求共享一次登录。搜索、博主视频列表、封面、播放列表和下载入口读取当前凭据。分片请求每隔 15 秒重新检查凭据。发现凭据变化时，services 丢弃旧账号及其封面缓存，旧账号创建的播放会话随即失效。
+services 启动时注册模块和配置，收到业务请求后按需登录上游。会话过期或被拒绝时，services 刷新一次并重试本次上游操作。同一组凭据的并发请求共享一次登录。搜索、博主视频列表、封面、创建播放会话和下载入口读取当前凭据。播放列表和分片请求每隔 15 秒重新检查凭据。发现凭据变化时，services 丢弃旧账号及其封面缓存，旧账号创建的播放会话随即失效。
 
 * 视频播放
 
-在同一台电脑上，Safari 可打开 ~http://127.0.0.1:47321/dy/media/123456/watch~ 。VLC 或 IINA 可打开 ~http://127.0.0.1:47321/dy/media/123456/index.m3u8~ 。将示例 ID 替换为搜索结果中的正整数 ~id~ 。播放页使用浏览器原生 HLS，播放 HTTP 路由允许本机地址栏访问和同源加载。
+在同一台电脑上，Safari 可打开 ~http://127.0.0.1:47321/dy/media/123456/watch~ 。将示例 ID 替换为搜索结果中的正整数 ~id~ 。播放页脚本以同源 ~POST /dy/media/{id}/sessions~ 创建播放会话，再把播放器的 ~src~ 指向会话播放列表；播放 HTTP 路由允许本机地址栏访问和同源加载，同源脚本仅可 POST 到 ~sessions~ 路径。旧的 ~GET /dy/media/{id}/index.m3u8~ 已删除，VLC 或 IINA 不能再直接打开该地址。
 
-~watch~ 使用 ~/dy/media/{id}/thumb~ 作为播放器封面。 ~index.m3u8~ 选择当前 Dy 账号有权读取的完整视频，与下载接口使用相同的权限校验。播放列表为 MPEG-TS 点播列表，services 处理可选的 AES-128 加密，按列表中的媒体序列或显式 IV 解密。返回的列表包含本服务的分片路径。
+~watch~ 使用 ~/dy/media/{id}/thumb~ 作为播放器封面。创建会话选择当前 Dy 账号有权读取的完整视频，与下载接口使用相同的权限校验。播放列表为 MPEG-TS 点播列表，services 处理可选的 AES-128 加密，按列表中的媒体序列或显式 IV 解密。返回的列表包含本服务的分片路径。
 
-本机 ~index.m3u8~ 返回 ~application/vnd.apple.mpegurl~ ，配对通道返回 ~api_version~ 和 ~playlist~ 。本机分片返回 ~video/mp2t~ ，支持单段 HTTP ~Range~ 。配对设备按 ~offset~ 和 ~length~ 请求分片中的字节区间。 ~offset~ 默认为 0， ~length~ 默认为 524288，允许 1 到 524288，最后一块可短于请求长度。
+~POST /dy/media/{id}/sessions~ 无请求体，成功返回 ~201~ 、头 ~Location: /dy/media/{id}/sessions/{session_id}~ 和 JSON：
 
-配对分片响应包含 ~api_version~ 、 ~data_base64~ 、 ~total_bytes~ 和 ~offset~ 。 ~total_bytes~ 是整个分片解密后的字节数， ~offset~ 是本次返回的起始位置。HarmonyOS 通过 iroh 配对通道取得列表和分片，以手机 loopback HTTP 将数据交给播放器。
+#+begin_src json
+{
+  "session_id": "9b2f6c1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c"
+}
+#+end_src
 
-分片路径中的 ~session_id~ 是播放会话 UUID， ~index~ 从 0 开始。会话绑定创建时的视频和访问身份，连续 2 分钟未请求分片时回收。会话失效、访问身份不匹配或分片不存在时返回 ~404 dy-playback-not-found~ 。服务端最多保留 32 个播放会话、4 个并发 HLS 上游请求和 48 MiB 的已解密分片内存缓存。每个上游分片至多 16 MiB。
+~GET /dy/media/{id}/sessions/{session_id}/index.m3u8~ 返回 ~application/vnd.apple.mpegurl~ 原始文本，本机与已配对手机一致。段行重写为 ~/dy/media/{video}/sessions/{session_id}/segments/{index}.ts~ 绝对路径，列表中不含 ~#EXT-X-KEY~ 。会话不存在、已过期、视频或访问身份不匹配时返回 ~404 dy-playback-not-found~ 。
+
+~GET /dy/media/{id}/sessions/{session_id}/segments/{index}.ts~ 返回 ~video/mp2t~ 原始字节，本机与已配对手机统一支持标准 HTTP ~Range~ ：带 ~Range~ 时返回 ~206~ 和 ~Content-Range: bytes {start}-{end}/{total}~ ，无 ~Range~ 时返回 ~200~ 全量，非法范围返回 ~416~ 和 ~Content-Range: bytes */{total}~ 。旧的 ~offset~ 和 ~length~ 查询参数及 Base64 JSON 分片表示已删除。HarmonyOS 通过 iroh 配对通道取得列表和分片，以手机 loopback HTTP 将数据交给播放器。
+
+分片路径中的 ~session_id~ 是播放会话 UUID， ~index~ 从 0 开始。会话绑定创建时的视频和访问身份，连续 2 分钟未请求播放列表或分片时回收。服务端最多保留 32 个播放会话、4 个并发 HLS 上游请求和 48 MiB 的已解密分片内存缓存。每个上游分片至多 16 MiB。
 
 同一会话顺序读取尚未缓存的上游分片，以复用已建立的 CDN 连接。读取加密分片前先获取密钥。连接或请求失败、响应体中断、请求超时或收到临时上游错误时，services 在总超时内重试同一项 HLS 请求。
 
 * 发起视频下载
 
-~POST /dy/download~ 接收 ~{"id":"123456"}~ 。Dy 用当前账号会话查询视频详情并校验完整视频的下载权限，然后向通用下载模块注册媒体数据源。Dy 复用播放的 HLS 列表校验、请求重试和分片解密。下载的上游 HLS 请求单次最多等待 8 秒，同一列表、密钥或分片连同重试最多等待 27 秒。services 按顺序将 MPEG-TS 分片通过管道送入 ~ffmpeg~ ，封装后的 MP4 通过管道流式交付。接受后返回 ~202 Accepted~ 和 ~download_id~ 。同一调用方对同一视频已有活动下载时返回原任务 ID。
+~POST /dy/downloads~ 接收 ~{"video_id":"123456"}~ ，不接受未知字段。 ~video_id~ 为全 ASCII 数字且大于 0 的字符串。Dy 用当前账号会话查询视频详情并校验完整视频的下载权限，然后向通用下载模块注册媒体数据源。Dy 复用播放的 HLS 列表校验、请求重试和分片解密。下载的上游 HLS 请求单次最多等待 8 秒，同一列表、密钥或分片连同重试最多等待 27 秒。services 按顺序将 MPEG-TS 分片通过管道送入 ~ffmpeg~ ，封装后的 MP4 通过管道流式交付。接受后返回 ~202 Accepted~ 、头 ~Location: /downloads/{download_id}~ 和 ~download_id~ 。同一调用方对同一视频已有活动下载时返回原任务 ID。
 
 #+begin_src json
 {
-  "api_version": "1",
   "download_id": "5a3d6560-a5cf-4efc-b2ea-001c807237bd"
 }
 #+end_src
 
-手机 Dy 业务将 ~download_id~ 和本地目标路径交给核心层的 ~workspace.download().downloadToFile(...)~ ，使用回调展示下载进度和结果。核心层逐块取回数据，写入后在请求下一块时确认，电脑上的通用下载模块立即释放已确认块。最终确认成功后，核心层发布本地文件。连续 2 分钟无有效取块请求的任务由服务端清理。 [[file:download-transfer.org::*HarmonyOS 核心下载模块][手机核心下载接口]]
+手机 Dy 业务将 ~download_id~ 和本地目标路径交给核心层的 ~workspace.download().downloadToFile(...)~ ，使用回调展示下载进度和结果。核心层按通用下载协议逐块取回原始字节，取下一块前经 ~PUT ack-through~ 确认已保存的块，电脑上的通用下载模块立即释放已确认块。最终确认成功后，核心层发布本地文件。连续 2 分钟无有效取块请求的任务由服务端清理。 [[file:download-transfer.org::*HarmonyOS 核心下载模块][手机核心下载接口]]
 
 * 主要错误
 

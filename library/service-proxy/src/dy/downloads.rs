@@ -324,14 +324,9 @@ impl DyLibrary {
         if library.cache.local(id).is_some() {
             return Ok(());
         }
-        let path = task
-            .video
-            .download_path
-            .as_deref()
-            .unwrap_or("/dy/download");
         let ticket = library
             .dy
-            .start_download(&task.endpoint, path, id)
+            .start_download(&task.endpoint, id)
             .await
             .map_err(|error| error.to_string())?;
         if library.endpoint().as_deref() != Some(&task.endpoint) {

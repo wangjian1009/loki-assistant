@@ -275,14 +275,28 @@ impl DyService {
             .await
     }
 
-    pub(super) async fn playlist(
+    pub(super) async fn create_session(
         &self,
         peer: Option<EndpointId>,
         id: u64,
-    ) -> Result<String, Error> {
+    ) -> Result<Uuid, Error> {
         let (url, epoch) = self.authorized_media(id).await?;
         self.playback
-            .start(&self.upstream, url, peer, epoch, id)
+            .create_session(&self.upstream, url, peer, epoch, id)
+            .await
+    }
+
+    pub(super) async fn playlist(
+        &self,
+        peer: Option<EndpointId>,
+        video_id: u64,
+        session_id: Uuid,
+    ) -> Result<String, Error> {
+        let epoch = self
+            .account_lookup(Some(PLAYBACK_CREDENTIAL_REFRESH), |state| state.epoch)
+            .await;
+        self.playback
+            .playlist(peer, epoch, video_id, session_id)
             .await
     }
 

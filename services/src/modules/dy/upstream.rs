@@ -535,7 +535,6 @@ fn video_page(rows: &[Value], page: u32) -> Result<SearchPage, Error> {
                     .as_u64()
                     .or_else(|| row["rating"].as_str()?.parse().ok()),
                 thumbnail_sources: cover_urls(&row["cover_thumb_url"]),
-                download_path: "/dy/download",
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -818,7 +817,6 @@ pub(super) mod tests {
         let page = upstream.search(&session, "旅行", 2).await.unwrap();
         assert_eq!(page.page, 2);
         assert_eq!(page.items[0].id, "123");
-        assert_eq!(page.items[0].download_path, "/dy/download");
         let response = serde_json::to_value(&page).unwrap();
         assert_eq!(response["items"][0]["category"], "vip");
         assert_eq!(response["items"][1]["category"], "coins");

@@ -52,6 +52,7 @@ struct ActiveSession {
     video_id: u64,
     expires: Instant,
     media: Arc<Media>,
+    playlist: String,
     fill: Process<()>,
 }
 
@@ -136,14 +137,14 @@ impl Playback {
         destination.shutdown().await
     }
 
-    pub(super) async fn start(
+    pub(super) async fn create_session(
         &self,
         upstream: &Upstream,
         url: Url,
         owner: Option<EndpointId>,
         epoch: u64,
         video_id: u64,
-    ) -> Result<String, Error> {
+    ) -> Result<Uuid, Error> {
         let media = Arc::new(
             self.load_media(upstream, &url, MediaTransfer::Playback)
                 .await?,
@@ -165,6 +166,7 @@ impl Playback {
                         video_id,
                         expires,
                         media,
+                        playlist,
                         fill: Process::start(()),
                     },
                 );
@@ -190,7 +192,32 @@ impl Playback {
                 deadline = next;
             }
         });
-        Ok(playlist)
+        Ok(id)
+    }
+
+    pub(super) async fn playlist(
+        &self,
+        owner: Option<EndpointId>,
+        epoch: u64,
+        video_id: u64,
+        id: Uuid,
+    ) -> Result<String, Error> {
+        self.registry
+            .call(move |state| {
+                state.prune();
+                let session = state
+                    .sessions
+                    .get_mut(&id)
+                    .filter(|session| {
+                        session.owner == owner
+                            && session.epoch == epoch
+                            && session.video_id == video_id
+                    })
+                    .ok_or(Error::PlaybackMissing)?;
+                session.expires = Instant::now() + IDLE;
+                Ok(session.playlist.clone())
+            })
+            .await
     }
 
     pub(super) async fn segment(
@@ -663,6 +690,7 @@ mod tests {
                     independent: false,
                     segments: Vec::new(),
                 }),
+                playlist: String::new(),
                 fill: Process::start(()),
             },
         );

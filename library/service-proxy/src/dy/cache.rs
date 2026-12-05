@@ -244,7 +244,6 @@ impl CacheState {
                             duration_seconds: None,
                             category: None,
                             play_count: None,
-                            download_path: None,
                         },
                         cached_at: 0,
                         playback_at: 0,
@@ -554,7 +553,6 @@ mod tests {
             duration_seconds: None,
             category: None,
             play_count: None,
-            download_path: None,
         };
         cache.store_thumbnail(&video, b"preview").unwrap();
         let lease = cache.begin(&video).unwrap();

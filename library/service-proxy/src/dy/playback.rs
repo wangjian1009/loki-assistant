@@ -1,6 +1,5 @@
 use std::{collections::HashSet, convert::Infallible, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::stream;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -24,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     actor::Actor,
     error::{InvalidRequestReason, NetworkReason, ResponsError},
-    network::{QueryParameter, ServiceRequest},
+    network::{HeaderField, ServiceRequest},
     service_proxy::ServiceProxy,
 };
 
@@ -96,16 +95,10 @@ impl Drop for PlaybackPriority {
     }
 }
 
+/// POST /dy/media/{id}/sessions 的 201 响应：新建播放会话的资源标识。
 #[derive(Deserialize)]
-struct Manifest {
-    playlist: String,
-}
-
-#[derive(Deserialize)]
-struct Chunk {
-    offset: usize,
-    total_bytes: usize,
-    data_base64: String,
+struct SessionCreated {
+    session_id: Uuid,
 }
 
 struct SegmentError {
@@ -182,13 +175,32 @@ impl Dy {
         let generation = self.proxy.bound_generation(endpoint)?;
         let priority = PlaybackPriority::start(&self.proxy);
         let path = format!("/dy/media/{video}");
-        let request = ServiceRequest::get(format!("{path}/index.m3u8"));
-        let manifest = self
+        // 会话资源化：先显式创建播放会话（201），再读取该会话下的 m3u8 原始文本。
+        let create = ServiceRequest::<serde_json::Value> {
+            method: Method::POST,
+            path: format!("{path}/sessions"),
+            query: vec![],
+            headers: vec![],
+            body: None,
+        };
+        let created = self
             .proxy
-            .request::<Manifest>(generation, request)
-            .await?
-            .data;
-        let (playlist, remote_segments, segments) = local_manifest(&path, &manifest.playlist)?;
+            .request::<SessionCreated>(generation, create)
+            .await?;
+        if created.status != StatusCode::CREATED {
+            return Err(NetworkReason::InvalidResponse.into());
+        }
+        let session = created.data.session_id;
+        let response = self
+            .proxy
+            .request_raw(
+                generation,
+                ServiceRequest::get(format!("{path}/sessions/{session}/index.m3u8")),
+            )
+            .await?;
+        let manifest =
+            String::from_utf8(response.data).map_err(|_| NetworkReason::InvalidResponse)?;
+        let (playlist, remote_segments, segments) = local_manifest(&path, &session, &manifest)?;
         let cache = directory.map(|directory| PlaybackCache::new(directory, endpoint, &playlist));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -223,6 +235,7 @@ impl Dy {
 
 fn local_manifest(
     path: &str,
+    session: &Uuid,
     manifest: &str,
 ) -> Result<(Bytes, String, HashSet<usize>), ResponsError> {
     if !manifest.starts_with("#EXTM3U\n") && !manifest.starts_with("#EXTM3U\r\n") {
@@ -230,7 +243,6 @@ fn local_manifest(
     }
     let prefix = format!("{path}/sessions/");
     let mut playlist = String::with_capacity(manifest.len());
-    let mut session = None;
     let mut segments = HashSet::new();
     for line in manifest.lines() {
         let line = line.trim();
@@ -258,8 +270,8 @@ fn local_manifest(
                 .strip_prefix(&prefix)
                 .and_then(|line| line.split_once("/segments/"))
                 .ok_or(NetworkReason::InvalidResponse)?;
-            let current = Uuid::parse_str(current).map_err(|_| NetworkReason::InvalidResponse)?;
-            if *session.get_or_insert(current) != current {
+            // 段行只允许引用刚创建的会话，防止播放列表指向他人会话
+            if Uuid::parse_str(current).ok().as_ref() != Some(session) {
                 return Err(NetworkReason::InvalidResponse.into());
             }
             let index = segment_index(resource).ok_or(NetworkReason::InvalidResponse)?;
@@ -268,7 +280,9 @@ fn local_manifest(
         }
         playlist.push('\n');
     }
-    let session = session.ok_or(NetworkReason::InvalidResponse)?;
+    if segments.is_empty() {
+        return Err(NetworkReason::InvalidResponse.into());
+    }
     Ok((
         Bytes::from(playlist),
         format!("{prefix}{session}/segments"),
@@ -465,6 +479,7 @@ impl Stream {
         Ok((total, part.to_vec()))
     }
 
+    /// 分片按标准 HTTP Range 拉取原始字节：206 + Content-Range 给出分片总长。
     async fn remote_chunk(
         &self,
         index: usize,
@@ -472,37 +487,48 @@ impl Stream {
         length: usize,
     ) -> Result<(usize, Vec<u8>), ResponsError> {
         let mut request = ServiceRequest::get(format!("{}/{index}.ts", self.remote_segments));
-        request.query = vec![
-            QueryParameter {
-                name: "offset".into(),
-                value: offset.to_string(),
-            },
-            QueryParameter {
-                name: "length".into(),
-                value: length.to_string(),
-            },
-        ];
-        let chunk = self
+        request.headers.push(HeaderField {
+            name: "range".into(),
+            value: format!("bytes={offset}-{}", offset + length - 1),
+        });
+        let response = self
             .proxy
-            .request::<Chunk>(self.generation, request)
+            .request_raw(self.generation, request)
             .await
-            .inspect_err(|error| self.control.update(index, offset, Err(error)))?
-            .data;
-        if chunk.offset != offset
-            || chunk.total_bytes <= offset
-            || chunk.total_bytes > SEGMENT_LIMIT
+            .inspect_err(|error| self.control.update(index, offset, Err(error)))?;
+        if response.status != StatusCode::PARTIAL_CONTENT {
+            return Err(NetworkReason::InvalidResponse.into());
+        }
+        let (start, end, total) =
+            content_range(&response.headers).ok_or(NetworkReason::InvalidResponse)?;
+        if start != offset
+            || end < start
+            || total <= offset
+            || total > SEGMENT_LIMIT
+            || response.data.len() != end + 1 - start
+            || response.data.len() != length.min(total - offset)
         {
             return Err(NetworkReason::InvalidResponse.into());
         }
-        let bytes = STANDARD
-            .decode(chunk.data_base64)
-            .map_err(|_| NetworkReason::InvalidResponse)?;
-        if bytes.len() != length.min(chunk.total_bytes - offset) {
-            return Err(NetworkReason::InvalidResponse.into());
-        }
         self.control.update(index, offset, Ok(()));
-        Ok((chunk.total_bytes, bytes))
+        Ok((total, response.data))
     }
+}
+
+/// 解析 206 响应的 `Content-Range: bytes {start}-{end}/{total}` 头。
+fn content_range(headers: &[HeaderField]) -> Option<(usize, usize, usize)> {
+    let value = headers
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case("content-range"))?
+        .value
+        .trim();
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
 }
 
 struct PlaybackCache {
@@ -612,7 +638,6 @@ mod tests {
         let server_error = |message: &str| {
             ResponsError::api(
                 &serde_json::json!({
-                    "api_version": "1",
                     "status": 502,
                     "error": {"source": "business", "code": "dy-upstream-error", "message": message}
                 }),
@@ -644,7 +669,7 @@ mod tests {
         let source = format!(
             "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1,\n{path}/sessions/{session}/segments/0.ts\n#EXT-X-ENDLIST\n"
         );
-        let (local, remote, segments) = local_manifest(path, &source).unwrap();
+        let (local, remote, segments) = local_manifest(path, &session, &source).unwrap();
         assert!(
             std::str::from_utf8(&local)
                 .unwrap()
@@ -652,14 +677,37 @@ mod tests {
         );
         assert_eq!(remote, format!("{path}/sessions/{session}/segments"));
         assert_eq!(segments, HashSet::from([0]));
-        assert!(local_manifest("/dy/media/19", &source).is_err());
-        let multiple = format!("{source}{path}/sessions/{}/segments/1.ts\n", Uuid::new_v4());
-        assert!(local_manifest(path, &multiple).is_err());
+        assert!(local_manifest("/dy/media/19", &session, &source).is_err());
+        // 段行引用其他会话（包括刚创建会话之外的任何 uuid）一律拒绝
+        let foreign = source.replace(&session.to_string(), &Uuid::new_v4().to_string());
+        assert!(local_manifest(path, &session, &foreign).is_err());
         let key = source.replace(
             "#EXTINF",
             "#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.org/key\"\n#EXTINF",
         );
-        assert!(local_manifest(path, &key).is_err());
+        assert!(local_manifest(path, &session, &key).is_err());
+    }
+
+    #[test]
+    fn content_range_header_parsing() {
+        let headers = |value: &str| {
+            vec![HeaderField {
+                name: "Content-Range".into(),
+                value: value.into(),
+            }]
+        };
+        assert_eq!(
+            content_range(&headers("bytes 0-1023/5000")),
+            Some((0, 1023, 5000))
+        );
+        assert_eq!(
+            content_range(&headers("bytes 512-999/1000")),
+            Some((512, 999, 1000))
+        );
+        // 终态形式与畸形头不解析
+        assert_eq!(content_range(&headers("bytes */1000")), None);
+        assert_eq!(content_range(&headers("chunks 0-1/2")), None);
+        assert_eq!(content_range(&[]), None);
     }
 
     #[test]

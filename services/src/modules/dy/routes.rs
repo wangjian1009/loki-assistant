@@ -1,6 +1,5 @@
 use axum::{
     Extension, Json, Router,
-    body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, Request, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -9,19 +8,21 @@ use axum::{
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use loki_services_macros::loki_api;
 use uuid::Uuid;
 
 use super::{
     DyService,
     protocol::{
-        Accepted, Download, EncodedImage, Error, PageQuery, PlaylistReply, Reply, SearchPage,
-        SearchQuery, SegmentQuery, SegmentReply, valid_id,
+        Accepted, CreateDownload, Error, PageQuery, SearchPage, SearchQuery, SessionCreated,
+        valid_id,
     },
 };
 use crate::{
-    http::error::{ErrorSource, response},
+    http::{
+        error::{ErrorSource, response},
+        segment::{RangeError, binary_segment},
+    },
     modules::{
         download::{DownloadOwner, DownloadService, DownloadSource},
         network::remote::AuthenticatedPeer,
@@ -93,8 +94,14 @@ fn local_client_allowed(request: &Request) -> bool {
     let Some(authority) = authority else {
         return false;
     };
-    matches!(*request.method(), Method::GET | Method::HEAD)
-        && request.uri().path().starts_with("/dy/media/")
+    // 播放页脚本需要同源 POST 创建播放会话；其余浏览器写入请求仍然禁止。
+    let path = request.uri().path();
+    let media_request = match *request.method() {
+        Method::GET | Method::HEAD => path.starts_with("/dy/media/"),
+        Method::POST => path.starts_with("/dy/media/") && path.ends_with("/sessions"),
+        _ => false,
+    };
+    media_request
         && fetch_site.is_none_or(|value| value == "same-origin" || value == "none")
         && origin.is_none_or(|origin| {
             origin
@@ -125,7 +132,7 @@ async fn search(
     State(service): State<DyRoutes>,
     peer: Option<Extension<AuthenticatedPeer>>,
     query: Result<Query<SearchQuery>, QueryRejection>,
-) -> Result<Json<Reply<SearchPage>>, Response> {
+) -> Result<Json<SearchPage>, Response> {
     let Query(query) = query.map_err(|_| invalid_request())?;
     let q = query.q.trim();
     let page = query.page.unwrap_or(1);
@@ -138,7 +145,7 @@ async fn search(
         .search(peer, q.to_owned(), page)
         .await
         .map_err(error_response)?;
-    Ok(Json(page.into()))
+    Ok(Json(page))
 }
 
 #[loki_api(
@@ -156,7 +163,7 @@ async fn author_videos(
     peer: Option<Extension<AuthenticatedPeer>>,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<PageQuery>, QueryRejection>,
-) -> Result<Json<Reply<SearchPage>>, Response> {
+) -> Result<Json<SearchPage>, Response> {
     let Path(author_id) = path.map_err(|_| invalid_request())?;
     let Query(query) = query.map_err(|_| invalid_request())?;
     let page = query.page.unwrap_or(1);
@@ -170,7 +177,7 @@ async fn author_videos(
         .author_videos(peer, author_id, page)
         .await
         .map_err(error_response)?;
-    Ok(Json(page.into()))
+    Ok(Json(page))
 }
 
 #[loki_api(
@@ -181,7 +188,7 @@ async fn author_videos(
     path = "/dy/media/{id}/thumb",
     access = "paired",
     summary = "获取搜索结果缩略图",
-    description = "按视频 ID 获取封面，绑定设备收到 Base64 JSON。"
+    description = "按视频 ID 获取封面，本机和已配对设备均返回原始图片字节。"
 )]
 async fn thumbnail(
     State(service): State<DyRoutes>,
@@ -195,13 +202,6 @@ async fn thumbnail(
         .thumbnail(peer, parse_id(&id)?)
         .await
         .map_err(error_response)?;
-    if peer.is_some() {
-        let reply = Reply::from(EncodedImage {
-            content_type: image.content_type,
-            data_base64: STANDARD.encode(image.data),
-        });
-        return Ok(Json(reply).into_response());
-    }
     Ok((
         [
             (header::CONTENT_TYPE, image.content_type),
@@ -220,7 +220,7 @@ async fn thumbnail(
     path = "/dy/media/{id}/watch",
     access = "local",
     summary = "打开本机视频播放页",
-    description = "返回使用本机 HLS 播放列表的 HTML 页面。"
+    description = "返回 HTML 页面，页面脚本创建播放会话后加载本机 HLS 播放列表。"
 )]
 async fn watch(id: Result<Path<String>, PathRejection>) -> Result<Response, Response> {
     let Path(id) = id.map_err(|_| invalid_request())?;
@@ -229,10 +229,11 @@ async fn watch(id: Result<Path<String>, PathRejection>) -> Result<Response, Resp
     let page = format!(
         "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Dy 视频</title>\
          <style>body{{margin:0;background:#141414;display:grid;place-items:center;min-height:100vh}}video{{max-width:100%;max-height:100vh;width:1100px}}</style>\
-         <video controls playsinline poster=\"/dy/media/{id}/thumb\" src=\"/dy/media/{id}/index.m3u8\" aria-label=\"Dy 视频\">浏览器无法播放此 HLS 视频。</video></html>"
+         <video id=\"player\" controls playsinline poster=\"/dy/media/{id}/thumb\" aria-label=\"Dy 视频\">浏览器无法播放此 HLS 视频。</video>\
+         <script>fetch(\"/dy/media/{id}/sessions\",{{method:\"POST\"}}).then(function(reply){{if(!reply.ok){{throw new Error(reply.status)}}return reply.json()}}).then(function(created){{document.getElementById(\"player\").src=\"/dy/media/{id}/sessions/\"+created.session_id+\"/index.m3u8\"}}).catch(function(error){{console.error(\"创建播放会话失败\",error)}})</script></html>"
     );
     Ok(([
-        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; media-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ], Html(page)).into_response())
 }
@@ -240,28 +241,59 @@ async fn watch(id: Result<Path<String>, PathRejection>) -> Result<Response, Resp
 #[loki_api(
     module = "dy",
     mount = "DyRoutes",
-    id = "playlist",
-    method = "GET",
-    path = "/dy/media/{id}/index.m3u8",
+    id = "create-playback-session",
+    method = "POST",
+    path = "/dy/media/{id}/sessions",
     access = "paired",
     summary = "创建视频播放会话",
-    description = "返回 HLS 播放列表。本机收到 m3u8 文本，配对设备收到 JSON。"
+    description = "校验当前 Dy 账号权限并创建播放会话，返回会话标识；播放列表和分片经此会话读取。"
 )]
-async fn playlist(
+async fn create_playback_session(
     State(service): State<DyRoutes>,
     peer: Option<Extension<AuthenticatedPeer>>,
     id: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Response> {
     let Path(id) = id.map_err(|_| invalid_request())?;
+    let video_id = parse_id(&id)?;
+    let peer = peer.map(|Extension(peer)| peer.endpoint_id());
+    let session_id = service
+        .dy
+        .create_session(peer, video_id)
+        .await
+        .map_err(error_response)?;
+    Ok((
+        StatusCode::CREATED,
+        [(
+            header::LOCATION,
+            format!("/dy/media/{video_id}/sessions/{session_id}"),
+        )],
+        Json(SessionCreated { session_id }),
+    )
+        .into_response())
+}
+
+#[loki_api(
+    module = "dy",
+    mount = "DyRoutes",
+    id = "playlist",
+    method = "GET",
+    path = "/dy/media/{id}/sessions/{session_id}/index.m3u8",
+    access = "paired",
+    summary = "读取播放会话的 HLS 列表",
+    description = "返回会话对应的 m3u8 原始文本，段路径指向本服务的分片接口。"
+)]
+async fn playlist(
+    State(service): State<DyRoutes>,
+    peer: Option<Extension<AuthenticatedPeer>>,
+    path: Result<Path<(String, Uuid)>, PathRejection>,
+) -> Result<Response, Response> {
+    let Path((id, session)) = path.map_err(|_| invalid_request())?;
     let peer = peer.map(|Extension(peer)| peer.endpoint_id());
     let playlist = service
         .dy
-        .playlist(peer, parse_id(&id)?)
+        .playlist(peer, parse_id(&id)?, session)
         .await
         .map_err(error_response)?;
-    if peer.is_some() {
-        return Ok(Json(Reply::from(PlaylistReply { playlist })).into_response());
-    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
@@ -272,8 +304,6 @@ async fn playlist(
         .into_response())
 }
 
-const PAIRED_CHUNK_SIZE: usize = 512 * 1024;
-
 #[loki_api(
     module = "dy",
     mount = "DyRoutes",
@@ -282,13 +312,12 @@ const PAIRED_CHUNK_SIZE: usize = 512 * 1024;
     path = "/dy/media/{id}/sessions/{session_id}/segments/{segment}",
     access = "paired",
     summary = "获取已解密的 HLS 分片",
-    description = "分片名称为从零开始的序号加 .ts。本机支持 HTTP Range，已配对设备按 offset 和 length 取 Base64 JSON。"
+    description = "分片名称为从零开始的序号加 .ts。返回 video/mp2t 原始字节，支持标准 HTTP Range，本机和已配对设备一致。"
 )]
 async fn segment(
     State(service): State<DyRoutes>,
     peer: Option<Extension<AuthenticatedPeer>>,
     path: Result<Path<(String, Uuid, String)>, PathRejection>,
-    query: Result<Query<SegmentQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let Path((id, session, segment)) = path.map_err(|_| invalid_request())?;
@@ -297,86 +326,21 @@ async fn segment(
         .filter(|index| index.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|index| index.parse::<usize>().ok())
         .ok_or_else(invalid_request)?;
-    let Query(query) = query.map_err(|_| invalid_request())?;
-    let length = query.length.unwrap_or(PAIRED_CHUNK_SIZE);
     let peer = peer.map(|Extension(peer)| peer.endpoint_id());
-    if peer.is_some() && !(1..=PAIRED_CHUNK_SIZE).contains(&length) {
-        return Err(invalid_request());
-    }
     let data = service
         .dy
         .segment(peer, parse_id(&id)?, session, index)
         .await
         .map_err(error_response)?;
-    if peer.is_some() {
-        let offset = query.offset.unwrap_or(0);
-        if offset >= data.len() {
-            return Err(invalid_range(data.len()));
-        }
-        let end = offset.saturating_add(length).min(data.len());
-        return Ok(Json(Reply::from(SegmentReply {
-            data_base64: STANDARD.encode(&data[offset..end]),
-            total_bytes: data.len(),
-            offset,
-        }))
-        .into_response());
-    }
-    binary_segment(data, headers.get(header::RANGE))
-}
-
-fn binary_segment(data: Bytes, range: Option<&HeaderValue>) -> Result<Response, Response> {
-    let headers = [
-        (header::CONTENT_TYPE, "video/mp2t"),
-        (header::ACCEPT_RANGES, "bytes"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-    ];
-    let Some(range) = range else {
-        return Ok((headers, data).into_response());
-    };
-    let total = data.len();
-    let (start, end) = range
-        .to_str()
-        .ok()
-        .and_then(|value| byte_range(value, total))
-        .ok_or_else(|| invalid_range(total))?;
-    Ok((
-        StatusCode::PARTIAL_CONTENT,
-        headers,
-        [(
-            header::CONTENT_RANGE,
-            format!("bytes {start}-{end}/{total}"),
-        )],
-        data.slice(start..=end),
+    binary_segment(
+        "video/mp2t",
+        data,
+        headers.get(header::RANGE),
+        RangeError {
+            code: "dy-range-not-satisfiable",
+            message: "请求的数据范围超出分片长度。",
+        },
     )
-        .into_response())
-}
-
-fn byte_range(value: &str, total: usize) -> Option<(usize, usize)> {
-    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
-    let last = total.checked_sub(1)?;
-    if start.is_empty() {
-        let count = end.parse::<usize>().ok()?;
-        return (count > 0).then(|| (total.saturating_sub(count), last));
-    }
-    let start = start.parse::<usize>().ok()?;
-    let end = if end.is_empty() {
-        last
-    } else {
-        end.parse::<usize>().ok()?.min(last)
-    };
-    (start <= end).then_some((start, end))
-}
-
-fn invalid_range(total: usize) -> Response {
-    let mut reply = response(
-        StatusCode::RANGE_NOT_SATISFIABLE,
-        ErrorSource::Services,
-        "dy-range-not-satisfiable",
-        "请求的数据范围超出分片长度。",
-    );
-    let value = HeaderValue::from_str(&format!("bytes */{total}")).unwrap();
-    reply.headers_mut().insert(header::CONTENT_RANGE, value);
-    reply
 }
 
 fn parse_id(value: &str) -> Result<u64, Response> {
@@ -390,20 +354,20 @@ fn parse_id(value: &str) -> Result<u64, Response> {
 #[loki_api(
     module = "dy",
     mount = "DyRoutes",
-    id = "download",
+    id = "create-download",
     method = "POST",
-    path = "/dy/download",
+    path = "/dy/downloads",
     access = "paired",
     summary = "发起完整视频下载",
-    description = "校验当前 Dy 账号权限，返回通用下载标识。"
+    description = "校验当前 Dy 账号权限，返回通用下载标识，Location 头指向下载状态接口。"
 )]
-async fn download(
+async fn create_download(
     State(service): State<DyRoutes>,
     extensions: axum::http::Extensions,
-    body: Result<Json<Download>, JsonRejection>,
-) -> Result<(StatusCode, Json<Reply<Accepted>>), Response> {
-    let Json(Download { id }) = body.map_err(|_| invalid_request())?;
-    let video_id = parse_id(&id)?;
+    body: Result<Json<CreateDownload>, JsonRejection>,
+) -> Result<Response, Response> {
+    let Json(CreateDownload { video_id }) = body.map_err(|_| invalid_request())?;
+    let video_id = parse_id(&video_id)?;
     let owner = DownloadOwner::from_extensions(&extensions);
     let url = service.dy.media(video_id).await.map_err(error_response)?;
     let source = DownloadSource {
@@ -419,7 +383,12 @@ async fn download(
         })
         .await
         .map_err(|error| error.into_response())?;
-    Ok((StatusCode::ACCEPTED, Json(Accepted { download_id }.into())))
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, format!("/downloads/{download_id}"))],
+        Json(Accepted { download_id }),
+    )
+        .into_response())
 }
 
 fn invalid_request() -> Response {
@@ -532,11 +501,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playback_rewrites_a_protected_playlist_and_serves_decrypted_ranges() {
+    async fn playback_creates_sessions_and_serves_decrypted_ranges() {
         let fixture = tempfile::tempdir().unwrap();
         let (service, expected, task) = DyService::playback_fixture(fixture.path()).await;
         let app = service.router(DownloadService::new());
         let get = |path: &str| Request::get(path).header(header::HOST, "127.0.0.1:47321");
+        let post = |path: &str| Request::post(path).header(header::HOST, "127.0.0.1:47321");
 
         let response = app
             .clone()
@@ -550,12 +520,23 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let page = to_bytes(response.into_body(), 4096).await.unwrap();
-        assert!(String::from_utf8_lossy(&page).contains("/dy/media/123/index.m3u8"));
+        let page = String::from_utf8_lossy(&page);
+        assert!(page.contains("fetch(\"/dy/media/123/sessions\",{method:\"POST\"})"));
+        assert!(!page.contains("/dy/media/123/index.m3u8"));
 
+        // 旧的 GET 创建会话路由已删除。
+        let response = app
+            .clone()
+            .oneshot(get("/dy/media/123/index.m3u8").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // 跨站浏览器请求不得创建会话。
         let response = app
             .clone()
             .oneshot(
-                get("/dy/media/123/index.m3u8")
+                post("/dy/media/123/sessions")
                     .header("sec-fetch-site", "cross-site")
                     .body(Body::empty())
                     .unwrap(),
@@ -566,8 +547,46 @@ mod tests {
 
         let response = app
             .clone()
+            .oneshot(post("/dy/media/123/sessions").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let location_header = response.headers()[header::LOCATION].clone();
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(created.get("api_version").is_none());
+        let session_id = created["session_id"].as_str().unwrap().to_owned();
+        let location = format!("/dy/media/123/sessions/{session_id}");
+        assert_eq!(location_header, location);
+
+        let response = app
+            .clone()
             .oneshot(
-                get("/dy/media/123/index.m3u8")
+                get(&format!("{location}/index.m3u8"))
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // 会话与视频不匹配时返回 404。
+        let response = app
+            .clone()
+            .oneshot(
+                get(&format!("/dy/media/124/sessions/{session_id}/index.m3u8"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(
+                get(&format!("{location}/index.m3u8"))
                     .header("sec-fetch-site", "same-origin")
                     .body(Body::empty())
                     .unwrap(),
@@ -587,6 +606,28 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("/dy/"))
             .unwrap();
+        assert!(path.starts_with(&format!("{location}/segments/")));
+
+        // 旧 offset/length 查询参数被忽略，无 Range 时返回全量分片。
+        let response = app
+            .clone()
+            .oneshot(
+                get(&format!("{path}?offset=188&length=6"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            to_bytes(response.into_body(), expected.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            &expected[..]
+        );
+
         let response = app
             .clone()
             .oneshot(
@@ -615,6 +656,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let response = app
+            .clone()
             .oneshot(
                 get(path)
                     .header(header::RANGE, "bytes=999999-")
@@ -624,6 +666,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes */{}", expected.len())
+        );
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["error"]["code"], "dy-range-not-satisfiable");
         task.abort();
     }
 
@@ -631,22 +680,37 @@ mod tests {
     async fn download_rejects_invalid_ids_and_browser_requests_without_caching() {
         let service = DyService::new(Arc::new(ConfigService::from_registry()));
         let router = service.router(DownloadService::new());
-        for (body, browser, status, code) in [
+        for (path, body, browser, status, code) in [
             (
-                r#"{"id":"0"}"#,
+                "/dy/downloads",
+                r#"{"video_id":"0"}"#,
                 false,
                 StatusCode::BAD_REQUEST,
                 "invalid-request",
             ),
             (
-                r#"{"id":"1"}"#,
+                "/dy/downloads",
+                r#"{"video_id":"1","id":"1"}"#,
+                false,
+                StatusCode::BAD_REQUEST,
+                "invalid-request",
+            ),
+            (
+                "/dy/downloads",
+                r#"{"video_id":"1"}"#,
                 true,
                 StatusCode::FORBIDDEN,
                 "dy-local-only",
             ),
+            (
+                "/dy/download",
+                r#"{"video_id":"1"}"#,
+                false,
+                StatusCode::NOT_FOUND,
+                "",
+            ),
         ] {
-            let mut request =
-                Request::post("/dy/download").header(header::CONTENT_TYPE, "application/json");
+            let mut request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
             if browser {
                 request = request.header(header::ORIGIN, "https://example.com");
             }
@@ -657,6 +721,9 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            if code.is_empty() {
+                continue;
+            }
             let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
             let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(reply["error"]["code"], code);

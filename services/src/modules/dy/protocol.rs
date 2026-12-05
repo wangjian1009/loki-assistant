@@ -1,24 +1,6 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::http::error::API_VERSION;
-
-#[derive(Serialize)]
-pub(super) struct Reply<T> {
-    api_version: &'static str,
-    #[serde(flatten)]
-    value: T,
-}
-
-impl<T> From<T> for Reply<T> {
-    fn from(value: T) -> Self {
-        Self {
-            api_version: API_VERSION,
-            value,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 pub(super) struct SearchQuery {
     pub q: String,
@@ -52,7 +34,6 @@ pub(super) struct Video {
     pub play_count: Option<u64>,
     #[serde(skip)]
     pub thumbnail_sources: Vec<reqwest::Url>,
-    pub download_path: &'static str,
 }
 
 #[derive(Serialize)]
@@ -65,8 +46,8 @@ pub(super) enum VideoCategory {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Download {
-    pub id: String,
+pub(super) struct CreateDownload {
+    pub video_id: String,
 }
 
 #[derive(Serialize)]
@@ -75,27 +56,8 @@ pub(super) struct Accepted {
 }
 
 #[derive(Serialize)]
-pub(super) struct EncodedImage {
-    pub content_type: &'static str,
-    pub data_base64: String,
-}
-
-#[derive(Serialize)]
-pub(super) struct PlaylistReply {
-    pub playlist: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SegmentQuery {
-    pub offset: Option<usize>,
-    pub length: Option<usize>,
-}
-
-#[derive(Serialize)]
-pub(super) struct SegmentReply {
-    pub data_base64: String,
-    pub total_bytes: usize,
-    pub offset: usize,
+pub(super) struct SessionCreated {
+    pub session_id: Uuid,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
