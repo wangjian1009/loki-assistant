@@ -309,7 +309,7 @@ impl AttachmentCache {
                         AgentShellUploadRequest {
                             name: file.name,
                             mime: upload_mime(&data).into(),
-                            data: general_purpose::STANDARD.encode(&data),
+                            data: data.clone(),
                             sha256: sha256.clone(),
                         },
                     )
@@ -455,9 +455,7 @@ impl AttachmentCache {
         {
             return Err("附件名称无效".into());
         }
-        let data = general_purpose::STANDARD
-            .decode(attachment.data)
-            .map_err(|_| "附件数据无效")?;
+        let data = attachment.data;
         if data.len() > MAX_ATTACHMENT_BYTES {
             return Err("附件大小无效".into());
         }

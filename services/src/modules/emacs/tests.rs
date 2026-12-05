@@ -121,7 +121,7 @@ async fn agent_shell_agents_return_configured_names_and_https_icons() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         reply,
-        json!({"api_version": "1", "agents": [
+        json!({"agents": [
             codex,
             {"id": "claude-code", "name": "Claude"},
             {"id": "local-agent", "name": "本地 Agent"}
@@ -129,7 +129,7 @@ async fn agent_shell_agents_return_configured_names_and_https_icons() {
     );
     let (status, reply) = request(emacs.clone(), "GET", path, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(reply, json!({"api_version": "1", "agents": []}));
+    assert_eq!(reply, json!({"agents": []}));
     let (status, reply) = request(emacs.clone(), "GET", path, Value::Null).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(reply["error"]["code"], "invalid-emacs-response");
@@ -163,10 +163,10 @@ async fn agent_shell_projects_return_absolute_paths_in_emacs_order() {
     let path = "/agent-shell/projects";
     let (status, reply) = request(emacs.clone(), "GET", path, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(reply, json!({"api_version": "1", "projects": projects}));
+    assert_eq!(reply, json!({"projects": projects}));
     let (status, reply) = request(emacs.clone(), "GET", path, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(reply, json!({"api_version": "1", "projects": []}));
+    assert_eq!(reply, json!({"projects": []}));
     for _ in invalid_projects {
         let (status, reply) = request(emacs.clone(), "GET", path, Value::Null).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -220,7 +220,7 @@ async fn agent_shell_history_lists_the_selected_project_and_agent() {
     for expected in [sessions, json!([])] {
         let (status, reply) = request(emacs.clone(), "GET", &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(reply, json!({"api_version": "1", "sessions": expected}));
+        assert_eq!(reply, json!({"sessions": expected}));
     }
     for (expected, code) in [
         (StatusCode::NOT_FOUND, "agent-shell-project-not-found"),
@@ -274,7 +274,7 @@ async fn agent_shell_creation_forwards_catalog_ids_and_returns_the_new_session()
     let body = json!({"project_id": project_id, "agent_id": agent_id});
     let (status, reply) = request(emacs.clone(), "POST", route, body.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(reply, json!({"api_version": "1", "session_id": session_id}));
+    assert_eq!(reply, json!({"session_id": session_id}));
     for (status_expected, code) in [
         (StatusCode::NOT_FOUND, "agent-shell-project-not-found"),
         (StatusCode::NOT_FOUND, "agent-shell-agent-not-found"),
@@ -321,7 +321,7 @@ async fn agent_shell_creation_can_resume_selected_history() {
         json!({"project_id": "project", "agent_id": "codex", "resume_session_id": resume_id});
     let (status, reply) = request(emacs.clone(), "POST", route, body.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(reply, json!({"api_version": "1", "session_id": session_id}));
+    assert_eq!(reply, json!({"session_id": session_id}));
     for (expected, code) in [
         (
             StatusCode::NOT_FOUND,
@@ -385,7 +385,7 @@ async fn agent_shell_stream_sends_snapshot_increment_and_closure() {
     assert_eq!(
         messages[0].1,
         json!({
-            "api_version": "1", "session_id": session_id,
+            "session_id": session_id,
             "kind": "snapshot", "revision": 0, "blocks": [group]
         })
     );
@@ -707,7 +707,7 @@ async fn agent_shell_messages_forward_exact_text_and_distinguish_emacs_outcomes(
             assert_eq!(reply["error"]["code"], code);
             assert!(!reply.to_string().contains("第二行"));
         } else {
-            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+            assert_eq!(reply, json!({"accepted": true}));
         }
     }
     let calls = runner.calls.lock().unwrap();
@@ -746,46 +746,130 @@ async fn agent_shell_upload_routes_validate_and_forward_attachment_references() 
         conversation_reply(json!({"kind": "invalid"})),
     ]);
     let path = "/agent-shell/sessions/chat/attachments";
-    for body in [
-        json!({"name": "../notes.txt", "mime": "text/plain", "data": "eA==", "sha256": sha256}),
-        json!({"name": "notes.txt", "mime": "text/plain", "data": "eA==", "sha256": sha256}),
-        json!({"name": "notes.txt", "mime": "image/jpeg", "data": "eA==", "sha256": sha256}),
-        json!({"name": "notes.txt", "mime": "text/plain", "data": STANDARD.encode(oversize), "sha256": oversize_sha256}),
+    let single = vec![b'x'];
+    let single_sha256 = format!("{:x}", Sha256::digest(&single));
+    for (headers, body) in [
+        // 名称越界
+        (
+            vec![
+                ("content-type", "text/plain"),
+                ("x-loki-filename", "../notes.txt"),
+                ("x-loki-sha256", single_sha256.as_str()),
+            ],
+            single.clone(),
+        ),
+        // 摘要不匹配
+        (
+            vec![
+                ("content-type", "text/plain"),
+                ("x-loki-filename", "notes.txt"),
+                ("x-loki-sha256", sha256.as_str()),
+            ],
+            single.clone(),
+        ),
+        // image/* 魔数校验
+        (
+            vec![
+                ("content-type", "image/jpeg"),
+                ("x-loki-filename", "notes.txt"),
+                ("x-loki-sha256", single_sha256.as_str()),
+            ],
+            single.clone(),
+        ),
+        // 超过 2 MiB
+        (
+            vec![
+                ("content-type", "text/plain"),
+                ("x-loki-filename", "notes.txt"),
+                ("x-loki-sha256", oversize_sha256.as_str()),
+            ],
+            oversize.clone(),
+        ),
+        // 缺少 X-Loki-Sha256
+        (
+            vec![
+                ("content-type", "text/plain"),
+                ("x-loki-filename", "notes.txt"),
+            ],
+            single.clone(),
+        ),
+        // 缺少文件名
+        (
+            vec![
+                ("content-type", "text/plain"),
+                ("x-loki-sha256", single_sha256.as_str()),
+            ],
+            single.clone(),
+        ),
     ] {
-        let (status, reply) = request(emacs.clone(), "POST", path, body).await;
+        let (status, _, body) = request_raw(emacs.clone(), "POST", path, &headers, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(reply["error"]["code"], "invalid-request");
     }
     assert!(runner.calls.lock().unwrap().is_empty());
 
-    let (status, uploaded) = request(
-        emacs.clone(), "POST", path,
-        json!({"name": "notes.txt", "mime": "text/plain", "data": STANDARD.encode(contents), "sha256": sha256}),
-    ).await;
+    let (status, _, body) = request_raw(
+        emacs.clone(),
+        "POST",
+        path,
+        &[
+            ("content-type", "text/plain"),
+            ("x-loki-filename", "notes.txt"),
+            ("x-loki-sha256", sha256.as_str()),
+        ],
+        contents,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(uploaded["api_version"], "1");
+    let uploaded: Value = serde_json::from_slice(&body).unwrap();
+    assert!(uploaded.get("api_version").is_none());
     assert_eq!(uploaded["source"], reference);
     assert!(uploaded.get("kind").is_none());
 
-    let probe = format!("{path}?sha256={sha256}");
+    let probe = format!("/agent-shell/sessions/chat/uploads/{sha256}");
+    let (status, _, body) = request_raw(emacs.clone(), "GET", &probe, &[], Vec::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), uploaded);
+    // 摘要格式非法
+    let (status, _, body) = request_raw(
+        emacs.clone(),
+        "GET",
+        "/agent-shell/sessions/chat/uploads/xyz",
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        request(emacs.clone(), "GET", &probe, Value::Null).await,
-        (StatusCode::OK, uploaded)
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "invalid-request"
     );
+    // 旧的 ?sha256= 查询入口不再存在：无尾段的 /attachments 不接受 GET。
+    let (status, _, _) = request_raw(
+        emacs.clone(),
+        "GET",
+        &format!("{path}?sha256={sha256}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
     let release = format!("{path}/upload-1");
     let (status, reply) = request(emacs.clone(), "DELETE", &release, Value::Null).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(reply["error"]["code"], "agent-shell-upload-referenced");
     assert_eq!(
         request(emacs.clone(), "DELETE", &release, Value::Null).await,
-        (
-            StatusCode::OK,
-            json!({"api_version": "1", "released": true})
-        )
+        (StatusCode::OK, json!({"released": true}))
     );
-    let (status, reply) = request(emacs.clone(), "GET", &probe, Value::Null).await;
+    let (status, _, body) = request_raw(emacs.clone(), "GET", &probe, &[], Vec::new()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(reply["error"]["code"], "agent-shell-upload-not-found");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "agent-shell-upload-not-found"
+    );
 
     let message_path = "/agent-shell/sessions/chat/messages";
     let body = json!({"text": "", "attachments": ["upload-1"]});
@@ -859,7 +943,7 @@ async fn agent_shell_permission_response_forwards_the_selected_option() {
             json!({"option_id": "allow_once"}),
         ),
     ] {
-        let (status, reply) = request(emacs.clone(), "POST", path, body).await;
+        let (status, reply) = request(emacs.clone(), "PUT", path, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(reply["error"]["code"], "invalid-request");
     }
@@ -868,7 +952,7 @@ async fn agent_shell_permission_response_forwards_the_selected_option() {
     for (_, expected, code) in cases {
         let (status, reply) = request(
             emacs.clone(),
-            "POST",
+            "PUT",
             route,
             json!({"option_id": "allow_once"}),
         )
@@ -877,7 +961,7 @@ async fn agent_shell_permission_response_forwards_the_selected_option() {
         if let Some(code) = code {
             assert_eq!(reply["error"]["code"], code);
         } else {
-            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+            assert_eq!(reply, json!({"accepted": true}));
         }
     }
     let calls = runner.calls.lock().unwrap();
@@ -921,7 +1005,17 @@ async fn agent_shell_restart_forwards_only_the_session_and_preserves_business_er
             .map(|(kind, _, _)| conversation_reply(json!({"kind": kind})))
             .collect(),
     );
-    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/restart";
+    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/restarts";
+    // 旧路径不再暴露。
+    let legacy = routes::router(emacs.clone())
+        .oneshot(
+            Request::post("/agent-shell/sessions/%2A%2A/restart")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
     for (_, expected, code) in cases {
         let response = routes::router(emacs.clone())
             .oneshot(Request::post(route).body(Body::empty()).unwrap())
@@ -933,7 +1027,7 @@ async fn agent_shell_restart_forwards_only_the_session_and_preserves_business_er
         if let Some(code) = code {
             assert_eq!(reply["error"]["code"], code);
         } else {
-            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+            assert_eq!(reply, json!({"accepted": true}));
         }
     }
     let calls = runner.calls.lock().unwrap();
@@ -946,7 +1040,7 @@ async fn agent_shell_restart_forwards_only_the_session_and_preserves_business_er
 }
 
 #[tokio::test]
-async fn agent_shell_clear_buffer_calls_the_fixed_emacs_entry() {
+async fn agent_shell_delete_buffer_returns_204_and_calls_the_fixed_emacs_entry() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     let (emacs, runner, _) = service(vec![
@@ -954,23 +1048,35 @@ async fn agent_shell_clear_buffer_calls_the_fixed_emacs_entry() {
         conversation_reply(json!({"kind": "missing"})),
         conversation_reply(json!({"kind": "unavailable"})),
     ]);
-    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/clear-buffer";
+    let route = "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/buffer";
+    // 旧的 POST clear-buffer 不再暴露。
+    let legacy = routes::router(emacs.clone())
+        .oneshot(
+            Request::post("/agent-shell/sessions/%2A%2A/clear-buffer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
     for (status, code) in [
-        (StatusCode::ACCEPTED, None),
+        (StatusCode::NO_CONTENT, None),
         (StatusCode::NOT_FOUND, Some("agent-shell-session-not-found")),
         (StatusCode::SERVICE_UNAVAILABLE, Some("emacs-unavailable")),
     ] {
         let response = routes::router(emacs.clone())
-            .oneshot(Request::post(route).body(Body::empty()).unwrap())
+            .oneshot(Request::delete(route).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), status);
+        let headers = response.headers().clone();
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let reply: Value = serde_json::from_slice(&body).unwrap();
         if let Some(code) = code {
+            let reply: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(reply["error"]["code"], code);
         } else {
-            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+            assert!(body.is_empty());
+            assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
         }
     }
     for (_, args) in runner.calls.lock().unwrap().iter() {
@@ -1036,7 +1142,7 @@ async fn agent_shell_close_uses_the_encoded_session_and_preserves_business_error
         if let Some(code) = code {
             assert_eq!(reply["error"]["code"], code);
         } else {
-            assert_eq!(reply, json!({"api_version": "1", "accepted": true}));
+            assert_eq!(reply, json!({"accepted": true}));
         }
     }
     let calls = runner.calls.lock().unwrap();
@@ -1114,7 +1220,6 @@ async fn agent_shell_metadata_returns_one_session_snapshot() {
             assert_eq!(reply["error"]["code"], code);
         } else {
             expected.as_object_mut().unwrap().remove("kind");
-            expected["api_version"] = json!("1");
             assert_eq!(reply, expected);
         }
     }
@@ -1158,9 +1263,7 @@ async fn agent_shell_set_model_returns_metadata_after_agent_acknowledgment() {
 
     let (status, body) = request(emacs, "PUT", route, json!({"model_id": "model-a"})).await;
     assert_eq!(status, StatusCode::OK);
-    let mut expected = metadata;
-    expected["api_version"] = json!("1");
-    assert_eq!(body, expected);
+    assert_eq!(body, metadata);
 
     let calls = runner.calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
@@ -1248,69 +1351,10 @@ async fn agent_shell_set_model_preserves_business_errors_and_times_out_without_r
 }
 
 #[tokio::test]
-async fn agent_shell_images_forward_source_and_validate_file_data() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("image");
-    let invalid = directory.path().join("invalid");
-    let note = directory.path().join("note");
-    let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\r";
-    std::fs::write(&path, bytes).unwrap();
-    std::fs::write(&invalid, b"invalid").unwrap();
-    std::fs::write(&note, b"").unwrap();
-    let png = STANDARD.encode(bytes);
-    let (emacs, runner, _) = service(vec![
-        conversation_reply(json!({"name": "图 片.png", "path": path})),
-        conversation_reply(Value::Null),
-        conversation_reply(json!({"name": "图 片.png", "mime": "image/jpeg", "path": path})),
-        conversation_reply(json!({"name": "图 片.png", "mime": "image/png", "path": invalid})),
-        conversation_reply(json!({"name": "笔记.org", "mime": null, "path": note})),
-        Ok(wire(json!({"result": "nil"}))),
-    ]);
-    let route = "/agent-shell/sessions/session/image";
-    let (status, reply) = request(emacs.clone(), "GET", route, Value::Null).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply["error"]["code"], "invalid-request");
-    assert!(runner.calls.lock().unwrap().is_empty());
-
-    let source = "https://example.invalid/图 片.png?q=\"w\"";
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("source", source)
-        .finish();
-    let route = format!("{route}?{query}");
-    for (expected, code) in [
-        (StatusCode::OK, None),
-        (StatusCode::NOT_FOUND, Some("agent-shell-image-not-found")),
-        (StatusCode::BAD_GATEWAY, Some("invalid-emacs-response")),
-        (StatusCode::BAD_GATEWAY, Some("invalid-emacs-response")),
-        (StatusCode::NOT_FOUND, Some("agent-shell-image-not-found")),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("emacs-unavailable")),
-    ] {
-        let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
-        assert_eq!(status, expected);
-        if let Some(code) = code {
-            assert_eq!(reply["error"]["code"], code);
-        } else {
-            assert_eq!(
-                reply,
-                json!({"api_version": "1", "mime": "image/png", "data": png})
-            );
-        }
-    }
-    for (_, args) in runner.calls.lock().unwrap().iter() {
-        assert_conversation_lisp(args);
-        assert!(args[3].contains("loki-assistant-agent-shell-read-attachment name argument"));
-        assert!(args[3].contains(&STANDARD.encode(source)));
-        assert!(!args[3].contains("example.invalid"));
-    }
-}
-
-#[tokio::test]
 async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
-    let source = "file:本周 记录.org";
+    let source = "file:./.loki-attachments/scope/digest/本周 记录.org";
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("file");
     let oversize = directory.path().join("oversize");
@@ -1323,7 +1367,6 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
         .set_len(bytes.len() as u64 + 1)
         .unwrap();
     std::os::unix::fs::symlink(&path, &symlink).unwrap();
-    let data = STANDARD.encode(bytes);
     let (emacs, runner, _) = service(vec![
         conversation_reply(json!({"name": "本周 记录.org", "path": path})),
         conversation_reply(json!({"name": "本周 记录.org", "mime": "text/plain", "path": path})),
@@ -1334,23 +1377,43 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
         conversation_reply(json!({"name": "本周 记录.org", "path": oversize})),
         conversation_reply(json!({"name": "本周 记录.org", "path": missing})),
         conversation_reply(json!({"name": "本周 记录.org", "path": symlink})),
+        Ok(wire(json!({"result": "nil"}))),
     ]);
-    let route = "/agent-shell/sessions/session/attachment";
-    let (status, reply) = request(emacs.clone(), "GET", route, Value::Null).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply["error"]["code"], "invalid-request");
-    assert!(runner.calls.lock().unwrap().is_empty());
+    let route = "/agent-shell/sessions/session/attachments";
+    // 旧的 /image 接口已删除；旧的 /attachment 查询入口不再暴露。
+    let legacy = routes::router(emacs.clone())
+        .oneshot(
+            Request::get("/agent-shell/sessions/session/image")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
+    let legacy = routes::router(emacs.clone())
+        .oneshot(
+            Request::get("/agent-shell/sessions/session/attachment")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
 
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("source", source)
-        .finish();
-    let route = format!("{route}?{query}");
+    // source 中的每个字节都按 %XX 编码，axum 通配参数负责还原。
+    let encoded: String = source.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let route = format!("{route}/{encoded}");
+    // 第一次由扩展名推断 text/org，第二次 Emacs 显式给出 text/plain。
     for mime in ["text/org", "text/plain"] {
-        let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
+        let (status, headers, body) =
+            request_raw(emacs.clone(), "GET", &route, &[], Vec::new()).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, bytes);
+        assert_eq!(headers["content-type"], mime);
+        assert_eq!(headers["cache-control"], "no-store");
         assert_eq!(
-            reply,
-            json!({"api_version": "1", "name": "本周 记录.org", "mime": mime, "data": data})
+            headers["x-loki-filename"].as_bytes(),
+            "本周 记录.org".as_bytes()
         );
     }
     for (expected, code) in [
@@ -1362,11 +1425,30 @@ async fn agent_shell_attachments_keep_file_name_mime_and_bytes() {
         (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
         (StatusCode::NOT_FOUND, "agent-shell-attachment-not-found"),
     ] {
-        let (status, reply) = request(emacs.clone(), "GET", &route, Value::Null).await;
+        let (status, _, body) = request_raw(emacs.clone(), "GET", &route, &[], Vec::new()).await;
         assert_eq!(status, expected);
-        assert_eq!(reply["error"]["code"], code);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            code
+        );
     }
-    for (_, args) in runner.calls.lock().unwrap().iter() {
+    // source 含控制字符时拒绝，不触发 Emacs 调用。
+    let (status, _, body) = request_raw(
+        emacs.clone(),
+        "GET",
+        "/agent-shell/sessions/session/attachments/%00bad",
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "invalid-request"
+    );
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 9);
+    for (_, args) in calls.iter() {
         assert_conversation_lisp(args);
         assert!(args[3].contains("loki-assistant-agent-shell-read-attachment name argument"));
         assert!(args[3].contains(&STANDARD.encode(source)));
@@ -1416,6 +1498,28 @@ async fn agent_shell_stream_validates_request_before_reading_emacs() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
     assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+/// 以原始字节正文发起请求，返回状态码、响应头与字节。
+async fn request_raw(
+    service: Arc<EmacsService>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(path);
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let response = routes::router(service)
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, headers, body.to_vec())
 }
 
 fn service(
@@ -1774,7 +1878,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 29);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 28);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1815,18 +1919,18 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                 ),
                 (
                     "agent-shell-respond-permission",
-                    "POST",
+                    "PUT",
                     "/agent-shell/sessions/{session_id}/permissions/{permission_id}/response",
                 ),
                 (
-                    "agent-shell-restart",
+                    "agent-shell-restarts",
                     "POST",
-                    "/agent-shell/sessions/{session_id}/restart",
+                    "/agent-shell/sessions/{session_id}/restarts",
                 ),
                 (
-                    "agent-shell-clear-buffer",
-                    "POST",
-                    "/agent-shell/sessions/{session_id}/clear-buffer",
+                    "agent-shell-delete-buffer",
+                    "DELETE",
+                    "/agent-shell/sessions/{session_id}/buffer",
                 ),
                 (
                     "agent-shell-close-session",
@@ -1834,14 +1938,9 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "/agent-shell/sessions/{session_id}",
                 ),
                 (
-                    "agent-shell-read-image",
-                    "GET",
-                    "/agent-shell/sessions/{session_id}/image",
-                ),
-                (
                     "agent-shell-read-attachment",
                     "GET",
-                    "/agent-shell/sessions/{session_id}/attachment",
+                    "/agent-shell/sessions/{session_id}/attachments/{*source}",
                 ),
                 (
                     "agent-shell-upload-attachment",
@@ -1849,14 +1948,14 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "/agent-shell/sessions/{session_id}/attachments",
                 ),
                 (
-                    "agent-shell-find-upload",
+                    "agent-shell-read-upload",
                     "GET",
-                    "/agent-shell/sessions/{session_id}/attachments",
+                    "/agent-shell/sessions/{session_id}/uploads/{sha256}",
                 ),
                 (
                     "agent-shell-release-upload",
                     "DELETE",
-                    "/agent-shell/sessions/{session_id}/attachments/{upload_id}",
+                    "/agent-shell/sessions/{session_id}/attachments/{*source}",
                 ),
             ] {
                 let api = body["apis"]

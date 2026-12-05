@@ -697,7 +697,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     );
     let invitation = service.create_pairing().await.unwrap();
     use loki_mobile_network::network::{
-        BindingState, NetworkReason, QueryParameter, ResponsError, ServiceRequest,
+        BindingState, HeaderField, NetworkReason, QueryParameter, ResponsError, ServiceRequest,
     };
     let config = json!({"endpoint_id":invitation.qr_payload.endpoint_id,"relay_url":invitation.qr_payload.relay_url,"relay_token":invitation.qr_payload.relay_token,"binding":{"status":"unbound"},"auto_binding":{"invitation":invitation.qr_payload,"device_name":"测试手机"}});
     let mut wrong = config.clone();
@@ -891,19 +891,30 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(&contents))
     };
-    let mut upload = ServiceRequest::get(format!(
-        "/agent-shell/sessions/{encoded_buffer}/attachments"
-    ));
-    upload.method = axum::http::Method::POST;
-    upload.body = Some(json!({
-        "name": "data.bin",
-        "mime": "application/octet-stream",
-        "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, contents),
-        "sha256": sha256,
-    }));
-    // base64 后约 2.8 MiB 的请求体应整体通过 4 MiB 通道限额并入库成功。
+    let upload = ServiceRequest {
+        method: axum::http::Method::POST,
+        path: format!("/agent-shell/sessions/{encoded_buffer}/attachments"),
+        query: vec![],
+        headers: vec![
+            HeaderField {
+                name: "content-type".into(),
+                value: "application/octet-stream".into(),
+            },
+            HeaderField {
+                name: "x-loki-filename".into(),
+                value: "data.bin".into(),
+            },
+            HeaderField {
+                name: "x-loki-sha256".into(),
+                value: sha256.clone(),
+            },
+        ],
+        body: Some(contents),
+    };
+    // 2 MiB 原始字节请求体应整体通过 4 MiB 通道限额并入库成功。
     let uploaded = channel_request(network.clone(), upload).await.unwrap();
     assert_eq!(uploaded.status.as_u16(), 200);
+    assert!(uploaded.data.get("api_version").is_none());
     let scope_hash = {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(mobile_id.as_bytes()))
@@ -912,6 +923,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         uploaded.data["source"],
         format!("file:./.loki-attachments/{scope_hash}/{sha256}/data.bin")
     );
+    let uploaded_source = uploaded.data["source"].as_str().unwrap().to_owned();
     request.body = None;
     assert_eq!(
         channel_request(network.clone(), request.clone())
@@ -962,8 +974,15 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     }
     check_remote_metadata_and_permissions(network.clone(), &fixture, &remote_config_service).await;
     check_bound_daily_queries(network.clone()).await;
-    check_bound_password(network.clone(), password_store.path()).await;
-    check_service_proxy(network.clone(), &fixture, &relay_settings, &address).await;
+    check_bound_password(&endpoint, &remote, &binding_token, password_store.path()).await;
+    check_service_proxy(
+        network.clone(),
+        &fixture,
+        &relay_settings,
+        &address,
+        uploaded_source,
+    )
+    .await;
     check_remote_sse(&network).await;
     let missing = channel_request(network.clone(), ServiceRequest::get("/missing"))
         .await
@@ -1044,20 +1063,12 @@ async fn check_bound_dy_playback(
             value: "测试".into(),
         });
     let search = channel_request(network.clone(), request).await.unwrap();
+    assert!(search.data.get("api_version").is_none());
     let item = &search.data["items"][0];
     assert_eq!(item["id"], "123");
     assert!(item.get("thumbnail_url").is_none());
-    let thumbnail_path = format!("/dy/media/{}/thumb", item["id"].as_str().unwrap());
-    let thumbnail = channel_request(network, ServiceRequest::get(thumbnail_path))
-        .await
-        .unwrap();
-    assert_eq!(thumbnail.data["content_type"], "image/gif");
-    assert_eq!(
-        STANDARD
-            .decode(thumbnail.data["data_base64"].as_str().unwrap())
-            .unwrap(),
-        b"GIF89a"
-    );
+    assert!(item.get("download_path").is_none());
+    // 缩略图对已配对设备返回原始图片字节，经 library 客户端校验。
     let video_id = item["id"].as_str().unwrap();
     let cover = workspace.dy().thumbnail(endpoint, video_id).await.unwrap();
     assert_eq!(cover, b"GIF89a");
@@ -1174,6 +1185,7 @@ async fn check_service_proxy(
     fixture: &Fixture,
     relay_settings: &crate::modules::config::service::ConfigService,
     relay_url: &str,
+    attachment_source: String,
 ) {
     use loki_mobile_network::{
         mail::{Mail, MailActivity, MailStatus, MailSyncPhase},
@@ -1192,20 +1204,39 @@ async fn check_service_proxy(
     )
     .unwrap();
     assert_eq!(api.apis.len(), 3);
-    let sync = api.apis.iter().find(|api| api.id == "sync").unwrap();
+    let sync = api
+        .apis
+        .iter()
+        .find(|api| api.id == "create-sync-run")
+        .unwrap();
     assert_eq!(sync.method, "POST");
-    assert_eq!(sync.path, "/mail/sync");
+    assert_eq!(sync.path, "/mail/sync-runs");
     assert!(sync.supports_sse);
     assert_eq!(sync.sse_events[0].event, "sync");
     assert_eq!(sync.sse_events[0].data_schema["type"], "object");
+    assert!(
+        sync.sse_events[0].data_schema["properties"]
+            .get("api_version")
+            .is_none()
+    );
     for (id, method, path) in [
-        ("message", "GET", "/mail/message"),
-        ("message-action", "POST", "/mail/message/action"),
+        ("message-read", "GET", "/mail/messages/{*message_id}"),
+        ("message-action", "PATCH", "/mail/messages/{*message_id}"),
     ] {
         let endpoint = api.apis.iter().find(|api| api.id == id).unwrap();
         assert_eq!(endpoint.method, method);
         assert_eq!(endpoint.path, path);
     }
+
+    // 真实通道读取 agent-shell 附件：原始字节 + 两个响应头。
+    let agent_shell = loki_mobile_network::agent_shell::AgentShell::new(proxy.clone());
+    let attachment = agent_shell
+        .read_attachment(generation, "*中文 会话/\"quoted\"..*", attachment_source)
+        .await
+        .unwrap();
+    assert_eq!(attachment.name, "data.bin");
+    assert_eq!(attachment.mime, "application/octet-stream");
+    assert_eq!(attachment.data, b"pairing-attachment-bytes");
 
     let network_config = config
         .modules
@@ -1407,6 +1438,30 @@ impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
     > {
         Box::pin(async move {
             let script = &args[3];
+            let encode = |reply: Value| {
+                let result = serde_json::to_string(&STANDARD.encode(reply.to_string())).unwrap();
+                let envelope =
+                    serde_json::to_string(&json!({ "result": result }).to_string()).unwrap();
+                crate::modules::emacs::service::CommandOutput {
+                    success: true,
+                    status: Some(0),
+                    stdout: envelope,
+                    stderr: String::new(),
+                }
+            };
+            if script.contains("loki-assistant-agent-shell-read-attachment") {
+                // 已上传附件的读取替身：返回一个真实存在的文件引用。
+                let file = std::env::temp_dir().join(format!(
+                    "loki-pairing-attachment-{}.bin",
+                    std::process::id()
+                ));
+                fs::write(&file, b"pairing-attachment-bytes").unwrap();
+                return Ok(encode(json!({
+                    "name": "data.bin",
+                    "mime": "application/octet-stream",
+                    "path": file
+                })));
+            }
             let argument = |name: &str| -> String {
                 // args[3] 里脚本被 JSON 字符串化，引号已转义为 \"。
                 let pattern = regex::Regex::new(&format!(
@@ -1444,14 +1499,7 @@ impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
                 "bytes": data.len(),
                 "sha256": sha256
             });
-            let result = serde_json::to_string(&STANDARD.encode(reply.to_string())).unwrap();
-            let envelope = serde_json::to_string(&json!({ "result": result }).to_string()).unwrap();
-            Ok(crate::modules::emacs::service::CommandOutput {
-                success: true,
-                status: Some(0),
-                stdout: envelope,
-                stderr: String::new(),
-            })
+            Ok(encode(reply))
         })
     }
 }
@@ -1483,11 +1531,14 @@ impl crate::modules::password::service::CommandRunner for PasswordKeyRunner {
     }
 }
 
+/// 绑定设备的密码同步与密钥导出：全部走真实 HTTP/1.1 over QUIC 通道，
+/// 验证原始字节下载、条件头上传、强 ETag 与 412/400/404 语义。
 async fn check_bound_password(
-    network: Arc<loki_mobile_network::network::Network>,
+    endpoint: &iroh::Endpoint,
+    remote: &EndpointAddr,
+    token: &str,
     store: &std::path::Path,
 ) {
-    use loki_mobile_network::network::{ResponsError, ServiceRequest};
     use sha2::{Digest, Sha256};
 
     let hex = |data: &[u8]| {
@@ -1496,113 +1547,147 @@ async fn check_bound_password(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     };
+    let auth = vec![("authorization", format!("Bearer {token}"))];
+    let exchange =
+        |method: &str, path: &str, mut headers: Vec<(&'static str, String)>, body: Vec<u8>| {
+            let endpoint = endpoint.clone();
+            let remote = remote.clone();
+            let (method, path) = (method.to_owned(), path.to_owned());
+            headers.extend(auth.iter().cloned());
+            async move {
+                let request = phone_request(&method, &path, headers, body);
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    phone_http(&endpoint, &remote, request),
+                )
+                .await
+                .expect("手机 HTTP 交换超时")
+            }
+        };
+    let error_code =
+        |body: &[u8]| serde_json::from_slice::<Value>(body).unwrap()["error"]["code"].clone();
 
-    // 清单：内部前缀不下发，.gpg-id 与生效收件人随清单交付。
-    let manifest = channel_request(
-        network.clone(),
-        ServiceRequest::get("/password/sync/manifest"),
-    )
-    .await
-    .unwrap()
-    .data;
-    assert_eq!(manifest["api_version"], "1");
-    assert_eq!(manifest["recipients"], json!(["recipient@example.org"]));
-    let files = manifest["files"].as_array().unwrap();
+    // 集合：内部前缀不下发，.gpg-id 与生效收件人随集合交付，无 api_version。
+    let (status, _, body) = exchange("GET", "/password/sync/files", vec![], Vec::new()).await;
+    assert_eq!(status, 200);
+    let collection: Value = serde_json::from_slice(&body).unwrap();
+    assert!(collection.get("api_version").is_none());
+    assert!(collection["generated_at"].as_u64().unwrap() > 0);
+    assert_eq!(collection["recipients"], json!(["recipient@example.org"]));
+    let files = collection["files"].as_array().unwrap();
     let paths: Vec<&str> = files
         .iter()
         .map(|file| file["path"].as_str().unwrap())
         .collect();
     assert_eq!(paths, [".gpg-id", "example.com/alice.gpg"]);
-    assert_eq!(files[1]["sha256"], hex(b"cipher-alice"));
+    assert_eq!(files[1]["etag"], hex(b"cipher-alice"));
     assert_eq!(files[1]["size"], 12);
 
-    // 下载：base64 密文与摘要一致。
-    let download = channel_request(
-        network.clone(),
-        ServiceRequest::get("/password/sync/files/example.com/alice.gpg"),
+    // 下载：200 原始密文字节 + 带引号强 ETag + octet-stream + no-store。
+    let alice_etag = format!("\"{}\"", hex(b"cipher-alice"));
+    let (status, headers, body) = exchange(
+        "GET",
+        "/password/sync/files/example.com/alice.gpg",
+        vec![],
+        Vec::new(),
     )
-    .await
-    .unwrap()
-    .data;
-    assert_eq!(
-        STANDARD
-            .decode(download["data_base64"].as_str().unwrap())
-            .unwrap(),
-        b"cipher-alice"
-    );
-    assert_eq!(download["sha256"], hex(b"cipher-alice"));
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"cipher-alice");
+    assert_eq!(headers["etag"], alice_etag);
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(headers["cache-control"], "no-store");
 
-    let put = |file: &str, body: Value| {
-        let mut request = ServiceRequest::get(file);
-        request.method = axum::http::Method::PUT;
-        request.body = Some(body);
-        channel_request(network.clone(), request)
-    };
-    let upload = |data: &[u8], condition: Value| {
-        let mut body = json!({"data_base64": STANDARD.encode(data)});
-        body.as_object_mut()
-            .unwrap()
-            .extend(condition.as_object().unwrap().clone());
-        put("/password/sync/files/mobile/new.gpg", body)
+    // HEAD：相同响应头、空响应体。
+    let (status, headers, body) = exchange(
+        "HEAD",
+        "/password/sync/files/example.com/alice.gpg",
+        vec![],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(headers["etag"], alice_etag);
+    assert_eq!(headers["content-type"], "application/octet-stream");
+
+    let upload = |condition: Vec<(&'static str, String)>, data: Vec<u8>| {
+        exchange(
+            "PUT",
+            "/password/sync/files/mobile/new.gpg",
+            condition,
+            data,
+        )
     };
 
-    // 条件新建成功后按摘要覆盖；重复新建与错误摘要均 409。
-    let created = upload(b"cipher-new", json!({"if_none_match": true}))
-        .await
-        .unwrap();
-    assert_eq!(created.status.as_u16(), 200);
-    assert_eq!(created.data["action"], "create");
-    assert_eq!(created.data["file"], "mobile/new.gpg");
+    // If-None-Match: * 新建成功：200 + 新 ETag 头，响应体为空。
+    let created_etag = format!("\"{}\"", hex(b"cipher-new"));
+    let (status, headers, body) =
+        upload(vec![("if-none-match", "*".into())], b"cipher-new".to_vec()).await;
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(headers["etag"], created_etag);
     assert_eq!(
         fs::read(store.join("mobile/new.gpg")).unwrap(),
         b"cipher-new"
     );
-    let conflict = upload(b"cipher-new", json!({"if_none_match": true}))
-        .await
-        .unwrap_err();
-    assert!(matches!(conflict, ResponsError::Services(error)
-        if error.status == 409 && error.code == "password-sync-conflict"));
-    let stale = upload(b"cipher-v2", json!({"if_match": "0".repeat(64)}))
-        .await
-        .unwrap_err();
-    assert!(matches!(stale, ResponsError::Services(error)
-        if error.status == 409 && error.code == "password-sync-conflict"));
-    let updated = upload(
-        b"cipher-v2",
-        json!({"if_match": created.data["sha256"].as_str().unwrap()}),
+
+    // 重复新建与错误摘要：412 password-sync-conflict（RFC 9110 语义）。
+    let (status, _, body) =
+        upload(vec![("if-none-match", "*".into())], b"cipher-new".to_vec()).await;
+    assert_eq!(status, 412);
+    assert_eq!(error_code(&body), "password-sync-conflict");
+    let (status, _, body) = upload(
+        vec![("if-match", format!("\"{}\"", "0".repeat(64)))],
+        b"cipher-v2".to_vec(),
     )
-    .await
-    .unwrap();
-    assert_eq!(updated.data["action"], "update");
+    .await;
+    assert_eq!(status, 412);
+    assert_eq!(error_code(&body), "password-sync-conflict");
+
+    // 缺失条件头：400 invalid-request。
+    let (status, _, body) = upload(vec![], b"x".to_vec()).await;
+    assert_eq!(status, 400);
+    assert_eq!(error_code(&body), "invalid-request");
+
+    // If-Match 命中当前摘要：覆盖成功并返回新 ETag。
+    let (status, headers, _) = upload(
+        vec![("if-match", created_etag.clone())],
+        b"cipher-v2".to_vec(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["etag"], format!("\"{}\"", hex(b"cipher-v2")));
     assert_eq!(
         fs::read(store.join("mobile/new.gpg")).unwrap(),
         b"cipher-v2"
     );
 
     // 内部前缀：写入 400，读取按不存在处理。
-    let rejected = put(
+    let (status, _, body) = exchange(
+        "PUT",
         "/password/sync/files/loki-assistant/network/evil.gpg",
-        json!({"data_base64": STANDARD.encode(b"x"), "if_none_match": true}),
+        vec![("if-none-match", "*".into())],
+        b"x".to_vec(),
     )
-    .await
-    .unwrap_err();
-    assert!(matches!(rejected, ResponsError::Services(error)
-        if error.status == 400 && error.code == "invalid-password-path"));
-    let hidden = channel_request(
-        network.clone(),
-        ServiceRequest::get("/password/sync/files/loki-assistant/network/identity.gpg"),
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error_code(&body), "invalid-password-path");
+    let (status, _, body) = exchange(
+        "GET",
+        "/password/sync/files/loki-assistant/network/identity.gpg",
+        vec![],
+        Vec::new(),
     )
-    .await
-    .unwrap_err();
-    assert!(matches!(hidden, ResponsError::Services(error)
-        if error.status == 404 && error.code == "password-entry-not-found"));
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(error_code(&body), "password-entry-not-found");
 
-    // 私钥导出：armor 与指纹交付绑定设备；口令可选。
-    let mut export = ServiceRequest::get("/password/key/export");
-    export.method = axum::http::Method::POST;
-    export.body = Some(json!({}));
-    let keys = channel_request(network.clone(), export).await.unwrap().data;
-    assert_eq!(keys["api_version"], "1");
+    // 私钥导出：GET /password/key 交付 armor 与指纹，无 api_version；口令头可选。
+    let (status, _, body) = exchange("GET", "/password/key", vec![], Vec::new()).await;
+    assert_eq!(status, 200);
+    let keys: Value = serde_json::from_slice(&body).unwrap();
+    assert!(keys.get("api_version").is_none());
     assert_eq!(
         keys["keys"][0]["fingerprint"],
         "0123456789ABCDEF0123456789ABCDEF01234567"
@@ -1619,14 +1704,9 @@ async fn check_bound_password(
         "/password/entries",
         "/password/entries/example.com/alice.gpg",
     ] {
-        let forbidden = channel_request(network.clone(), ServiceRequest::get(path))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(forbidden, ResponsError::Services(error)
-            if error.status == 403 && error.code == "remote-api-forbidden"),
-            "{path}"
-        );
+        let (status, _, body) = exchange("GET", path, vec![], Vec::new()).await;
+        assert_eq!(status, 403, "{path}");
+        assert_eq!(error_code(&body), "remote-api-forbidden");
     }
 }
 
@@ -1774,7 +1854,7 @@ async fn check_remote_metadata_and_permissions(
     // password 开放 paired 同步/导出后进入远端目录，只读查询仍不下发。
     let password = get("/discover/modules/password").await.unwrap().data;
     let password_apis = password["apis"].as_array().unwrap();
-    assert_eq!(password_apis.len(), 4);
+    assert_eq!(password_apis.len(), 5);
     assert!(password_apis.iter().all(|api| api["access"] == "paired"));
     assert!(
         password_apis
@@ -1871,7 +1951,7 @@ async fn check_remote_metadata_and_permissions(
         ),
         (
             "POST",
-            "/config/validate",
+            "/config/validations",
             Some(json!({"module_id":"network","key":"relay_token","value":"其他令牌"})),
             "remote-config-forbidden",
         ),
@@ -2142,13 +2222,16 @@ async fn phone_http(
     (parts.status.as_u16(), parts.headers, body)
 }
 
-async fn channel_request(
+async fn channel_request<B>(
     network: Arc<loki_mobile_network::network::Network>,
-    request: loki_mobile_network::network::ServiceRequest,
+    request: loki_mobile_network::network::ServiceRequest<B>,
 ) -> Result<
     loki_mobile_network::network::ServiceResponse<Value>,
     loki_mobile_network::network::ResponsError,
-> {
+>
+where
+    B: Into<loki_mobile_network::network::RequestBody> + Clone + Send + Sync + 'static,
+{
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let sender = Arc::new(std::sync::Mutex::new(Some(sender)));
     let error_sender = sender.clone();

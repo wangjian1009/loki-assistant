@@ -1,6 +1,7 @@
 use crate::network::{
-    InvalidRequestReason, Outcome, QueryParameter, RequestBody, RequestConnection, RequestHandle,
-    ResponsError, ServiceRequest, ServiceResponse, SseEvent, SseUpdate,
+    HeaderField, InvalidRequestReason, NetworkReason, Outcome, QueryParameter, RequestBody,
+    RequestConnection, RequestHandle, ResponsError, ServiceRequest, ServiceResponse, SseEvent,
+    SseUpdate, encode_path,
 };
 use crate::service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription};
 use http::Method;
@@ -140,11 +141,11 @@ pub struct AgentShellConversationEvent {
     pub update: AgentShellConversationUpdate,
 }
 
-#[derive(Deserialize)]
+/// 附件正文为原始字节；name/mime 取自响应头 X-Loki-Filename 与 Content-Type。
 pub struct AgentShellAttachment {
     pub name: String,
     pub mime: String,
-    pub data: String,
+    pub data: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -158,11 +159,12 @@ pub struct AgentShellUpload {
     pub sha256: String,
 }
 
-#[derive(Clone, Serialize)]
+/// 上传请求：正文为附件原始字节，name/mime/sha256 经请求头携带。
+#[derive(Clone)]
 pub struct AgentShellUploadRequest {
     pub name: String,
     pub mime: String,
-    pub data: String,
+    pub data: Vec<u8>,
     pub sha256: String,
 }
 
@@ -214,6 +216,28 @@ impl AgentShell {
                 .await
             {
                 // 读取可重试。写请求只有确认未发出时才可重新执行。
+                Err(error)
+                    if error.is_connection_lost()
+                        && (request.method == Method::GET
+                            || error.outcome() == Outcome::NotSent) => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// 原始字节请求：与 `request` 相同的连接等待与可重试语义。
+    async fn request_raw(
+        &self,
+        generation: u64,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
+    ) -> Result<ServiceResponse<Vec<u8>>, ResponsError> {
+        loop {
+            self.wait_for_connection(generation).await?;
+            match self
+                .proxy
+                .request_raw_with(generation, request.clone(), RequestConnection::Existing)
+                .await
+            {
                 Err(error)
                     if error.is_connection_lost()
                         && (request.method == Method::GET
@@ -472,12 +496,11 @@ impl AgentShell {
         session_id: &str,
         sha256: String,
     ) -> Result<Option<AgentShellUpload>, ResponsError> {
-        let mut request =
-            ServiceRequest::get(format!("{}/attachments", Self::session_path(session_id)?));
-        request.query.push(QueryParameter {
-            name: "sha256".into(),
-            value: sha256,
-        });
+        let request = ServiceRequest::get(format!(
+            "{}/uploads/{}",
+            Self::session_path(session_id)?,
+            Self::path_segment(&sha256)?
+        ));
         match self.request::<AgentShellUpload>(generation, request).await {
             Ok(response) => Ok(Some(response.data)),
             Err(ResponsError::Services(error))
@@ -489,6 +512,7 @@ impl AgentShell {
         }
     }
 
+    /// 上传附件：正文是原始字节，元数据经头携带（通道 HeaderField 是 String，UTF-8 直传）。
     pub async fn upload_attachment(
         &self,
         generation: u64,
@@ -499,8 +523,21 @@ impl AgentShell {
             method: Method::POST,
             path: format!("{}/attachments", Self::session_path(session_id)?),
             query: vec![],
-            headers: vec![],
-            body: Some(RequestBody::json(upload)?),
+            headers: vec![
+                HeaderField {
+                    name: "content-type".into(),
+                    value: upload.mime,
+                },
+                HeaderField {
+                    name: "x-loki-filename".into(),
+                    value: upload.name,
+                },
+                HeaderField {
+                    name: "x-loki-sha256".into(),
+                    value: upload.sha256,
+                },
+            ],
+            body: Some(RequestBody::Raw(upload.data)),
         };
         self.request::<AgentShellUpload>(generation, request)
             .await
@@ -533,11 +570,12 @@ impl AgentShell {
     pub async fn restart_session(&self, session_id: &str) -> Result<(), ResponsError> {
         self.request_session_action(
             Method::POST,
-            format!("{}/restart", Self::session_path(session_id)?),
+            format!("{}/restarts", Self::session_path(session_id)?),
         )
         .await
     }
 
+    /// 权限应答是既有请求的完整替换，归 PUT。
     pub async fn respond_permission(
         &self,
         session_id: &str,
@@ -545,7 +583,7 @@ impl AgentShell {
         option_id: &str,
     ) -> Result<(), ResponsError> {
         let request = ServiceRequest {
-            method: Method::POST,
+            method: Method::PUT,
             path: format!(
                 "{}/permissions/{}/response",
                 Self::session_path(session_id)?,
@@ -560,12 +598,22 @@ impl AgentShell {
             .map(|_| ())
     }
 
+    /// 清空缓冲是删除子资源：DELETE + 204 空响应。
     pub async fn clear_buffer(&self, session_id: &str) -> Result<(), ResponsError> {
-        self.request_session_action(
-            Method::POST,
-            format!("{}/clear-buffer", Self::session_path(session_id)?),
-        )
-        .await
+        let request = ServiceRequest::<serde_json::Value> {
+            method: Method::DELETE,
+            path: format!("{}/buffer", Self::session_path(session_id)?),
+            query: vec![],
+            headers: vec![],
+            body: None,
+        };
+        let response = self
+            .request_raw(self.proxy.snapshot().generation, request)
+            .await?;
+        if response.status != http::StatusCode::NO_CONTENT {
+            return Err(NetworkReason::InvalidResponse.into());
+        }
+        Ok(())
     }
 
     pub async fn close_session(&self, session_id: &str) -> Result<(), ResponsError> {
@@ -590,21 +638,34 @@ impl AgentShell {
             .map(|_| ())
     }
 
+    /// 读取附件：source 在路径（逐段编码，`/` 保留），正文为原始字节。
     pub async fn read_attachment(
         &self,
         generation: u64,
         session_id: &str,
         source: String,
     ) -> Result<AgentShellAttachment, ResponsError> {
-        let mut request =
-            ServiceRequest::get(format!("{}/attachment", Self::session_path(session_id)?));
-        request.query.push(QueryParameter {
-            name: "source".into(),
-            value: source,
-        });
-        self.request::<AgentShellAttachment>(generation, request)
-            .await
-            .map(|response| response.data)
+        if source.is_empty() {
+            return Err(InvalidRequestReason::InvalidPath.into());
+        }
+        let request = ServiceRequest::get(format!(
+            "{}/attachments/{}",
+            Self::session_path(session_id)?,
+            encode_path(&source)
+        ));
+        let response = self.request_raw(generation, request).await?;
+        let invalid = || ResponsError::from(NetworkReason::InvalidResponse);
+        let name = header(&response.headers, "x-loki-filename")
+            .ok_or_else(invalid)?
+            .to_owned();
+        let mime = header(&response.headers, "content-type")
+            .ok_or_else(invalid)?
+            .to_owned();
+        Ok(AgentShellAttachment {
+            name,
+            mime,
+            data: response.data,
+        })
     }
 
     pub fn attachment_target(&self) -> (Option<String>, u64) {
@@ -657,4 +718,12 @@ impl AgentShell {
         }
         Ok(segment)
     }
+}
+
+/// 大小写不敏感取响应头值。
+fn header<'a>(headers: &'a [HeaderField], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case(name))
+        .map(|field| field.value.as_str())
 }

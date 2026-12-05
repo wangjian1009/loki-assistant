@@ -2,11 +2,15 @@ use std::{path::Path as FsPath, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{HeaderMap, StatusCode, header::CACHE_CONTROL},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{self, CACHE_CONTROL},
+    },
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -31,10 +35,7 @@ use crate::{
     modules::network::remote::AuthenticatedPeer,
 };
 
-use super::{
-    protocol::API_VERSION,
-    service::{EmacsError, EmacsService},
-};
+use super::service::{EmacsError, EmacsService};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const PUSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,6 +46,8 @@ const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_ATTACHMENT_SOURCE_BYTES: usize = 4096;
 const MAX_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 const ATTACHMENT_REFERENCE_PREFIX: &str = "file:./.loki-attachments/";
+/// 附件文件名响应头，UTF-8 字节直传（obs-text）。
+const X_LOKI_FILENAME: HeaderName = HeaderName::from_static("x-loki-filename");
 const ATTACHMENT_REFERENCE_ESCAPES: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -61,7 +64,6 @@ struct SupportedAgent {
 
 #[derive(Serialize)]
 struct SupportedAgentsResponse {
-    api_version: &'static str,
     agents: Vec<SupportedAgent>,
 }
 
@@ -91,10 +93,7 @@ async fn list_agents(
             .filter(|icon| icon.scheme() == "https" && icon.has_host())
             .map(Into::into);
     }
-    Ok(Json(SupportedAgentsResponse {
-        api_version: API_VERSION,
-        agents,
-    }))
+    Ok(Json(SupportedAgentsResponse { agents }))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -106,7 +105,6 @@ struct AgentShellProject {
 
 #[derive(Serialize)]
 struct ProjectsResponse {
-    api_version: &'static str,
     projects: Vec<AgentShellProject>,
 }
 
@@ -133,10 +131,7 @@ async fn list_projects(
     }) {
         return Err(ReadError::InvalidResponse.into_response());
     }
-    Ok(Json(ProjectsResponse {
-        api_version: API_VERSION,
-        projects,
-    }))
+    Ok(Json(ProjectsResponse { projects }))
 }
 
 async fn agent_shell_catalog<T: serde::de::DeserializeOwned>(
@@ -237,7 +232,6 @@ struct HistoryQuery {
 
 #[derive(Serialize)]
 struct HistoryResponse {
-    api_version: &'static str,
     sessions: Vec<HistorySession>,
 }
 
@@ -280,10 +274,7 @@ async fn list_history(
         {
             Ok((
                 [(CACHE_CONTROL, "no-store")],
-                Json(HistoryResponse {
-                    api_version: API_VERSION,
-                    sessions,
-                }),
+                Json(HistoryResponse { sessions }),
             )
                 .into_response())
         }
@@ -293,7 +284,6 @@ async fn list_history(
 
 #[derive(Serialize)]
 struct CreateSessionResponse {
-    api_version: &'static str,
     session_id: String,
 }
 
@@ -339,10 +329,7 @@ async fn create_session(
         SessionSelectionOutcome::Created { session_id } if !session_id.trim().is_empty() => Ok((
             StatusCode::CREATED,
             [(CACHE_CONTROL, "no-store")],
-            Json(CreateSessionResponse {
-                api_version: API_VERSION,
-                session_id,
-            }),
+            Json(CreateSessionResponse { session_id }),
         )
             .into_response()),
         outcome => Err(outcome.into_error()),
@@ -413,24 +400,8 @@ enum SessionMetadataOutcome {
     Initializing,
 }
 
-#[derive(Serialize)]
-struct SessionMetadataResponse {
-    api_version: &'static str,
-    #[serde(flatten)]
-    metadata: SessionMetadata,
-}
-
-impl SessionMetadataResponse {
-    fn response(metadata: SessionMetadata) -> Response {
-        (
-            [(CACHE_CONTROL, "no-store")],
-            Json(Self {
-                api_version: API_VERSION,
-                metadata,
-            }),
-        )
-            .into_response()
-    }
+fn metadata_response(metadata: SessionMetadata) -> Response {
+    ([(CACHE_CONTROL, "no-store")], Json(metadata)).into_response()
 }
 
 fn metadata_initializing_response() -> Response {
@@ -466,7 +437,7 @@ async fn read_session_metadata(
     )
     .await?;
     match outcome {
-        SessionMetadataOutcome::Ready(metadata) => Ok(SessionMetadataResponse::response(metadata)),
+        SessionMetadataOutcome::Ready(metadata) => Ok(metadata_response(metadata)),
         SessionMetadataOutcome::Missing => Err(ReadError::Missing.into_response()),
         SessionMetadataOutcome::Initializing => Err(metadata_initializing_response()),
     }
@@ -521,7 +492,7 @@ async fn set_session_model(
         SessionModelOutcome::Ready(metadata)
             if metadata.current_model_id.as_deref() == Some(body.model_id.as_str()) =>
         {
-            Ok(SessionMetadataResponse::response(metadata))
+            Ok(metadata_response(metadata))
         }
         SessionModelOutcome::Missing => Err(ReadError::Missing.into_response()),
         SessionModelOutcome::Initializing => Err(metadata_initializing_response()),
@@ -596,7 +567,7 @@ async fn set_session_mode(
                 .as_ref()
                 .is_some_and(|m| m.id == body.mode_id) =>
         {
-            Ok(SessionMetadataResponse::response(metadata))
+            Ok(metadata_response(metadata))
         }
         SessionModeOutcome::Missing => Err(ReadError::Missing.into_response()),
         SessionModeOutcome::Initializing => Err(metadata_initializing_response()),
@@ -760,7 +731,6 @@ enum ConversationChange {
 
 #[derive(Serialize, JsonSchema)]
 struct ConversationEvent {
-    api_version: &'static str,
     session_id: String,
     revision: u64,
     #[serde(flatten)]
@@ -907,7 +877,6 @@ async fn conversation_events(
         .or(query.after)
         .ok_or_else(|| ReadError::InvalidResponse.into_response())?;
     let initial_event = initial.map(|initial| ConversationEvent {
-        api_version: API_VERSION,
         session_id: session_id.clone(),
         revision: initial.revision,
         change: initial.change,
@@ -929,7 +898,6 @@ async fn conversation_events(
             ConversationChange::Snapshot { .. } | ConversationChange::Update { .. }
         );
         let event = ConversationEvent {
-            api_version: API_VERSION,
             session_id: session_id.clone(),
             revision: next_revision,
             change,
@@ -1209,7 +1177,6 @@ struct MessageRequest {
 
 #[derive(Serialize)]
 struct AcceptedResponse {
-    api_version: &'static str,
     accepted: bool,
 }
 
@@ -1217,10 +1184,7 @@ fn accepted_response() -> Response {
     (
         StatusCode::ACCEPTED,
         [(CACHE_CONTROL, "no-store")],
-        Json(AcceptedResponse {
-            api_version: API_VERSION,
-            accepted: true,
-        }),
+        Json(AcceptedResponse { accepted: true }),
     )
         .into_response()
 }
@@ -1313,7 +1277,7 @@ enum PermissionOutcome {
     module = "emacs",
     mount = "Arc<EmacsService>",
     id = "agent-shell-respond-permission",
-    method = "POST",
+    method = "PUT",
     path = "/agent-shell/sessions/{session_id}/permissions/{permission_id}/response",
     access = "paired",
     summary = "回应 Agent Shell 会话的权限请求",
@@ -1398,9 +1362,9 @@ fn session_busy_response() -> Response {
 #[loki_api(
     module = "emacs",
     mount = "Arc<EmacsService>",
-    id = "agent-shell-restart",
+    id = "agent-shell-restarts",
     method = "POST",
-    path = "/agent-shell/sessions/{session_id}/restart",
+    path = "/agent-shell/sessions/{session_id}/restarts",
     access = "paired",
     summary = "重启 Agent Shell 会话",
     description = "在 Emacs 中重启指定 Agent Shell 会话并恢复已有历史。"
@@ -1432,14 +1396,14 @@ async fn restart_session(
 #[loki_api(
     module = "emacs",
     mount = "Arc<EmacsService>",
-    id = "agent-shell-clear-buffer",
-    method = "POST",
-    path = "/agent-shell/sessions/{session_id}/clear-buffer",
+    id = "agent-shell-delete-buffer",
+    method = "DELETE",
+    path = "/agent-shell/sessions/{session_id}/buffer",
     access = "paired",
     summary = "清空 Agent Shell 会话缓冲区",
-    description = "清空 Emacs 中指定会话的显示内容，保留当前会话和输入草稿。"
+    description = "清空 Emacs 中指定会话的显示内容，保留当前会话和输入草稿；成功返回 204 空 body。"
 )]
-async fn clear_buffer(
+async fn delete_buffer(
     State(emacs): State<Arc<EmacsService>>,
     session_id: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Response> {
@@ -1450,7 +1414,9 @@ async fn clear_buffer(
     )
     .await?;
     match outcome {
-        MessageOutcome::Accepted => Ok(accepted_response()),
+        MessageOutcome::Accepted => {
+            Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response())
+        }
         MessageOutcome::Missing => Err(ReadError::Missing.into_response()),
         MessageOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
         MessageOutcome::Invalid => Err(ReadError::InvalidResponse.into_response()),
@@ -1501,17 +1467,11 @@ async fn close_session(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AttachmentQuery {
-    source: String,
-}
-
-#[derive(Serialize)]
+/// 已提交会话中的附件：正文为原始字节，名称与 MIME 经响应头交付。
 struct ConversationAttachment {
     name: String,
     mime: String,
-    data: String,
+    data: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -1521,32 +1481,13 @@ struct EmacsAttachmentFile {
     mime: Option<String>,
 }
 
+/// 写入临时文件交给 Emacs 的上传载荷；Lisp 侧协议保持 Base64 JSON 不变。
 #[derive(Serialize)]
-struct AttachmentResponse {
-    api_version: &'static str,
-    #[serde(flatten)]
-    attachment: ConversationAttachment,
-}
-
-#[derive(Serialize)]
-struct ImageResponse {
-    api_version: &'static str,
-    mime: String,
-    data: String,
-}
-
-#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AttachmentUploadRequest {
+struct AttachmentUploadPayload {
     name: String,
     mime: String,
     data: String,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AttachmentUploadQuery {
     sha256: String,
 }
 
@@ -1562,15 +1503,7 @@ struct UploadedAttachment {
 }
 
 #[derive(Serialize)]
-struct AttachmentUploadResponse {
-    api_version: &'static str,
-    #[serde(flatten)]
-    upload: UploadedAttachment,
-}
-
-#[derive(Serialize)]
 struct AttachmentReleaseResponse {
-    api_version: &'static str,
     released: bool,
 }
 
@@ -1667,14 +1600,7 @@ fn upload_response(
     {
         return Err(ReadError::InvalidResponse.into_response());
     }
-    Ok((
-        [(CACHE_CONTROL, "no-store")],
-        Json(AttachmentUploadResponse {
-            api_version: API_VERSION,
-            upload,
-        }),
-    )
-        .into_response())
+    Ok(([(CACHE_CONTROL, "no-store")], Json(upload)).into_response())
 }
 
 #[loki_api(
@@ -1685,13 +1611,14 @@ fn upload_response(
     path = "/agent-shell/sessions/{session_id}/attachments",
     access = "paired",
     summary = "上传 Agent Shell 会话附件",
-    description = "上传最多 2 MiB 的附件原始数据，在同一设备和会话内按 SHA-256 摘要复用。"
+    description = "正文为最多 2 MiB 的附件原始字节，名称、MIME 与 SHA-256 摘要经 X-Loki-Filename、Content-Type 和 X-Loki-Sha256 头携带，在同一设备和会话内按摘要复用。"
 )]
 async fn upload_attachment(
     State(emacs): State<Arc<EmacsService>>,
     session_id: Result<Path<String>, PathRejection>,
     peer: Option<Extension<AuthenticatedPeer>>,
-    body: Result<Json<AttachmentUploadRequest>, JsonRejection>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, Response> {
     let session_id = conversation_session_id(session_id)?;
     let scope = upload_scope(peer);
@@ -1700,25 +1627,37 @@ async fn upload_attachment(
             "附件名称、MIME 类型、数据或 SHA-256 摘要无效，原始数据最多 2 MiB。",
         )
     };
-    let Json(body) = body.map_err(|_| invalid_upload())?;
-    let data = attachment_bytes(&body.name, &body.mime, &body.data).ok_or_else(invalid_upload)?;
-    if !valid_sha256(&body.sha256)
-        || format!("{:x}", Sha256::digest(&data)) != body.sha256
-        || upload_reference_directory(&scope, &body.sha256).len()
-            + utf8_percent_encode(&body.name, ATTACHMENT_REFERENCE_ESCAPES)
+    let name = header_text(&headers, "x-loki-filename").ok_or_else(invalid_upload)?;
+    let mime = header_text(&headers, header::CONTENT_TYPE)
+        .and_then(|value| value.split(';').next().map(|kind| kind.trim().to_owned()))
+        .ok_or_else(invalid_upload)?;
+    let sha256 = header_text(&headers, "x-loki-sha256").ok_or_else(invalid_upload)?;
+    if !valid_attachment_name(&name)
+        || !valid_attachment_mime(&mime)
+        || !valid_attachment_content(&mime, &body)
+        || !valid_sha256(&sha256)
+        || format!("{:x}", Sha256::digest(&body)) != sha256
+        || upload_reference_directory(&scope, &sha256).len()
+            + utf8_percent_encode(&name, ATTACHMENT_REFERENCE_ESCAPES)
                 .to_string()
                 .len()
             > MAX_ATTACHMENT_SOURCE_BYTES
     {
         return Err(invalid_upload());
     }
-    let payload =
+    let payload = AttachmentUploadPayload {
+        name: name.clone(),
+        mime,
+        data: STANDARD.encode(&body),
+        sha256: sha256.clone(),
+    };
+    let file =
         tempfile::NamedTempFile::new().map_err(|_| ReadError::Unavailable.into_response())?;
-    let json = serde_json::to_vec(&body).map_err(|_| ReadError::Unavailable.into_response())?;
-    tokio::fs::write(payload.path(), json)
+    let json = serde_json::to_vec(&payload).map_err(|_| ReadError::Unavailable.into_response())?;
+    tokio::fs::write(file.path(), json)
         .await
         .map_err(|_| ReadError::Unavailable.into_response())?;
-    let path = payload
+    let path = file
         .path()
         .to_str()
         .ok_or_else(|| ReadError::Unavailable.into_response())?;
@@ -1730,30 +1669,36 @@ async fn upload_attachment(
         ),
     )
     .await?;
-    upload_response(outcome, &scope, &body.sha256, Some(data.len()))
+    upload_response(outcome, &scope, &sha256, Some(body.len()))
+}
+
+/// 读取 UTF-8 直传的请求头文本。
+fn header_text<N: header::AsHeaderName>(headers: &HeaderMap, name: N) -> Option<String> {
+    let value = headers.get(name)?;
+    std::str::from_utf8(value.as_bytes())
+        .ok()
+        .map(str::to_owned)
 }
 
 #[loki_api(
     module = "emacs",
     mount = "Arc<EmacsService>",
-    id = "agent-shell-find-upload",
+    id = "agent-shell-read-upload",
     method = "GET",
-    path = "/agent-shell/sessions/{session_id}/attachments",
+    path = "/agent-shell/sessions/{session_id}/uploads/{sha256}",
     access = "paired",
     summary = "查询可复用的 Agent Shell 会话附件",
-    description = "按 SHA-256 查询该设备在会话内已上传的附件。"
+    description = "按 SHA-256 查询该设备在会话内已上传的附件；不存在时返回 404 agent-shell-upload-not-found。"
 )]
-async fn find_upload(
+async fn read_upload(
     State(emacs): State<Arc<EmacsService>>,
-    session_id: Result<Path<String>, PathRejection>,
+    params: Result<Path<(String, String)>, PathRejection>,
     peer: Option<Extension<AuthenticatedPeer>>,
-    query: Result<Query<AttachmentUploadQuery>, QueryRejection>,
 ) -> Result<Response, Response> {
-    let session_id = conversation_session_id(session_id)?;
-    let Query(query) = query
-        .ok()
-        .filter(|Query(query)| valid_sha256(&query.sha256))
-        .ok_or_else(|| conversation_input_error("上传附件的 SHA-256 摘要无效。"))?;
+    let Path((session_id, sha256)) = params.map_err(|_| conversation_path_error())?;
+    if !valid_sha256(&sha256) {
+        return Err(conversation_input_error("上传附件的 SHA-256 摘要无效。"));
+    }
     let scope = upload_scope(peer);
     let outcome = conversation_gateway_json(
         &emacs,
@@ -1762,12 +1707,12 @@ async fn find_upload(
             &[
                 ("name", &session_id),
                 ("scope", &scope),
-                ("sha256", &query.sha256),
+                ("sha256", &sha256),
             ],
         ),
     )
     .await?;
-    upload_response(outcome, &scope, &query.sha256, None)
+    upload_response(outcome, &scope, &sha256, None)
 }
 
 #[loki_api(
@@ -1775,10 +1720,12 @@ async fn find_upload(
     mount = "Arc<EmacsService>",
     id = "agent-shell-release-upload",
     method = "DELETE",
-    path = "/agent-shell/sessions/{session_id}/attachments/{upload_id}",
+    // 与 GET 通配读取共用 `/attachments/{*source}` 注册（axum 同位置不允许
+    // 参数节点与通配节点并存）；客户端 URL 不变，尾段即 upload_id。
+    path = "/agent-shell/sessions/{session_id}/attachments/{*source}",
     access = "paired",
     summary = "释放待引用的 Agent Shell 会话附件",
-    description = "删除该设备上传且尚未被提交消息引用的附件。"
+    description = "删除该设备上传且尚未被提交消息引用的附件，路径尾段为上传 ID。"
 )]
 async fn release_upload(
     State(emacs): State<Arc<EmacsService>>,
@@ -1801,10 +1748,7 @@ async fn release_upload(
     match outcome {
         AttachmentUploadOutcome::Released => Ok((
             [(CACHE_CONTROL, "no-store")],
-            Json(AttachmentReleaseResponse {
-                api_version: API_VERSION,
-                released: true,
-            }),
+            Json(AttachmentReleaseResponse { released: true }),
         )
             .into_response()),
         error => Err(error.into_error()),
@@ -1816,17 +1760,17 @@ async fn release_upload(
     mount = "Arc<EmacsService>",
     id = "agent-shell-read-attachment",
     method = "GET",
-    path = "/agent-shell/sessions/{session_id}/attachment",
+    path = "/agent-shell/sessions/{session_id}/attachments/{*source}",
     access = "paired",
     summary = "下载 Agent Shell 会话附件",
-    description = "由 Emacs 核对已提交会话的附件引用，services 读取对应文件并返回文件名、MIME 类型和 Base64 数据。"
+    description = "由 Emacs 核对已提交会话的附件引用，services 返回文件原始字节，文件名与 MIME 类型经 X-Loki-Filename 和 Content-Type 响应头携带。"
 )]
 async fn read_attachment(
     State(emacs): State<Arc<EmacsService>>,
-    session_id: Result<Path<String>, PathRejection>,
-    query: Result<Query<AttachmentQuery>, QueryRejection>,
+    params: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Response, Response> {
-    let attachment = conversation_attachment(&emacs, session_id, query, "附件来源无效。")
+    let Path((session_id, source)) = params.map_err(|_| conversation_path_error())?;
+    let attachment = conversation_attachment(&emacs, session_id, &source)
         .await?
         .ok_or_else(|| {
             error_response(
@@ -1836,73 +1780,39 @@ async fn read_attachment(
                 "会话中找不到可下载的附件。",
             )
         })?;
+    // 文件名允许 UTF-8 直传；响应头以 obs-text 字节携带。
+    let name = HeaderValue::from_maybe_shared(attachment.name.into_bytes())
+        .map_err(|_| ReadError::InvalidResponse.into_response())?;
+    let mime = HeaderValue::from_str(&attachment.mime)
+        .map_err(|_| ReadError::InvalidResponse.into_response())?;
     Ok((
-        [(CACHE_CONTROL, "no-store")],
-        Json(AttachmentResponse {
-            api_version: API_VERSION,
-            attachment,
-        }),
-    )
-        .into_response())
-}
-
-#[loki_api(
-    module = "emacs",
-    mount = "Arc<EmacsService>",
-    id = "agent-shell-read-image",
-    method = "GET",
-    path = "/agent-shell/sessions/{session_id}/image",
-    access = "paired",
-    summary = "读取 Agent Shell 会话图片",
-    description = "兼容旧客户端的图片接口，返回 MIME 类型与 Base64 数据。"
-)]
-async fn read_image(
-    State(emacs): State<Arc<EmacsService>>,
-    session_id: Result<Path<String>, PathRejection>,
-    query: Result<Query<AttachmentQuery>, QueryRejection>,
-) -> Result<Response, Response> {
-    let attachment = conversation_attachment(&emacs, session_id, query, "图片来源无效。")
-        .await?
-        .filter(|attachment| attachment.mime.starts_with("image/"))
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                ErrorSource::Business,
-                "agent-shell-image-not-found",
-                "会话中找不到可读取的图片。",
-            )
-        })?;
-    Ok((
-        [(CACHE_CONTROL, "no-store")],
-        Json(ImageResponse {
-            api_version: API_VERSION,
-            mime: attachment.mime,
-            data: attachment.data,
-        }),
+        StatusCode::OK,
+        [
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::CONTENT_TYPE, mime),
+            (X_LOKI_FILENAME, name),
+        ],
+        attachment.data,
     )
         .into_response())
 }
 
 async fn conversation_attachment(
     emacs: &EmacsService,
-    session_id: Result<Path<String>, PathRejection>,
-    query: Result<Query<AttachmentQuery>, QueryRejection>,
-    invalid_source_message: &'static str,
+    session_id: String,
+    source: &str,
 ) -> Result<Option<ConversationAttachment>, Response> {
-    let session_id = conversation_session_id(session_id)?;
-    let Query(query) = query
-        .ok()
-        .filter(|Query(query)| {
-            !query.source.trim().is_empty()
-                && query.source.len() <= MAX_ATTACHMENT_SOURCE_BYTES
-                && !query.source.chars().any(char::is_control)
-        })
-        .ok_or_else(|| conversation_input_error(invalid_source_message))?;
+    if source.trim().is_empty()
+        || source.len() > MAX_ATTACHMENT_SOURCE_BYTES
+        || source.chars().any(char::is_control)
+    {
+        return Err(conversation_input_error("附件来源无效。"));
+    }
     let reply = conversation_gateway(
         emacs,
         &conversation_call(
             "loki-assistant-agent-shell-read-attachment",
-            &[("name", &session_id), ("argument", &query.source)],
+            &[("name", &session_id), ("argument", source)],
         ),
     )
     .await
@@ -1965,7 +1875,7 @@ async fn read_attachment_file(
     Ok(Some(ConversationAttachment {
         name: attachment.name,
         mime,
-        data: STANDARD.encode(bytes),
+        data: bytes,
     }))
 }
 
@@ -1988,17 +1898,6 @@ fn valid_attachment_mime(mime: &str) -> bool {
                 })
         })
     })
-}
-
-fn attachment_bytes(name: &str, mime: &str, data: &str) -> Option<Vec<u8>> {
-    if !valid_attachment_name(name)
-        || !valid_attachment_mime(mime)
-        || data.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4
-    {
-        return None;
-    }
-    let bytes = STANDARD.decode(data).ok()?;
-    valid_attachment_content(mime, &bytes).then_some(bytes)
 }
 
 fn valid_attachment_content(mime: &str, bytes: &[u8]) -> bool {

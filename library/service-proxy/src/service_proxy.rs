@@ -789,6 +789,38 @@ impl ServiceProxy {
             .map_err(|_| ResponsError::from(NetworkReason::ReceiveFailed))?
     }
 
+    /// 原始字节透传请求：不做 JSON 解码，返回真实状态、响应头与正文。
+    pub(crate) async fn request_raw(
+        &self,
+        generation: u64,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
+    ) -> Result<ServiceResponse<Vec<u8>>, ResponsError> {
+        self.request_raw_with(generation, request, RequestConnection::Dial)
+            .await
+    }
+
+    pub(crate) async fn request_raw_with(
+        &self,
+        generation: u64,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
+        connection_policy: RequestConnection,
+    ) -> Result<ServiceResponse<Vec<u8>>, ResponsError> {
+        let (sender, receiver) = oneshot::channel();
+        let handle = self.network.request_raw_for(
+            Some(generation),
+            request,
+            RequestOptions::default(),
+            connection_policy,
+            move |result| {
+                let _ = sender.send(result);
+            },
+        );
+        let _request = CancelOnDrop(handle);
+        receiver
+            .await
+            .map_err(|_| ResponsError::from(NetworkReason::ReceiveFailed))?
+    }
+
     pub fn request_sse<T: SseEventType + Send + 'static>(
         &self,
         generation: u64,
@@ -1058,7 +1090,7 @@ mod tests {
     #[test]
     fn absent_sse_metadata_is_compatible_with_older_services() {
         let metadata: ApiMetadata = serde_json::from_value(json!({
-            "id": "start-sync", "method": "POST", "path": "/mail/sync"
+            "id": "start-sync", "method": "POST", "path": "/mail/sync-runs"
         }))
         .unwrap();
         assert!(!metadata.supports_sse);
