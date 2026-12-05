@@ -14,6 +14,8 @@ const AAD = new Uint8Array([108, 111, 107, 105, 45, 112, 97, 115, 115, 119, 111,
 
 /** 重录指纹等导致 HUKS 密钥永久失效；界面据此删除 key.enc 并引导联网重新取钥 */
 export const KEY_PERMANENTLY_INVALIDATED = 12000007
+/** 密钥不存在；部分版本以此抛错代替 isKeyItemExist 返回 false */
+const HUKS_NOT_EXIST = 12000011
 
 /** 指纹门禁永久失效异常；arkts-limited-throw 只允许抛 Error 实例，故以子类传递语义 */
 export class PasswordKeyInvalidated extends Error {
@@ -32,6 +34,18 @@ function param(tag: huks.HuksTag, value: number | Uint8Array | boolean): huks.Hu
   return { tag, value }
 }
 
+/** 门禁密钥是否存在；部分版本密钥不存在时 isKeyItemExist 抛 12000011 而非返回 false */
+async function keyExists(): Promise<boolean> {
+  try {
+    return await huks.isKeyItemExist(KEY_ALIAS, { properties: [] })
+  } catch (error) {
+    if ((error as BusinessError).code === HUKS_NOT_EXIST) {
+      return false
+    }
+    throw error as Error
+  }
+}
+
 function baseProperties(): huks.HuksParam[] {
   return [
     param(huks.HuksTag.HUKS_TAG_ALGORITHM, huks.HuksKeyAlg.HUKS_ALG_AES),
@@ -43,16 +57,17 @@ function baseProperties(): huks.HuksParam[] {
 
 /** GPG 私钥 blob 的 HUKS 指纹门禁包裹：key.enc 只能在指纹认证 token 下解包 */
 export class PasswordKeyStore {
+  private readonly directory: string
   private readonly filePath: string
 
   constructor(directory: string) {
+    this.directory = directory
     this.filePath = directory + '/key.enc'
   }
 
   /** HUKS 密钥与 key.enc 是否齐备；缺一即视为未包裹 */
   async wrapped(): Promise<boolean> {
-    const exists = await huks.isKeyItemExist(KEY_ALIAS, { properties: [] })
-    if (!exists) {
+    if (!await keyExists()) {
       return false
     }
     return fileIo.accessSync(this.filePath)
@@ -60,7 +75,7 @@ export class PasswordKeyStore {
 
   /** 生成门禁密钥（首次）并用其加密 blob 落盘；token 来自本次指纹认证 */
   async wrap(blob: KeyBlob, token: Uint8Array): Promise<void> {
-    if (!await huks.isKeyItemExist(KEY_ALIAS, { properties: [] })) {
+    if (!await keyExists()) {
       try {
         await huks.generateKeyItem(KEY_ALIAS, {
           properties: baseProperties().concat([
@@ -68,7 +83,15 @@ export class PasswordKeyStore {
               huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT | huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT),
             // 门禁：每次使用密钥都要求指纹认证 token
             param(huks.HuksTag.HUKS_TAG_NO_AUTH_REQUIRED, false),
-            param(huks.HuksTag.HUKS_TAG_USER_AUTH_TYPE, huks.HuksUserAuthType.HUKS_USER_AUTH_TYPE_FINGERPRINT)
+            param(huks.HuksTag.HUKS_TAG_USER_AUTH_TYPE, huks.HuksUserAuthType.HUKS_USER_AUTH_TYPE_FINGERPRINT),
+            // 设 USER_AUTH_TYPE 时必须同时设 access type 与 challenge type，
+            // 否则 generateKeyItem 逐个报 401；access type 选重录指纹即失效，
+            // 对应界面已有的 12000007 引导重新取钥流程；challenge type 选 NONE，
+            // 与现有「先 userAuth 取 token 再进 HUKS 会话」的流程兼容
+            param(huks.HuksTag.HUKS_TAG_KEY_AUTH_ACCESS_TYPE,
+              huks.HuksAuthAccessType.HUKS_AUTH_ACCESS_INVALID_NEW_BIO_ENROLL),
+            param(huks.HuksTag.HUKS_TAG_CHALLENGE_TYPE,
+              huks.HuksChallengeType.HUKS_CHALLENGE_TYPE_NONE)
           ])
         })
       } catch (error) {
@@ -83,6 +106,11 @@ export class PasswordKeyStore {
     const payload = new Uint8Array(NONCE_LEN + body.length)
     payload.set(nonce, 0)
     payload.set(body, NONCE_LEN)
+    // openSync 的 CREATE 只建文件不建父目录；该目录由 Rust 侧首次同步创建，
+    // 未同步过就取钥保存时目录不存在，须先补建
+    if (!fileIo.accessSync(this.directory)) {
+      fileIo.mkdirSync(this.directory, true)
+    }
     // openSync 无权限参数，key.enc 依赖应用沙箱的默认文件权限保护
     const file = fileIo.openSync(this.filePath,
       fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
@@ -130,7 +158,7 @@ export class PasswordKeyStore {
     if (fileIo.accessSync(this.filePath)) {
       fileIo.unlinkSync(this.filePath)
     }
-    if (await huks.isKeyItemExist(KEY_ALIAS, { properties: [] })) {
+    if (await keyExists()) {
       await huks.deleteKeyItem(KEY_ALIAS, { properties: [] })
     }
   }
