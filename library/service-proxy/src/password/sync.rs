@@ -8,29 +8,29 @@ use crate::{
 };
 
 use super::{
-    client::{self, ManifestFileWire},
+    client::{self, SyncFileWire},
     store::{FileMeta, LocalManifest, PendingItem, Store, SyncReport},
 };
 
-/// 服务端 409 冲突的错误码，与 services 契约一致。
+/// 服务端 412 前置条件失败的错误码，与 services 契约一致。
 const CONFLICT_CODE: &str = "password-sync-conflict";
 
-/// 执行一次增量同步：拉清单 → 下载变更 → 清理服务端已删除的文件 → 推送本机新建条目。
+/// 执行一次增量同步：拉清单 → 下载变更 → 清理服务端已删除的文件 → 推送本机新建/编辑条目。
 pub(crate) async fn run(
     proxy: &ServiceProxy,
     endpoint: &str,
     store: &Store,
 ) -> Result<SyncReport, ResponsError> {
-    let remote = client::fetch_manifest(proxy, endpoint).await?;
+    let remote = client::fetch_files(proxy, endpoint).await?;
     let local = store.load_manifest();
     let mut pending = store.load_pending();
     let pending_files: BTreeSet<String> = pending.iter().map(|item| item.file.clone()).collect();
 
     let mirror = store.list_mirror();
     let mut downloaded = 0u32;
-    for file in diff_downloads(&remote.files, &local, store) {
-        let (bytes, sha256) = client::fetch_file(proxy, endpoint, &file.path).await?;
-        if sha256 != file.sha256 || sha256_hex(&bytes) != file.sha256 {
+    for file in diff_downloads(&remote.files, &local, store, &pending_files) {
+        let (bytes, etag) = client::fetch_file(proxy, endpoint, &file.path).await?;
+        if etag != file.etag || sha256_hex(&bytes) != file.etag {
             return Err(NetworkReason::InvalidResponse.into());
         }
         if bytes.len() as u64 != file.size {
@@ -50,7 +50,7 @@ pub(crate) async fn run(
         deleted += 1;
     }
 
-    // 推送本机新建条目；网络类失败中止本轮但保留已成功项，409 标记冲突继续其余条目。
+    // 推送本机新建/编辑条目；网络类失败中止本轮但保留已成功项，412 标记冲突继续其余条目。
     let mut uploaded = 0u32;
     let mut remaining: Vec<PendingItem> = Vec::new();
     let mut aborted: Option<ResponsError> = None;
@@ -66,8 +66,16 @@ pub(crate) async fn run(
                 continue;
             }
         };
-        match client::upload_file(proxy, endpoint, &item.file, &bytes, true, None).await {
-            Ok(ack) if ack.sha256 == sha256_hex(&bytes) => uploaded += 1,
+        match client::upload_file(
+            proxy,
+            endpoint,
+            &item.file,
+            &bytes,
+            item.base_etag.as_deref(),
+        )
+        .await
+        {
+            Ok(etag) if etag == sha256_hex(&bytes) => uploaded += 1,
             Ok(_) => return Err(NetworkReason::InvalidResponse.into()),
             Err(error) if is_conflict(&error) => {
                 remaining.push(PendingItem {
@@ -102,7 +110,7 @@ pub(crate) async fn run(
                 (
                     file.path,
                     FileMeta {
-                        sha256: file.sha256,
+                        sha256: file.etag,
                         size: file.size,
                     },
                 )
@@ -127,20 +135,23 @@ pub(crate) async fn run(
 }
 
 fn is_conflict(error: &ResponsError) -> bool {
-    matches!(error, ResponsError::Services(failure) if failure.status == 409 && failure.code == CONFLICT_CODE)
+    matches!(error, ResponsError::Services(failure) if failure.status == 412 && failure.code == CONFLICT_CODE)
 }
 
-/// 需要下载的条目：本地清单无记录、sha 变化，或镜像文件缺失。
+/// 需要下载的条目：本地清单无记录、etag 变化，或镜像文件缺失；
+/// 待上传队列中的文件以本机版本为准，跳过下载避免覆盖未推送的新建/编辑内容。
 fn diff_downloads<'a>(
-    remote: &'a [ManifestFileWire],
+    remote: &'a [SyncFileWire],
     local: &LocalManifest,
     store: &Store,
-) -> Vec<&'a ManifestFileWire> {
+    pending_files: &BTreeSet<String>,
+) -> Vec<&'a SyncFileWire> {
     remote
         .iter()
+        .filter(|file| !pending_files.contains(&file.path))
         .filter(|file| match local.files.get(&file.path) {
             Some(meta) => {
-                meta.sha256 != file.sha256
+                meta.sha256 != file.etag
                     || store
                         .mirror_path(&file.path)
                         .is_none_or(|path| !path.is_file())
@@ -152,7 +163,7 @@ fn diff_downloads<'a>(
 
 /// 需要删除的本地文件：服务端清单已不含，且不是待上传的本机新建条目。
 fn diff_deletions(
-    remote: &[ManifestFileWire],
+    remote: &[SyncFileWire],
     mirror: &[String],
     pending_files: &BTreeSet<String>,
 ) -> Vec<String> {
@@ -183,10 +194,10 @@ pub(super) fn local_error(message: String) -> ResponsError {
 mod tests {
     use super::*;
 
-    fn wire(path: &str, sha: &str) -> ManifestFileWire {
-        ManifestFileWire {
+    fn wire(path: &str, sha: &str) -> SyncFileWire {
+        SyncFileWire {
             path: path.into(),
-            sha256: sha.into(),
+            etag: sha.into(),
             size: 1,
         }
     }
@@ -238,8 +249,11 @@ mod tests {
             wire("missing.gpg", "b"),
             wire("changed.gpg", "new"),
             wire("brand-new.gpg", "c"),
+            wire("edited-here.gpg", "remote-new"),
         ];
-        let downloads = diff_downloads(&remote, &local, &store);
+        // edited-here.gpg 在待上传队列中：即便远端 etag 变化也跳过下载，保留本机编辑
+        let pending: BTreeSet<String> = ["edited-here.gpg".to_owned()].into();
+        let downloads = diff_downloads(&remote, &local, &store, &pending);
         let paths: Vec<&str> = downloads.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(paths, vec!["missing.gpg", "changed.gpg", "brand-new.gpg"]);
     }

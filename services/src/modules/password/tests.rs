@@ -638,15 +638,16 @@ async fn registers_discovery_and_routes_without_password_configuration() {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         let apis = body["apis"].as_array().unwrap();
-        assert_eq!(apis.len(), 6);
-        // 两条本机只读查询保持 local；四条同步/导出接口对已绑定设备开放。
+        assert_eq!(apis.len(), 7);
+        // 两条本机只读查询保持 local；同步集合、GET/HEAD 下载、上传与导出
+        // 共五条对已绑定设备开放。
         assert_eq!(
             apis.iter().filter(|api| api["access"] == "local").count(),
             2
         );
         assert_eq!(
             apis.iter().filter(|api| api["access"] == "paired").count(),
-            4
+            5
         );
         let entry = body["apis"]
             .as_array()
@@ -665,8 +666,6 @@ async fn registers_discovery_and_routes_without_password_configuration() {
 
 #[tokio::test]
 async fn syncs_ciphertext_with_conditional_writes_and_rejects_internal_prefixes() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-
     let fixture = Fixture::new();
     fixture.entry("example.com/alice.gpg");
     fixture.entry("loki-assistant/network/identity.gpg");
@@ -676,24 +675,24 @@ async fn syncs_ciphertext_with_conditional_writes_and_rejects_internal_prefixes(
     let runner = Arc::new(FakeRunner::default());
     let service = configured(&fixture, Arc::clone(&runner));
 
-    // 清单包含普通条目与收件人文件，排除内部前缀（含大小写变体）和隐藏目录。
-    let manifest = service.sync_manifest().await.unwrap();
-    assert_eq!(manifest.recipients, ["recipient@example.org"]);
-    assert!(manifest.generated_at > 0);
-    let paths: Vec<&str> = manifest
+    // 集合包含普通条目与收件人文件，排除内部前缀（含大小写变体）和隐藏目录。
+    let collection = service.sync_files().await.unwrap();
+    assert_eq!(collection.recipients, ["recipient@example.org"]);
+    assert!(collection.generated_at > 0);
+    let paths: Vec<&str> = collection
         .files
         .iter()
         .map(|file| file.path.as_str())
         .collect();
     assert_eq!(paths, [".gpg-id", "example.com/alice.gpg"]);
     let data = std::fs::read(fixture.0.join("example.com/alice.gpg")).unwrap();
-    assert_eq!(manifest.files[1].size, data.len() as u64);
-    assert_eq!(manifest.files[1].sha256.len(), 64);
+    assert_eq!(collection.files[1].size, data.len() as u64);
+    assert_eq!(collection.files[1].sha256.len(), 64);
 
-    // 下载返回 base64 密文与摘要；内部前缀按不存在处理。
+    // 下载返回原始密文字节与摘要；内部前缀按不存在处理。
     let file = service.sync_read("example.com/alice.gpg").await.unwrap();
-    assert_eq!(STANDARD.decode(&file.data_base64).unwrap(), data);
-    assert_eq!(file.sha256, manifest.files[1].sha256);
+    assert_eq!(file.data, data);
+    assert_eq!(file.sha256, collection.files[1].sha256);
     for internal in [
         "loki-assistant/network/identity.gpg",
         "loki-assistant/WEBDAV/directories/notes.gpg",
@@ -713,7 +712,6 @@ async fn syncs_ciphertext_with_conditional_writes_and_rejects_internal_prefixes(
         .await
         .unwrap();
     assert!(created.created);
-    assert_eq!(created.size, 10);
     assert_eq!(
         std::fs::read(fixture.0.join("mobile/new.gpg")).unwrap(),
         b"cipher-new"
@@ -773,6 +771,7 @@ async fn syncs_ciphertext_with_conditional_writes_and_rejects_internal_prefixes(
             .await,
         Err(PasswordError::InvalidRequest)
     ));
+    // 超过单条业务上限返回专用错误，路由层映射为 413。
     assert!(matches!(
         service
             .sync_write(
@@ -782,15 +781,41 @@ async fn syncs_ciphertext_with_conditional_writes_and_rejects_internal_prefixes(
                 None
             )
             .await,
-        Err(PasswordError::InvalidRequest)
+        Err(PasswordError::EntryTooLarge)
     ));
     assert!(runner.calls.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn serves_sync_and_key_export_routes_with_conflict_and_not_found_codes() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+/// 完整响应视图：状态、头部与原始响应体字节。
+async fn raw_response(response: axum::response::Response) -> (StatusCode, Value, Vec<u8>) {
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let status = response.status();
+    let headers = serde_json::to_value(
+        response
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap().to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )
+    .unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, body)
+}
 
+/// 原始密文字节的 sha256 hex（小写 64 位）。
+fn hex_sha256(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn serves_sync_and_key_export_routes_with_precondition_and_not_found_codes() {
     let fixture = Fixture::new();
     std::fs::write(fixture.0.join(".gpg-id"), "recipient@example.org\n").unwrap();
     let runner = Arc::new(FakeRunner::default());
@@ -798,105 +823,246 @@ async fn serves_sync_and_key_export_routes_with_conflict_and_not_found_codes() {
     let service = configured(&fixture, Arc::clone(&runner));
     let app = routes::router(service);
 
-    let upload = |body: Value| {
-        app.clone().oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/password/sync/files/mobile/new.gpg")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
+    let upload = |headers: Vec<(&str, &str)>, body: Vec<u8>| {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri("/password/sync/files/mobile/new.gpg");
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        app.clone().oneshot(builder.body(Body::from(body)).unwrap())
     };
-    let body = |response: axum::response::Response| async {
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        let status = response.status();
-        let value: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        (status, value)
+    let error_body = |response: axum::response::Response| async {
+        let (status, _, body) = raw_response(response).await;
+        (status, serde_json::from_slice::<Value>(&body).unwrap())
     };
 
-    let (status, created) = body(
-        upload(json!({"data_base64":STANDARD.encode(b"cipher"),"if_none_match":true}))
+    // If-None-Match: * 新建成功：200 + 带引号强 ETag 响应头，响应体为空。
+    let (status, headers, body) = raw_response(
+        upload(vec![("if-none-match", "*")], b"cipher".to_vec())
             .await
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(created["action"], "create");
-    assert_eq!(created["file"], "mobile/new.gpg");
-    assert_eq!(created["size"], 6);
+    let created_etag = format!("\"{}\"", hex_sha256(b"cipher"));
+    assert_eq!(headers["etag"], created_etag);
+    assert!(body.is_empty());
 
-    let (status, conflict) = body(
-        upload(json!({"data_base64":STANDARD.encode(b"cipher"),"if_none_match":true}))
+    // 目标已存在时重复新建：412 password-sync-conflict（决策4：RFC 9110 语义）。
+    let (status, conflict) = error_body(
+        upload(vec![("if-none-match", "*")], b"cipher".to_vec())
             .await
             .unwrap(),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(conflict["status"], 412);
     assert_eq!(conflict["error"]["code"], "password-sync-conflict");
     assert_eq!(conflict["error"]["source"], "business");
 
-    let (status, updated) = body(
-        upload(json!({"data_base64":STANDARD.encode(b"cipher-v2"),"if_match":created["sha256"]}))
+    // If-Match 摘要不符：同样 412。
+    let (status, stale) = error_body(
+        upload(
+            vec![("if-match", &format!("\"{}\"", "0".repeat(64)))],
+            b"cipher-v2".to_vec(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(stale["error"]["code"], "password-sync-conflict");
+
+    // If-Match 命中当前摘要：覆盖成功并返回新 ETag。
+    let (status, headers, body) = raw_response(
+        upload(vec![("if-match", &created_etag)], b"cipher-v2".to_vec())
             .await
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["action"], "update");
+    let updated_etag = format!("\"{}\"", hex_sha256(b"cipher-v2"));
+    assert_eq!(headers["etag"], updated_etag);
+    assert!(body.is_empty());
+    assert_eq!(
+        std::fs::read(fixture.0.join("mobile/new.gpg")).unwrap(),
+        b"cipher-v2"
+    );
 
-    // base64 非法与缺少条件都在进入密码库前拒绝。
-    for invalid in [
-        json!({"data_base64":"不是 base64!","if_none_match":true}),
-        json!({"data_base64":STANDARD.encode(b"x")}),
+    // 缺失条件、双条件并存、If-None-Match 非 *、If-Match 未加引号或摘要非法：
+    // 全部在进入密码库前按 400 invalid-request 拒绝。
+    for headers in [
+        vec![],
+        vec![("if-none-match", "*"), ("if-match", created_etag.as_str())],
+        vec![("if-none-match", created_etag.as_str())],
+        vec![("if-match", hex_sha256(b"cipher-v2").as_str())],
+        vec![("if-match", "\"不是摘要\"")],
     ] {
-        let (status, error) = body(upload(invalid).await.unwrap()).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let label = format!("{headers:?}");
+        let (status, error) = error_body(upload(headers, b"x".to_vec()).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
         assert_eq!(error["error"]["code"], "invalid-request");
     }
 
+    // 超过 64 KiB 单条业务上限：413 password-entry-too-large。
+    let (status, error) = error_body(
+        upload(
+            vec![("if-match", &updated_etag)],
+            vec![0; SYNC_UPLOAD_LIMIT + 1],
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error["status"], 413);
+    assert_eq!(error["error"]["code"], "password-entry-too-large");
+    assert_eq!(error["error"]["source"], "business");
+
+    // 私钥导出改为 GET /password/key，口令走 X-Loki-Passphrase 请求头。
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("POST")
-                .uri("/password/key/export")
-                .header("content-type", "application/json")
-                .body(Body::from("{\"passphrase\":\"秘密口令\"}"))
+                .method("GET")
+                .uri("/password/key")
+                .header("x-loki-passphrase", "秘密口令")
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let (status, error) = body(response).await;
+    let (status, error) = error_body(response).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error["error"]["code"], "password-key-not-found");
     // 错误回显不包含口令。
     assert!(!error.to_string().contains("秘密口令"));
 
-    let (status, manifest) = request(app.clone(), "GET", "/password/sync/manifest").await;
+    // 集合枚举：generated_at、recipients 与 files[{path,etag,size}]，无 api_version。
+    let (status, collection) = request(app.clone(), "GET", "/password/sync/files").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(manifest["recipients"], json!(["recipient@example.org"]));
+    assert!(collection.get("api_version").is_none());
+    assert!(collection["generated_at"].as_u64().unwrap() > 0);
+    assert_eq!(collection["recipients"], json!(["recipient@example.org"]));
+    let files = collection["files"].as_array().unwrap();
     assert_eq!(
-        manifest["files"]
-            .as_array()
-            .unwrap()
+        files
             .iter()
             .map(|file| file["path"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [".gpg-id", "mobile/new.gpg"]
     );
+    assert_eq!(files[1]["etag"], hex_sha256(b"cipher-v2"));
+    assert_eq!(files[1]["size"], 9);
+    assert!(files[1].get("sha256").is_none());
 
-    let (status, file) = request(app, "GET", "/password/sync/files/mobile/new.gpg").await;
+    // 下载：200 原始密文字节 + 强 ETag + octet-stream，无 JSON 壳。
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/password/sync/files/mobile/new.gpg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = raw_response(response).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"cipher-v2");
+    assert_eq!(headers["etag"], updated_etag);
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(headers["content-length"], "9");
+
+    // HEAD：相同响应头、空响应体。
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/password/sync/files/mobile/new.gpg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = raw_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(headers["etag"], updated_etag);
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(headers["content-length"], "9");
+}
+
+/// 决策7：锁定 axum 路由匹配优先级——精确段 `files` 命中集合接口，
+/// 更深的 `files/{*file}` 命中通配单文件接口；HEAD 同样遵循该优先级。
+#[tokio::test]
+async fn sync_files_collection_route_takes_priority_over_the_file_wildcard() {
+    let fixture = Fixture::new();
+    fixture.entry("example.com/alice.gpg");
+    std::fs::write(fixture.0.join(".gpg-id"), "recipient@example.org\n").unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let service = configured(&fixture, Arc::clone(&runner));
+    let app = routes::router(service);
+
+    // GET /password/sync/files 命中集合接口：JSON 集合而非通配接口的错误。
+    let (status, collection) = request(app.clone(), "GET", "/password/sync/files").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(collection["recipients"], json!(["recipient@example.org"]));
+
+    // HEAD /password/sync/files 回退到集合 GET 并剥除响应体：仍是 JSON 资源。
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/password/sync/files")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = raw_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/json");
+    assert!(body.is_empty());
+
+    // GET /password/sync/files/{*file} 命中通配接口：原始密文字节。
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/password/sync/files/example.com/alice.gpg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = raw_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/octet-stream");
     assert_eq!(
-        STANDARD
-            .decode(file["data_base64"].as_str().unwrap())
-            .unwrap(),
-        b"cipher-v2"
+        headers["etag"],
+        format!("\"{}\"", hex_sha256("测试替身，不是真实密码".as_bytes()))
     );
-    assert_eq!(file["sha256"], updated["sha256"]);
+    assert_eq!(body, "测试替身，不是真实密码".as_bytes());
+
+    // 通配段的 HEAD 命中显式 HEAD handler：octet-stream 头、空响应体。
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/password/sync/files/example.com/alice.gpg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = raw_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert!(body.is_empty());
+    assert!(runner.calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1097,17 +1263,17 @@ async fn key_export_route_reports_exporting_conflict_then_serves_the_cache() {
     runner.output(Some(0), EXPORT_LISTING);
     runner.output(Some(0), EXPORT_ARMOR);
     let app = routes::router(service);
-    let post = || {
+    let get = || {
         Request::builder()
-            .method("POST")
-            .uri("/password/key/export")
-            .header("content-type", "application/json")
-            .body(Body::from("{\"passphrase\":\"秘密口令\"}"))
+            .method("GET")
+            .uri("/password/key")
+            .header("x-loki-passphrase", "秘密口令")
+            .body(Body::empty())
             .unwrap()
     };
 
     // 后台任务未决：1 秒后返回 409 password-key-exporting。
-    let response = app.clone().oneshot(post()).await.unwrap();
+    let response = app.clone().oneshot(get()).await.unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
@@ -1117,12 +1283,17 @@ async fn key_export_route_reports_exporting_conflict_then_serves_the_cache() {
     // 错误回显不包含口令。
     assert!(!body.to_string().contains("秘密口令"));
 
-    // 后台任务完成后的重试直接命中缓存。
+    // 后台任务完成后的重试直接命中缓存；响应无 api_version。
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let response = app.oneshot(post()).await.unwrap();
+    let response = app.oneshot(get()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(body.get("api_version").is_none());
+    assert_eq!(
+        body["keys"][0]["fingerprint"],
+        "0123456789ABCDEF0123456789ABCDEF01234567"
+    );
     assert!(
         body["keys"][0]["armor"]
             .as_str()
@@ -1139,19 +1310,20 @@ async fn new_task_and_cache_hit_key_export_requests_notify_the_user_with_device_
     runner.output(Some(0), EXPORT_LISTING);
     runner.output(Some(0), EXPORT_ARMOR);
     let app = routes::router(service);
-    let post = |body: &str| {
-        Request::builder()
-            .method("POST")
-            .uri("/password/key/export")
-            .header("content-type", "application/json")
-            .header("x-loki-device", "phone-endpoint-id")
-            .body(Body::from(body.to_owned()))
-            .unwrap()
+    let get = |passphrase: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/password/key")
+            .header("x-loki-device", "phone-endpoint-id");
+        if let Some(passphrase) = passphrase {
+            builder = builder.header("x-loki-passphrase", passphrase);
+        }
+        builder.body(Body::empty()).unwrap()
     };
 
-    // 首次请求发起新后台任务并在 1 秒内成功；第二次命中缓存。
-    for body in ["{\"passphrase\":\"秘密口令\"}", "{}"] {
-        let response = app.clone().oneshot(post(body)).await.unwrap();
+    // 首次请求携带口令头发起新后台任务并在 1 秒内成功；第二次不带头命中缓存。
+    for passphrase in [Some("秘密口令"), None] {
+        let response = app.clone().oneshot(get(passphrase)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 

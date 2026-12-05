@@ -22,70 +22,26 @@ pub struct EntryResponse {
     pub contents: String,
 }
 
-/// manifest 中的单个密文文件描述。
+/// 同步集合中的单个密文文件描述；`etag` 为 64 位小写 sha256 hex 裸值，
+/// 客户端构造条件头时自行加双引号。
 #[derive(Serialize)]
 pub struct SyncFileMetadata {
     pub path: String,
-    pub sha256: String,
+    pub etag: String,
     pub size: u64,
 }
 
+/// `GET /password/sync/files` 集合响应；RESTful 化后不再携带 api_version。
 #[derive(Serialize)]
-pub struct SyncManifestResponse {
-    pub api_version: String,
+pub struct SyncFilesResponse {
     pub generated_at: u64,
     pub recipients: Vec<String>,
     pub files: Vec<SyncFileMetadata>,
 }
 
-#[derive(Serialize)]
-pub struct SyncFileResponse {
-    pub api_version: String,
-    pub file: String,
-    pub sha256: String,
-    pub size: u64,
-    pub data_base64: String,
-}
-
-/// 条件上传请求；wire 信封已携带 api_version，请求体不重复。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SyncUploadRequest {
-    pub data_base64: String,
-    #[serde(default)]
-    pub if_none_match: bool,
-    #[serde(default)]
-    pub if_match: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct SyncUploadResponse {
-    pub api_version: String,
-    pub file: String,
-    pub sha256: String,
-    pub size: u64,
-    pub action: SyncAction,
-}
-
-/// 写入动作：新建或覆盖更新。
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SyncAction {
-    Create,
-    Update,
-}
-
-/// 私钥导出请求；passphrase 绝不进入日志与错误信息。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyExportRequest {
-    #[serde(default)]
-    pub passphrase: Option<String>,
-}
-
+/// `GET /password/key` 响应；RESTful 化后不再携带 api_version。
 #[derive(Serialize)]
 pub struct KeyExportResponse {
-    pub api_version: String,
     pub keys: Vec<ExportedKey>,
 }
 

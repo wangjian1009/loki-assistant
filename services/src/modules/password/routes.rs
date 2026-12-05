@@ -2,15 +2,18 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::{
         Path, Query, State,
-        rejection::{JsonRejection, PathRejection, QueryRejection},
+        rejection::{BytesRejection, PathRejection, QueryRejection},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header::CACHE_CONTROL},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH},
+    },
     middleware,
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use loki_services_macros::loki_api;
 use zeroize::Zeroizing;
 
@@ -21,12 +24,14 @@ use crate::{
 
 use super::{
     protocol::{
-        API_VERSION, EntriesResponse, EntryResponse, ExportedKey, KeyExportRequest,
-        KeyExportResponse, ListRequest, SyncAction, SyncFileMetadata, SyncFileResponse,
-        SyncManifestResponse, SyncUploadRequest, SyncUploadResponse,
+        API_VERSION, EntriesResponse, EntryResponse, ExportedKey, KeyExportResponse, ListRequest,
+        SyncFileMetadata, SyncFilesResponse,
     },
     service::{PasswordError, PasswordService},
 };
+
+/// 可选口令请求头；值绝不进入日志、审计、错误信息与通知。
+const PASSPHRASE_HEADER: HeaderName = HeaderName::from_static("x-loki-passphrase");
 
 pub(super) fn router(service: Arc<PasswordService>) -> Router {
     crate::http::mount_routes(Router::new(), "password")
@@ -100,27 +105,26 @@ async fn entry(
 #[loki_api(
     module = "password",
     mount = "Arc<PasswordService>",
-    id = "sync-manifest",
+    id = "sync-files",
     method = "GET",
-    path = "/password/sync/manifest",
+    path = "/password/sync/files",
     access = "paired",
-    summary = "获取密码密文同步清单",
-    description = "协议版本 1：返回全部可同步密文文件的相对路径、sha256 与大小，附带生效 GPG 收件人和生成时间；隐藏路径与内部凭据不下发，.gpg-id 与 .gpg-id.sig 随清单同步。"
+    summary = "获取密码密文同步集合",
+    description = "返回全部可同步密文文件集合：generated_at 为 Unix 秒，recipients 为生效 GPG 收件人，files 每项含相对路径 path、etag（64 位小写 sha256 hex 裸值）与字节数 size。隐藏路径与内部凭据不下发，.gpg-id 与 .gpg-id.sig 随集合同步。"
 )]
-async fn sync_manifest(
+async fn sync_files(
     State(service): State<Arc<PasswordService>>,
-) -> Result<Json<SyncManifestResponse>, Response> {
-    let manifest = service.sync_manifest().await.map_err(error_response)?;
-    Ok(Json(SyncManifestResponse {
-        api_version: API_VERSION.to_owned(),
-        generated_at: manifest.generated_at,
-        recipients: manifest.recipients,
-        files: manifest
+) -> Result<Json<SyncFilesResponse>, Response> {
+    let files = service.sync_files().await.map_err(error_response)?;
+    Ok(Json(SyncFilesResponse {
+        generated_at: files.generated_at,
+        recipients: files.recipients,
+        files: files
             .files
             .into_iter()
             .map(|entry| SyncFileMetadata {
                 path: entry.path,
-                sha256: entry.sha256,
+                etag: entry.sha256,
                 size: entry.size,
             })
             .collect(),
@@ -135,21 +139,57 @@ async fn sync_manifest(
     path = "/password/sync/files/{*file}",
     access = "paired",
     summary = "下载单个密码密文文件",
-    description = "协议版本 1：file 为密码库内相对 .gpg 路径，返回 base64 密文与 sha256，不解密；内部凭据条目按不存在处理。"
+    description = "file 为密码库内相对 .gpg 路径，200 返回原始密文字节；响应头 ETag 为带双引号的强 ETag（64 位小写 sha256 hex），Content-Type 为 application/octet-stream，不解密；内部凭据条目按不存在处理。"
 )]
 async fn sync_read(
     State(service): State<Arc<PasswordService>>,
     file: Result<Path<String>, PathRejection>,
-) -> Result<Json<SyncFileResponse>, Response> {
+) -> Result<Response, Response> {
     let Path(file) = file.map_err(|_| error_response(PasswordError::InvalidPath))?;
-    let contents = service.sync_read(&file).await.map_err(error_response)?;
-    Ok(Json(SyncFileResponse {
-        api_version: API_VERSION.to_owned(),
-        file,
-        sha256: contents.sha256,
-        size: contents.size,
-        data_base64: contents.data_base64,
-    }))
+    sync_read_response(service, &file, true).await
+}
+
+#[loki_api(
+    module = "password",
+    mount = "Arc<PasswordService>",
+    id = "sync-read-head",
+    method = "HEAD",
+    path = "/password/sync/files/{*file}",
+    access = "paired",
+    summary = "探测单个密码密文文件",
+    description = "与 GET 相同的路径与响应头（ETag、Content-Type、Content-Length、Cache-Control），但不返回响应体，用于客户端探测条目存在性与最新 ETag。"
+)]
+async fn sync_read_head(
+    State(service): State<Arc<PasswordService>>,
+    file: Result<Path<String>, PathRejection>,
+) -> Result<Response, Response> {
+    let Path(file) = file.map_err(|_| error_response(PasswordError::InvalidPath))?;
+    sync_read_response(service, &file, false).await
+}
+
+/// GET/HEAD 共用：读取密文并生成原始字节响应；HEAD 返回相同响应头、空响应体。
+async fn sync_read_response(
+    service: Arc<PasswordService>,
+    file: &str,
+    include_body: bool,
+) -> Result<Response, Response> {
+    let contents = service.sync_read(file).await.map_err(error_response)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(ETAG, etag_value(&contents.sha256));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from(contents.data.len() as u64),
+    );
+    let body = if include_body {
+        Body::from(contents.data)
+    } else {
+        Body::empty()
+    };
+    Ok((StatusCode::OK, headers, body).into_response())
 }
 
 #[loki_api(
@@ -160,26 +200,35 @@ async fn sync_read(
     path = "/password/sync/files/{*file}",
     access = "paired",
     summary = "条件上传密码密文文件",
-    description = "协议版本 1：请求体携带 base64 密文；if_none_match 为 true 时仅在目标不存在时新建，if_match 携带 64 位 sha256 时按摘要覆盖，前置条件不满足返回 409 password-sync-conflict。服务端不解密、不修改密文，写入按路径排队并原子落盘，成功写入记入审计日志。"
+    description = "请求体为原始密文字节，条件经真实请求头表达：If-None-Match: * 仅在目标不存在时新建，If-Match: \"<etag>\" 按带引号的 64 位 sha256 覆盖；两个条件头必须且只能提供一个，缺失或非法返回 400 invalid-request。前置条件不符返回 412 password-sync-conflict，超过 64 KiB 返回 413 password-entry-too-large。成功返回 200，响应头 ETag 给出新密文的强 ETag，响应体为空。服务端不解密、不修改密文，写入按路径排队并原子落盘，成功写入记入审计日志。"
 )]
 async fn sync_write(
     State(service): State<Arc<PasswordService>>,
     headers: HeaderMap,
     file: Result<Path<String>, PathRejection>,
-    body: Result<Json<SyncUploadRequest>, JsonRejection>,
-) -> Result<Json<SyncUploadResponse>, Response> {
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, Response> {
     let Path(file) = file.map_err(|_| error_response(PasswordError::InvalidPath))?;
-    let Json(request) = body.map_err(|_| error_response(PasswordError::InvalidRequest))?;
-    let ciphertext = STANDARD
-        .decode(request.data_base64.as_bytes())
-        .map_err(|_| error_response(PasswordError::InvalidRequest))?;
+    let body = body.map_err(|_| error_response(PasswordError::InvalidRequest))?;
+    // If-None-Match 仅接受 `*`（新建语义）；其他值一律按非法条件拒绝。
+    let if_none_match = match headers.get(IF_NONE_MATCH) {
+        Some(value) => {
+            if value.as_bytes() != b"*" {
+                return Err(error_response(PasswordError::InvalidRequest));
+            }
+            true
+        }
+        None => false,
+    };
+    // If-Match 仅接受带双引号的强 ETag；引号内的裸值交给服务层按 64 位 hex 校验。
+    let if_match = match headers.get(IF_MATCH) {
+        Some(value) => {
+            Some(quoted_etag(value).ok_or_else(|| error_response(PasswordError::InvalidRequest))?)
+        }
+        None => None,
+    };
     let outcome = service
-        .sync_write(
-            &file,
-            &ciphertext,
-            request.if_none_match,
-            request.if_match.as_deref(),
-        )
+        .sync_write(&file, &body, if_none_match, if_match.as_deref())
         .await
         .map_err(error_response)?;
     // 审计日志只记录动作、相对路径、摘要与设备，绝不包含明文或密文。
@@ -193,50 +242,42 @@ async fn sync_write(
         "action={action} file={file} sha256={} device={device}",
         outcome.sha256
     );
-    Ok(Json(SyncUploadResponse {
-        api_version: API_VERSION.to_owned(),
-        file,
-        sha256: outcome.sha256,
-        size: outcome.size,
-        action: if outcome.created {
-            SyncAction::Create
-        } else {
-            SyncAction::Update
-        },
-    }))
+    Ok((StatusCode::OK, [(ETAG, etag_value(&outcome.sha256))]).into_response())
 }
 
 #[loki_api(
     module = "password",
     mount = "Arc<PasswordService>",
-    id = "key-export",
-    method = "POST",
-    path = "/password/key/export",
+    id = "key",
+    method = "GET",
+    path = "/password/key",
     access = "paired",
     summary = "导出收件人 GPG 私钥",
-    description = "协议版本 1：导出全部生效收件人的私钥 armor 与指纹，供已绑定设备离线解密。导出由脱离请求生命周期的后台任务执行（任务超时 120 秒，覆盖电脑端 pinentry 人工输入口令），请求最多等待 1 秒：命中内存缓存（成功结果缓存 5 分钟）或任务在 1 秒内完成则正常返回，未决返回 409 password-key-exporting，客户端应在电脑端完成口令输入后重试；同一时刻只有一个后台任务，并发请求共享其结果。省略 passphrase 时依赖 gpg-agent 缓存或电脑端 pinentry 输入，携带 passphrase 时经 loopback pinentry 解锁，任务进行中时后续请求的 passphrase 不生效。属危险操作：每次请求到达与后台任务失败都会向用户发送系统通知，通知只含设备标识、时间与中文失败原因。私钥与口令不进入日志、通知和错误回显，私钥不存在或无法导出返回 404 password-key-not-found。"
+    description = "导出全部生效收件人的私钥 armor 与指纹，供已绑定设备离线解密，成功响应 keys[{fingerprint,armor}]。导出由脱离请求生命周期的后台任务执行（任务超时 120 秒，覆盖电脑端 pinentry 人工输入），请求最多等待 1 秒：命中内存缓存（成功结果缓存 5 分钟）或任务在 1 秒内完成则正常返回，未决返回 409 password-key-exporting，客户端应在电脑端完成口令输入后重试；同一时刻只有一个后台任务，并发请求共享其结果。可选请求头 X-Loki-Passphrase 携带 UTF-8 口令：省略时依赖 gpg-agent 缓存或电脑端 pinentry 输入，携带时经 loopback pinentry 解锁，任务进行中时后续请求的口令不生效；口令绝不进入日志、审计、通知和错误回显。私钥不存在或无法导出返回 404 password-key-not-found。属危险操作：命中缓存或发起新后台任务的请求到达与后台任务失败都会向用户发送系统通知，任务未决返回 409 的重复请求不通知。"
 )]
-async fn key_export(
+async fn key(
     State(service): State<Arc<PasswordService>>,
     headers: HeaderMap,
-    body: Result<Json<KeyExportRequest>, JsonRejection>,
 ) -> Result<Json<KeyExportResponse>, Response> {
-    let Json(request) = body.map_err(|_| error_response(PasswordError::InvalidRequest))?;
     // 来源设备标识：远端分发注入的绑定设备 Endpoint ID；规则与审计日志一致。
     let device = headers
         .get("x-loki-device")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("local");
-    let passphrase = request
-        .passphrase
-        .filter(|value| !value.is_empty())
-        .map(Zeroizing::new);
+    // 口令经请求头以 UTF-8 字节传递；非法 UTF-8 按请求无效拒绝，绝不回显原值。
+    let passphrase = match headers.get(PASSPHRASE_HEADER) {
+        Some(value) => {
+            let text = String::from_utf8(value.as_bytes().to_vec())
+                .map_err(|_| error_response(PasswordError::InvalidRequest))?;
+            (!text.is_empty()).then(|| Zeroizing::new(text))
+        }
+        None => None,
+    };
     let keys = service
         .acquire_keys(passphrase, device)
         .await
         .map_err(error_response)?;
     Ok(Json(KeyExportResponse {
-        api_version: API_VERSION.to_owned(),
         keys: keys
             .iter()
             .map(|key| ExportedKey {
@@ -245,6 +286,18 @@ async fn key_export(
             })
             .collect(),
     }))
+}
+
+/// 生成带双引号的强 ETag 头值；sha256 hex 必然是合法头部值。
+fn etag_value(sha256: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"{sha256}\"")).expect("sha256 hex 是合法头部值")
+}
+
+/// 解析 `"<etag>"` 形式的条件头值，返回引号内的裸摘要；格式非法返回 None。
+fn quoted_etag(value: &HeaderValue) -> Option<String> {
+    let text = value.to_str().ok()?;
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_owned())
 }
 
 fn error_response(error: PasswordError) -> Response {
@@ -257,7 +310,9 @@ fn error_response(error: PasswordError) -> Response {
         }
         PasswordError::EntryNotFound => (StatusCode::NOT_FOUND, ErrorSource::Business),
         PasswordError::InvalidPath => (StatusCode::BAD_REQUEST, ErrorSource::Business),
-        PasswordError::SyncConflict => (StatusCode::CONFLICT, ErrorSource::Business),
+        // 决策4：条件前置失败按 RFC 9110 返回 412，错误码保持不变。
+        PasswordError::SyncConflict => (StatusCode::PRECONDITION_FAILED, ErrorSource::Business),
+        PasswordError::EntryTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, ErrorSource::Business),
         PasswordError::KeyNotFound => (StatusCode::NOT_FOUND, ErrorSource::Business),
         PasswordError::ExportInProgress => (StatusCode::CONFLICT, ErrorSource::Business),
         PasswordError::Process => (StatusCode::BAD_GATEWAY, ErrorSource::Services),

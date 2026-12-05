@@ -1,62 +1,32 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
 use http::Method;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use crate::{
     error::{InvalidRequestReason, NetworkReason, ResponsError},
-    network::ServiceRequest,
+    network::{HeaderField, RequestBody, ServiceRequest, encode_path, response_etag},
     service_proxy::ServiceProxy,
 };
-
-/// 同步协议版本，响应中 api_version 不是该值时视为电脑服务不兼容。
-const API_VERSION: &str = "1";
 
 /// 上传密文大小上限，与服务端一致（pass 条目远小于该值）。
 const MAX_UPLOAD_BYTES: usize = 64 * 1024;
 
-/// URL 路径段编码集：控制字符与 RFC 3986 路径保留字符（含 `%` 本身）；
-/// `/` 用作段分隔符，逐段编码后拼接，无需加入。
-const PATH_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'%')
-    .add(b'<')
-    .add(b'>')
-    .add(b'`')
-    .add(b'#')
-    .add(b'?')
-    .add(b'{')
-    .add(b'}');
+/// 取钥口令头：仅经端到端加密通道传输，任何一侧都不得写入日志。
+const PASSPHRASE_HEADER: &str = "x-loki-passphrase";
 
-/// 服务端清单条目（wire 结构）。
+/// 服务端 files 集合条目（wire 结构）。etag 为密文 sha256 的 64 位小写 hex 裸值。
 #[derive(Deserialize)]
-pub(crate) struct ManifestFileWire {
+pub(crate) struct SyncFileWire {
     pub path: String,
-    pub sha256: String,
+    pub etag: String,
     pub size: u64,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ManifestWire {
-    pub api_version: String,
+pub(crate) struct SyncFilesWire {
     pub generated_at: u64,
     pub recipients: Vec<String>,
-    pub files: Vec<ManifestFileWire>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SyncFileWire {
-    pub api_version: String,
-    pub sha256: String,
-    pub data_base64: String,
-}
-
-/// 上传应答；服务端 409 冲突走 ResponsError::Services(code = password-sync-conflict)。
-#[derive(Deserialize)]
-pub(crate) struct UploadAckWire {
-    pub api_version: String,
-    pub sha256: String,
+    pub files: Vec<SyncFileWire>,
 }
 
 /// 导出的 GPG 私钥（wire 结构与对 ArkTS 的公开结构一致）。
@@ -69,29 +39,29 @@ pub struct ExportedKey {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct KeyExportWire {
-    pub api_version: String,
+pub(crate) struct KeyWire {
     pub keys: Vec<ExportedKey>,
 }
 
-/// 拉取整库密文清单。
-pub(crate) async fn fetch_manifest(
+/// 拉取整库密文 files 集合。
+pub(crate) async fn fetch_files(
     proxy: &ServiceProxy,
     endpoint: &str,
-) -> Result<ManifestWire, ResponsError> {
+) -> Result<SyncFilesWire, ResponsError> {
     let generation = proxy.bound_generation(endpoint)?;
-    let data: ManifestWire = proxy
-        .request(generation, ServiceRequest::get("/password/sync/manifest"))
-        .await?
-        .data;
-    check_version(&data.api_version)?;
+    let data: SyncFilesWire = request_json(
+        proxy,
+        generation,
+        ServiceRequest::get("/password/sync/files"),
+    )
+    .await?;
     for file in &data.files {
         validate_relative_path(&file.path)?;
     }
     Ok(data)
 }
 
-/// 下载单个密文文件并 base64 解码。
+/// 下载单个密文文件（原始字节），返回 (密文, ETag 裸值)。
 pub(crate) async fn fetch_file(
     proxy: &ServiceProxy,
     endpoint: &str,
@@ -99,29 +69,26 @@ pub(crate) async fn fetch_file(
 ) -> Result<(Vec<u8>, String), ResponsError> {
     validate_relative_path(file)?;
     let generation = proxy.bound_generation(endpoint)?;
-    let data: SyncFileWire = proxy
-        .request(
+    let response = proxy
+        .request_raw(
             generation,
             ServiceRequest::get(format!("/password/sync/files/{}", encode_path(file))),
         )
-        .await?
-        .data;
-    check_version(&data.api_version)?;
-    let bytes = STANDARD
-        .decode(&data.data_base64)
-        .map_err(|_| NetworkReason::InvalidResponse)?;
-    Ok((bytes, data.sha256))
+        .await?;
+    let etag = response_etag(&response.headers)?;
+    Ok((response.data, etag))
 }
 
-/// 条件上传密文：`if_none_match` 用于新建（服务端已存在则 409），`if_match` 用于按 ETag 覆盖。
+/// 条件上传原始密文：`base_etag` 为 None 时新建（`If-None-Match: *`），
+/// Some 时按基线覆盖（`If-Match`）。前置失败由服务端回 412 password-sync-conflict。
+/// 成功返回服务端回写的新 ETag 裸值，供调用方与本地 sha256 核对。
 pub(crate) async fn upload_file(
     proxy: &ServiceProxy,
     endpoint: &str,
     file: &str,
     bytes: &[u8],
-    if_none_match: bool,
-    if_match: Option<&str>,
-) -> Result<UploadAckWire, ResponsError> {
+    base_etag: Option<&str>,
+) -> Result<String, ResponsError> {
     if !file.ends_with(".gpg") {
         return Err(InvalidRequestReason::InvalidPath.into());
     }
@@ -130,20 +97,25 @@ pub(crate) async fn upload_file(
     }
     validate_relative_path(file)?;
     let generation = proxy.bound_generation(endpoint)?;
+    let condition = match base_etag {
+        Some(etag) => HeaderField {
+            name: "if-match".into(),
+            value: format!("\"{etag}\""),
+        },
+        None => HeaderField {
+            name: "if-none-match".into(),
+            value: "*".into(),
+        },
+    };
     let request = ServiceRequest {
         method: Method::PUT,
         path: format!("/password/sync/files/{}", encode_path(file)),
         query: vec![],
-        headers: vec![],
-        body: Some(serde_json::json!({
-            "data_base64": STANDARD.encode(bytes),
-            "if_none_match": if_none_match,
-            "if_match": if_match,
-        })),
+        headers: vec![condition],
+        body: Some(RequestBody::Raw(bytes.to_vec())),
     };
-    let data: UploadAckWire = proxy.request(generation, request).await?.data;
-    check_version(&data.api_version)?;
-    Ok(data)
+    let response = proxy.request_raw(generation, request).await?;
+    response_etag(&response.headers)
 }
 
 /// 请求电脑导出 GPG 私钥；passphrase 为 None 时电脑端走 gpg-agent 缓存静默导出。
@@ -153,15 +125,21 @@ pub(crate) async fn export_keys(
     passphrase: Option<&str>,
 ) -> Result<Vec<ExportedKey>, ResponsError> {
     let generation = proxy.bound_generation(endpoint)?;
-    let request = ServiceRequest {
-        method: Method::POST,
-        path: "/password/key/export".into(),
+    let mut headers = Vec::new();
+    if let Some(passphrase) = passphrase {
+        headers.push(HeaderField {
+            name: PASSPHRASE_HEADER.into(),
+            value: passphrase.to_owned(),
+        });
+    }
+    let request: ServiceRequest<Value> = ServiceRequest {
+        method: Method::GET,
+        path: "/password/key".into(),
         query: vec![],
-        headers: vec![],
-        body: Some(serde_json::json!({ "passphrase": passphrase })),
+        headers,
+        body: None,
     };
-    let data: KeyExportWire = proxy.request(generation, request).await?.data;
-    check_version(&data.api_version)?;
+    let data: KeyWire = request_json(proxy, generation, request).await?;
     if data.keys.is_empty() {
         return Err(NetworkReason::InvalidResponse.into());
     }
@@ -173,12 +151,16 @@ pub(crate) async fn export_keys(
     Ok(data.keys)
 }
 
-fn check_version(version: &str) -> Result<(), ResponsError> {
-    if version == API_VERSION {
-        Ok(())
-    } else {
-        Err(NetworkReason::InvalidResponse.into())
-    }
+/// JSON 请求包装：ServiceProxy::request 的泛型默认值在 body 为 None 时无法推断，统一显式指定。
+async fn request_json<T: DeserializeOwned + Send + 'static>(
+    proxy: &ServiceProxy,
+    generation: u64,
+    request: ServiceRequest<Value>,
+) -> Result<T, ResponsError> {
+    proxy
+        .request(generation, request)
+        .await
+        .map(|response| response.data)
 }
 
 /// 相对路径规则：非空、不以 `/` 开头、无反斜杠、每段非 `.`/`..`。
@@ -192,13 +174,6 @@ pub(super) fn validate_relative_path(file: &str) -> Result<(), ResponsError> {
         }
     }
     Ok(())
-}
-
-fn encode_path(file: &str) -> String {
-    file.split('/')
-        .map(|segment| utf8_percent_encode(segment, PATH_SET).to_string())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 #[cfg(test)]
@@ -216,14 +191,5 @@ mod tests {
         assert!(validate_relative_path("a//b.gpg").is_err());
         assert!(validate_relative_path("a\\b.gpg").is_err());
         assert!(validate_relative_path("./a.gpg").is_err());
-    }
-
-    #[test]
-    fn path_encoding_keeps_structure_and_escapes_specials() {
-        assert_eq!(encode_path("a.gpg"), "a.gpg");
-        assert_eq!(encode_path("dir/sub/x.gpg"), "dir/sub/x.gpg");
-        // CJK 与空格必须被百分号编码，`%` 本身也要转义
-        assert_eq!(encode_path("苹果/x y.gpg"), "%E8%8B%B9%E6%9E%9C/x%20y.gpg");
-        assert_eq!(encode_path("100%.gpg"), "100%25.gpg");
     }
 }

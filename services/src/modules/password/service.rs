@@ -17,7 +17,6 @@ use super::{
     export::{EXPORT_WAIT, ExportMessage, ExportVault, SharedKeys},
     payload,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::AsyncWriteExt,
@@ -192,6 +191,8 @@ pub enum PasswordError {
     Recipients,
     #[error("同步目标已在电脑端变化，请重新获取清单后重试。")]
     SyncConflict,
+    #[error("密码密文条目超过 64 KiB 的单条业务上限。")]
+    EntryTooLarge,
     #[error("收件人的 GPG 私钥不存在或无法导出。")]
     KeyNotFound,
     #[error("密钥导出中，请在电脑端完成口令输入后稍候重试。")]
@@ -208,6 +209,7 @@ impl PasswordError {
             Self::EntryNotFound => "password-entry-not-found",
             Self::InvalidPath => "invalid-password-path",
             Self::SyncConflict => "password-sync-conflict",
+            Self::EntryTooLarge => "password-entry-too-large",
             Self::KeyNotFound => "password-key-not-found",
             Self::ExportInProgress => "password-key-exporting",
             Self::Process => "pass-unavailable",
@@ -228,24 +230,23 @@ pub(crate) struct SyncEntry {
     pub(crate) size: u64,
 }
 
-/// 密文库同步清单数据。
-pub(crate) struct SyncManifest {
+/// 密文库同步集合数据；`generated_at` 为 Unix 秒，`recipients` 为生效收件人。
+pub(crate) struct SyncFiles {
     pub(crate) generated_at: u64,
     pub(crate) recipients: Vec<String>,
     pub(crate) files: Vec<SyncEntry>,
 }
 
+/// 单个密文文件的原始内容；sha256 用作 ETag 的裸值。
 // 不派生 Debug，避免诊断输出包含密文数据。
 pub(crate) struct SyncFile {
     pub(crate) sha256: String,
-    pub(crate) size: u64,
-    pub(crate) data_base64: String,
+    pub(crate) data: Vec<u8>,
 }
 
 /// 条件写入结果；created 表示写入前目标不存在。
 pub(crate) struct SyncWriteOutcome {
     pub(crate) sha256: String,
-    pub(crate) size: u64,
     pub(crate) created: bool,
 }
 
@@ -531,8 +532,8 @@ impl PasswordService {
         self.store.missing_entries(paths).await
     }
 
-    pub(crate) async fn sync_manifest(&self) -> Result<SyncManifest, PasswordError> {
-        self.store.sync_manifest().await
+    pub(crate) async fn sync_files(&self) -> Result<SyncFiles, PasswordError> {
+        self.store.sync_files().await
     }
 
     pub(crate) async fn sync_read(&self, file: &str) -> Result<SyncFile, PasswordError> {
@@ -551,7 +552,7 @@ impl PasswordService {
             return Err(PasswordError::InvalidRequest);
         }
         if ciphertext.len() > SYNC_UPLOAD_LIMIT {
-            return Err(PasswordError::InvalidRequest);
+            return Err(PasswordError::EntryTooLarge);
         }
         // validate_file 只接受 .gpg 路径，.gpg-id 等收件人文件留在电脑端维护。
         validate_file(file)?;
@@ -931,7 +932,7 @@ impl Store {
     }
 
     /// 枚举可同步的密文文件，并一次性下发生效的 GPG 收件人。
-    async fn sync_manifest(&self) -> Result<SyncManifest, PasswordError> {
+    async fn sync_files(&self) -> Result<SyncFiles, PasswordError> {
         let store = self.store().await?;
         let recipients = self.recipients(&store, Some(store.join(".gpg-id"))).await?;
         let scan = store.clone();
@@ -942,14 +943,14 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| PasswordError::StoreUnavailable)?
             .as_secs();
-        Ok(SyncManifest {
+        Ok(SyncFiles {
             generated_at,
             recipients,
             files,
         })
     }
 
-    /// 读取单个密文文件，返回 base64 内容与 sha256；内部凭据按不存在处理。
+    /// 读取单个密文文件，返回原始密文字节与 sha256；内部凭据按不存在处理。
     async fn sync_read(&self, file: &str) -> Result<SyncFile, PasswordError> {
         validate_file(file)?;
         if internal_relative(Path::new(file)) {
@@ -965,8 +966,7 @@ impl Store {
             let data = fs::read(&path).map_err(|_| PasswordError::StoreUnavailable)?;
             Ok(SyncFile {
                 sha256: hex_sha256(&data),
-                size: data.len() as u64,
-                data_base64: STANDARD.encode(&data),
+                data,
             })
         })
         .await
@@ -1012,7 +1012,6 @@ impl Store {
             write_ciphertext(&store, &file, &ciphertext)?;
             Ok(SyncWriteOutcome {
                 sha256: hex_sha256(&ciphertext),
-                size: ciphertext.len() as u64,
                 created,
             })
         })

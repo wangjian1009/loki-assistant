@@ -326,7 +326,6 @@ export interface DyVideo {
   duration_seconds: number | null
   category?: string
   play_count?: number
-  download_path?: string | null
 }
 export type DyCollectionKey = { kind: 'search'; keyword: string } |
   { kind: 'author'; author_id: string } | { kind: 'legacy_author'; name: string }
@@ -392,6 +391,8 @@ export interface PasswordEntry {
   login?: string
   url?: string
   otp?: OtpParameters
+  /** otp 字段在明文中的原文（otpauth:// URI 或裸 base32），编辑表单预填用 */
+  otp_uri?: string
   notes: string
 }
 export interface TotpCode {
@@ -408,6 +409,10 @@ export interface CreateEntryRequest {
 }
 export interface PendingSummary {
   count: number
+  /** 本机新建待上传条目数 */
+  creates: number
+  /** 编辑覆盖待上传条目数（count = creates + overwrites） */
+  overwrites: number
   conflicts: string[]
 }
 export interface SyncReport {

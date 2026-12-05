@@ -14,6 +14,10 @@ pub struct PasswordEntry {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub otp: Option<OtpParameters>,
+    /// otp 字段在明文中的原文（otpauth:// URI 或裸 base32 secret），
+    /// 供编辑表单预填，保证 parse → 编辑 → 重新加密的往返不丢真。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otp_uri: Option<String>,
     pub notes: String,
 }
 
@@ -41,6 +45,7 @@ pub(super) fn parse(file: &str, content: &str) -> PasswordEntry {
     let mut login: Option<String> = None;
     let mut url: Option<String> = None;
     let mut otp: Option<OtpParameters> = None;
+    let mut otp_uri: Option<String> = None;
     let mut notes: Vec<&str> = Vec::new();
 
     for line in content.lines() {
@@ -49,7 +54,7 @@ pub(super) fn parse(file: &str, content: &str) -> PasswordEntry {
             notes.push(line);
             continue;
         }
-        // otpauth:// 链接或以 otp:/totp: 开头的行解析为 TOTP 参数。
+        // otpauth:// 链接或以 otp:/totp: 开头的行解析为 TOTP 参数，并保留原文供编辑预填。
         if otp.is_none()
             && let Some(rest) = trimmed
                 .strip_prefix("otpauth://")
@@ -58,6 +63,7 @@ pub(super) fn parse(file: &str, content: &str) -> PasswordEntry {
             && let Some(parsed) = parse_otp_field(rest)
         {
             otp = Some(parsed);
+            otp_uri = Some(rest.to_owned());
             continue;
         }
         if password.is_none()
@@ -104,6 +110,7 @@ pub(super) fn parse(file: &str, content: &str) -> PasswordEntry {
         login,
         url,
         otp,
+        otp_uri,
         notes: notes.join("\n").trim().to_owned(),
     }
 }
@@ -328,6 +335,13 @@ mod tests {
         assert_eq!(otp.period_seconds, 30);
         assert_eq!(otp.label.as_deref(), Some("GitHub:loki"));
         assert_eq!(entry.notes, "");
+        // 编辑预填用的 otp 原文与明文中的 URI 一致
+        assert_eq!(
+            entry.otp_uri.as_deref(),
+            Some(
+                "otpauth://totp/GitHub:loki?secret=GEZDGNBVGY3TQOJQ&issuer=GitHub&digits=6&period=30"
+            )
+        );
     }
 
     #[test]

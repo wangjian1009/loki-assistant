@@ -327,7 +327,6 @@ export interface DyVideo {
   duration_seconds: number | null
   category?: string
   play_count?: number
-  download_path?: string | null
 }
 export type DyCollectionKey = { kind: 'search'; keyword: string } |
   { kind: 'author'; author_id: string } | { kind: 'legacy_author'; name: string }
@@ -393,6 +392,8 @@ export interface PasswordEntry {
   login?: string
   url?: string
   otp?: OtpParameters
+  /** otp 字段在明文中的原文（otpauth:// URI 或裸 base32），编辑表单预填用 */
+  otp_uri?: string
   notes: string
 }
 export interface TotpCode {
@@ -409,6 +410,10 @@ export interface CreateEntryRequest {
 }
 export interface PendingSummary {
   count: number
+  /** 本机新建待上传条目数 */
+  creates: number
+  /** 编辑覆盖待上传条目数（count = creates + overwrites） */
+  overwrites: number
   conflicts: string[]
 }
 export interface SyncReport {
@@ -724,6 +729,11 @@ export class Password {
  readEntry(file: string): Promise<PasswordEntry>
   /** 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。 */
  createEntry(request: CreateEntryRequest): Promise<void>
+  /**
+ * 编辑既有条目：重新加密覆盖本地镜像并携带基线 ETag 入待上传队列，
+ * 下次 sync 以 If-Match 条件覆盖上传。
+ */
+ updateEntry(request: CreateEntryRequest): Promise<void>
   pending(): PendingSummary
   /** 放弃冲突条目：移出待上传队列并删除本地镜像，下次同步拉回服务端版本。 */
  discardPending(file: string): void

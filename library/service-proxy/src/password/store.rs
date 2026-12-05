@@ -33,12 +33,17 @@ pub(crate) struct FileMeta {
     pub size: u64,
 }
 
-/// 待上传条目。当前仅支持创建（action 固定 create），编辑/删除不在本期范围。
+/// 待上传条目。`base_etag` 为 None 表示本机新建（If-None-Match: *），
+/// Some 表示编辑覆盖（If-Match 携带编辑时的服务端基线 ETag）。
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct PendingItem {
     pub file: String,
     pub sha256: String,
-    /// 服务端已存在同名文件导致 409，等待用户在界面上处理。
+    /// 编辑时的服务端基线 ETag（64 位 sha256 hex 裸值）。
+    /// 旧版 pending.json 无该字段，serde 默认 None，按新建降级处理。
+    #[serde(default)]
+    pub base_etag: Option<String>,
+    /// 服务端返回 412（前置条件失败），等待用户在界面上处理。
     pub conflict: bool,
 }
 
@@ -255,10 +260,17 @@ mod tests {
             .save_pending(&[PendingItem {
                 file: "y.gpg".into(),
                 sha256: "bb".into(),
+                base_etag: Some("cc".into()),
                 conflict: false,
             }])
             .unwrap();
-        assert_eq!(store.load_pending()[0].file, "y.gpg");
+        let loaded = store.load_pending();
+        assert_eq!(loaded[0].file, "y.gpg");
+        assert_eq!(loaded[0].base_etag.as_deref(), Some("cc"));
+        // 旧版 pending.json 缺 base_etag 字段时按新建降级
+        let legacy: PendingItem =
+            serde_json::from_str(r#"{"file":"z.gpg","sha256":"dd","conflict":false}"#).unwrap();
+        assert!(legacy.base_etag.is_none());
     }
 
     #[test]

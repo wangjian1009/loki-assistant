@@ -1180,6 +1180,16 @@ impl Password {
         blocking(move || password.create_entry(&request)).await
     }
 
+    /// 编辑既有条目：重新加密覆盖本地镜像并携带基线 ETag 入待上传队列，
+    /// 下次 sync 以 If-Match 条件覆盖上传。
+    #[napi(ts_args_type = "request: CreateEntryRequest")]
+    pub async fn update_entry(&self, request: Value) -> Result<()> {
+        let request: RustCreateEntryRequest =
+            serde_json::from_value(request).map_err(|_| Error::from_reason("编辑请求格式无效"))?;
+        let password = self.inner.clone();
+        blocking(move || password.update_entry(&request)).await
+    }
+
     #[napi(ts_return_type = "PendingSummary")]
     pub fn pending(&self) -> Result<Value> {
         js_value(self.inner.pending())

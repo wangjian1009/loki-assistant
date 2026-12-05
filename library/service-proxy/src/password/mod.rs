@@ -52,9 +52,12 @@ pub struct CreateEntryRequest {
 }
 
 /// 待上传队列摘要，供界面展示同步角标与冲突提示。
+/// creates 为本机新建条目数，overwrites 为编辑覆盖条目数（count = creates + overwrites）。
 #[derive(Clone, Deserialize, Serialize)]
 pub struct PendingSummary {
     pub count: usize,
+    pub creates: usize,
+    pub overwrites: usize,
     pub conflicts: Vec<String>,
 }
 
@@ -179,23 +182,11 @@ impl Password {
         if pending.iter().any(|item| item.file == file) {
             return Err(format!("{file} 已在待上传队列中"));
         }
-        if request.password.is_empty()
-            || request
-                .password
-                .chars()
-                .any(|character| character == '\n' || character == '\r' || character.is_control())
-        {
-            return Err("密码不能为空，且不能包含换行或控制字符".into());
-        }
+        validate_password(&request.password)?;
 
         let content = compose_content(request);
         let recipients = self.store.load_manifest().recipients;
-        let bytes = self.vault.call(move |state| {
-            let Some(key) = &state.key else {
-                return Err("密钥尚未解锁".to_owned());
-            };
-            crypto::encrypt(key, &recipients, &content)
-        })?;
+        let bytes = self.encrypt_content(&recipients, &content)?;
 
         self.store
             .write_file(file, &bytes)
@@ -203,8 +194,50 @@ impl Password {
         pending.push(store::PendingItem {
             file: file.to_owned(),
             sha256: sync::sha256_hex(&bytes),
+            base_etag: None,
             conflict: false,
         });
+        self.store
+            .save_pending(&pending)
+            .map_err(|error| format!("保存待上传队列失败：{error}"))?;
+        Ok(())
+    }
+
+    /// 编辑既有条目：请求字段与创建同构，界面用旧值预填全部字段后提交，
+    /// 未识别行经 notes 原样带回（parse 时已并入 notes）。
+    /// 流程：解密旧密文验证可读 → 新内容重新加密覆盖镜像 → 携带基线 ETag 入待上传队列，
+    /// 下次 sync 以 If-Match 条件覆盖上传，两端并发编辑时由服务端 412 暴露冲突。
+    pub fn update_entry(&self, request: &CreateEntryRequest) -> Result<(), String> {
+        let file = request.file.trim();
+        if !file.ends_with(".gpg") {
+            return Err("条目路径必须以 .gpg 结尾".into());
+        }
+        // 路径校验、镜像存在性与解密验证一步完成
+        self.read_entry(file)?;
+        validate_password(&request.password)?;
+
+        let manifest = self.store.load_manifest();
+        let base_etag = manifest.files.get(file).map(|meta| meta.sha256.clone());
+        let content = compose_content(request);
+        let bytes = self.encrypt_content(&manifest.recipients, &content)?;
+
+        self.store
+            .write_file(file, &bytes)
+            .map_err(|error| format!("写入本地镜像失败：{error}"))?;
+        let mut pending = self.store.load_pending();
+        match pending.iter_mut().find(|item| item.file == file) {
+            // 待上传条目被再次编辑：刷新密文摘要并清除冲突标记，基线 ETag 保持不变
+            Some(item) => {
+                item.sha256 = sync::sha256_hex(&bytes);
+                item.conflict = false;
+            }
+            None => pending.push(store::PendingItem {
+                file: file.to_owned(),
+                sha256: sync::sha256_hex(&bytes),
+                base_etag,
+                conflict: false,
+            }),
+        }
         self.store
             .save_pending(&pending)
             .map_err(|error| format!("保存待上传队列失败：{error}"))?;
@@ -215,6 +248,8 @@ impl Password {
         let items = self.store.load_pending();
         PendingSummary {
             count: items.len(),
+            creates: items.iter().filter(|item| item.base_etag.is_none()).count(),
+            overwrites: items.iter().filter(|item| item.base_etag.is_some()).count(),
             conflicts: items
                 .iter()
                 .filter(|item| item.conflict)
@@ -244,6 +279,30 @@ impl Password {
     pub fn totp_code(&self, params: &OtpParameters, now_ms: u64) -> Option<TotpCode> {
         fields::totp(params, now_ms)
     }
+
+    /// 用已解锁私钥加密明文（actor 线程内执行，密钥不出保险库）。
+    fn encrypt_content(&self, recipients: &[String], content: &str) -> Result<Vec<u8>, String> {
+        let recipients = recipients.to_vec();
+        let content = content.to_owned();
+        self.vault.call(move |state| {
+            let Some(key) = &state.key else {
+                return Err("密钥尚未解锁".to_owned());
+            };
+            crypto::encrypt(key, &recipients, &content)
+        })
+    }
+}
+
+/// 密码字段校验：非空且不含换行或控制字符（保证 pass 首行格式可逆）。
+fn validate_password(password: &str) -> Result<(), String> {
+    if password.is_empty()
+        || password
+            .chars()
+            .any(|character| character == '\n' || character == '\r' || character.is_control())
+    {
+        return Err("密码不能为空，且不能包含换行或控制字符".into());
+    }
+    Ok(())
 }
 
 /// 组装 pass 风格明文：首行密码，其后 `key: value` 字段行，末尾备注。
@@ -412,6 +471,149 @@ mod tests {
         assert_eq!(password.pending().count, 0);
         assert!(password.entries().unwrap().is_empty());
         assert!(password.discard_pending("a.gpg").is_err());
+    }
+
+    #[tokio::test]
+    async fn update_entry_overwrites_and_queues_with_base_etag() {
+        let (_guard, password) = temp_password();
+        // 模拟一次已完成同步的条目：镜像有密文、manifest 有记录、pending 队列为空
+        password
+            .create_entry(&CreateEntryRequest {
+                file: "a.gpg".into(),
+                password: "old".into(),
+                login: Some("loki".into()),
+                url: None,
+                otp: None,
+                notes: None,
+            })
+            .unwrap();
+        let bytes = password.store.read_file("a.gpg").unwrap();
+        let sha = sync::sha256_hex(&bytes);
+        password
+            .store
+            .save_manifest(&store::LocalManifest {
+                generated_at: 1,
+                recipients: vec![],
+                files: [(
+                    "a.gpg".to_owned(),
+                    store::FileMeta {
+                        sha256: sha.clone(),
+                        size: bytes.len() as u64,
+                    },
+                )]
+                .into(),
+            })
+            .unwrap();
+        password.store.save_pending(&[]).unwrap();
+
+        password
+            .update_entry(&CreateEntryRequest {
+                file: "a.gpg".into(),
+                password: "new".into(),
+                login: Some("loki".into()),
+                url: None,
+                otp: None,
+                notes: Some("备注".into()),
+            })
+            .unwrap();
+
+        let entry = password.read_entry("a.gpg").unwrap();
+        assert_eq!(entry.password, "new");
+        assert_eq!(entry.login.as_deref(), Some("loki"));
+        assert_eq!(entry.notes, "备注");
+        let summary = password.pending();
+        assert_eq!(
+            (summary.count, summary.creates, summary.overwrites),
+            (1, 0, 1)
+        );
+        // 基线 ETag 为编辑时的服务端清单值，供 sync 以 If-Match 覆盖上传
+        assert_eq!(
+            password.store.load_pending()[0].base_etag.as_deref(),
+            Some(sha.as_str())
+        );
+
+        // 待上传期间再次编辑：基线不变，摘要刷新，队列仍一条
+        password
+            .update_entry(&CreateEntryRequest {
+                file: "a.gpg".into(),
+                password: "newer".into(),
+                login: None,
+                url: None,
+                otp: None,
+                notes: None,
+            })
+            .unwrap();
+        let summary = password.pending();
+        assert_eq!((summary.count, summary.overwrites), (1, 1));
+        assert_eq!(
+            password.store.load_pending()[0].base_etag.as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(password.read_entry("a.gpg").unwrap().password, "newer");
+    }
+
+    #[tokio::test]
+    async fn update_before_first_upload_stays_create() {
+        let (_guard, password) = temp_password();
+        let request = CreateEntryRequest {
+            file: "a.gpg".into(),
+            password: "v1".into(),
+            login: None,
+            url: None,
+            otp: None,
+            notes: None,
+        };
+        password.create_entry(&request).unwrap();
+        password
+            .update_entry(&CreateEntryRequest {
+                password: "v2".into(),
+                ..request
+            })
+            .unwrap();
+        // 从未上传过的条目再编辑仍是新建语义（If-None-Match: *）
+        let summary = password.pending();
+        assert_eq!(
+            (summary.count, summary.creates, summary.overwrites),
+            (1, 1, 0)
+        );
+        assert!(password.store.load_pending()[0].base_etag.is_none());
+        assert_eq!(password.read_entry("a.gpg").unwrap().password, "v2");
+    }
+
+    #[tokio::test]
+    async fn update_rejects_missing_or_bad_input() {
+        let (_guard, password) = temp_password();
+        let base = CreateEntryRequest {
+            file: "a.gpg".into(),
+            password: "pw".into(),
+            login: None,
+            url: None,
+            otp: None,
+            notes: None,
+        };
+        // 镜像中不存在
+        assert!(password.update_entry(&base).is_err());
+        password.create_entry(&base).unwrap();
+        // 空密码与非 .gpg 路径拒绝
+        assert!(
+            password
+                .update_entry(&CreateEntryRequest {
+                    password: String::new(),
+                    ..base.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            password
+                .update_entry(&CreateEntryRequest {
+                    file: "a.txt".into(),
+                    ..base.clone()
+                })
+                .is_err()
+        );
+        // 锁定后拒绝编辑
+        password.lock();
+        assert!(password.update_entry(&base).is_err());
     }
 
     #[test]

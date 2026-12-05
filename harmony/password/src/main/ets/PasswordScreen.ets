@@ -12,7 +12,8 @@ export enum PasswordView {
   Home,
   Directory,
   Detail,
-  Create
+  Create,
+  Edit
 }
 
 /** 首页/目录列表中的一行：目录或条目 */
@@ -50,7 +51,7 @@ export function appTint(name: string): string {
 
 @Component
 export struct PasswordScreen {
-  @Prop view: PasswordView = PasswordView.Lock
+  @Prop @Watch('onViewChanged') view: PasswordView = PasswordView.Lock
   @Prop online: boolean = false
   /** 底层透传的统一连接状态，由 app_ui ComputerConnection 消费 */
   @Prop deviceStatus: string = 'checking'
@@ -79,6 +80,8 @@ export struct PasswordScreen {
   @Prop exportPending: boolean = false
   @Prop conflicts: string[] = []
   @Prop createDirs: string[] = []
+  /** 编辑态的预填请求（file 为既有条目路径，编辑不改路径）；null 表示非编辑态 */
+  @Prop editPrefill: CreateEntryRequest | null = null
   onBiometric: () => void = () => {}
   onMaster: () => void = () => {}
   onFetchKey: (passphrase: string | null) => void = () => {}
@@ -97,6 +100,8 @@ export struct PasswordScreen {
   onMatchSelect: (file: string) => void = () => {}
   onCreate: () => void = () => {}
   onSaveCreate: (request: CreateEntryRequest) => void = () => {}
+  onEdit: () => void = () => {}
+  onSaveUpdate: (request: CreateEntryRequest) => void = () => {}
   onDiscard: (file: string) => void = () => {}
   /** 首页下拉刷新态：拉起后置位，同步结束随 syncing 复位收起 */
   @State private refreshing: boolean = false
@@ -110,6 +115,18 @@ export struct PasswordScreen {
   @State private createNotes: string = ''
 
   // ── 展示映射 ──────────────────────────────────────────
+
+  /** 进入编辑态时用预填请求填充表单（复用新建表单字段） */
+  private onViewChanged(): void {
+    const prefill = this.editPrefill
+    if (this.view === PasswordView.Edit && prefill) {
+      this.createPassword = prefill.password
+      this.createLogin = prefill.login ?? ''
+      this.createUrl = prefill.url ?? ''
+      this.createOtp = prefill.otp ?? ''
+      this.createNotes = prefill.notes ?? ''
+    }
+  }
 
   /** 下拉同步：离线或已在同步时直接收回刷新态 */
   private startRefresh(): void {
@@ -138,6 +155,7 @@ export struct PasswordScreen {
     if (this.view === PasswordView.Directory) { return this.dirTitle }
     if (this.view === PasswordView.Detail) { return this.entry?.file.split('/').pop()?.replace('.gpg', '') ?? '' }
     if (this.view === PasswordView.Create) { return '新建密码' }
+    if (this.view === PasswordView.Edit) { return '编辑密码' }
     if (this.view === PasswordView.KeySetup) { return '设置解密钥匙' }
     return ''
   }
@@ -297,6 +315,7 @@ export struct PasswordScreen {
             } else if (this.view === PasswordView.Detail) {
               this.detailBody()
             } else {
+              // Create 与 Edit 共用表单，Edit 隐藏目录/名称并按预填提交
               this.createBody()
             }
           }
@@ -374,6 +393,7 @@ export struct PasswordScreen {
         .backgroundColor(PASSWORD_SURFACE)
         .borderRadius(12)
         .justifyContent(FlexAlign.Center)
+        .bindMenu(this.detailMenu())
       }
     }
     .width('100%')
@@ -620,17 +640,39 @@ export struct PasswordScreen {
     .width('100%')
   }
 
+  /** 详情页「更多」菜单：当前仅编辑入口 */
+  @Builder
+  detailMenu() {
+    Menu() {
+      MenuItem({ content: '编辑' })
+        .onClick(() => this.onEdit())
+    }
+  }
+
   @Builder
   createBody() {
     Column() {
-      Text('保存目录').fontSize(13).fontColor(PASSWORD_MUTED).width('100%')
-      Select(this.createDirs.map((dir: string) => ({ value: dir === '' ? '（顶层）' : dir } as SelectOption)))
-        .selected(this.createDirs.indexOf(this.createDir))
-        .value(this.createDir === '' ? '（顶层）' : this.createDir)
-        .onSelect((index: number) => { this.createDir = this.createDirs[index] })
-        .width('100%')
-        .margin({ top: 8 })
-      this.createField('名称', this.createName, (value: string) => { this.createName = value })
+      if (this.view === PasswordView.Edit) {
+        // 编辑不改路径：只读展示条目位置
+        Text('条目').fontSize(13).fontColor(PASSWORD_MUTED).width('100%')
+        Text('~/.password-store/' + (this.editPrefill?.file ?? ''))
+          .fontSize(15)
+          .fontColor(PASSWORD_TEXT)
+          .width('100%')
+          .padding(14)
+          .backgroundColor(PASSWORD_FIELD)
+          .borderRadius(12)
+          .margin({ top: 8 })
+      } else {
+        Text('保存目录').fontSize(13).fontColor(PASSWORD_MUTED).width('100%')
+        Select(this.createDirs.map((dir: string) => ({ value: dir === '' ? '（顶层）' : dir } as SelectOption)))
+          .selected(this.createDirs.indexOf(this.createDir))
+          .value(this.createDir === '' ? '（顶层）' : this.createDir)
+          .onSelect((index: number) => { this.createDir = this.createDirs[index] })
+          .width('100%')
+          .margin({ top: 8 })
+        this.createField('名称', this.createName, (value: string) => { this.createName = value })
+      }
       this.createField('密码', this.createPassword, (value: string) => { this.createPassword = value })
       this.createField('用户名（可选）', this.createLogin, (value: string) => { this.createLogin = value })
       this.createField('网址（可选）', this.createUrl, (value: string) => { this.createUrl = value })
@@ -645,6 +687,19 @@ export struct PasswordScreen {
       .borderRadius(12)
       .margin({ top: 24 })
       .onClick(() => {
+        if (this.view === PasswordView.Edit) {
+          const prefill = this.editPrefill
+          if (!prefill) return
+          this.onSaveUpdate({
+            file: prefill.file,
+            password: this.createPassword,
+            login: this.createLogin === '' ? null : this.createLogin,
+            url: this.createUrl === '' ? null : this.createUrl,
+            otp: this.createOtp === '' ? null : this.createOtp,
+            notes: this.createNotes === '' ? null : this.createNotes
+          })
+          return
+        }
         const file = (this.createDir === '' ? '' : this.createDir + '/') + this.createName.trim() + '.gpg'
         this.onSaveCreate({
           file,

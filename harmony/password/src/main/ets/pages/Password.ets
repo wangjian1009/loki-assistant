@@ -67,6 +67,8 @@ struct PasswordPage {
   private fetchRetries: number = 0
   @State private conflicts: string[] = []
   @State private createDirs: string[] = []
+  /** 编辑态预填（file 为既有条目路径）；null 表示非编辑态 */
+  @State private editPrefill: CreateEntryRequest | null = null
   private computer: PasswordDevice | undefined = undefined
   private host?: PasswordHost
   private observer?: PasswordSubscription
@@ -332,6 +334,11 @@ struct PasswordPage {
     } else if (this.view === PasswordView.Create) {
       this.view = PasswordView.Home
       this.notice = ''
+    } else if (this.view === PasswordView.Edit) {
+      // 放弃编辑回详情，恢复 OTP 计时
+      this.editPrefill = null
+      this.view = PasswordView.Detail
+      if (this.entry) this.startOtpTimer()
     } else if (this.view === PasswordView.Directory) {
       const slash = this.dirPath.lastIndexOf('/')
       this.dirPath = slash < 0 ? '' : this.dirPath.substring(0, slash)
@@ -459,8 +466,19 @@ struct PasswordPage {
 
   private rememberDigest(entry: PasswordEntry): void {
     if (this.digests.some(digest => digest.file === entry.file)) return
-    this.digests.push({ file: entry.file, login: entry.login ?? '', hasOtp: entry.otp !== null && entry.otp !== undefined })
+    this.digests.push(this.digestOf(entry))
     this.reload()
+  }
+
+  private digestOf(entry: PasswordEntry): EntryDigest {
+    return { file: entry.file, login: entry.login ?? '', hasOtp: entry.otp !== null && entry.otp !== undefined }
+  }
+
+  /** 编辑后刷新摘要缓存（login/otp 可能已变化） */
+  private updateDigest(entry: PasswordEntry): void {
+    const index = this.digests.findIndex(digest => digest.file === entry.file)
+    if (index >= 0) this.digests[index] = this.digestOf(entry)
+    else this.digests.push(this.digestOf(entry))
   }
 
   private startOtpTimer(): void {
@@ -578,6 +596,48 @@ struct PasswordPage {
     this.reload()
   }
 
+  // ── 编辑 ──────────────────────────────────────────────
+
+  /** 从详情进入编辑态：用旧值预填表单，otp 用明文原文避免结构往返丢真 */
+  private openEdit(): void {
+    const entry = this.entry
+    if (!entry) return
+    this.stopOtpTimer()
+    this.editPrefill = {
+      file: entry.file,
+      password: entry.password,
+      login: entry.login ?? null,
+      url: entry.url ?? null,
+      otp: entry.otp_uri ?? null,
+      notes: entry.notes === '' ? null : entry.notes
+    }
+    this.view = PasswordView.Edit
+  }
+
+  private saveUpdate(request: CreateEntryRequest): void {
+    const module = this.module
+    if (!module) return
+    if (request.password === '') {
+      this.notice = '请填写密码'
+      return
+    }
+    module.updateEntry(request).then(() => {
+      this.editPrefill = null
+      this.view = PasswordView.Detail
+      this.notice = '已更新 · 同步后覆盖上传电脑'
+      // 重新解密刷新详情与摘要缓存
+      this.readEntry(request.file, (entry: PasswordEntry) => {
+        this.entry = entry
+        this.revealed = false
+        this.updateDigest(entry)
+        this.startOtpTimer()
+      })
+      this.reload()
+    }).catch((error: BusinessError) => {
+      this.notice = error.message || '保存失败'
+    })
+  }
+
   build() {
     Column() {
       PasswordScreen({
@@ -591,6 +651,7 @@ struct PasswordPage {
         keyNotice: this.keyNotice, fetchingKey: this.fetchingKey, exportPending: this.exportPending,
         conflicts: this.conflicts,
         createDirs: this.createDirs,
+        editPrefill: this.editPrefill,
         onBiometric: () => { this.unlockByFingerprint() },
         onMaster: () => {
           if (this.online) {
@@ -622,6 +683,8 @@ struct PasswordPage {
         onMatchSelect: (file: string) => { this.selectMatch(file) },
         onCreate: () => { this.openCreate() },
         onSaveCreate: (request: CreateEntryRequest) => { this.saveCreate(request) },
+        onEdit: () => { this.openEdit() },
+        onSaveUpdate: (request: CreateEntryRequest) => { this.saveUpdate(request) },
         onDiscard: (file: string) => { this.discard(file) }
       })
     }.width('100%').height('100%')

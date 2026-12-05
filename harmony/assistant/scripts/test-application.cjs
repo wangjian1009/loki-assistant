@@ -120,7 +120,8 @@ function fixture(initial = {}, modules = {}) {
                 return entry;
               },
               async createEntry(request) { control.passwordCreates = (control.passwordCreates ?? []).concat([request]); },
-              pending() { return control.passwordPending ?? { count: 0, conflicts: [] }; },
+              async updateEntry(request) { control.passwordUpdates = (control.passwordUpdates ?? []).concat([request]); },
+              pending() { return control.passwordPending ?? { count: 0, creates: 0, overwrites: 0, conflicts: [] }; },
               discardPending(file) { control.passwordDiscards = (control.passwordDiscards ?? []).concat([file]); },
               totpCode() { return control.passwordTotp ?? null; }
             };
