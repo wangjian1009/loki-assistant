@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use axum::http::Extensions;
+use axum::{body::Bytes, http::Extensions};
 use iroh::EndpointId;
 use tokio::{
     io::{AsyncReadExt, DuplexStream, duplex},
@@ -110,7 +110,7 @@ enum Outcome {
 
 #[derive(Debug)]
 struct Active {
-    blocks: VecDeque<Arc<Vec<u8>>>,
+    blocks: VecDeque<Bytes>,
     sent_through: Option<u64>,
     total_bytes: Option<u64>,
     idle_until: Instant,
@@ -133,17 +133,9 @@ pub(super) struct Snapshot {
 }
 
 pub(super) enum Block {
-    Data {
-        ack_through: Option<u64>,
-        bytes: Arc<Vec<u8>>,
-    },
-    Pending {
-        ack_through: Option<u64>,
-    },
-    Completed {
-        ack_through: Option<u64>,
-        total_bytes: u64,
-    },
+    Data { bytes: Bytes },
+    Pending,
+    Completed { total_bytes: u64 },
 }
 
 impl DownloadService {
@@ -241,10 +233,20 @@ impl DownloadService {
         owner: DownloadOwner,
         id: Uuid,
         index: u64,
-        acknowledgment: Option<u64>,
     ) -> Result<Block, DownloadError> {
         self.registry
-            .call(move |registry| registry.block(owner, id, index, acknowledgment))
+            .call(move |registry| registry.block(owner, id, index))
+            .await
+    }
+
+    pub(super) async fn ack(
+        &self,
+        owner: DownloadOwner,
+        id: Uuid,
+        index: u64,
+    ) -> Result<(), DownloadError> {
+        self.registry
+            .call(move |registry| registry.ack(owner, id, index))
             .await
     }
 }
@@ -328,7 +330,7 @@ async fn pump(
             .upgrade()
             .ok_or_else(source_gone)?
             .call(move |registry| {
-                registry.active(id)?.blocks.push_back(Arc::new(bytes));
+                registry.active(id)?.blocks.push_back(Bytes::from(bytes));
                 Ok::<_, io::Error>(())
             })
             .await?;
@@ -406,7 +408,6 @@ impl Registry {
         owner: DownloadOwner,
         id: Uuid,
         index: u64,
-        acknowledgment: Option<u64>,
     ) -> Result<Block, DownloadError> {
         let now = Instant::now();
         self.remove_expired(now);
@@ -417,53 +418,64 @@ impl Registry {
                 return match terminal.outcome {
                     Outcome::Failed => Err(DownloadError::SourceFailed),
                     Outcome::Completed { total_bytes }
-                        if next_index(entry.ack_through)? == index
-                            && acknowledgment <= entry.ack_through =>
+                        if next_index(entry.ack_through)? == index =>
                     {
-                        Ok(Block::Completed {
-                            ack_through: entry.ack_through,
-                            total_bytes,
-                        })
+                        Ok(Block::Completed { total_bytes })
                     }
                     Outcome::Completed { .. } => Err(DownloadError::BlockConflict),
                 };
             }
         };
-        let accepted = entry.ack_through.max(acknowledgment);
-        if index != next_index(accepted)? || acknowledgment > active.sent_through {
+        if index != next_index(entry.ack_through)? {
             return Err(DownloadError::BlockConflict);
-        }
-
-        let previous_index = next_index(entry.ack_through)?;
-        if index > previous_index {
-            let release = usize::try_from(index - previous_index)
-                .map_err(|_| DownloadError::BlockConflict)?;
-            if release > active.blocks.len() {
-                return Err(DownloadError::BlockConflict);
-            }
-            active.blocks.drain(..release);
-            active.signals.capacity.notify_one();
-            entry.ack_through = accepted;
         }
 
         active.idle_until = now + IDLE;
         active.signals.deadline.notify_one();
-        let ack_through = entry.ack_through;
         if let Some(bytes) = active.blocks.front() {
             active.sent_through = Some(index);
             return Ok(Block::Data {
-                ack_through,
-                bytes: Arc::clone(bytes),
+                bytes: bytes.clone(),
             });
         }
         let Some(total_bytes) = active.total_bytes else {
-            return Ok(Block::Pending { ack_through });
+            return Ok(Block::Pending);
         };
         self.terminate(id, Outcome::Completed { total_bytes });
-        Ok(Block::Completed {
-            ack_through,
-            total_bytes,
-        })
+        Ok(Block::Completed { total_bytes })
+    }
+
+    fn ack(&mut self, owner: DownloadOwner, id: Uuid, index: u64) -> Result<(), DownloadError> {
+        self.remove_expired(Instant::now());
+        let entry = self.entry(owner, id)?;
+        let acknowledgment = Some(index);
+        match &mut entry.phase {
+            Phase::Terminal(terminal) => match terminal.outcome {
+                Outcome::Failed => Err(DownloadError::SourceFailed),
+                // 完成终态不回退已记录的确认，未超过时幂等受理。
+                Outcome::Completed { .. } if acknowledgment <= entry.ack_through => Ok(()),
+                Outcome::Completed { .. } => Err(DownloadError::BlockConflict),
+            },
+            Phase::Active(active) => {
+                // 重复或不早于当前进度的确认幂等返回，不回退状态。
+                if acknowledgment <= entry.ack_through {
+                    return Ok(());
+                }
+                if acknowledgment > active.sent_through {
+                    return Err(DownloadError::BlockConflict);
+                }
+                let previous_index = next_index(entry.ack_through)?;
+                let release = usize::try_from(index - previous_index + 1)
+                    .map_err(|_| DownloadError::BlockConflict)?;
+                if release > active.blocks.len() {
+                    return Err(DownloadError::BlockConflict);
+                }
+                active.blocks.drain(..release);
+                active.signals.capacity.notify_one();
+                entry.ack_through = acknowledgment;
+                Ok(())
+            }
+        }
     }
 
     fn entry(&mut self, owner: DownloadOwner, id: Uuid) -> Result<&mut Entry, DownloadError> {

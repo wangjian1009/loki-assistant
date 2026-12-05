@@ -1,21 +1,17 @@
 use axum::{
     Json, Router,
-    extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
-    },
+    extract::{DefaultBodyLimit, Path, State, rejection::PathRejection},
     http::{Extensions, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use loki_services_macros::loki_api;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::{BLOCK_SIZE, Block, DownloadError, DownloadOwner, DownloadService};
 use crate::{
-    http::error::{API_VERSION, ApiError, ErrorSource, response},
+    http::error::{ApiError, ErrorSource, response},
     modules::discover::registry::ModuleRegistration,
 };
 
@@ -53,7 +49,6 @@ impl DownloadService {
 
 #[derive(Serialize)]
 struct DownloadStatus {
-    api_version: &'static str,
     download_id: Uuid,
     state: &'static str,
     filename: String,
@@ -64,39 +59,6 @@ struct DownloadStatus {
     idle_expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ApiError>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlockRequest {
-    block_index: u64,
-    ack_through: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct BlockResponse {
-    api_version: &'static str,
-    download_id: Uuid,
-    block_index: u64,
-    #[serde(flatten)]
-    data: BlockData,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum BlockData {
-    Block {
-        ack_through: Option<u64>,
-        byte_count: usize,
-        data_base64: String,
-    },
-    Pending {
-        ack_through: Option<u64>,
-    },
-    Completed {
-        ack_through: Option<u64>,
-        total_bytes: u64,
-    },
 }
 
 #[loki_api(
@@ -119,7 +81,6 @@ async fn status(
     let snapshot = service.status(owner, download_id).await?;
     let error = (snapshot.state == "failed").then(|| DownloadError::SourceFailed.detail());
     Ok(Json(DownloadStatus {
-        api_version: API_VERSION,
         download_id,
         state: snapshot.state,
         filename: snapshot.filename,
@@ -135,58 +96,52 @@ async fn status(
 #[loki_api(
     module = "download",
     mount = "DownloadService",
-    id = "blocks",
-    method = "POST",
-    path = "/downloads/{download_id}/blocks",
+    id = "blocks-read",
+    method = "GET",
+    path = "/downloads/{download_id}/blocks/{index}",
     access = "paired",
     summary = "读取下载数据块",
-    description = "读取下一块并确认此前已写入的连续数据，确认后释放对应缓存。"
+    description = "按序读取下一数据块的原始字节；块未就绪返回 202，下载已完整结束返回 416 并在 Content-Range 头给出总字节数。"
 )]
-async fn blocks(
+async fn block_read(
     State(service): State<DownloadService>,
     extensions: Extensions,
-    path: Result<Path<Uuid>, PathRejection>,
-    body: Result<Json<BlockRequest>, JsonRejection>,
+    path: Result<Path<(Uuid, u64)>, PathRejection>,
 ) -> Result<Response, DownloadError> {
-    let Path(download_id) = path.map_err(|_| DownloadError::InvalidRequest)?;
-    let Json(body) = body.map_err(|_| DownloadError::InvalidRequest)?;
+    let Path((download_id, index)) = path.map_err(|_| DownloadError::InvalidRequest)?;
     let owner = DownloadOwner::from_extensions(&extensions);
-    let (status, data) = match service
-        .block(owner, download_id, body.block_index, body.ack_through)
-        .await?
-    {
-        Block::Data { ack_through, bytes } => (
-            StatusCode::OK,
-            BlockData::Block {
-                ack_through,
-                byte_count: bytes.len(),
-                data_base64: STANDARD.encode(&*bytes),
-            },
-        ),
-        Block::Pending { ack_through } => {
-            (StatusCode::ACCEPTED, BlockData::Pending { ack_through })
+    Ok(match service.block(owner, download_id, index).await? {
+        Block::Data { bytes } => {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
         }
-        Block::Completed {
-            ack_through,
-            total_bytes,
-        } => (
-            StatusCode::OK,
-            BlockData::Completed {
-                ack_through,
-                total_bytes,
-            },
-        ),
-    };
-    Ok((
-        status,
-        Json(BlockResponse {
-            api_version: API_VERSION,
-            download_id,
-            block_index: body.block_index,
-            data,
-        }),
-    )
-        .into_response())
+        Block::Pending => StatusCode::ACCEPTED.into_response(),
+        Block::Completed { total_bytes } => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{total_bytes}"))],
+        )
+            .into_response(),
+    })
+}
+
+#[loki_api(
+    module = "download",
+    mount = "DownloadService",
+    id = "ack-through",
+    method = "PUT",
+    path = "/downloads/{download_id}/ack-through/{n}",
+    access = "paired",
+    summary = "累计确认已接收的数据块",
+    description = "确认已完整接收索引不大于 n 的数据块，服务端释放已确认缓存并唤醒生产者；重复确认幂等返回 204。"
+)]
+async fn ack_through(
+    State(service): State<DownloadService>,
+    extensions: Extensions,
+    path: Result<Path<(Uuid, u64)>, PathRejection>,
+) -> Result<StatusCode, DownloadError> {
+    let Path((download_id, n)) = path.map_err(|_| DownloadError::InvalidRequest)?;
+    let owner = DownloadOwner::from_extensions(&extensions);
+    service.ack(owner, download_id, n).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 impl DownloadError {

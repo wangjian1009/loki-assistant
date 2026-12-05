@@ -4,8 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::{
     io::AsyncWriteExt,
     sync::oneshot,
@@ -58,55 +57,55 @@ async fn confirms_only_sent_blocks_and_releases_them_while_next_block_is_pending
         .unwrap();
 
     wait_for_blocks(&service, id, 1).await;
+    // 尚未发出的块不能确认，跳过下一块的读取被拒绝。
     assert!(matches!(
-        service.block(DownloadOwner::Local, id, 1, Some(0)).await,
+        service.ack(DownloadOwner::Local, id, 0).await,
+        Err(DownloadError::BlockConflict)
+    ));
+    assert!(matches!(
+        service.block(DownloadOwner::Local, id, 1).await,
         Err(DownloadError::BlockConflict)
     ));
     assert_eq!(block_count(&service, id).await, 1);
 
-    let first = service
-        .block(DownloadOwner::Local, id, 0, None)
-        .await
-        .unwrap();
-    assert!(matches!(&first, Block::Data { bytes, .. } if bytes.len() == BLOCK_SIZE));
-    let replay = service
-        .block(DownloadOwner::Local, id, 0, None)
-        .await
-        .unwrap();
+    let first = service.block(DownloadOwner::Local, id, 0).await.unwrap();
+    assert!(matches!(&first, Block::Data { bytes } if bytes.len() == BLOCK_SIZE));
+    // 未确认前重读同一块返回相同数据。
+    let replay = service.block(DownloadOwner::Local, id, 0).await.unwrap();
     assert!(
-        matches!((&first, &replay), (Block::Data { bytes: a, .. }, Block::Data { bytes: b, .. }) if Arc::ptr_eq(a, b))
+        matches!((&first, &replay), (Block::Data { bytes: a }, Block::Data { bytes: b }) if a == b)
     );
     drop(first);
     drop(replay);
 
+    // 确认释放缓存，重复确认幂等，已释放块再取返回冲突。
+    service.ack(DownloadOwner::Local, id, 0).await.unwrap();
+    assert_eq!(block_count(&service, id).await, 0);
+    service.ack(DownloadOwner::Local, id, 0).await.unwrap();
+    assert!(matches!(
+        service.block(DownloadOwner::Local, id, 0).await,
+        Err(DownloadError::BlockConflict)
+    ));
+
     for _ in 0..2 {
         assert!(matches!(
-            service.block(DownloadOwner::Local, id, 1, Some(0)).await,
-            Ok(Block::Pending {
-                ack_through: Some(0)
-            })
+            service.block(DownloadOwner::Local, id, 1).await,
+            Ok(Block::Pending)
         ));
         assert_eq!(block_count(&service, id).await, 0);
     }
-    assert!(matches!(
-        service.block(DownloadOwner::Local, id, 0, None).await,
-        Err(DownloadError::BlockConflict)
-    ));
 
     release_next.send(()).unwrap();
     wait_for_blocks(&service, id, 1).await;
     assert!(matches!(
-        service.block(DownloadOwner::Local, id, 1, Some(0)).await,
-        Ok(Block::Data { bytes, .. }) if bytes.as_slice() == "尾块".as_bytes()
+        service.block(DownloadOwner::Local, id, 1).await,
+        Ok(Block::Data { bytes }) if bytes.as_ref() == "尾块".as_bytes()
     ));
+    service.ack(DownloadOwner::Local, id, 1).await.unwrap();
     let finished = timeout(Duration::from_secs(5), async {
         loop {
-            match service
-                .block(DownloadOwner::Local, id, 2, Some(1))
-                .await
-                .unwrap()
-            {
-                Block::Pending { .. } => tokio::task::yield_now().await,
+            match service.block(DownloadOwner::Local, id, 2).await.unwrap() {
+                Block::Pending => tokio::task::yield_now().await,
                 response => break response,
             }
         }
@@ -114,14 +113,21 @@ async fn confirms_only_sent_blocks_and_releases_them_while_next_block_is_pending
     .await
     .unwrap();
     assert!(
-        matches!(finished, Block::Completed { total_bytes, .. } if total_bytes == BLOCK_SIZE as u64 + "尾块".len() as u64)
+        matches!(finished, Block::Completed { total_bytes } if total_bytes == BLOCK_SIZE as u64 + "尾块".len() as u64)
     );
+    // 完成终态：重放 next_index 仍返回 Completed；确认不回退、不能超过已记录位置。
     assert!(matches!(
-        service.block(DownloadOwner::Local, id, 2, Some(1)).await,
-        Ok(Block::Completed {
-            ack_through: Some(1),
-            ..
-        })
+        service.block(DownloadOwner::Local, id, 2).await,
+        Ok(Block::Completed { .. })
+    ));
+    service.ack(DownloadOwner::Local, id, 1).await.unwrap();
+    assert!(matches!(
+        service.ack(DownloadOwner::Local, id, 2).await,
+        Err(DownloadError::BlockConflict)
+    ));
+    assert!(matches!(
+        service.block(DownloadOwner::Local, id, 3).await,
+        Err(DownloadError::BlockConflict)
     ));
 }
 
@@ -134,8 +140,8 @@ async fn pending_block_refreshes_idle_deadline_and_status_does_not() {
         .unwrap();
     advance(Duration::from_secs(100)).await;
     assert!(matches!(
-        service.block(DownloadOwner::Local, id, 0, None).await,
-        Ok(Block::Pending { .. })
+        service.block(DownloadOwner::Local, id, 0).await,
+        Ok(Block::Pending)
     ));
     advance(Duration::from_secs(100)).await;
     assert_eq!(
@@ -194,7 +200,11 @@ async fn maintains_small_buffer_global_capacity_and_owner_boundaries() {
         Err(DownloadError::ConcurrencyLimit)
     );
     assert!(matches!(
-        service.block(DownloadOwner::Local, id, 0, None).await,
+        service.block(DownloadOwner::Local, id, 0).await,
+        Err(DownloadError::NotFound)
+    ));
+    assert!(matches!(
+        service.ack(DownloadOwner::Local, id, 0).await,
         Err(DownloadError::NotFound)
     ));
     service.cancel_peer(peer).await;
@@ -216,7 +226,67 @@ async fn maintains_small_buffer_global_capacity_and_owner_boundaries() {
 }
 
 #[tokio::test]
-async fn routes_return_base64_metadata_and_terminal_status() {
+async fn block_route_returns_202_while_producer_is_idle() {
+    let service = DownloadService::new();
+    let id = service
+        .start(DownloadOwner::Local, source("dy:idle-http"), |_| pending())
+        .await
+        .unwrap();
+    let router = service.router();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}/blocks/0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        to_bytes(response.into_body(), 16).await.unwrap().len(),
+        0,
+        "202 未就绪响应应为空 body"
+    );
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}/blocks/abc"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::put(format!("/downloads/{}/ack-through/0", Uuid::new_v4()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // 旧的 POST 取块路由已删除。
+    let response = router
+        .oneshot(
+            Request::post(format!("/downloads/{id}/blocks"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"block_index":0}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn routes_serve_raw_blocks_cumulative_acks_and_terminal_status() {
     let service = DownloadService::new();
     let id = service
         .start(
@@ -228,48 +298,107 @@ async fn routes_return_base64_metadata_and_terminal_status() {
         .unwrap();
     wait_for_blocks(&service, id, 1).await;
     let router = service.router();
-    let status_request = Request::builder()
-        .uri(format!("/downloads/{id}"))
-        .body(Body::empty())
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
         .unwrap();
-    let response = router.clone().oneshot(status_request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let data: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(data["filename"], "视频.mp4");
     assert_eq!(data["content_type"], "video/mp4");
-    assert_eq!(data["api_version"], "1");
+    assert_eq!(data["block_size"], BLOCK_SIZE);
+    assert!(data.get("api_version").is_none());
 
-    let block_request = |body: Value| {
-        Request::builder()
-            .method("POST")
-            .uri(format!("/downloads/{id}/blocks"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap()
-    };
+    // 跳过下一块的读取返回 409。
     let response = router
         .clone()
-        .oneshot(block_request(json!({"block_index":0})))
+        .oneshot(
+            Request::get(format!("/downloads/{id}/blocks/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // 取块返回原始字节。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}/blocks/0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let data: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(data["byte_count"], 5);
     assert_eq!(
-        STANDARD
-            .decode(data["data_base64"].as_str().unwrap())
-            .unwrap(),
+        response.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
         b"video"
     );
 
+    // 确认返回 204 空 body，重复确认幂等。
+    for _ in 0..2 {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::put(format!("/downloads/{id}/ack-through/0"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(to_bytes(response.into_body(), 16).await.unwrap().len(), 0);
+    }
+
+    // 超过已发送块号的确认返回 409，已释放块再取也返回 409。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::put(format!("/downloads/{id}/ack-through/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}/blocks/0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    // 越过文件末尾的索引返回 416 与 Content-Range 总字节数。
     let response = timeout(Duration::from_secs(5), async {
         loop {
             let response = router
                 .clone()
-                .oneshot(block_request(json!({"block_index":1,"ack_through":0})))
+                .oneshot(
+                    Request::get(format!("/downloads/{id}/blocks/1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             if response.status() != StatusCode::ACCEPTED {
@@ -280,9 +409,45 @@ async fn routes_return_base64_metadata_and_terminal_status() {
     })
     .await
     .unwrap();
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */5");
+    assert_eq!(to_bytes(response.into_body(), 16).await.unwrap().len(), 0);
+
+    // 终态确认幂等，重放 next_index 仍返回 416。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::put(format!("/downloads/{id}/ack-through/0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}/blocks/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/downloads/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let data: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(data["state"], "completed");
     assert_eq!(data["total_bytes"], 5);
+    assert_eq!(data["ack_through"], 0);
 }

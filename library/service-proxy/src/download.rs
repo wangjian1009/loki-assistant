@@ -5,9 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::NamedTempFile;
 use tokio::{
     sync::{oneshot, watch},
@@ -19,7 +19,7 @@ use crate::{
     error::{
         CancelledReason, InvalidRequestReason, NetworkReason, NotConfiguredReason, ResponsError,
     },
-    network::{RequestBody, ServiceRequest},
+    network::{HeaderField, ServiceRequest},
     service_proxy::ServiceProxy,
 };
 
@@ -103,62 +103,22 @@ struct Metadata {
     total_bytes: Option<u64>,
 }
 
-#[derive(Clone, Copy, Serialize)]
-struct BlockRequest {
-    block_index: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ack_through: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+/// GET blocks/{index} 的三种结局：数据块、终态；
+/// 未就绪（202）与瞬时网络故障在 fetch_block 内部轮询消化，不外露。
 enum BlockReply {
-    Pending {
-        download_id: Uuid,
-        block_index: u64,
-        ack_through: Option<u64>,
-    },
-    Block {
-        download_id: Uuid,
-        block_index: u64,
-        ack_through: Option<u64>,
-        byte_count: usize,
-        data_base64: String,
-    },
-    Completed {
-        download_id: Uuid,
-        block_index: u64,
-        ack_through: Option<u64>,
-        total_bytes: u64,
-    },
+    Data(Vec<u8>),
+    Completed { total_bytes: u64 },
 }
 
-impl BlockReply {
-    fn matches(&self, id: Uuid, request: BlockRequest) -> bool {
-        match self {
-            Self::Pending {
-                download_id,
-                block_index,
-                ack_through,
-            }
-            | Self::Block {
-                download_id,
-                block_index,
-                ack_through,
-                ..
-            }
-            | Self::Completed {
-                download_id,
-                block_index,
-                ack_through,
-                ..
-            } => {
-                *download_id == id
-                    && *block_index == request.block_index
-                    && *ack_through == request.ack_through
-            }
-        }
-    }
+/// 解析终态 416 响应的 `Content-Range: bytes */{total}` 头，取得文件总字节数。
+fn content_range_total(headers: &[HeaderField]) -> Option<u64> {
+    let value = headers
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case("content-range"))?
+        .value
+        .trim();
+    let total = value.strip_prefix("bytes */")?;
+    total.trim().parse().ok()
 }
 
 fn invalid_response() -> DownloadError {
@@ -278,7 +238,6 @@ impl Download {
             return Err(invalid_response());
         }
         let mut file = NamedTempFile::new_in(directory).map_err(|_| FileError::OpenFailed)?;
-        let blocks = format!("{path}/blocks");
         let mut received = 0_u64;
         let mut index = 0_u64;
         let mut last_size = metadata.block_size;
@@ -286,26 +245,16 @@ impl Download {
         let mut previous_block = TokioInstant::now();
         loop {
             wait_for_download_slot(&mut active_playbacks, previous_block, last_size).await;
-            let request = BlockRequest {
-                block_index: index,
-                ack_through: index.checked_sub(1),
-            };
-            match self.fetch_block(generation, &blocks, id, request).await? {
-                BlockReply::Block {
-                    byte_count,
-                    data_base64,
-                    ..
-                } => {
+            // 读写拆分：先累计确认上一块已完整写入（幂等），释放服务端缓冲，再取下一块。
+            if index > 0 {
+                self.ack_through(generation, &path, index - 1).await?;
+            }
+            match self.fetch_block(generation, &path, index).await? {
+                BlockReply::Data(data) => {
+                    let byte_count = data.len();
                     if last_size < metadata.block_size
                         || !(1..=metadata.block_size).contains(&byte_count)
-                        || data_base64.len() != byte_count.div_ceil(3) * 4
                     {
-                        return Err(invalid_response());
-                    }
-                    let data = STANDARD
-                        .decode(data_base64)
-                        .map_err(|_| invalid_response())?;
-                    if data.len() != byte_count {
                         return Err(invalid_response());
                     }
                     file.write_all(&data).map_err(|_| FileError::WriteFailed)?;
@@ -323,7 +272,7 @@ impl Download {
                         total_bytes: metadata.total_bytes,
                     });
                 }
-                BlockReply::Completed { total_bytes, .. } => {
+                BlockReply::Completed { total_bytes } => {
                     if total_bytes != received
                         || metadata
                             .total_bytes
@@ -353,45 +302,63 @@ impl Download {
                         bytes_written: received,
                     });
                 }
-                BlockReply::Pending { .. } => unreachable!("取块方法只返回数据块或终态"),
             }
         }
     }
 
+    /// 取单个数据块：200 为原始块字节，202 未就绪轮询重试，
+    /// 416 表示 index 已越过文件末尾，从 Content-Range 头取得总字节数作为终态。
     async fn fetch_block(
         &self,
         generation: u64,
         path: &str,
-        id: Uuid,
-        block: BlockRequest,
+        index: u64,
     ) -> Result<BlockReply, DownloadError> {
         let mut last_activity = Instant::now();
         loop {
-            let request = ServiceRequest {
-                method: Method::POST,
-                path: path.to_owned(),
+            let request = ServiceRequest::get(format!("{path}/blocks/{index}"));
+            match self.proxy.request_raw(generation, request).await {
+                Ok(response) => match response.status {
+                    StatusCode::OK => {
+                        if response.data.is_empty() || response.data.len() > MAX_BLOCK {
+                            return Err(invalid_response());
+                        }
+                        return Ok(BlockReply::Data(response.data));
+                    }
+                    StatusCode::ACCEPTED => last_activity = Instant::now(),
+                    StatusCode::RANGE_NOT_SATISFIABLE => {
+                        let total_bytes =
+                            content_range_total(&response.headers).ok_or_else(invalid_response)?;
+                        return Ok(BlockReply::Completed { total_bytes });
+                    }
+                    _ => return Err(invalid_response()),
+                },
+                Err(error) if is_retryable(&error) && last_activity.elapsed() < RETRY_LIMIT => {}
+                Err(error) => return Err(error.into()),
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// 累计确认已完整接收 ≤index 的块；幂等，服务端据此释放缓冲并唤醒生产者。
+    async fn ack_through(
+        &self,
+        generation: u64,
+        path: &str,
+        index: u64,
+    ) -> Result<(), DownloadError> {
+        let last_activity = Instant::now();
+        loop {
+            let request = ServiceRequest::<Value> {
+                method: Method::PUT,
+                path: format!("{path}/ack-through/{index}"),
                 query: vec![],
                 headers: vec![],
-                body: Some(
-                    RequestBody::json(block).expect("BlockRequest 为纯数据结构，序列化不会失败"),
-                ),
+                body: None,
             };
-            match self.proxy.request::<BlockReply>(generation, request).await {
-                Ok(response) => {
-                    if !response.data.matches(id, block) {
-                        return Err(invalid_response());
-                    }
-                    match (response.status, &response.data) {
-                        (StatusCode::ACCEPTED, BlockReply::Pending { .. }) => {
-                            last_activity = Instant::now()
-                        }
-                        (
-                            StatusCode::OK,
-                            BlockReply::Block { .. } | BlockReply::Completed { .. },
-                        ) => return Ok(response.data),
-                        _ => return Err(invalid_response()),
-                    }
-                }
+            match self.proxy.request_raw(generation, request).await {
+                Ok(response) if response.status == StatusCode::NO_CONTENT => return Ok(()),
+                Ok(_) => return Err(invalid_response()),
                 Err(error) if is_retryable(&error) && last_activity.elapsed() < RETRY_LIMIT => {}
                 Err(error) => return Err(error.into()),
             }
@@ -426,5 +393,33 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(500), &mut slot)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn parses_total_bytes_from_unsatisfiable_range_header() {
+        let headers = |name: &str, value: &str| {
+            vec![HeaderField {
+                name: name.into(),
+                value: value.into(),
+            }]
+        };
+        assert_eq!(
+            content_range_total(&headers("Content-Range", "bytes */1048576")),
+            Some(1048576)
+        );
+        assert_eq!(
+            content_range_total(&headers("content-range", "bytes */0")),
+            Some(0)
+        );
+        // 区间形式（206 用）与缺失、畸形头都不作为终态
+        assert_eq!(
+            content_range_total(&headers("Content-Range", "bytes 0-9/100")),
+            None
+        );
+        assert_eq!(
+            content_range_total(&headers("Content-Range", "bytes */abc")),
+            None
+        );
+        assert_eq!(content_range_total(&[]), None);
     }
 }
