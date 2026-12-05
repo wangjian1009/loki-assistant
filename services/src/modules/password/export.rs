@@ -101,12 +101,13 @@ impl ExportVault {
             let action = tokio::select! {
                 message = incoming.recv() => match message {
                     Some(ExportMessage::Acquire { device, passphrase, reply }) => {
-                        // 危险操作感知：每次请求到达（无论结果）都记日志并向
-                        // 用户发送系统通知；trigger 为后台提交，不阻塞应答。
+                        // 危险操作感知：每次请求到达都记日志；系统通知只在
+                        // 命中缓存或发起新任务时发送，trigger 为后台提交，
+                        // 不阻塞应答。
                         log::info!("密钥导出请求到达：device={device}");
-                        notify_export_request(&notification, &device);
                         if let Some(keys) = &cache {
-                            // 缓存命中：立即应答。
+                            // 缓存命中：发送到达通知并立即应答。
+                            notify_export_request(&notification, &device);
                             let _ = reply.send(Ok(Arc::clone(keys)));
                         } else {
                             // 结果未决：只登记等待者、不应答，由调用方 1 秒超时
@@ -116,6 +117,7 @@ impl ExportVault {
                                 // 同一时刻只允许一个后台导出任务（并发去重），
                                 // 后续请求共享该任务的结果。任务携带的口令仅
                                 // 用于本次导出。
+                                notify_export_request(&notification, &device);
                                 in_flight = true;
                                 log::info!("密钥导出后台任务启动");
                                 let store = Arc::clone(&store);
@@ -200,8 +202,10 @@ impl ExportVault {
     }
 }
 
-/// 危险操作感知：每次导出请求到达（无论结果）都向用户发送系统通知，
-/// 只含来源设备标识与时间；`trigger` 后台提交，不阻塞 actor 与请求应答。
+/// 危险操作感知：命中缓存或发起新后台任务的导出请求到达时向用户发送系统
+/// 通知，只含来源设备标识与时间；后台任务进行中到达的重复请求（返回 409）
+/// 不通知，避免客户端自动重试刷屏。`trigger` 后台提交，不阻塞 actor 与
+/// 请求应答。
 fn notify_export_request(notification: &NotificationService, device: &str) {
     notification.trigger(NotificationRequest {
         title: "密码密钥导出请求".to_owned(),

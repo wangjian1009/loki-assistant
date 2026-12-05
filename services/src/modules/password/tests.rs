@@ -1134,7 +1134,7 @@ async fn key_export_route_reports_exporting_conflict_then_serves_the_cache() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn every_key_export_request_notifies_the_user_with_device_and_time() {
+async fn new_task_and_cache_hit_key_export_requests_notify_the_user_with_device_and_time() {
     let (_fixture, runner, service, launcher) = export_setup_recording(Duration::ZERO);
     runner.output(Some(0), EXPORT_LISTING);
     runner.output(Some(0), EXPORT_ARMOR);
@@ -1149,13 +1149,13 @@ async fn every_key_export_request_notifies_the_user_with_device_and_time() {
             .unwrap()
     };
 
-    // 首次请求触发后台导出并在 1 秒内成功；第二次命中缓存。
+    // 首次请求发起新后台任务并在 1 秒内成功；第二次命中缓存。
     for body in ["{\"passphrase\":\"秘密口令\"}", "{}"] {
         let response = app.clone().oneshot(post(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    // 每次请求到达都发送危险操作感知通知，无论结果如何。
+    // 发起新任务与命中缓存的请求到达都发送危险操作感知通知。
     let contents = wait_for_notifications(&launcher, 2).await;
     for content in &contents {
         assert_eq!(content.title, "密码密钥导出请求");
@@ -1167,6 +1167,42 @@ async fn every_key_export_request_notifies_the_user_with_device_and_time() {
         assert!(!body.contains("秘密口令"));
         assert!(!body.contains("fake-armor"));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeat_requests_while_key_export_in_flight_do_not_notify_again() {
+    let (_fixture, runner, service, launcher) = export_setup_recording(Duration::from_secs(5));
+    runner.output(Some(0), EXPORT_LISTING);
+    runner.output(Some(0), EXPORT_ARMOR);
+
+    // 首次请求发起后台任务：发送到达通知，1 秒未决返回「导出中」。
+    assert!(matches!(
+        service.acquire_keys(None, "phone-endpoint-id").await,
+        Err(PasswordError::ExportInProgress)
+    ));
+    wait_for_notifications(&launcher, 1).await;
+
+    // 任务未决期间的重复请求（客户端自动重试场景）：仍返回「导出中」，
+    // 但不再发送通知。
+    for _ in 0..3 {
+        assert!(matches!(
+            service.acquire_keys(None, "phone-endpoint-id").await,
+            Err(PasswordError::ExportInProgress)
+        ));
+    }
+
+    // 后台任务完成写入缓存后，命中缓存的请求到达仍发送通知。
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    service
+        .acquire_keys(None, "phone-endpoint-id")
+        .await
+        .unwrap();
+    let contents = wait_for_notifications(&launcher, 2).await;
+
+    // 全程只有两条到达通知：未决期间的重复请求没有产生任何新通知。
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(launcher.contents.lock().unwrap().len(), 2);
+    assert!(contents.iter().all(|c| c.title == "密码密钥导出请求"));
 }
 
 #[tokio::test(start_paused = true)]
