@@ -65,12 +65,10 @@ export class PasswordKeyStore {
     this.filePath = directory + '/key.enc'
   }
 
-  /** HUKS 密钥与 key.enc 是否齐备；缺一即视为未包裹 */
+  /** 至少要有 nonce、密文和认证标签，旧版本可能只写入 nonce 和标签 */
   async wrapped(): Promise<boolean> {
-    if (!await keyExists()) {
-      return false
-    }
-    return fileIo.accessSync(this.filePath)
+    return fileIo.accessSync(this.filePath) && fileIo.statSync(this.filePath).size > NONCE_LEN + AE_TAG_LEN &&
+      await keyExists()
   }
 
   /** 生成门禁密钥（首次）并用其加密 blob 落盘；token 来自本次指纹认证 */
@@ -102,7 +100,11 @@ export class PasswordKeyStore {
     }
     // nonce 须在 initSession 时确定，故先生成再加密
     const nonce = (await cryptoFramework.createRandom().generateRandom(NONCE_LEN)).data
-    const body = await this.run(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT, this.encode(blob), token, nonce, null)
+    const plain = this.encode(blob)
+    const body = await this.run(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT, plain, token, nonce, null)
+    if (body.length !== plain.length + AE_TAG_LEN) {
+      throw new Error('HUKS 包裹输出长度无效')
+    }
     const payload = new Uint8Array(NONCE_LEN + body.length)
     payload.set(nonce, 0)
     payload.set(body, NONCE_LEN)
@@ -111,13 +113,24 @@ export class PasswordKeyStore {
     if (!fileIo.accessSync(this.directory)) {
       fileIo.mkdirSync(this.directory, true)
     }
-    // openSync 无权限参数，key.enc 依赖应用沙箱的默认文件权限保护
-    const file = fileIo.openSync(this.filePath,
-      fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
+    // 完整写入临时文件后再替换，避免写入失败时覆盖已有钥匙
+    const temporary = this.filePath + '.tmp'
     try {
-      fileIo.writeSync(file.fd, payload.buffer as ArrayBuffer)
+      const file = fileIo.openSync(temporary,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
+      try {
+        if (fileIo.writeSync(file.fd, payload.buffer as ArrayBuffer) !== payload.length) {
+          throw new Error('本机钥匙写入不完整')
+        }
+        fileIo.fsyncSync(file.fd)
+      } finally {
+        fileIo.closeSync(file)
+      }
+      fileIo.renameSync(temporary, this.filePath)
     } finally {
-      fileIo.closeSync(file)
+      if (fileIo.accessSync(temporary)) {
+        fileIo.unlinkSync(temporary)
+      }
     }
   }
 
@@ -132,23 +145,15 @@ export class PasswordKeyStore {
     } finally {
       fileIo.closeSync(file)
     }
-    const nonce = raw.slice(0, NONCE_LEN)
-    const body = raw.slice(NONCE_LEN)
-    // keymaster 惯例 GCM 密文尾部附带 16 字节认证标签，解密时经 AE_TAG 传入；
-    // 若平台实现已将标签随 inData 一并校验，则退回整体传入。
-    let plain: Uint8Array
-    if (body.length > AE_TAG_LEN) {
-      try {
-        plain = await this.run(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT,
-          body.slice(0, body.length - AE_TAG_LEN), token, nonce, body.slice(body.length - AE_TAG_LEN))
-      } catch (error) {
-        if ((error as BusinessError).code === KEY_PERMANENTLY_INVALIDATED) {
-          throw new PasswordKeyInvalidated()
-        }
-        plain = await this.run(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT, body, token, nonce, null)
-      }
-    } else {
-      plain = await this.run(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT, body, token, nonce, null)
+    const cipherEnd = raw.length - AE_TAG_LEN
+    if (cipherEnd <= NONCE_LEN) {
+      throw new Error('本机钥匙文件不完整')
+    }
+    const cipher = raw.slice(NONCE_LEN, cipherEnd)
+    const plain = await this.run(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT, cipher, token,
+      raw.slice(0, NONCE_LEN), raw.slice(cipherEnd))
+    if (plain.length !== cipher.length) {
+      throw new Error('HUKS 解包输出长度无效')
     }
     return this.decode(plain)
   }
@@ -164,23 +169,39 @@ export class PasswordKeyStore {
   }
 
   private async run(purpose: number, data: Uint8Array, token: Uint8Array,
-    nonce: Uint8Array | null, aeTag: Uint8Array | null): Promise<Uint8Array> {
-    const properties = baseProperties().concat([param(huks.HuksTag.HUKS_TAG_PURPOSE, purpose)])
-    if (nonce) {
-      properties.push(param(huks.HuksTag.HUKS_TAG_NONCE, nonce))
-      properties.push(param(huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, AAD))
-    }
+    nonce: Uint8Array, aeTag: Uint8Array | null): Promise<Uint8Array> {
+    const properties = baseProperties().concat([
+      param(huks.HuksTag.HUKS_TAG_PURPOSE, purpose),
+      param(huks.HuksTag.HUKS_TAG_NONCE, nonce),
+      param(huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA, AAD)
+    ])
     if (aeTag) {
       properties.push(param(huks.HuksTag.HUKS_TAG_AE_TAG, aeTag))
     }
+    let handle: number | undefined
     try {
       const session = await huks.initSession(KEY_ALIAS, { properties })
-      await huks.updateSession(session.handle, { properties: [], inData: data }, token)
-      const finished = await huks.finishSession(session.handle, { properties: [] }, token)
-      return finished.outData ?? new Uint8Array(0)
+      handle = session.handle
+      const updated = await huks.updateSession(handle, { properties: [], inData: data }, token)
+      const finished = await huks.finishSession(handle, { properties: [] }, token)
+      // AES-GCM 的密文或明文可能从 updateSession 返回，finishSession 补上末段及加密标签
+      const first = updated?.outData ?? new Uint8Array(0)
+      const last = finished?.outData ?? new Uint8Array(0)
+      const output = new Uint8Array(first.length + last.length)
+      output.set(first, 0)
+      output.set(last, first.length)
+      return output
     } catch (error) {
-      console.error(`[PasswordKeyStore] HUKS 会话失败 purpose=${purpose} code=${(error as BusinessError).code} ` +
-        `message=${(error as Error).message}`)
+      if (handle !== undefined) {
+        try {
+          await huks.abortSession(handle, { properties: [] })
+        } catch (_) {
+          // 会话可能已由 HUKS 结束，保留原始错误
+        }
+      }
+      if ((error as BusinessError).code === KEY_PERMANENTLY_INVALIDATED) {
+        throw new PasswordKeyInvalidated()
+      }
       throw error as Error
     }
   }

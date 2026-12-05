@@ -157,7 +157,7 @@ struct PasswordPage {
       })
       if (lifetime === this.lifetime) this.observer = observer
       else observer.cancel()
-      this.restore(lifetime)
+      await this.restore(lifetime)
     } catch (_) {
       if (lifetime !== this.lifetime) return
       this.deviceStatus = 'unavailable'
@@ -167,15 +167,23 @@ struct PasswordPage {
   }
 
   /** 按钥匙状态决定初始视图：unlocked 直接进首页，wrapped 锁屏刷指纹，absent 引导取钥 */
-  private restore(lifetime: number): void {
+  private async restore(lifetime: number): Promise<void> {
     const module = this.module
-    if (!module) return
+    const keyStore = this.keyStore
+    if (!module || !keyStore || lifetime !== this.lifetime) return
     this.reload()
     const state = module.keyState()
     if (state === 'unlocked') {
       this.enter()
     } else if (state === 'wrapped') {
-      this.view = PasswordView.Lock
+      const wrapped = await keyStore.wrapped()
+      if (lifetime !== this.lifetime) return
+      if (wrapped) {
+        this.view = PasswordView.Lock
+      } else {
+        this.view = PasswordView.KeySetup
+        this.keyNotice = '本机钥匙不可用，请连接电脑后重新获取'
+      }
     } else {
       this.view = PasswordView.KeySetup
     }
@@ -241,6 +249,7 @@ struct PasswordPage {
         this.keyNotice = '指纹已变更，本机钥匙失效；连接电脑后重新获取'
         this.updateSystemBars()
       } else {
+        console.error(`[Password] 解锁失败 code=${(error as BusinessError).code} message=${(error as Error).message}`)
         this.notice = '解锁失败，请重试'
       }
     }

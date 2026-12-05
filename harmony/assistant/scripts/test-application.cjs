@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require(path.join(process.argv[2], 'tools/hvigor/hvigor-ohos-plugin/node_modules/typescript'));
@@ -1045,6 +1046,76 @@ test('重复 attach 只保留一份订阅，detach 注销监听并释放', async
 });
 
 // 密码库纯函数模型：目录树、应用匹配、搜索与展示格式。
+test('指纹钥匙合并 HUKS 分段输出，接受空结束结果，并替换旧空壳文件', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'loki-password-'));
+  const filename = path.join(directory, 'key.enc');
+  const nonce = new Uint8Array(12).fill(1);
+  const tag = new Uint8Array(16).fill(2);
+  const token = new Uint8Array([3]);
+  const purposes = { HUKS_KEY_PURPOSE_ENCRYPT: 1, HUKS_KEY_PURPOSE_DECRYPT: 2 };
+  const tags = Object.fromEntries(['ALGORITHM', 'KEY_SIZE', 'BLOCK_MODE', 'PADDING', 'PURPOSE',
+    'NONCE', 'ASSOCIATED_DATA', 'AE_TAG'].map(name => [`HUKS_TAG_${name}`, name]));
+  const huks = {
+    HuksTag: tags, HuksKeyPurpose: purposes, HuksKeyAlg: { HUKS_ALG_AES: 1 },
+    HuksKeySize: { HUKS_AES_KEY_SIZE_256: 256 }, HuksCipherMode: { HUKS_MODE_GCM: 1 },
+    HuksKeyPadding: { HUKS_PADDING_NONE: 0 },
+    async isKeyItemExist() { return true; },
+    async initSession(_alias, { properties }) {
+      const params = new Map(properties.map(param => [param.tag, param.value]));
+      assert.deepEqual(params.get(tags.HUKS_TAG_NONCE), nonce);
+      const purpose = params.get(tags.HUKS_TAG_PURPOSE);
+      if (purpose === purposes.HUKS_KEY_PURPOSE_DECRYPT) {
+        assert.deepEqual(params.get(tags.HUKS_TAG_AE_TAG), tag);
+      }
+      return { handle: purpose };
+    },
+    async updateSession(_handle, { inData }, auth) {
+      assert.equal(auth, token);
+      return { outData: inData };
+    },
+    async finishSession(handle, _options, auth) {
+      assert.equal(auth, token);
+      return handle === purposes.HUKS_KEY_PURPOSE_ENCRYPT ? { outData: tag } : null;
+    }
+  };
+  const fileIo = {
+    OpenMode: { CREATE: fs.constants.O_CREAT, WRITE_ONLY: fs.constants.O_WRONLY,
+      TRUNC: fs.constants.O_TRUNC, READ_ONLY: fs.constants.O_RDONLY },
+    accessSync: fs.existsSync,
+    mkdirSync: fs.mkdirSync,
+    openSync: (name, flags) => ({ fd: fs.openSync(name, flags) }),
+    closeSync: file => fs.closeSync(file.fd),
+    statSync: file => typeof file === 'number' ? fs.fstatSync(file) : fs.statSync(file),
+    writeSync: (fd, buffer) => fs.writeSync(fd, Buffer.from(buffer)),
+    readSync: (fd, buffer) => fs.readSync(fd, Buffer.from(buffer)),
+    fsyncSync: fs.fsyncSync,
+    renameSync: fs.renameSync,
+    unlinkSync: fs.unlinkSync
+  };
+  const util = {
+    TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } },
+    TextDecoder: { create: charset => ({ decodeWithStream: bytes => new TextDecoder(charset).decode(bytes) }) }
+  };
+  const cryptoFramework = { createRandom: () => ({ generateRandom: async () => ({ data: nonce }) }) };
+  const { load } = fixture({}, { '@kit.CoreFileKit': { fileIo }, '@kit.ArkTS': { util },
+    '@kit.UniversalKeystoreKit': { huks }, '@kit.CryptoArchitectureKit': { cryptoFramework } });
+  const { PasswordKeyStore } = load(path.resolve(__dirname, '../../password/src/main/ets/PasswordKeyStore.ets'));
+  const store = new PasswordKeyStore(directory);
+  try {
+    fs.writeFileSync(filename, Buffer.concat([nonce, tag]));
+    assert.equal(await store.wrapped(), false);
+    await assert.rejects(store.unwrap(token), /本机钥匙文件不完整/);
+
+    const blob = { armor: '测试私钥', passphrase: null };
+    await store.wrap(blob, token);
+    assert.equal(fs.statSync(filename).size, nonce.length + Buffer.byteLength(JSON.stringify(blob)) + tag.length);
+    assert.equal(await store.wrapped(), true);
+    assert.deepEqual(await store.unwrap(token), blob);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 const passwordModel = fixture().load(path.resolve(__dirname, '../../password/src/main/ets/PasswordModel.ets'));
 
 test('密码库目录树：目录在前，条目计数递归', () => {
