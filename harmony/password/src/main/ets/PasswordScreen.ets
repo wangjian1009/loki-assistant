@@ -323,6 +323,7 @@ export struct PasswordScreen {
           .padding({ bottom: 32 })
         }
         .layoutWeight(1)
+        .align(Alignment.TopStart)
         .scrollBar(BarState.Off)
         if (this.view === PasswordView.Detail && this.entry) {
           Button() {
@@ -354,7 +355,7 @@ export struct PasswordScreen {
     Row() {
       if (this.view !== PasswordView.Home) {
         Row() {
-          Image($r('sys.symbol.chevron_left')).width(20).height(20).fillColor(PASSWORD_TEXT)
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([PASSWORD_TEXT])
         }
         .width(44)
         .height(44)
@@ -376,7 +377,7 @@ export struct PasswordScreen {
         .layoutWeight(1)
       if (this.view === PasswordView.Home) {
         Row() {
-          Image($r('sys.symbol.plus')).width(20).height(20).fillColor(Color.White)
+          SymbolGlyph($r('sys.symbol.plus')).fontSize(20).fontColor([Color.White])
         }
         .width(44)
         .height(44)
@@ -387,7 +388,7 @@ export struct PasswordScreen {
       }
       if (this.view === PasswordView.Detail) {
         Row() {
-          Image($r('sys.symbol.ellipsis_bubble')).width(20).height(20).fillColor(PASSWORD_MUTED)
+          SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(20).fontColor([PASSWORD_MUTED])
         }
         .width(44)
         .height(44)
@@ -405,7 +406,7 @@ export struct PasswordScreen {
   homeBody() {
     Column() {
       Row() {
-        Image($r('sys.symbol.magnifyingglass')).width(18).height(18).fillColor(PASSWORD_FAINT)
+        SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([PASSWORD_FAINT])
         TextInput({ text: this.query, placeholder: '搜索条目、目录或应用名' })
           .placeholderColor(PASSWORD_FAINT)
           .backgroundColor(Color.Transparent)
@@ -468,7 +469,7 @@ export struct PasswordScreen {
             .fontColor(PASSWORD_TEXT)
             .layoutWeight(1)
             .margin({ left: 10 })
-          Image($r('sys.symbol.chevron_right')).width(15).height(15).fillColor(PASSWORD_FAINT)
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([PASSWORD_FAINT])
         }
         .width('100%')
         .height(48)
@@ -479,14 +480,8 @@ export struct PasswordScreen {
         .margin({ top: 12 })
         .bindMenu(this.matchMenu())
       }
-      this.sectionHeader('密码库', this.libraryTrailing())
-      this.rowCard(this.rows)
-      Text('数据来自电脑上的 pass 密码库 · 解锁后按需解密')
-        .fontSize(11)
-        .fontColor(PASSWORD_FAINT)
-        .width('100%')
-        .textAlign(TextAlign.Center)
-        .margin({ top: 12 })
+      this.libraryHeader()
+      this.rowCard()
     }
     .width('100%')
   }
@@ -510,7 +505,7 @@ export struct PasswordScreen {
       .backgroundColor(PASSWORD_FIELD)
       .borderRadius(14)
       .margin({ top: 12 })
-      this.rowCard(this.dirRows)
+      this.rowCard()
       Text('轻触条目查看详情 · 点按复制直接取密码')
         .fontSize(13)
         .fontColor(PASSWORD_FAINT)
@@ -547,7 +542,7 @@ export struct PasswordScreen {
         .borderRadius(16)
         if (this.copiedLabel !== '') {
           Row() {
-            Image($r('sys.symbol.checkmark_circle')).width(18).height(18).fillColor(PASSWORD_PRIMARY)
+            SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(18).fontColor([PASSWORD_PRIMARY])
             Text(this.copiedLabel + ' · 剪贴板 60 秒后自动清除')
               .fontSize(14)
               .fontColor(PASSWORD_PRIMARY)
@@ -622,7 +617,7 @@ export struct PasswordScreen {
           Text('复制').fontSize(14).fontColor(PASSWORD_PRIMARY).onClick(() => this.onCopyField(label))
         }
         if (link) {
-          Image($r('sys.symbol.link')).width(18).height(18).fillColor(PASSWORD_MUTED).margin({ left: 16 })
+          SymbolGlyph($r('sys.symbol.link')).fontSize(18).fontColor([PASSWORD_MUTED]).margin({ left: 16 })
             .onClick(() => this.onOpenUrl())
         }
       }
@@ -749,20 +744,20 @@ export struct PasswordScreen {
   // ── 列表行 ────────────────────────────────────────────
 
   @Builder
-  sectionHeader(title: string, trailing: string) {
+  libraryHeader() {
     Row() {
-      Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
+      Text('密码库').fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
       Blank()
-      Text(trailing).fontSize(12).fontColor(PASSWORD_MUTED)
+      Text(this.libraryTrailing()).fontSize(12).fontColor(PASSWORD_MUTED)
     }
     .width('100%')
     .margin({ top: 12, bottom: 12 })
   }
 
   @Builder
-  rowCard(rows: PasswordRow[]) {
+  rowCard() {
     Column() {
-      ForEach(rows, (row: PasswordRow) => {
+      ForEach(this.view === PasswordView.Directory ? this.dirRows : this.rows, (row: PasswordRow) => {
         Row() {
           if (row.directory) {
             Row() {
@@ -809,7 +804,7 @@ export struct PasswordScreen {
                 .margin({ right: 10 })
             }
           }
-          Image($r('sys.symbol.chevron_right')).width(15).height(15).fillColor(PASSWORD_FAINT)
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([PASSWORD_FAINT])
         }
         .width('100%')
         .height(56)
@@ -862,7 +857,7 @@ export struct PasswordScreen {
           .fontWeight(FontWeight.Bold)
           .fontColor(PASSWORD_TEXT)
           .layoutWeight(1)
-        Image($r('sys.symbol.xmark')).width(18).height(18).fillColor(PASSWORD_FAINT)
+        SymbolGlyph($r('sys.symbol.xmark')).fontSize(18).fontColor([PASSWORD_FAINT])
           .onClick(() => this.onCloseMatch())
       }
       .width('100%')

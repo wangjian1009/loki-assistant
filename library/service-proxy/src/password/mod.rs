@@ -143,9 +143,14 @@ impl Password {
             .call(|state| state.key.as_ref().map(|key| key.fingerprint.clone()))
     }
 
-    /// 本地镜像中全部文件的相对路径（离线可用）。
+    /// 本地镜像中密码条目的相对路径（离线可用）。
     pub fn entries(&self) -> Result<Vec<String>, String> {
-        Ok(self.store.list_mirror())
+        Ok(self
+            .store
+            .list_mirror()
+            .into_iter()
+            .filter(|file| file.ends_with(".gpg"))
+            .collect())
     }
 
     /// 读取并解密单个条目（离线可用，须已解锁私钥）。
@@ -381,6 +386,8 @@ mod tests {
         let pending = password.pending();
         assert_eq!(pending.count, 1);
         assert!(pending.conflicts.is_empty());
+        // 兼容旧镜像中的收件人文件，不把它当成密码条目展示。
+        password.store.write_file(".gpg-id", b"recipient").unwrap();
         assert_eq!(
             password.entries().unwrap(),
             vec!["apple.com/汪键.gpg".to_owned()]

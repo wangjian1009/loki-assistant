@@ -1,10 +1,12 @@
-use http::Method;
+use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
-    error::{InvalidRequestReason, NetworkReason, ResponsError},
-    network::{HeaderField, RequestBody, ServiceRequest, encode_path, response_etag},
+    error::{InvalidRequestReason, NetworkReason, Outcome, ResponsError},
+    network::{
+        HeaderField, RequestBody, ServiceRequest, ServiceResponse, encode_path, response_etag,
+    },
     service_proxy::ServiceProxy,
 };
 
@@ -49,12 +51,14 @@ pub(crate) async fn fetch_files(
     endpoint: &str,
 ) -> Result<SyncFilesWire, ResponsError> {
     let generation = proxy.bound_generation(endpoint)?;
-    let data: SyncFilesWire = request_json(
+    let mut data: SyncFilesWire = request_json(
         proxy,
         generation,
         ServiceRequest::get("/password/sync/files"),
     )
     .await?;
+    // 手机直接使用清单的 recipients，镜像只需要可解密的密码条目。
+    data.files.retain(|file| file.path.ends_with(".gpg"));
     for file in &data.files {
         validate_relative_path(&file.path)?;
     }
@@ -75,6 +79,7 @@ pub(crate) async fn fetch_file(
             ServiceRequest::get(format!("/password/sync/files/{}", encode_path(file))),
         )
         .await?;
+    ensure_file_response(&response)?;
     let etag = response_etag(&response.headers)?;
     Ok((response.data, etag))
 }
@@ -115,7 +120,27 @@ pub(crate) async fn upload_file(
         body: Some(RequestBody::Raw(bytes.to_vec())),
     };
     let response = proxy.request_raw(generation, request).await?;
+    ensure_file_response(&response)?;
     response_etag(&response.headers)
+}
+
+/// 文件接口成功时返回原始字节，失败时返回标准 JSON 错误。
+fn ensure_file_response(response: &ServiceResponse<Vec<u8>>) -> Result<(), ResponsError> {
+    if response.status == StatusCode::OK {
+        return Ok(());
+    }
+    let request_id = Some(response.request_id.to_string());
+    if response.status.is_client_error() || response.status.is_server_error() {
+        if let Ok(body) = serde_json::from_slice(&response.data) {
+            if let Ok(mut error) = ResponsError::api(&body, response.status.as_u16()) {
+                error.set_context(request_id, Outcome::Rejected);
+                return Err(error);
+            }
+        }
+    }
+    let mut error = ResponsError::from(NetworkReason::InvalidResponse);
+    error.set_context(request_id, Outcome::Unknown);
+    Err(error)
 }
 
 /// 请求电脑导出 GPG 私钥；passphrase 为 None 时电脑端走 gpg-agent 缓存静默导出。
@@ -179,6 +204,22 @@ pub(super) fn validate_relative_path(file: &str) -> Result<(), ResponsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_response_preserves_upload_conflict_without_an_etag() {
+        let response = ServiceResponse {
+            request_id: uuid::Uuid::nil(),
+            status: StatusCode::PRECONDITION_FAILED,
+            headers: vec![],
+            data: br#"{"status":412,"error":{"source":"business","code":"password-sync-conflict","message":"conflict"}}"#.to_vec(),
+            generation: 1,
+        };
+        let error = ensure_file_response(&response).unwrap_err();
+        assert!(matches!(error, ResponsError::Services(failure)
+            if failure.status == 412 && failure.code == "password-sync-conflict"
+                && failure.outcome == Outcome::Rejected
+                && failure.request_id.as_deref() == Some("00000000-0000-0000-0000-000000000000")));
+    }
 
     #[test]
     fn path_validation() {
