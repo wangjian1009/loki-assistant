@@ -51,11 +51,11 @@ fn emacs_config_metadata() -> ConfigModuleMetadata {
 
 ~source~ 只支持 ~user~ 与 ~default~。显式设置的值优先，即使与默认值相同也标记为 ~user~；否则返回静态默认值或发现的程序路径，并标记为 ~default~。未设置且没有默认值的项不出现在模块数据中，单项读取返回 404 ~config-not-set~。默认值中的 ~false~、~0~ 或空字符串均是有效值，不按真假判断是否存在。
 
-~PUT~ 和 ~POST~ 的请求体仍为原始 JSON 值，不接收来源包装。字典合并或列表追加以当前生效值为基础，包括默认值，完成后整项标记为 ~user~ 。变更订阅只通知用户写入，自动发现的默认值不触发用户配置变更。
+~PUT~ 和 ~POST~ 的请求体仍为原始 JSON 值，不接收来源包装。~POST~ 仅向记录型配置集合追加一条记录，~PUT~ 整项覆盖，字典和结构的合并语义唯一归 ~PATCH~ ；追加以当前生效值为基础，包括默认值，完成后整项标记为 ~user~ 。非记录型配置项的 ~POST~ 返回 ~405 method-not-allowed~ 。变更订阅只通知用户写入，自动发现的默认值不触发用户配置变更。
 
 * 统一校验
 
-~POST /config/validate~ 接受模块、配置项和待校验值，供客户端或其他程序使用：
+~POST /config/validations~ 接受模块、配置项和待校验值，供客户端或其他程序使用：
 
 #+begin_src json
 {"module_id":"emacs","key":"emacsclient_path","value":"emacsclient"}
@@ -85,7 +85,7 @@ Emacs 配置界面以 Customize 风格的 widget 按模块展示名称、说明�
 
 * 结构化配置
 
-~GET /meta~ 的 ~modules[].items~ 描述配置值。~data_type: structure~ 表示单个结构。~data_type: list~ 表示数组，~list.item_type~ 声明数组元素类型。元素类型为 ~structure~ 时，~structure.fields~ 声明每个元素的字段类型、必填项、候选、校验器和可选默认值模板。配置界面按这些定义生成表单。~id_field~ 可指定数组元素的主键，以便单独保存元素。没有主键的数组通过通用 ~POST /editing/{module}/{key}~ 追加元素，界面按 ~label_field~ 显示条目标题。
+~GET /meta~ 的 ~modules[].items~ 描述配置值。~data_type: structure~ 表示单个结构。~data_type: list~ 表示数组，~list.item_type~ 声明数组元素类型。元素类型为 ~structure~ 时，~structure.fields~ 声明每个元素的字段类型、必填项、候选、校验器和可选默认值模板。配置界面按这些定义生成表单。~id_field~ 可指定数组元素的主键，以便单独保存元素。没有主键的数组通过 ~PUT /editing/{module}/{key}~ 整体替换提交，界面按 ~label_field~ 显示条目标题。
 
 结构可声明 ~show_all_fields~ ，让 Emacs 在一条记录下显示所有字段。缺少值时显示「未设置」，密码字段显示保存状态。
 
@@ -99,8 +99,8 @@ Emacs 配置界面以 Customize 风格的 widget 按模块展示名称、说明�
 | 新增带主键记录 | ~PUT /editing/{module}/{key}/{instance}~ 配合 ~If-None-Match: *~ | 返回 ~200~ 和保存记录，主键已存在时返回 ~412 config-record-exists~ |
 | 修改带主键记录 | ~PATCH /editing/{module}/{key}/{instance}~ | 合并指定字段，按通知结果返回 ~200~ 或 ~202~ |
 | 删除带主键记录 | ~DELETE /editing/{module}/{key}/{instance}~ | 返回 ~204~ 。记录已不存在时同样返回 ~204~ |
-| 追加无主键元素 | ~POST /editing/{module}/{key}~ ，请求体是数组 | 返回保存后的完整数组 |
-| 修改或删除无主键元素 | ~PUT /editing/{module}/{key}~ ，请求体是替换后的数组 | 返回保存后的完整数组 |
+| 追加一条记录 | ~POST /editing/{module}/{key}~ ，请求体是记录对象 | 仅适用于声明 ~generate_id~ 或 ~mutable_key~ 的记录集合；按通知结果返回 ~200~ 或 ~202~ 和保存记录，非记录型配置项返回 ~405 method-not-allowed~ |
+| 修改或替换无主键元素 | ~PUT /editing/{module}/{key}~ ，请求体是替换后的数组 | 返回保存后的完整数组 |
 
 按字段修改和手动重试的契约见 [[*读取与提交][读取与提交]]。
 
@@ -172,7 +172,7 @@ llm:
 
 顶层配置项、单个结构和带主键的结构数组可声明 ~Password~ 类型。~data_type.password.path~ 是 pass 内相对的 ~.gpg~ 路径，~{key}~ 展开为当前记录的主键值。顶层项和单个结构使用固定路径。省略 ~data_type.password.key~ 时，该字段是首行的主密码。指定 ~key~ 时，该字段对应后续的同名行。普通配置查询只返回配置状态或条目引用。
 
-本机可通过 ~GET /config/password/{module_id}/{key}~ 显式读取一个密码。单个结构传 ~field~ ，带主键的结构数组同时传 ~instance~ 和 ~field~ 。成功返回 ~{"value":"<密码>"}~ ，未设置返回 ~404 config-not-set~ 。只读配置或字段仍可查看。对应 ~PUT~ 接收 ~{"value":"<新密码>"}~ ，根据处理结果返回 ~200~ 与 ~status: confirmed~ 或 ~202~ 与 ~status: pending~ 。只读配置项或字段返回 ~403 config-read-only~ 。响应带 ~Cache-Control: no-store~ ，批量响应省略明文，绑定设备无权访问这两个接口。
+本机可通过 ~GET /config/password/{module_id}/{key}~ 显式读取一个密码。单个结构以查询参数传 ~field~ ；带主键的结构数组使用 ~GET /config/password/{module_id}/{key}/instances/{instance}~ 按记录主键定位， ~field~ 仍为查询参数；旧 ~instance~ 查询参数已删除，传入返回 ~400 invalid-config~ 。成功返回 ~{"value":"<密码>"}~ ，未设置返回 ~404 config-not-set~ 。只读配置或字段仍可查看。对应 ~PUT~ 接收 ~{"value":"<新密码>"}~ ，根据处理结果返回 ~200~ 与 ~status: confirmed~ 或 ~202~ 与 ~status: pending~ 。只读配置项或字段返回 ~403 config-read-only~ 。响应带 ~Cache-Control: no-store~ ，批量响应省略明文，绑定设备无权访问这些接口。
 
 #+begin_src json
 [

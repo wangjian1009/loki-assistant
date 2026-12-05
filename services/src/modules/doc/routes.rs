@@ -10,6 +10,7 @@ use axum::{
 };
 use loki_services_macros::loki_api;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 
 use super::{
     DocService,
@@ -159,21 +160,32 @@ async fn list_read_later(
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadLaterUpdate {
+    read: bool,
+}
+
 #[loki_api(
     module = "doc",
     mount = "DocService",
-    id = "mark-read-later-read",
-    method = "POST",
-    path = "/doc/read-later/entries/{id}/read",
+    id = "update-read-later",
+    method = "PATCH",
+    path = "/doc/read-later/entries/{id}",
     access = "local",
-    summary = "标记稍后阅读为已读",
-    description = "协议版本 1，将稍后阅读记录的标识交给 Emacs 保存已读状态。"
+    summary = "更新稍后阅读的已读状态",
+    description = "协议版本 1，请求体 {\"read\":true} 将稍后阅读记录标记为已读。"
 )]
-async fn mark_read_later_read(
+async fn update_read_later(
     State(service): State<DocService>,
     id: Result<Path<String>, PathRejection>,
+    body: Result<Json<ReadLaterUpdate>, JsonRejection>,
 ) -> Result<Json<ReadLaterResponse<ReadLaterRead>>, Response> {
     let id = path_segment(id)?;
+    let Json(update) = body.map_err(|_| invalid_update("请求体必须是有效的 JSON。"))?;
+    if !update.read {
+        return Err(invalid_update("目前仅支持 {\"read\":true} 标记为已读。"));
+    }
     let result = service
         .call(Request::MarkReadLaterRead { id })
         .await
@@ -182,6 +194,15 @@ async fn mark_read_later_read(
         api_version: API_VERSION,
         result,
     }))
+}
+
+fn invalid_update(message: &'static str) -> Response {
+    response(
+        StatusCode::BAD_REQUEST,
+        ErrorSource::Business,
+        "invalid-request",
+        message,
+    )
 }
 
 #[loki_api(

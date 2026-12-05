@@ -391,9 +391,11 @@
     (widget-insert " ")
     button))
 
-(defun loki-assistant-config--password-path (module key)
-  "返回 MODULE 中 KEY 的本机密码操作路径。"
-  (concat "/config/password/" (url-hexify-string module) "/" (url-hexify-string key)))
+(defun loki-assistant-config--password-path (module key &optional instance)
+  "返回 MODULE 中 KEY 的本机密码操作路径，INSTANCE 非空时入 instances 子路径。"
+  (concat "/config/password/" (url-hexify-string module) "/" (url-hexify-string key)
+          (when instance
+            (concat "/instances/" (url-hexify-string instance)))))
 
 (defun loki-assistant-config--password-button (module key &optional instance field)
   "创建显示 MODULE 中 KEY 的 INSTANCE、FIELD 密码的按钮。"
@@ -408,9 +410,8 @@
             ((not (overlay-get overlay 'loki-password-loading))
              (overlay-put overlay 'loki-password-loading t)
              (loki-assistant-request
-              'get (loki-assistant-config--password-path module key)
-              :params (append (when instance (list (cons "instance" instance)))
-                              (when field (list (cons "field" field))))
+              'get (loki-assistant-config--password-path module key instance)
+              :params (when field (list (cons "field" field)))
               :callback
               (lambda (response)
                 (when (overlay-buffer overlay)

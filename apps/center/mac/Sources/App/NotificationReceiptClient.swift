@@ -64,7 +64,7 @@ struct NotificationReceiptClient: Sendable {
 
     func requestPendingRetry() async throws {
         let endpoint = try await healthyEndpoint()
-        let url = try Self.url(endpoint: endpoint, path: "/notification/retry-pending")
+        let url = try Self.url(endpoint: endpoint, path: "/notification/retries")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         request.httpMethod = "POST"
         let (_, response) = try await transport(request)
@@ -81,7 +81,7 @@ struct NotificationReceiptClient: Sendable {
                 // 每次尝试重新发现，避免服务重启后沿用旧端口。
                 let endpoint = try await healthyEndpoint()
                 var request = URLRequest(url: try Self.url(endpoint: endpoint, path: "/notification/\(notificationID)/receipt"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
-                request.httpMethod = "POST"
+                request.httpMethod = "PUT"
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 request.httpBody = body
                 let (_, response) = try await transport(request)
@@ -100,7 +100,7 @@ struct NotificationReceiptClient: Sendable {
     func composeMail(_ url: URL) async throws {
         guard url.scheme?.lowercased() == "mailto" else { throw URLError(.unsupportedURL) }
         let endpoint = try await healthyEndpoint()
-        var request = URLRequest(url: try Self.url(endpoint: endpoint, path: "/mail/compose"),
+        var request = URLRequest(url: try Self.url(endpoint: endpoint, path: "/mail/drafts"),
                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -112,7 +112,7 @@ struct NotificationReceiptClient: Sendable {
             throw MailComposeError.failed(message ?? "打开邮件草稿失败（HTTP \(response.statusCode)）")
         }
         let result = try JSONDecoder().decode(MailComposeResponse.self, from: data)
-        guard result.api_version == "1", result.opened else {
+        guard result.opened else {
             throw MailComposeError.failed("Emacs 未确认已打开邮件草稿")
         }
     }
@@ -218,7 +218,6 @@ struct NotificationReceiptClient: Sendable {
 }
 
 private struct MailComposeResponse: Decodable {
-    let api_version: String
     let opened: Bool
 }
 

@@ -708,8 +708,8 @@
                    (funcall (plist-get args :callback)
                             '(:ok t :data ((value . "fixture-password")))))))
         (widget-apply-action button)
-        (should (equal calls '((get "/config/password/sample/records"
-                                      (("instance" . "record-1") ("field" . "secret"))))))
+        (should (equal calls '((get "/config/password/sample/records/instances/record-1"
+                                      (("field" . "secret"))))))
         (let ((overlay (seq-find (lambda (overlay) (overlay-get overlay 'after-string))
                                  (overlays-in (point-min) (point-max)))))
           (should (string-match-p "fixture-password" (overlay-get overlay 'after-string)))

@@ -47,14 +47,14 @@ async fn send(
 #[loki_api(
     module = "notification",
     mount = "Arc<NotificationService>",
-    id = "retry-pending",
+    id = "create-retry",
     method = "POST",
-    path = "/notification/retry-pending",
+    path = "/notification/retries",
     access = "local",
-    summary = "请求补发未确认通知",
+    summary = "创建通知重试",
     description = "本机托盘就绪后唤醒通知重试任务，使用原通知 ID 转交当前待确认通知。"
 )]
-async fn retry_pending(
+async fn create_retry(
     State(service): State<Arc<NotificationService>>,
 ) -> (StatusCode, Json<NotificationRetryResponse>) {
     service.request_pending_retry().await;
@@ -87,7 +87,7 @@ async fn status(
     module = "notification",
     mount = "Arc<NotificationService>",
     id = "receipt",
-    method = "POST",
+    method = "PUT",
     path = "/notification/{id}/receipt",
     summary = "接收系统通知回执",
     description = "接收本机托盘回执。submitted 确认通知，failed 保留待确认记录。"

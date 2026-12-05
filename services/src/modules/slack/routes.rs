@@ -582,16 +582,16 @@ async fn team_setup(team: Segment<String>) -> Result<Response, Error> {
 }
 
 pub(super) fn credential_reset_path(team: &str) -> String {
-    format!("/slack/teams/{team}/reset-credentials")
+    format!("/slack/teams/{team}/credential-resets")
 }
 
 #[loki_api(
     module = "slack",
     mount = "Arc<Projects>",
     mount_group = "slack-local",
-    id = "reset-team-credentials",
+    id = "create-credential-reset",
     method = "POST",
-    path = "/slack/teams/{team_id}/reset-credentials",
+    path = "/slack/teams/{team_id}/credential-resets",
     summary = "重置 Slack 工作区凭据",
     description = "清除后台已判定缺失或失效的工作区凭据配置。请求体为空。"
 )]
@@ -801,7 +801,7 @@ async fn picker(
     mount = "Arc<Projects>",
     mount_group = "slack-local",
     id = "open-dm",
-    method = "POST",
+    method = "PUT",
     path = "/slack/users/{id}/dm",
     summary = "打开用户私聊",
     description = "打开或复用指定工作区用户的 Slack 私聊并返回会话资料。"
@@ -1246,7 +1246,7 @@ async fn submit(
     };
     Ok(location(
         status,
-        format!("/slack/send-requests/{key}?team_id={team_id}"),
+        format!("/slack/teams/{team_id}/send-requests/{key}"),
         conversation_result(value, team_id),
     ))
 }
@@ -1296,24 +1296,22 @@ async fn send_reply(
     module = "slack",
     mount = "Arc<Projects>",
     mount_group = "slack-local",
-    id = "send-record",
+    id = "send-request",
     method = "GET",
-    path = "/slack/send-requests/{request_id}",
+    path = "/slack/teams/{team_id}/send-requests/{request_id}",
     summary = "查询 Slack 发送记录",
     description = "查询 Slack 发送记录"
 )]
 async fn send_record(
     State(projects): Service,
     headers: HeaderMap,
-    scope: Params<Scope>,
-    path: Segment<Uuid>,
+    path: Segment<(String, Uuid)>,
 ) -> Result<Json<Value>, Error> {
-    let (team_id, service) = scoped(&projects, scope).await?;
+    let (team_id, request_id) = path.map_err(|_| Error::Invalid)?.0;
+    validate_team_id(&team_id)?;
+    let service = projects.service(&team_id).await?;
     service
-        .send_record(
-            session(&headers, &service).await?,
-            path.map_err(|_| Error::Invalid)?.0,
-        )
+        .send_record(session(&headers, &service).await?, request_id)
         .await
         .map(|value| Json(conversation_result(value, &team_id)))
 }

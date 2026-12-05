@@ -154,7 +154,7 @@ async fn http_send_validates_input_and_forwards_through_the_shared_tracker() {
     }
     let (status, received) = request(
         app,
-        "POST",
+        "PUT",
         &format!("/notification/{id}/receipt"),
         json!({"status":"submitted"}),
     )
@@ -249,7 +249,7 @@ async fn emacs_uses_injected_module_and_both_routes_share_receipts() {
     assert_eq!(state["status"], "unconfirmed");
     let (status, _) = request(
         app.clone(),
-        "POST",
+        "PUT",
         &format!("/notification/{id}/receipt"),
         json!({"status":"submitted"}),
     )
@@ -385,7 +385,7 @@ async fn tray_startup_wakes_worker_and_retries_only_unconfirmed_notifications() 
     let response = service
         .router()
         .oneshot(
-            Request::post("/notification/retry-pending")
+            Request::post("/notification/retries")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -413,6 +413,34 @@ async fn tray_startup_wakes_worker_and_retries_only_unconfirmed_notifications() 
             .status,
         NotificationStatus::Unconfirmed
     );
+
+    // 旧命令式路径已删除：回执只保留 PUT；retry-pending 落入 /notification/{id}
+    // 路径但方法不匹配，同样返回 405。
+    for (method, uri, expected) in [
+        (
+            "POST",
+            format!("/notification/{}/receipt", pending.notification_id),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "POST",
+            "/notification/retry-pending".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let response = service
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     worker.abort();
 }
 

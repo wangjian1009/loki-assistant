@@ -154,7 +154,7 @@ private final class MailSyncSession {
             try Task.checkCancellation()
             let final = try await client.monitor(at: endpoint) { update in
                 if snapshot == nil {
-                    operation.call("POST /mail/sync", result: "accepted")
+                    operation.call("POST /mail/sync-runs", result: "accepted")
                 }
                 snapshot = update
             }
@@ -217,7 +217,6 @@ struct MailSyncSnapshot: Decodable {
 /// 服务端将每个完整快照编码为一行 SSE data，心跳与事件名称不携带快照。
 struct MailSyncEventDecoder {
     private struct ProgressResponse: Decodable {
-        let api_version: String
         let sync: MailSyncSnapshot
     }
 
@@ -227,7 +226,7 @@ struct MailSyncEventDecoder {
         guard line.hasPrefix("data:") else { return nil }
         let payload = line.dropFirst("data:".count)
         let result = try JSONDecoder().decode(ProgressResponse.self, from: Data(payload.utf8))
-        guard result.api_version == "1", id == nil || id == result.sync.id else {
+        guard id == nil || id == result.sync.id else {
             throw MailSyncMonitorError(message: "服务返回了无效的邮件同步进度")
         }
         id = result.sync.id
@@ -245,7 +244,7 @@ private struct MailSyncClient {
     func monitor(
         at endpoint: ServiceEndpoint, onUpdate: (MailSyncSnapshot) -> Void
     ) async throws -> MailSyncSnapshot {
-        let url = try NotificationReceiptClient.url(endpoint: endpoint, path: "/mail/sync")
+        let url = try NotificationReceiptClient.url(endpoint: endpoint, path: "/mail/sync-runs")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40)
         request.httpMethod = "POST"
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")

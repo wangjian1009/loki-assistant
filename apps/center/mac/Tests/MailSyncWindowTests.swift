@@ -27,7 +27,7 @@ final class MailSyncWindowTests: XCTestCase {
         XCTAssertNil(try decoder.decode(": keep-alive"))
         let progress = try XCTUnwrap(decoder.decode(
             """
-            data: {"api_version":"1","sync":{"id":"\(id)","phase":"indexing","messages":["检查 120 封"],"error":null}}
+            data: {"sync":{"id":"\(id)","phase":"indexing","messages":["检查 120 封"],"error":null}}
             """
         ))
         XCTAssertEqual(progress.id, id)
@@ -37,14 +37,14 @@ final class MailSyncWindowTests: XCTestCase {
 
         let failure = try XCTUnwrap(decoder.decode(
             """
-            data: {"api_version":"1","sync":{"id":"\(id)","phase":"failed","messages":["检查 120 封"],"error":"无法打开索引"}}
+            data: {"sync":{"id":"\(id)","phase":"failed","messages":["检查 120 封"],"error":"无法打开索引"}}
             """
         ))
         XCTAssertTrue(failure.phase.isTerminal)
         XCTAssertEqual(failure.error, "无法打开索引")
         XCTAssertThrowsError(try decoder.decode(
             """
-            data: {"api_version":"1","sync":{"id":"\(UUID())","phase":"completed","messages":[],"error":null}}
+            data: {"sync":{"id":"\(UUID())","phase":"completed","messages":[],"error":null}}
             """
         ))
     }

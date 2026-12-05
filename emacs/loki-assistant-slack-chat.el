@@ -413,7 +413,7 @@
 (defun loki-assistant-slack--open-user-chat (user selection)
   "在当前 SELECTION 仍有效时打开 USER 的私聊。"
   (loki-assistant-slack--request
-   "POST" (concat "/slack/users/" (url-hexify-string (alist-get 'id user)) "/dm")
+   "PUT" (concat "/slack/users/" (url-hexify-string (alist-get 'id user)) "/dm")
    (lambda (response)
      (when (eq selection loki-assistant-slack--selection)
        (let ((room (and (plist-get response :ok)
@@ -2354,9 +2354,10 @@ ROOTS 含本批次影响的顶层消息。"
                (when (and (buffer-live-p buffer)
                           (eq request (buffer-local-value 'loki-assistant-slack--send-request buffer)))
                  (loki-assistant-slack--request
-                  "GET" (concat "/slack/send-requests/" (plist-get request :id))
+                  "GET" (concat "/slack/teams/" (url-hexify-string (alist-get 'team_id room))
+                                "/send-requests/" (plist-get request :id))
                   (lambda (result) (loki-assistant-slack--sent buffer room request result (1+ polls)))
-                  :room room :params (list (cons 'team_id (alist-get 'team_id room))))))))
+                  :room room)))))
            (t
             (setf (plist-get request :busy) nil)
             (loki-assistant-slack--update-send-prompt buffer)

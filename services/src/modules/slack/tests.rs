@@ -2334,7 +2334,7 @@ async fn credential_alerts_keep_the_reauthorization_callback_and_clear_after_rec
         assert_eq!(alert["app"], "slack");
         assert_eq!(
             alert["callback_url"],
-            format!("/slack/teams/{team}/reset-credentials")
+            format!("/slack/teams/{team}/credential-resets")
         );
         projects
             .service(team)
@@ -2367,7 +2367,7 @@ async fn credential_alerts_keep_the_reauthorization_callback_and_clear_after_rec
         (&callbacks[0], "TINVALID", invalid_path),
         (&callbacks[1], "TMISSING", missing_path),
     ] {
-        assert_eq!(callback, &format!("/slack/teams/{team}/reset-credentials"));
+        assert_eq!(callback, &format!("/slack/teams/{team}/credential-resets"));
         let (status, _, response) = invoke(&app, "POST", callback, None, None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response, json!({"api_version":"1","team_id":team}));
@@ -2402,7 +2402,7 @@ async fn credential_alerts_keep_the_reauthorization_callback_and_clear_after_rec
     let (status, _, response) = invoke(
         &app,
         "POST",
-        "/slack/teams/TUNREADABLE/reset-credentials",
+        "/slack/teams/TUNREADABLE/credential-resets",
         None,
         None,
         None,
@@ -2884,9 +2884,10 @@ async fn project_workflow_uses_metadata_isolated_passwords_and_team_validation()
     })
     .await
     .unwrap();
+    // P21 后 POST 仅承担记录追加，合并语义探针改走 PATCH。
     let invalid = invoke(
         &app,
-        "POST",
+        "PATCH",
         "/editing/slack/teams",
         None,
         None,
@@ -3250,7 +3251,7 @@ async fn project_workflow_uses_metadata_isolated_passwords_and_team_validation()
 
     let (code, _, dm) = invoke(
         &app,
-        "POST",
+        "PUT",
         "/slack/users/TBETA.U2/dm",
         Some(beta),
         None,
@@ -3263,7 +3264,7 @@ async fn project_workflow_uses_metadata_isolated_passwords_and_team_validation()
     assert_eq!(dm_open_requests.load(Ordering::SeqCst), 0);
 
     let dm_path = "/slack/users/TALPHA.UADDED/dm";
-    let (code, _, error) = invoke(&app, "POST", dm_path, Some(beta), None, None).await;
+    let (code, _, error) = invoke(&app, "PUT", dm_path, Some(beta), None, None).await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(error["error"]["code"], "slack-session-changed");
     let (refresh_entered, refresh_waiting) = tokio::sync::oneshot::channel();
@@ -3280,8 +3281,8 @@ async fn project_workflow_uses_metadata_isolated_passwords_and_team_validation()
         .unwrap();
     let (left, right) = timeout(Duration::from_secs(2), async {
         tokio::join!(
-            invoke(&app, "POST", dm_path, Some(alpha), None, None),
-            invoke(&app, "POST", dm_path, Some(alpha), None, None)
+            invoke(&app, "PUT", dm_path, Some(alpha), None, None),
+            invoke(&app, "PUT", dm_path, Some(alpha), None, None)
         )
     })
     .await
@@ -4010,7 +4011,32 @@ async fn composition_mounts_flat_slack_routes() {
     assert!(apis.iter().all(|api| api["path"] != "/slack/status"));
     assert!(apis.iter().any(|api| {
         api["method"] == "POST"
-            && api["path"] == "/slack/teams/{team_id}/reset-credentials"
+            && api["path"] == "/slack/teams/{team_id}/credential-resets"
             && api["access"] == "local"
     }));
+
+    // 旧命令式路径已删除：dm 改 PUT、reset-credentials 改 credential-resets、
+    // send-requests 收入 teams 子路径。
+    let (status, _, _) = invoke(&app, "POST", "/slack/users/TTEAM.U1/dm", None, None, None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _, _) = invoke(
+        &app,
+        "POST",
+        "/slack/teams/TTEAM/reset-credentials",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = invoke(
+        &app,
+        "GET",
+        &format!("/slack/send-requests/{}?team_id=TTEAM", Uuid::new_v4()),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

@@ -46,7 +46,7 @@ services 启动后检查已配置的工作区。发现凭据缺失（例如 ~pas
 
 Slack 确认认证恢复后清理对应告警。清理凭据、打开授权页和重新授权失败期间，告警保持活跃。删除工作区时清理其告警。
 
-点击系统通知或托盘告警时发送本机 ~POST /slack/teams/{team_id}/reset-credentials~ ，请求体为空。接口依据 Slack 后台记录的凭据状态提交 ~token=null~ 配置变更。配置模块清理共用的 ~pass~ 条目及两个配置字段，并通知 Slack 配置变更处理器。提交成功后，处理器打开新建工作区时使用的 ~/slack/team-setup/{team_id}~ 授权网页。该网页通过原有配置接口提交并验证新凭据。
+点击系统通知或托盘告警时发送本机 ~POST /slack/teams/{team_id}/credential-resets~ ，请求体为空。接口依据 Slack 后台记录的凭据状态提交 ~token=null~ 配置变更。配置模块清理共用的 ~pass~ 条目及两个配置字段，并通知 Slack 配置变更处理器。提交成功后，处理器打开新建工作区时使用的 ~/slack/team-setup/{team_id}~ 授权网页。该网页通过原有配置接口提交并验证新凭据。
 
 接口成功时返回 HTTP 200 和包含 ~api_version~ 、 ~team_id~ 的 JSON 对象。工作区不存在时返回 404 ~slack-project-not-found~ 。凭据有效、已在请求期间变化或有待确认的配置变更时，返回 409 ~slack-credentials-current~ 。凭据无法读取时返回 503 ~slack-password-unavailable~ 。
 
@@ -146,7 +146,7 @@ GET /slack/users?id=T123.U123&id=T456.U456
 
 * 按用户打开私聊
 
-~POST /slack/users/{id}/dm~ 按 ~team_id.用户ID~ 打开一对一私聊。请求无需消息正文，可带 ~X-Loki-Slack-Session~ 指定用户候选的授权会话。services 复用已知私聊，首次打开时调用 Slack 的 ~conversations.open~ 。同一用户的并发创建共用结果，已发出的目录查询回来后会保留其间创建的私聊。响应返回 ~api_version~ 和 ~conversation~ ，后者包含会话目录中的会话标识、名称和授权会话等字段。Emacs 用该会话标识打开或聚焦聊天窗口。
+~PUT /slack/users/{id}/dm~ 按 ~team_id.用户ID~ 打开或复用一对一私聊，幂等。请求无需消息正文，可带 ~X-Loki-Slack-Session~ 指定用户候选的授权会话。services 复用已知私聊，首次打开时调用 Slack 的 ~conversations.open~ 。同一用户的并发创建共用结果，已发出的目录查询回来后会保留其间创建的私聊。响应返回 ~api_version~ 和 ~conversation~ ，后者包含会话目录中的会话标识、名称和授权会话等字段。Emacs 用该会话标识打开或聚焦聊天窗口。
 
 * 消息读取
 
@@ -374,9 +374,9 @@ services 将关注记录持久化到本机配置，按复合会话 ID 将关注�
 
 ~POST /slack/conversations/{id}/messages~ 发送顶层消息。 ~POST /slack/conversations/{id}/threads/{thread_ts}/messages~ 发送线程回复。两个接口均要求 UUID 格式的 ~Idempotency-Key~ ，JSON 请求体包含 ~text~ 。
 
-请求排队时返回 HTTP 202，已有最终结果时返回 HTTP 200。 ~Location~ 指向 ~GET /slack/send-requests/{request_id}?team_id={team_id}~ 。同一会话内重复提交同一标识和内容时返回已有记录，提交不同内容时返回 HTTP 409。
+请求排队时返回 HTTP 202，已有最终结果时返回 HTTP 200。 ~Location~ 指向 ~GET /slack/teams/{team_id}/send-requests/{request_id}~ 。同一会话内重复提交同一标识和内容时返回已有记录，提交不同内容时返回 HTTP 409。
 
-~GET /slack/send-requests/{request_id}~ 要求查询参数 ~team_id~ 。 ~state~ 为 ~pending~ 、 ~sent~ 、 ~failed~ 或 ~unknown~ 。成功发送时 ~result.ts~ 为 Slack 消息时间戳。
+~GET /slack/teams/{team_id}/send-requests/{request_id}~ 的工作区标识位于路径，不再使用查询参数。 ~state~ 为 ~pending~ 、 ~sent~ 、 ~failed~ 或 ~unknown~ 。成功发送时 ~result.ts~ 为 Slack 消息时间戳。
 
 发送线程回复时，services 核对 Slack 回执中的线程根时间戳。回执缺少线程信息时，services 在原线程核对消息。若 Slack 返回的消息属于其他位置，则发送记录返回 ~unknown~ 和 ~slack-delivery-target-mismatch~ 。
 

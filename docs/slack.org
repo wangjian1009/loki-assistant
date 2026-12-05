@@ -49,13 +49,13 @@
 |--------+---------------------------------------------------------------+----------------------|
 | GET    | ~/status/slack/connections~                                   | [[file:slack-services.org::*工作区状态与会话][查看授权和连接状态]]   |
 | GET    | ~/slack/team-setup/{team_id}~                                 | [[file:slack-services.org::*工作区状态与会话][打开工作区配置页]]     |
-| POST   | ~/slack/teams/{team_id}/reset-credentials~                    | [[file:slack-services.org::*工作区重新授权][重置工作区凭据并打开授权网页]] |
+| POST   | ~/slack/teams/{team_id}/credential-resets~                    | [[file:slack-services.org::*工作区重新授权][重置工作区凭据并打开授权网页]] |
 | DELETE | ~/slack/session~                                              | [[file:slack-services.org::*工作区状态与会话][断开本机 Slack 会话]]  |
 | GET    | ~/slack/users~                                                | [[file:slack-services.org::*用户目录][一次读取用户目录]]，[[file:slack-services.org::*批量查询用户][按 ID 筛选]] |
 | GET    | ~/slack/users/{id}~                                           | [[file:slack-services.org::*用户目录][查询单个用户（计划）]] |
 | PUT    | ~/slack/users/{id}/nickname~                                  | [[file:slack-services.org::*设置本机昵称][设置或清除本机昵称]] |
 | GET    | ~/slack/users/{id}/avatar~                                    | [[file:slack-services.org::*用户目录][获取头像缓存路径]] |
-| POST   | ~/slack/users/{id}/dm~                                        | [[file:slack-services.org::*按用户打开私聊][按用户打开私聊]] |
+| PUT    | ~/slack/users/{id}/dm~                                        | [[file:slack-services.org::*按用户打开私聊][打开或复用用户私聊]] |
 | GET    | ~/slack/conversations~                                        | [[file:slack-services.org::*会话目录][分页查询会话]]         |
 | GET    | ~/slack/conversations/picker~                                 | [[file:slack-services.org::*会话选择][一次读取会话候选]] |
 | GET    | ~/slack/watches~                                              | [[file:slack-services.org::#conversation-watches][一次读取全部主题关注]] |
@@ -71,4 +71,4 @@
 | POST   | ~/slack/conversations/{id}/open~                              | [[file:slack-services.org::*通知点击跳转][打开通知对应的会话]]   |
 | PUT    | ~/slack/conversations/{id}/read-position~                     | [[file:slack-services.org::*已读位置][更新会话已读位置]]     |
 | PUT    | ~/slack/conversations/{id}/threads/{thread_ts}/read-position~ | [[file:slack-services.org::*已读位置][更新线程已读位置]]     |
-| GET    | ~/slack/send-requests/{request_id}~                           | [[file:slack-services.org::*消息发送与发送记录][查询发送请求结果]]     |
+| GET    | ~/slack/teams/{team_id}/send-requests/{request_id}~           | [[file:slack-services.org::*消息发送与发送记录][查询发送请求结果]]     |

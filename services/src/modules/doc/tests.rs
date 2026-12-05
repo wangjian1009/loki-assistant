@@ -252,14 +252,25 @@ async fn read_later_routes_forward_requests_and_replies_to_emacs() {
 
     let (status, _, body) = request(
         router.clone(),
-        "POST",
-        "/doc/read-later/entries/%E6%97%A5%E8%AE%B0%2F%E7%BD%91%E9%A1%B5/read",
-        Body::empty(),
+        "PATCH",
+        "/doc/read-later/entries/%E6%97%A5%E8%AE%B0%2F%E7%BD%91%E9%A1%B5",
+        Body::from(json!({"read":true}).to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["id"], "日记/网页");
     assert_eq!(body["read_at"], "2026-11-24T01:00:00Z");
+
+    // 仅支持标记为已读，其余取值拒绝。
+    let (status, _, body) = request(
+        router.clone(),
+        "PATCH",
+        "/doc/read-later/entries/%E6%97%A5%E8%AE%B0%2F%E7%BD%91%E9%A1%B5",
+        Body::from(json!({"read":false}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid-request");
 
     let (status, headers, body) = request(
         router.clone(),
@@ -274,13 +285,25 @@ async fn read_later_routes_forward_requests_and_replies_to_emacs() {
 
     let (status, _, body) = request(
         router.clone(),
-        "POST",
-        "/doc/read-later/entries/missing/read",
-        Body::empty(),
+        "PATCH",
+        "/doc/read-later/entries/missing",
+        Body::from(json!({"read":true}).to_string()),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "read-later-not-found");
+
+    // 旧命令式路径已删除：POST .../read 不再存在。
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/doc/read-later/entries/missing/read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let (status, _, body) = request(
         router,
@@ -317,11 +340,11 @@ async fn discovery_exposes_the_read_later_list_and_daily_sse_to_paired_devices()
             assert_eq!(api["sse_events"][0]["event"], "daily");
         }
     }
-    assert!(
-        apis.iter().any(|api| {
-            api["path"] == "/doc/read-later/entries/{id}" && api["method"] == "DELETE"
-        })
-    );
+    for method in ["DELETE", "PATCH"] {
+        assert!(apis.iter().any(|api| {
+            api["path"] == "/doc/read-later/entries/{id}" && api["method"] == method
+        }));
+    }
     for method in ["GET", "POST"] {
         assert!(apis.iter().any(|api| {
             api["path"] == "/doc/{id}" && api["method"] == method && api["access"] == "local"

@@ -113,7 +113,6 @@ SSE 事件数据使用实现 ~Serialize~ 和 ~JsonSchema~ 的 Rust 类型。~Sse
 #+begin_src rust
 #[derive(Serialize, JsonSchema)]
 struct SyncEvent {
-    api_version: &'static str,
     sync: Snapshot,
 }
 
@@ -127,10 +126,10 @@ impl SseEvent for SyncEvent {
     // Axum 路由的状态类型，与下方 State 提取器对应。无状态接口填写 "()"。
     mount = "Arc<MailService>",
     // API 在所属模块中的标识。
-    id = "sync",
+    id = "create-sync-run",
     // HTTP 请求方法和路径模板共同确定路由。
     method = "POST",
-    path = "/mail/sync",
+    path = "/mail/sync-runs",
     // paired 允许本机和已绑定设备调用。省略时默认为 local，仅限本机。
     access = "paired",
     sse_event = SyncEvent,
@@ -140,13 +139,13 @@ impl SseEvent for SyncEvent {
 )]
 #+end_src
 
-~POST /mail/sync~ 返回 ~202~ 。本机发送 ~Accept: text/event-stream~ ，已绑定设备发送 ~response_mode: "sse"~ ，均收到包含同一数据结构的 ~sync~ 事件。本机事件包含同步通道名和邮箱文件夹名。已绑定设备收到通用阶段说明。默认 JSON 响应包含任务 ID。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]
+~POST /mail/sync-runs~ 返回 ~202~ 。本机与已绑定设备发送 ~Accept: text/event-stream~ 时，均收到包含同一数据结构的 ~sync~ 事件。本机事件包含同步通道名和邮箱文件夹名。已绑定设备收到通用阶段说明。默认 JSON 响应包含任务 ID。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]
 
 本机 ~POST /mail/index/result/{id}~ 接收 Emacs 报告的 ~running~ 、 ~completed~ 或 ~failed~ 。运行中的计数更新可多次提交，终态仅接收一次。 [[file:control-center-services.org::*邮件模块][Emacs 索引回执]]
 
 文档模块提供 ~GET /doc/daily/blocks~ 和 ~PATCH /doc/daily/{date}/blocks~ 。两个路由声明 ~paired~ ，只使用有限 SSE 响应。查询按可选日期边界和标题条件分批推送，省略两个日期边界时查询所有按日期命名的日记。更新由 Emacs gateway 保存，再推送结果。每个请求独立发送 ~daily~ 事件， ~type~ 区分 ~blocks~ 、 ~block_fragment~ 、 ~done~ 和 ~failed~ 。Block 由 ~title~ 、 ~tags~ 、 ~properties~ 、 ~content~ 组成。请求与业务事件省略版本字段，公共错误及远程通道沿用现有封装。 [[file:control-center-services.org::*Org 日记块接口][Org 日记块 HTTP 协议]]
 
-邮件模块从托盘和 mu4e 共用的收件箱书签获取未读邮件，发布 ~mail/unread_count~ ，并按同一顺序发布主题 ~mail/unread_subjects~ 和 Message-ID ~mail/unread_message_ids~ 。本机与已绑定设备使用 ~GET /mail/message?message_id=...~ 读取邮件原文，并用偏移量和文件版本续读，使用 ~POST /mail/message/action~ 处理邮件。 [[file:control-center-services.org::*查看与处理邮件][查看与处理邮件]]
+邮件模块从托盘和 mu4e 共用的收件箱书签获取未读邮件，发布 ~mail/unread_count~ ，并按同一顺序发布主题 ~mail/unread_subjects~ 和 Message-ID ~mail/unread_message_ids~ 。本机与已绑定设备使用 ~GET /mail/messages/{*message_id}~ 整取邮件原文，响应携带强 ~ETag~ 并支持标准 HTTP ~Range~ ，使用 ~PATCH /mail/messages/{*message_id}~ 处理邮件。 [[file:control-center-services.org::*查看与处理邮件][查看与处理邮件]]
 
 [[file:../services/src/modules/mail/routes.rs::async fn start_sync][邮件同步路由源码]]
 
@@ -194,9 +193,9 @@ impl SseEvent for SyncEvent {
 
 ** xBloom 配方查询与同步
 
-~GET /xbloom/recipes~ 声明 ~access = "paired"~ ，使用协议版本 1。已绑定设备通过 Network 查询包含完整配方数据的列表，再按 Org ID 选取单条配方。 [[file:control-center-services.org::*xBloom 模块][xBloom 配方协议]]
+~GET /xbloom/recipes~ 声明 ~access = "paired"~ 。已绑定设备通过 Network 查询包含完整配方数据的列表，再按 Org ID 选取单条配方。 [[file:control-center-services.org::*xBloom 模块][xBloom 配方协议]]
 
-~POST /xbloom/sync~ 属于 ~xbloom~ 模块，声明 ~access = "paired"~ 。手机通过 Network 提交待同步配方和冲煮日志，再用服务返回的快照更新本地副本。Emacs 维护 Org 配方及版本校验，services 维护按 UUID 去重的冲煮日志。 [[file:control-center-services.org::*手机同步][xBloom 同步协议]]
+~POST /xbloom/recipes~ 与 ~PUT /xbloom/recipes/{id}~ 声明 ~access = "paired"~ 。PUT 为条件更新，要求 ~If-Match~ 携带 64 位十六进制修订号，成功响应携带新 ~ETag~ ，修订号过期返回 409 ~recipe-conflict~ 。 ~POST /xbloom/brew-entries~ 与 ~GET /xbloom/brew-entries~ 同为 ~paired~ ：手机通过 Network 追加冲煮日志并取回全量快照。Emacs 维护 Org 配方及版本校验，services 维护按 UUID 去重的冲煮日志。 [[file:control-center-services.org::*冲煮日志][xBloom 冲煮日志]]
 
 ** Dy 搜索、缩略图、播放和下载
 
@@ -307,9 +306,8 @@ async fn metadata(&self) -> Vec<ConfigModuleMetadata>;
 async fn module_values(&self, module_id: &str) -> Result<BTreeMap<String, ConfigValue>, ConfigServiceError>;
 async fn value(&self, module_id: &str, key: &str) -> Result<ConfigValue, ConfigServiceError>;
 async fn validate_value(&self, module_id: &str, key: &str, value: &Value) -> Result<Value, ConfigServiceError>;
-// 完整替换配置值，或按配置类型合并字典、追加列表。
+// 完整替换配置值；列表替换恰好只新增或删除成员时归类为追加或删除。
 async fn replace(&self, module_id: &str, key: &str, value: Value) -> Result<Value, ConfigServiceError>;
-async fn partial(&self, module_id: &str, key: &str, partial: Value) -> Result<Value, ConfigServiceError>;
 // 订阅指定模块生效值的变更。
 fn subscribe_module(&self, module_id: &str) -> ModuleSubscription;
 
@@ -373,16 +371,20 @@ fn control_center_metadata() -> ConfigModuleMetadata {
 | GET /data/{module_id}                        | paired   | 读取指定模块的生效配置。                         |
 | GET /data/{module_id}/{key}                  | paired   | 读取指定配置项的生效值及来源。                   |
 | GET /config/options/{module_id}/{type_name}  | local    | 查询命名类型的候选项。                           |
-| POST /config/validate                        | paired   | 预检配置值并规范化有效值。                       |
+| POST /config/validations                     | paired   | 预检配置值并规范化有效值。                       |
 | GET /editing/{module_id}                     | local    | 查看模块的已确认值、候选值及处理状态。           |
 | PATCH /editing/{module_id}                   | local    | 批量提交同一模块的多项配置变更。                 |
 | PUT /editing/{module_id}/{key}               | paired   | 替换整个配置值或重试待确认变更。                 |
-| POST /editing/{module_id}/{key}              | paired   | 合并字典、追加列表项或新增由服务分配标识的记录。 |
+| POST /editing/{module_id}/{key}              | paired   | 向记录型集合追加一条记录；非记录型返回 405。     |
 | PATCH /editing/{module_id}/{key}             | paired   | 更新配置对象的指定字段。                         |
 | DELETE /editing/{module_id}/{key}            | paired   | 移除受监控的单值配置。                           |
 | PUT /editing/{module_id}/{key}/{instance}    | local    | 新增或替换指定记录，也可重试待确认变更。         |
 | PATCH /editing/{module_id}/{key}/{instance}  | local    | 更新指定记录的部分字段。                         |
 | DELETE /editing/{module_id}/{key}/{instance} | local    | 删除指定记录。                                   |
+| GET /config/password/{module_id}/{key}      | local    | 读取配置项或指定字段的密码，field 为查询参数。   |
+| PUT /config/password/{module_id}/{key}      | local    | 更新配置项或指定字段的密码。                     |
+| GET /config/password/{module_id}/{key}/instances/{instance} | local | 按记录主键读取记录或字段密码。      |
+| PUT /config/password/{module_id}/{key}/instances/{instance} | local | 按记录主键更新记录或字段密码。      |
 
 可用范围按路由声明标注。 ~local~ 仅限本机， ~paired~ 也允许已绑定设备调用。绑定设备对具体配置项的读写还受该项 ~remote_access~ 限制。
 
@@ -585,15 +587,15 @@ Emacs 模块声明 ~paired~ JSON 接口 ~GET /agent-shell/projects~ 、 ~GET /ag
 
 ~PUT /agent-shell/sessions/{session_id}/mode~ 同为 Emacs 模块声明的 ~paired~ JSON 接口。请求以 ~mode_id~ 指定模式，Agent 确认切换后返回完整会话元数据。结果未知时可重新查询元数据核对当前模式。 [[file:control-center-services.org::*Agent Shell 会话模式切换][Agent Shell 会话模式切换协议]]
 
-Emacs 模块通过 ~POST /agent-shell/sessions/{session_id}/messages~ 接收会话消息，通过 ~GET /agent-shell/sessions/{session_id}/attachment~ 下载会话引用的文件和图片。旧图片路径 ~GET /agent-shell/sessions/{session_id}/image~ 共用附件下载逻辑。三个接口的访问范围均为 ~paired~ ，会话标识与订阅接口一致。services 通过固定的 Emacs 入口处理。消息接口的 HTTP 202 表示 Emacs 已接收消息，由 Agent Shell 按会话状态提交、引导或排队。 [[file:control-center-services.org::*Agent Shell 消息与附件][Agent Shell 消息与附件协议]]
+Emacs 模块通过 ~POST /agent-shell/sessions/{session_id}/messages~ 接收会话消息，通过 ~GET /agent-shell/sessions/{session_id}/attachments/{*source}~ 下载会话引用的文件和图片，响应正文为原始字节，文件名与 MIME 类型经 ~X-Loki-Filename~ 和 ~Content-Type~ 响应头携带。两个接口的访问范围均为 ~paired~ ，会话标识与订阅接口一致。services 通过固定的 Emacs 入口处理。消息接口的 HTTP 202 表示 Emacs 已接收消息，由 Agent Shell 按会话状态提交、引导或排队。 [[file:control-center-services.org::*Agent Shell 消息与附件][Agent Shell 消息与附件协议]]
 
 会话流可为每条消息提供独立的本地附件版本。客户端打开时原样传递该消息链接中的 ~source~ 。Emacs 核对引用并将文件名、绝对路径及可选的 MIME 类型交给 services，由 services 直接读取文件。
 
-Emacs 模块声明 ~paired~ 接口 ~POST /agent-shell/sessions/{session_id}/attachments~ 、 ~GET /agent-shell/sessions/{session_id}/attachments?sha256=...~ 和 ~DELETE /agent-shell/sessions/{session_id}/attachments/{upload_id}~ 。上传接口接收最多 2 MiB 原始字节，并返回上传 ~id~ 、电脑端真实路径 ~path~ 和会话流版本引用 ~source~ 。上传和查询按设备、会话和 SHA-256 摘要复用条目。消息接口的可选 ~attachments~ 数组引用同一设备和会话的上传 ~id~ ，Emacs 校验成功后提交消息，补齐正文中缺少的附件链接。释放接口仅处理尚未被已提交消息引用的上传。已引用的上传可使用既有下载接口按 ~source~ 读取，单个附件回读也限制为 2 MiB。 [[file:control-center-services.org::*附件上传与关联发送][附件上传与关联发送协议]]
+Emacs 模块声明 ~paired~ 接口 ~POST /agent-shell/sessions/{session_id}/attachments~ 、 ~GET /agent-shell/sessions/{session_id}/uploads/{sha256}~ 和 ~DELETE /agent-shell/sessions/{session_id}/attachments/{upload_id}~ 。上传接口以正文携带最多 2 MiB 的附件原始字节，名称、MIME 与摘要经 ~X-Loki-Filename~ 、 ~Content-Type~ 和 ~X-Loki-Sha256~ 请求头携带，返回上传 ~id~ 、电脑端真实路径 ~path~ 和会话流版本引用 ~source~ 。上传和查询按设备、会话和 SHA-256 摘要复用条目。消息接口的可选 ~attachments~ 数组引用同一设备和会话的上传 ~id~ ，Emacs 校验成功后提交消息，补齐正文中缺少的附件链接。释放接口仅处理尚未被已提交消息引用的上传。已引用的上传可使用既有下载接口按 ~source~ 读取，单个附件回读也限制为 2 MiB。 [[file:control-center-services.org::*附件上传与关联发送][附件上传与关联发送协议]]
 
-仍待确认的权限请求内容块可携带结构化 ~permission~ 字段，提供工具调用标识 ~id~ 、可选的 ~title~ 与 ~tool_kind~ ，以及候选选项数组 ~options~ ，每项包含 ~option_id~ 、 ~kind~ 和 ~label~ 。据此，Emacs 模块声明 ~paired~ 接口 ~POST /agent-shell/sessions/{session_id}/permissions/{permission_id}/response~ ： ~permission_id~ 取内容块 ~permission.id~ ，正文以 ~option_id~ 提交所选选项，HTTP 202 表示 Emacs 已提交回应，拒绝类选项由 Emacs 同时中断本轮。 [[file:control-center-services.org::*Agent Shell 权限确认][Agent Shell 权限确认协议]]
+仍待确认的权限请求内容块可携带结构化 ~permission~ 字段，提供工具调用标识 ~id~ 、可选的 ~title~ 与 ~tool_kind~ ，以及候选选项数组 ~options~ ，每项包含 ~option_id~ 、 ~kind~ 和 ~label~ 。据此，Emacs 模块声明 ~paired~ 接口 ~PUT /agent-shell/sessions/{session_id}/permissions/{permission_id}/response~ ： ~permission_id~ 取内容块 ~permission.id~ ，正文以 ~option_id~ 提交所选选项，HTTP 202 表示 Emacs 已提交回应，拒绝类选项由 Emacs 同时中断本轮。 [[file:control-center-services.org::*Agent Shell 权限确认][Agent Shell 权限确认协议]]
 
-Emacs 模块声明 ~paired~ 会话操作 ~POST /agent-shell/sessions/{session_id}/restart~ 和 ~POST /agent-shell/sessions/{session_id}/clear-buffer~ 。路径使用相同的 buffer 名称，HTTP 202 表示 Emacs 已启动重启或完成缓冲区清空。现有订阅继续接收普通快照。 [[file:control-center-services.org::*Agent Shell 会话重启与缓冲区清空][Agent Shell 会话操作协议]]
+Emacs 模块声明 ~paired~ 会话操作 ~POST /agent-shell/sessions/{session_id}/restarts~ 和 ~DELETE /agent-shell/sessions/{session_id}/buffer~ 。路径使用相同的 buffer 名称，重启返回 HTTP 202 表示 Emacs 已启动重启，清空返回 HTTP 204 和空响应体表示已完成缓冲区清空。现有订阅继续接收普通快照。 [[file:control-center-services.org::*Agent Shell 会话重启与缓冲区清空][Agent Shell 会话操作协议]]
 
 Emacs 模块声明 ~paired~ 会话操作 ~DELETE /agent-shell/sessions/{session_id}~ 。路径使用相同的 buffer 名称，HTTP 202 表示 Emacs 已关闭缓冲区。现有订阅收到 ~closed~ 事件后结束，Agent 已保存的历史可通过会话创建接口继续。 [[file:control-center-services.org::*Agent Shell 会话关闭][Agent Shell 会话关闭协议]]
 

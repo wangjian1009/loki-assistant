@@ -11,19 +11,19 @@ final class NotificationReceiptTests: XCTestCase {
         let client = NotificationReceiptClient(discover: { stub.discover() }, transport: { try stub.respond($0) })
         try await client.requestPendingRetry()
         let requests = stub.requests
-        XCTAssertEqual(requests.map { $0.url?.path }, ["/healthz", "/notification/retry-pending"])
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/healthz", "/notification/retries"])
         XCTAssertEqual(requests.map { $0.url?.port }, [47321, 47321])
         XCTAssertEqual(requests.last?.httpMethod, "POST")
         XCTAssertNil(requests.last?.httpBody)
     }
 
     func testMailtoForwardsOriginalURLAfterHealthCheck() async throws {
-        let stub = ReceiptStub(statuses: [200], errorBody: Data(#"{"api_version":"1","opened":true}"#.utf8))
+        let stub = ReceiptStub(statuses: [200], errorBody: Data(#"{"opened":true}"#.utf8))
         let client = NotificationReceiptClient(discover: { stub.discover() }, transport: { try stub.respond($0) })
         let url = try XCTUnwrap(URL(string: "mailto:a+tag@example.org?subject=%E9%82%AE%E4%BB%B6&body=a%0D%0Ab"))
         try await client.composeMail(url)
         let requests = stub.requests
-        XCTAssertEqual(requests.map { $0.url?.path }, ["/healthz", "/mail/compose"])
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/healthz", "/mail/drafts"])
         XCTAssertEqual(requests.last?.httpMethod, "POST")
         XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "Content-Type"), "application/json")
         let body = try XCTUnwrap(requests.last?.httpBody)
@@ -57,7 +57,7 @@ final class NotificationReceiptTests: XCTestCase {
         let requests = stub.requests
         XCTAssertEqual(requests.map { $0.url!.path }, ["/healthz", "/notification/\(receiptTestID)/receipt", "/healthz", "/notification/\(receiptTestID)/receipt"])
         XCTAssertEqual(requests.map { $0.url!.port! }, [47321, 47321, 47322, 47322])
-        XCTAssertEqual(requests[1].httpMethod, "POST")
+        XCTAssertEqual(requests[1].httpMethod, "PUT")
         XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Content-Type"), "application/json")
         XCTAssertEqual(requests[1].httpBody, requests[3].httpBody)
         XCTAssertEqual(try JSONDecoder().decode(NotificationReceipt.self, from: XCTUnwrap(requests[1].httpBody)), .submitted)
@@ -84,7 +84,7 @@ final class NotificationReceiptTests: XCTestCase {
             try await client.send(.submitted, notificationID: receiptTestID)
             XCTFail("应返回网络错误")
         } catch is URLError {}
-        XCTAssertEqual(stub.requests.filter { $0.httpMethod == "POST" }.count, 3)
+        XCTAssertEqual(stub.requests.filter { $0.httpMethod == "PUT" }.count, 3)
     }
 
     func testDoesNotPostReceiptWhenHealthDoesNotIdentifyServices() async throws {

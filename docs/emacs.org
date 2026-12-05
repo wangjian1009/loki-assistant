@@ -178,7 +178,7 @@ Loki Assistant 的界面在状态栏显示操作快捷键。按 ~C-c C-q~ 退出
 
 ;; BODY 接受原始 JSON 字符串或可编码为 JSON 的 Lisp 值。
 (loki-assistant-request
- 'post "/config/validate"
+ 'post "/config/validations"
  :body '((module_id . "emacs")
          (key . "socket_name")
          (value . "server"))
