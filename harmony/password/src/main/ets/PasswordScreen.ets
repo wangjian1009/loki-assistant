@@ -57,7 +57,7 @@ export struct PasswordScreen {
   @Prop deviceReconnecting: boolean = false
   @Prop deviceDetail: string = ''
   @Prop notice: string = ''
-  @Prop syncing: boolean = false
+  @Prop @Watch('onSyncingChanged') syncing: boolean = false
   @Prop lastSyncLabel: string = ''
   @Prop totalCount: number = 0
   @Prop chips: string[] = []
@@ -75,6 +75,8 @@ export struct PasswordScreen {
   @Prop matchRows: MatchRow[] = []
   @Prop keyNotice: string = ''
   @Prop fetchingKey: boolean = false
+  /** 电脑端后台导出未决，取钥按钮显示等待文案 */
+  @Prop exportPending: boolean = false
   @Prop conflicts: string[] = []
   @Prop createDirs: string[] = []
   onBiometric: () => void = () => {}
@@ -96,8 +98,9 @@ export struct PasswordScreen {
   onCreate: () => void = () => {}
   onSaveCreate: (request: CreateEntryRequest) => void = () => {}
   onDiscard: (file: string) => void = () => {}
+  /** 首页下拉刷新态：拉起后置位，同步结束随 syncing 复位收起 */
+  @State private refreshing: boolean = false
   @State private passphrase: string = ''
-  @State private showPassphrase: boolean = false
   @State private createDir: string = ''
   @State private createName: string = ''
   @State private createPassword: string = ''
@@ -107,6 +110,28 @@ export struct PasswordScreen {
   @State private createNotes: string = ''
 
   // ── 展示映射 ──────────────────────────────────────────
+
+  /** 下拉同步：离线或已在同步时直接收回刷新态 */
+  private startRefresh(): void {
+    if (!this.online || this.syncing) {
+      this.refreshing = false
+      return
+    }
+    this.refreshing = true
+    this.onSync()
+  }
+
+  private onSyncingChanged(): void {
+    if (!this.syncing) {
+      this.refreshing = false
+    }
+  }
+
+  /** 密码库头 trailing：条目数、同步状态与下拉提示 */
+  private libraryTrailing(): string {
+    const sync = this.syncing ? '同步中' : (this.lastSyncLabel === '' ? '尚未同步' : this.lastSyncLabel)
+    return this.totalCount.toString() + ' 个条目 · ' + sync + ' · 下拉同步'
+  }
 
   private viewTitle(): string {
     if (this.view === PasswordView.Home) { return '密码' }
@@ -133,6 +158,15 @@ export struct PasswordScreen {
       .backgroundColor(this.view === PasswordView.Lock ? PASSWORD_LOCK_BACKGROUND : PASSWORD_BACKGROUND)
       if (this.matchApp !== '') {
         this.matchSheet()
+      }
+      if (this.notice !== '' && this.view !== PasswordView.Lock && this.view !== PasswordView.KeySetup) {
+        Text(this.notice)
+          .fontSize(12)
+          .fontColor(Color.White)
+          .padding({ left: 14, right: 14, top: 9, bottom: 9 })
+          .backgroundColor(PASSWORD_TEXT)
+          .borderRadius(16)
+          .margin({ bottom: 44 })
       }
     }
     .width('100%')
@@ -189,6 +223,13 @@ export struct PasswordScreen {
 
   // ── 首次取钥 ──────────────────────────────────────────
 
+  /** 取钥按钮文案：电脑端导出未决的轮询等待与普通获取区分 */
+  private fetchButtonLabel(): string {
+    if (this.exportPending) return '电脑端导出中…'
+    if (this.fetchingKey) return '获取中…'
+    return '解锁并保存'
+  }
+
   @Builder
   keySetupView() {
     Column() {
@@ -208,42 +249,23 @@ export struct PasswordScreen {
         .fontColor(PASSWORD_MUTED)
         .width('100%')
         .margin({ top: 12 })
-      if (this.showPassphrase) {
-        TextInput({ text: this.passphrase, placeholder: '电脑 GPG 私钥口令' })
-          .type(InputType.Password)
-          .margin({ top: 24 })
-          .onChange((value: string) => { this.passphrase = value })
-        Button() {
-          Text(this.fetchingKey ? '获取中…' : '解锁并保存').fontSize(16).fontColor(Color.White)
-        }
-        .width('100%')
-        .height(52)
-        .backgroundColor(PASSWORD_PRIMARY)
-        .borderRadius(12)
-        .margin({ top: 16 })
-        .enabled(!this.fetchingKey)
-        .onClick(() => this.onFetchKey(this.passphrase))
-      } else {
-        Button() {
-          Text(this.fetchingKey ? '获取中…' : '从电脑获取').fontSize(16).fontColor(Color.White)
-        }
-        .width('100%')
-        .height(52)
-        .backgroundColor(PASSWORD_PRIMARY)
-        .borderRadius(12)
+      // 单表单一次提交：口令可选，留空即静默取钥，提交后一次出结果
+      TextInput({ text: this.passphrase, placeholder: '电脑 GPG 私钥口令（可选）' })
+        .type(InputType.Password)
         .margin({ top: 24 })
-        .enabled(!this.fetchingKey && this.online)
-        .onClick(() => this.onFetchKey(null))
-        if (!this.online) {
-          Text('需要先连接电脑').fontSize(13).fontColor(PASSWORD_FAINT).margin({ top: 12 })
-        }
+        .onChange((value: string) => { this.passphrase = value })
+      Button() {
+        Text(this.fetchButtonLabel()).fontSize(16).fontColor(Color.White)
       }
-      if (!this.showPassphrase) {
-        Text('需要口令？手动输入')
-          .fontSize(14)
-          .fontColor(PASSWORD_PRIMARY)
-          .margin({ top: 20 })
-          .onClick(() => { this.showPassphrase = true })
+      .width('100%')
+      .height(52)
+      .backgroundColor(PASSWORD_PRIMARY)
+      .borderRadius(12)
+      .margin({ top: 16 })
+      .enabled(!this.fetchingKey && this.online)
+      .onClick(() => this.onFetchKey(this.passphrase === '' ? null : this.passphrase))
+      if (!this.online) {
+        Text('需要先连接电脑').fontSize(13).fontColor(PASSWORD_FAINT).margin({ top: 12 })
       }
       if (this.keyNotice !== '') {
         Text(this.keyNotice)
@@ -263,43 +285,49 @@ export struct PasswordScreen {
 
   @Builder
   contentView() {
-    Column() {
-      this.header()
-      Scroll() {
-        Column() {
-          if (this.view === PasswordView.Home) {
-            this.homeBody()
-          } else if (this.view === PasswordView.Directory) {
-            this.directoryBody()
-          } else if (this.view === PasswordView.Detail) {
-            this.detailBody()
-          } else {
-            this.createBody()
+    Refresh({ refreshing: this.refreshing }) {
+      Column() {
+        this.header()
+        Scroll() {
+          Column() {
+            if (this.view === PasswordView.Home) {
+              this.homeBody()
+            } else if (this.view === PasswordView.Directory) {
+              this.directoryBody()
+            } else if (this.view === PasswordView.Detail) {
+              this.detailBody()
+            } else {
+              this.createBody()
+            }
           }
-        }
-        .width('100%')
-        .padding({ bottom: 32 })
-      }
-      .layoutWeight(1)
-      .scrollBar(BarState.Off)
-      if (this.view === PasswordView.Detail && this.entry) {
-        Button() {
-          Row() {
-            Text('复制密码').fontSize(17).fontColor(Color.White)
-          }
-          .justifyContent(FlexAlign.Center)
           .width('100%')
+          .padding({ bottom: 32 })
         }
-        .width('100%')
-        .height(56)
-        .backgroundColor(PASSWORD_PRIMARY)
-        .borderRadius(14)
-        .onClick(() => this.onCopyPassword())
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        if (this.view === PasswordView.Detail && this.entry) {
+          Button() {
+            Row() {
+              Text('复制密码').fontSize(17).fontColor(Color.White)
+            }
+            .justifyContent(FlexAlign.Center)
+            .width('100%')
+          }
+          .width('100%')
+          .height(56)
+          .backgroundColor(PASSWORD_PRIMARY)
+          .borderRadius(14)
+          .onClick(() => this.onCopyPassword())
+        }
       }
+      .width('100%')
+      .height('100%')
+      .padding({ left: 20, right: 20, bottom: this.view === PasswordView.Detail ? 20 : 0 })
     }
+    .pullToRefresh(this.view === PasswordView.Home)
+    .onRefreshing(() => this.startRefresh())
     .width('100%')
     .height('100%')
-    .padding({ left: 20, right: 20, bottom: this.view === PasswordView.Detail ? 20 : 0 })
   }
 
   @Builder
@@ -322,10 +350,21 @@ export struct PasswordScreen {
           detail: this.deviceDetail, onReconnect: () => { this.onReconnect() } })
       }
       Text(this.viewTitle())
-        .fontSize(this.view === PasswordView.Home ? 30 : 24)
+        .fontSize(this.view === PasswordView.Home ? 28 : 24)
         .fontWeight(FontWeight.Bold)
         .fontColor(PASSWORD_TEXT)
         .layoutWeight(1)
+      if (this.view === PasswordView.Home) {
+        Row() {
+          Image($r('sys.symbol.plus')).width(20).height(20).fillColor(Color.White)
+        }
+        .width(44)
+        .height(44)
+        .backgroundColor(PASSWORD_PRIMARY)
+        .borderRadius(22)
+        .justifyContent(FlexAlign.Center)
+        .onClick(() => this.onCreate())
+      }
       if (this.view === PasswordView.Detail) {
         Row() {
           Image($r('sys.symbol.ellipsis_bubble')).width(20).height(20).fillColor(PASSWORD_MUTED)
@@ -354,13 +393,11 @@ export struct PasswordScreen {
           .onChange((value: string) => this.onQuery(value))
       }
       .width('100%')
-      .height(52)
+      .height(44)
       .backgroundColor(PASSWORD_SURFACE)
-      .borderRadius(14)
-      .padding({ left: 16, right: 16 })
-      if (this.notice !== '') {
-        Text(this.notice).fontSize(13).fontColor(PASSWORD_OTP_TEXT).width('100%').margin({ top: 12 })
-      }
+      .borderRadius(12)
+      .border({ width: 1, color: PASSWORD_ICON_FIELD })
+      .padding({ left: 14, right: 14 })
       if (this.conflicts.length > 0) {
         Column() {
           Text('以下条目与电脑版本冲突，已保留本地：' + this.conflicts.join('、'))
@@ -383,36 +420,32 @@ export struct PasswordScreen {
         .alignItems(HorizontalAlign.Start)
       }
       if (this.chips.length > 0 && this.query === '') {
-        this.sectionHeader('应用匹配', '已安装应用 · ' + this.chips.length.toString() + ' 个命中')
-        Scroll() {
-          Row() {
-            ForEach(this.chips, (app: string) => {
-              Row() {
-                this.tintIcon(app, app.substring(0, 1), 32)
-                Text(app).fontSize(15).fontColor(PASSWORD_TEXT).margin({ left: 10 })
-              }
-              .height(52)
-              .padding({ left: 10, right: 18 })
-              .backgroundColor(PASSWORD_SURFACE)
-              .borderRadius(26)
-              .margin({ right: 10 })
-              .onClick(() => this.onMatch(app))
-            }, (app: string) => 'chip-' + app)
-          }
+        Row() {
+          this.tintIcon(this.chips[0], this.chips[0].substring(0, 1), 28)
+          Text('应用匹配 · ' + this.chips.length.toString() + ' 个目录命中')
+            .fontSize(13)
+            .fontColor(PASSWORD_TEXT)
+            .layoutWeight(1)
+            .margin({ left: 10 })
+          Image($r('sys.symbol.chevron_right')).width(15).height(15).fillColor(PASSWORD_FAINT)
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
         .width('100%')
+        .height(48)
+        .padding({ left: 12, right: 12 })
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(12)
+        .border({ width: 1, color: PASSWORD_ICON_FIELD })
+        .margin({ top: 12 })
+        .bindMenu(this.matchMenu())
       }
-      this.sectionHeader('密码库',
-        this.totalCount.toString() + ' 个条目 · ' + (this.syncing ? '同步中' : this.lastSyncLabel))
-      this.rowCard(this.rows, true)
+      this.sectionHeader('密码库', this.libraryTrailing())
+      this.rowCard(this.rows)
       Text('数据来自电脑上的 pass 密码库 · 解锁后按需解密')
-        .fontSize(13)
+        .fontSize(11)
         .fontColor(PASSWORD_FAINT)
         .width('100%')
         .textAlign(TextAlign.Center)
-        .margin({ top: 24 })
+        .margin({ top: 12 })
     }
     .width('100%')
   }
@@ -436,7 +469,7 @@ export struct PasswordScreen {
       .backgroundColor(PASSWORD_FIELD)
       .borderRadius(14)
       .margin({ top: 12 })
-      this.rowCard(this.dirRows, false)
+      this.rowCard(this.dirRows)
       Text('轻触条目查看详情 · 点按复制直接取密码')
         .fontSize(13)
         .fontColor(PASSWORD_FAINT)
@@ -622,9 +655,6 @@ export struct PasswordScreen {
           notes: this.createNotes === '' ? null : this.createNotes
         })
       })
-      if (this.notice !== '') {
-        Text(this.notice).fontSize(13).fontColor(PASSWORD_OTP_TEXT).width('100%').margin({ top: 12 })
-      }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -645,69 +675,63 @@ export struct PasswordScreen {
   @Builder
   sectionHeader(title: string, trailing: string) {
     Row() {
-      Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
+      Text(title).fontSize(15).fontColor(PASSWORD_TEXT)
       Blank()
-      Row() {
-        if (title === '密码库') {
-          Image($r('sys.symbol.arrow_clockwise'))
-            .width(15)
-            .height(15)
-            .fillColor(PASSWORD_MUTED)
-            .margin({ right: 6 })
-            .onClick(() => this.onSync())
-          Image($r('sys.symbol.plus')).width(15).height(15).fillColor(PASSWORD_MUTED).margin({ right: 10 })
-            .onClick(() => this.onCreate())
-        }
-        Text(trailing).fontSize(13).fontColor(PASSWORD_MUTED)
-      }
+      Text(trailing).fontSize(11).fontColor(PASSWORD_MUTED)
     }
     .width('100%')
-    .margin({ top: 24, bottom: 12 })
+    .margin({ top: 12, bottom: 12 })
   }
 
   @Builder
-  rowCard(rows: PasswordRow[], showCount: boolean) {
+  rowCard(rows: PasswordRow[]) {
     Column() {
       ForEach(rows, (row: PasswordRow) => {
         Row() {
           if (row.directory) {
             Row() {
-              Image($r('sys.symbol.folder')).width(22).height(22).fillColor(PASSWORD_PRIMARY)
+              Image($r('sys.symbol.folder')).width(18).height(18).fillColor(PASSWORD_PRIMARY)
             }
-            .width(48)
-            .height(48)
+            .width(32)
+            .height(32)
             .backgroundColor(PASSWORD_ICON_FIELD)
-            .borderRadius(12)
+            .borderRadius(8)
             .justifyContent(FlexAlign.Center)
           } else {
-            this.tintIcon(row.path, row.name.substring(0, 1), 48)
+            this.tintIcon(row.path, row.name.substring(0, 1), 32)
           }
-          Column() {
-            Text(row.name).fontSize(17).fontColor(PASSWORD_TEXT)
-            Text(row.subtitle).fontSize(14).fontColor(PASSWORD_MUTED).margin({ top: 4 })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          .margin({ left: 14 })
-          if (row.otp) {
-            Text('验证码')
-              .fontSize(13)
-              .fontColor(PASSWORD_OTP_TEXT)
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .backgroundColor(PASSWORD_OTP_FIELD)
-              .borderRadius(12)
-              .margin({ right: 10 })
-          }
-          if (!row.directory) {
+          if (row.directory) {
+            Text(row.name).fontSize(14).fontColor(PASSWORD_TEXT).layoutWeight(1).margin({ left: 10 })
+            Text(row.count.toString()).fontSize(13).fontColor(PASSWORD_MUTED).margin({ right: 10 })
+          } else {
+            Column() {
+              Text(row.name).fontSize(14).fontColor(PASSWORD_TEXT)
+              if (row.subtitle !== '') {
+                Text(row.subtitle).fontSize(11).fontColor(PASSWORD_MUTED).margin({ top: 2 })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            .margin({ left: 10 })
+            if (row.otp) {
+              Text('验证码')
+                .fontSize(13)
+                .fontColor(PASSWORD_OTP_TEXT)
+                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                .backgroundColor(PASSWORD_OTP_FIELD)
+                .borderRadius(12)
+                .margin({ right: 10 })
+            }
             Text('复制').fontSize(13).fontColor(PASSWORD_PRIMARY).margin({ right: 12 })
               .onClick(() => this.onCopyRow(row.path))
           }
-          Image($r('sys.symbol.chevron_right')).width(16).height(16).fillColor(PASSWORD_FAINT)
+          Image($r('sys.symbol.chevron_right')).width(15).height(15).fillColor(PASSWORD_FAINT)
         }
         .width('100%')
-        .padding({ left: 14, right: 14, top: 14, bottom: 14 })
+        .height(56)
+        .padding({ left: 12, right: 12 })
         .onClick(() => this.onOpen(row.path, row.directory))
-        Divider().color(PASSWORD_DIVIDER).margin({ left: 14, right: 14 })
+        Divider().color(PASSWORD_DIVIDER).margin({ left: 12, right: 12 })
       }, (row: PasswordRow) => row.path)
     }
     .width('100%')
@@ -728,6 +752,17 @@ export struct PasswordScreen {
   }
 
   // ── 应用匹配面板 ──────────────────────────────────────
+
+  /** 首页匹配单行入口的菜单：列出命中目录，选定后进入匹配面板 */
+  @Builder
+  matchMenu() {
+    Menu() {
+      ForEach(this.chips, (app: string) => {
+        MenuItem({ content: app })
+          .onClick(() => this.onMatch(app))
+      }, (app: string) => 'match-menu-' + app)
+    }
+  }
 
   @Builder
   matchSheet() {

@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { CreateEntryRequest, ExportedKey, Password, PasswordEntry, ResponsError, SyncReport } from 'liblokiworkspace.so'
+import { CreateEntryRequest, ExportedKey, Password, PasswordEntry, ResponsError, ServicesError,
+  SyncReport } from 'liblokiworkspace.so'
 import { PasswordClipboard } from '../PasswordClipboard'
 import { PasswordKeyStore, PasswordKeyInvalidated } from '../PasswordKeyStore'
 import { appChips, digestMap, directoryOf, EntryDigest, entryTitle, filterEntries, isAppName, listItems,
@@ -61,6 +62,9 @@ struct PasswordPage {
   @State private matchRows: MatchRow[] = []
   @State private keyNotice: string = ''
   @State private fetchingKey: boolean = false
+  /** 电脑端后台导出未决（409 轮询等待中），按钮据此显示「电脑端导出中…」 */
+  @State private exportPending: boolean = false
+  private fetchRetries: number = 0
   @State private conflicts: string[] = []
   @State private createDirs: string[] = []
   private computer: PasswordDevice | undefined = undefined
@@ -135,11 +139,9 @@ struct PasswordPage {
       this.host = host
       this.module = module
       this.keyStore = new PasswordKeyStore(context.filesDir + '/password')
-      let initial = true
       const observer = await host.watchDevice(device => {
         if (lifetime !== this.lifetime) return
-        this.updateComputer(device, initial)
-        initial = false
+        this.updateComputer(device)
       }, (message: string) => {
         if (lifetime !== this.lifetime) return
         this.deviceStatus = 'unavailable'
@@ -171,11 +173,9 @@ struct PasswordPage {
       this.view = PasswordView.KeySetup
     }
     this.updateSystemBars()
-    if (lifetime !== this.lifetime) return
-    if (state === 'unlocked' && this.online) this.sync()
   }
 
-  private updateComputer(computer: PasswordDevice | undefined, initial: boolean): void {
+  private updateComputer(computer: PasswordDevice | undefined): void {
     const changed = computer?.endpointId !== this.computer?.endpointId
     this.computer = computer
     this.deviceStatus = computer?.status ?? 'no_device'
@@ -186,12 +186,12 @@ struct PasswordPage {
       this.syncing = false
       this.notice = ''
     }
-    if (!computer) {
-      if (this.view === PasswordView.KeySetup) this.keyNotice = '请先在设备管理中选择并绑定电脑'
-    } else if (this.online && !initial && changed) {
-      if (this.module?.keyState() === 'unlocked') this.sync()
-    } else if (this.online && initial && this.module?.keyState() === 'unlocked') {
-      this.sync()
+    if (!this.online) {
+      // 同步中途掉线时原生可能不再回调，统一复位避免永久停在「同步中」
+      this.syncing = false
+    }
+    if (!computer && this.view === PasswordView.KeySetup) {
+      this.keyNotice = '请先在设备管理中选择并绑定电脑'
     }
   }
 
@@ -247,12 +247,36 @@ struct PasswordPage {
       return
     }
     this.fetchingKey = true
+    this.exportPending = false
+    this.fetchRetries = 0
     this.keyNotice = ''
+    this.requestKey(passphrase)
+  }
+
+  /** 单次导出请求：409 未决期间每 3 秒自动重试（电脑端任务 120 秒封顶），无需用户手动再点 */
+  private requestKey(passphrase: string | null): void {
+    const module = this.module
+    const endpointId = this.computer?.endpointId
+    if (!module || !endpointId) return
     module.fetchKey(endpointId, passphrase, (keys: ExportedKey[]) => {
+      this.exportPending = false
       this.onKeyExported(keys, passphrase)
     }, (error: ResponsError) => {
+      if (error.kind === 'services' && (error as ServicesError).code === 'password-key-exporting' &&
+        this.fetchRetries < 40) {
+        // 电脑端后台任务未决（pinentry 可能等待人工输入口令）：保持加载态轮询等待
+        this.fetchRetries += 1
+        this.exportPending = true
+        setTimeout(() => { this.requestKey(passphrase) }, 3000)
+        return
+      }
       this.fetchingKey = false
-      this.keyNotice = error.message || '获取钥匙失败'
+      this.exportPending = false
+      if (error.kind === 'services' && (error as ServicesError).code === 'password-key-exporting') {
+        this.keyNotice = '电脑端导出超时，请重试'
+      } else {
+        this.keyNotice = error.message || '获取钥匙失败'
+      }
     })
   }
 
@@ -270,7 +294,7 @@ struct PasswordPage {
       await module.unlockKey(key.armor, passphrase)
     } catch (_) {
       this.fetchingKey = false
-      this.keyNotice = '口令无法解锁私钥，请重试'
+      this.keyNotice = '口令无法解锁私钥，请检查后重试'
       return
     }
     if (keyStore && biometricAvailable()) {
@@ -287,7 +311,6 @@ struct PasswordPage {
     }
     this.fetchingKey = false
     this.enter()
-    if (this.online) this.sync()
   }
 
   // ── 视图切换与数据装载 ────────────────────────────────
@@ -543,9 +566,8 @@ struct PasswordPage {
     }
     module.createEntry(request).then(() => {
       this.view = PasswordView.Home
-      this.notice = '已加密保存 · 在线时自动上传'
+      this.notice = '已加密保存 · 同步后上传电脑'
       this.reload()
-      if (this.online) this.sync()
     }).catch((error: BusinessError) => {
       this.notice = error.message || '保存失败'
     })
@@ -554,7 +576,6 @@ struct PasswordPage {
   private discard(file: string): void {
     this.module?.discardPending(file)
     this.reload()
-    if (this.online) this.sync()
   }
 
   build() {
@@ -567,7 +588,8 @@ struct PasswordPage {
         dirTitle: this.dirTitle, dirPath: this.dirPath, dirRows: this.dirRows,
         entry: this.entry, revealed: this.revealed, otpCode: this.otpCode, otpRemaining: this.otpRemaining,
         copiedLabel: this.copiedLabel, matchApp: this.matchApp, matchRows: this.matchRows,
-        keyNotice: this.keyNotice, fetchingKey: this.fetchingKey, conflicts: this.conflicts,
+        keyNotice: this.keyNotice, fetchingKey: this.fetchingKey, exportPending: this.exportPending,
+        conflicts: this.conflicts,
         createDirs: this.createDirs,
         onBiometric: () => { this.unlockByFingerprint() },
         onMaster: () => {
