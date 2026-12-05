@@ -157,13 +157,16 @@ mod tests {
         let (status, body) = get_json("/discover/modules/mail").await;
         assert_eq!(status, StatusCode::OK);
         let apis = body["apis"].as_array().unwrap();
-        let sync = apis.iter().find(|api| api["id"] == "sync").unwrap();
+        let sync = apis
+            .iter()
+            .find(|api| api["id"] == "create-sync-run")
+            .unwrap();
         assert_eq!(sync["supports_sse"], true);
         let event = &sync["sse_events"][0];
         assert_eq!(event["event"], "sync");
         let schema = &event["data_schema"];
         assert_eq!(schema["type"], "object");
-        assert_eq!(schema["properties"]["api_version"]["type"], "string");
+        assert!(schema["properties"].get("api_version").is_none());
         assert_eq!(
             schema["properties"]["sync"]["$ref"],
             "#/definitions/Snapshot"
@@ -184,7 +187,7 @@ mod tests {
         );
         let progress = apis
             .iter()
-            .find(|api| api["id"] == "sync-progress")
+            .find(|api| api["id"] == "sync-run-progress")
             .unwrap();
         assert_eq!(progress["supports_sse"], false);
         assert_eq!(progress["sse_events"], serde_json::json!([]));

@@ -222,8 +222,8 @@ data:{"api_version":"1","sync":{"id":"550e8400-e29b-41d4-a716-446655440000","pha
 
 ** 邮件同步接入
 
-- 邮件模块声明创建同步的请求、JSON 响应和 SSE 事件类型。~POST /mail/sync~ 可选择 SSE 或普通 JSON。流中首个事件发送任务快照，后续更新及结束语义与本机托盘一致。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]
-- 手机通过发现接口检查 ~POST /mail/sync~ 的 ~supports_sse~ 。旧电脑可以用普通 JSON 请求同步。普通 JSON 响应或邮件事件流中断后，通过共享状态订阅的 ~mail/sync_runs~ 跟踪对应任务。
+- 邮件模块声明创建同步的请求、JSON 响应和 SSE 事件类型。~POST /mail/sync-runs~ 可选择 SSE 或普通 JSON。流中首个事件发送任务快照，后续更新及结束语义与本机托盘一致。 [[file:control-center-services.org::*手动同步与进度][邮件同步响应]]
+- 手机通过发现接口检查 ~POST /mail/sync-runs~ 的 ~supports_sse~ 。旧电脑可以用普通 JSON 请求同步。普通 JSON 响应或邮件事件流中断后，通过共享状态订阅的 ~mail/sync_runs~ 跟踪对应任务。
 - 应用进入后台后结束首页的状态订阅。切换电脑时旧目标的请求与事件流会被取消，旧电脑继续执行已开始的同步。
 
 * 设备名称与类型

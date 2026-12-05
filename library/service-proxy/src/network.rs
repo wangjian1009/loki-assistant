@@ -210,6 +210,41 @@ impl ServiceRequest {
         }
     }
 }
+/// URL 路径段编码集：控制字符与 RFC 3986 路径保留字符（含 `%` 本身）；
+/// `/` 用作段分隔符，逐段编码后拼接，无需加入。
+const PATH_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'#')
+    .add(b'?')
+    .add(b'{')
+    .add(b'}');
+
+/// 把资源标识逐段编码为 URL 路径（`/` 保留为段分隔符），
+/// 供 `{*file}`、`{*message_id}`、`{*source}` 等通配路径参数共用。
+pub(crate) fn encode_path(value: &str) -> String {
+    value
+        .split('/')
+        .map(|segment| percent_encoding::utf8_percent_encode(segment, PATH_SET).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 从响应头提取强 ETag 并去除引号；缺失、弱校验器或非 64 位 hex 视为响应非法。
+pub(crate) fn response_etag(headers: &[HeaderField]) -> Result<String, ResponsError> {
+    headers
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case("etag"))
+        .map(|field| field.value.trim().trim_matches('"').to_owned())
+        .filter(|value| {
+            value.len() == 64 && value.chars().all(|character| character.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| NetworkReason::InvalidResponse.into())
+}
 #[derive(Clone, Copy)]
 pub struct RequestOptions {
     pub timeout: Duration,
@@ -1889,4 +1924,46 @@ fn validate_timeout(timeout: Duration) -> Result<(), ResponsError> {
         return Err(InvalidRequestReason::InvalidTimeout.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_encoding_keeps_structure_and_escapes_specials() {
+        assert_eq!(encode_path("a.gpg"), "a.gpg");
+        assert_eq!(encode_path("dir/sub/x.gpg"), "dir/sub/x.gpg");
+        // CJK 与空格必须被百分号编码，`%` 本身也要转义
+        assert_eq!(encode_path("苹果/x y.gpg"), "%E8%8B%B9%E6%9E%9C/x%20y.gpg");
+        assert_eq!(encode_path("100%.gpg"), "100%25.gpg");
+    }
+
+    #[test]
+    fn etag_header_parsing_requires_quoted_sha256() {
+        let sha = "a".repeat(64);
+        let headers = vec![HeaderField {
+            name: "ETag".into(),
+            value: format!("\"{sha}\""),
+        }];
+        assert_eq!(response_etag(&headers).unwrap(), sha);
+        // 裸值（无引号）也接受
+        let bare = vec![HeaderField {
+            name: "etag".into(),
+            value: sha.clone(),
+        }];
+        assert_eq!(response_etag(&bare).unwrap(), sha);
+        // 缺失、弱校验器或长度不符均视为非法
+        assert!(response_etag(&[]).is_err());
+        let weak = vec![HeaderField {
+            name: "etag".into(),
+            value: format!("W/\"{sha}\""),
+        }];
+        assert!(response_etag(&weak).is_err());
+        let short = vec![HeaderField {
+            name: "etag".into(),
+            value: "\"abc\"".into(),
+        }];
+        assert!(response_etag(&short).is_err());
+    }
 }

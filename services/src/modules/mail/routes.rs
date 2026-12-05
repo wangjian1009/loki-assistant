@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::{MailService, progress::Snapshot, sync::IndexUpdate};
 use crate::{
     http::{
-        error::{API_VERSION, ErrorSource, response},
+        error::{ErrorSource, response},
         sse::{self, SseEvent},
     },
     modules::{emacs::error_response, network::remote::AuthenticatedPeer},
@@ -27,22 +27,17 @@ use crate::{
 
 #[derive(Serialize, JsonSchema)]
 struct SyncEvent {
-    api_version: &'static str,
     sync: Snapshot,
 }
 
 #[derive(Serialize)]
 struct SyncAccepted {
-    api_version: &'static str,
     id: Uuid,
 }
 
 impl SyncEvent {
     fn new(sync: Snapshot) -> Self {
-        Self {
-            api_version: API_VERSION,
-            sync,
-        }
+        Self { sync }
     }
 }
 
@@ -74,15 +69,15 @@ async fn index_result(
             "找不到待接收结果的邮件索引请求。",
         ));
     }
-    Ok(Json(json!({"api_version": API_VERSION})))
+    Ok(Json(json!({})))
 }
 
 #[loki_api(
     module = "mail",
     mount = "Arc<MailService>",
-    id = "sync",
+    id = "create-sync-run",
     method = "POST",
-    path = "/mail/sync",
+    path = "/mail/sync-runs",
     access = "paired",
     sse_event = SyncEvent,
     summary = "立即同步邮件",
@@ -110,11 +105,7 @@ async fn start_sync(
         });
         sse::response(events)
     } else {
-        Json(SyncAccepted {
-            api_version: API_VERSION,
-            id: initial.id,
-        })
-        .into_response()
+        Json(SyncAccepted { id: initial.id }).into_response()
     };
     (
         StatusCode::ACCEPTED,
@@ -127,9 +118,9 @@ async fn start_sync(
 #[loki_api(
     module = "mail",
     mount = "Arc<MailService>",
-    id = "sync-progress",
+    id = "sync-run-progress",
     method = "GET",
-    path = "/mail/sync/{id}",
+    path = "/mail/sync-runs/{id}",
     summary = "查询邮件同步进度",
     description = "返回同步阶段、最近的 mu 索引消息和失败原因。"
 )]
@@ -166,10 +157,7 @@ async fn sync_progress(
 )]
 async fn refresh_status(State(service): State<Arc<MailService>>) -> (StatusCode, Json<Value>) {
     service.refresh_requested.notify_one();
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({"api_version": API_VERSION})),
-    )
+    (StatusCode::ACCEPTED, Json(json!({})))
 }
 
 #[loki_api(
@@ -207,13 +195,13 @@ struct ComposeRequest {
 #[loki_api(
     module = "mail",
     mount = "Arc<MailService>",
-    id = "compose",
+    id = "create-draft",
     method = "POST",
-    path = "/mail/compose",
-    summary = "撰写新邮件",
+    path = "/mail/drafts",
+    summary = "创建邮件草稿",
     description = "将系统 mailto URL 转为 Emacs mu4e 草稿，由用户确认发送。"
 )]
-async fn compose(
+async fn create_draft(
     State(service): State<Arc<MailService>>,
     request: Result<Json<ComposeRequest>, JsonRejection>,
 ) -> Result<Json<Value>, Response> {
@@ -228,7 +216,7 @@ async fn compose(
 }
 
 fn opened() -> Json<Value> {
-    Json(json!({"api_version": API_VERSION, "opened": true}))
+    Json(json!({"opened": true}))
 }
 
 fn invalid(message: &'static str) -> Response {

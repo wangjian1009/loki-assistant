@@ -483,12 +483,24 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_compose_path_is_gone() {
+        // /mail/compose 已由 POST /mail/drafts 取代。
+        let service = test_service(Arc::new(ConfigService::from_registry()));
+        let app = crate::http::mount_routes(Router::new(), MODULE_ID).with_state(service);
+        let response = app
+            .oneshot(Request::post("/mail/compose").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn start_sync_shares_download_and_index_progress() {
         let service = test_service(Arc::new(ConfigService::from_registry()));
         let app = crate::http::mount_routes(Router::new(), MODULE_ID).with_state(service.clone());
         let start = |accept| {
             app.clone().oneshot(
-                Request::post("/mail/sync")
+                Request::post("/mail/sync-runs")
                     .header("accept", accept)
                     .body(Body::empty())
                     .unwrap(),
@@ -503,7 +515,7 @@ pub(super) mod tests {
         let id = &initial["sync"]["id"];
         assert_eq!(
             initial,
-            json!({"api_version":"1", "sync":{"id":id,"phase":"queued","messages":[],"error":null}})
+            json!({"sync":{"id":id,"phase":"queued","messages":[],"error":null}})
         );
         let default = start("application/json, text/event-stream;q=0")
             .await
@@ -512,7 +524,7 @@ pub(super) mod tests {
         let payload = to_bytes(default.into_body(), 1024).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
-            json!({"api_version":"1","id":id})
+            json!({"id":id})
         );
         let other = start("text/event-stream").await.unwrap();
         let mut other_events = other.into_body().into_data_stream();
@@ -521,7 +533,7 @@ pub(super) mod tests {
         let remote = app
             .clone()
             .oneshot(
-                Request::post("/mail/sync")
+                Request::post("/mail/sync-runs")
                     .header("accept", "text/event-stream")
                     .extension(AuthenticatedPeer::for_test(
                         iroh::SecretKey::generate().public(),
@@ -688,7 +700,7 @@ pub(super) mod tests {
         );
         let queried = app
             .oneshot(
-                Request::get(format!("/mail/sync/{}", id.as_str().unwrap()))
+                Request::get(format!("/mail/sync-runs/{}", id.as_str().unwrap()))
                     .body(Body::empty())
                     .unwrap(),
             )
