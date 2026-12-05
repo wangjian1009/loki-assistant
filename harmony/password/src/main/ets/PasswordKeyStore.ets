@@ -61,15 +61,21 @@ export class PasswordKeyStore {
   /** 生成门禁密钥（首次）并用其加密 blob 落盘；token 来自本次指纹认证 */
   async wrap(blob: KeyBlob, token: Uint8Array): Promise<void> {
     if (!await huks.isKeyItemExist(KEY_ALIAS, { properties: [] })) {
-      await huks.generateKeyItem(KEY_ALIAS, {
-        properties: baseProperties().concat([
-          param(huks.HuksTag.HUKS_TAG_PURPOSE,
-            huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT | huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT),
-          // 门禁：每次使用密钥都要求指纹认证 token
-          param(huks.HuksTag.HUKS_TAG_NO_AUTH_REQUIRED, false),
-          param(huks.HuksTag.HUKS_TAG_USER_AUTH_TYPE, huks.HuksUserAuthType.HUKS_USER_AUTH_TYPE_FINGERPRINT)
-        ])
-      })
+      try {
+        await huks.generateKeyItem(KEY_ALIAS, {
+          properties: baseProperties().concat([
+            param(huks.HuksTag.HUKS_TAG_PURPOSE,
+              huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT | huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_DECRYPT),
+            // 门禁：每次使用密钥都要求指纹认证 token
+            param(huks.HuksTag.HUKS_TAG_NO_AUTH_REQUIRED, false),
+            param(huks.HuksTag.HUKS_TAG_USER_AUTH_TYPE, huks.HuksUserAuthType.HUKS_USER_AUTH_TYPE_FINGERPRINT)
+          ])
+        })
+      } catch (error) {
+        console.error(`[PasswordKeyStore] generateKeyItem 失败 code=${(error as BusinessError).code} ` +
+          `message=${(error as Error).message}`)
+        throw error as Error
+      }
     }
     // nonce 须在 initSession 时确定，故先生成再加密
     const nonce = (await cryptoFramework.createRandom().generateRandom(NONCE_LEN)).data
@@ -139,10 +145,16 @@ export class PasswordKeyStore {
     if (aeTag) {
       properties.push(param(huks.HuksTag.HUKS_TAG_AE_TAG, aeTag))
     }
-    const session = await huks.initSession(KEY_ALIAS, { properties })
-    await huks.updateSession(session.handle, { properties: [], inData: data }, token)
-    const finished = await huks.finishSession(session.handle, { properties: [] }, token)
-    return finished.outData ?? new Uint8Array(0)
+    try {
+      const session = await huks.initSession(KEY_ALIAS, { properties })
+      await huks.updateSession(session.handle, { properties: [], inData: data }, token)
+      const finished = await huks.finishSession(session.handle, { properties: [] }, token)
+      return finished.outData ?? new Uint8Array(0)
+    } catch (error) {
+      console.error(`[PasswordKeyStore] HUKS 会话失败 purpose=${purpose} code=${(error as BusinessError).code} ` +
+        `message=${(error as Error).message}`)
+      throw error as Error
+    }
   }
 
   private encode(blob: KeyBlob): Uint8Array {

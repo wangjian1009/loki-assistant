@@ -3,11 +3,11 @@ import { window } from '@kit.ArkUI'
 import { CreateEntryRequest, ExportedKey, Password, PasswordEntry, ResponsError, ServicesError,
   SyncReport } from 'liblokiworkspace.so'
 import { PasswordClipboard } from '../PasswordClipboard'
-import { PasswordKeyStore, PasswordKeyInvalidated } from '../PasswordKeyStore'
+import { KeyBlob, PasswordKeyStore, PasswordKeyInvalidated } from '../PasswordKeyStore'
 import { appChips, digestMap, directoryOf, EntryDigest, entryTitle, filterEntries, isAppName, listItems,
   matchEntries, PasswordItem } from '../PasswordModel'
 import { MatchRow, PasswordRow, PasswordScreen, PasswordView } from '../PasswordScreen'
-import { biometricAvailable, unlockByBiometric } from '../PasswordUnlock'
+import { biometricAvailable, unlockByBiometricWithRetry } from '../PasswordUnlock'
 import { BusinessError } from '@kit.BasicServicesKit'
 
 export interface PasswordDevice {
@@ -69,6 +69,10 @@ struct PasswordPage {
   @State private createDirs: string[] = []
   /** 编辑态预填（file 为既有条目路径）；null 表示非编辑态 */
   @State private editPrefill: CreateEntryRequest | null = null
+  /** 取钥成功但用户放弃指纹保存时暂存的钥匙，供首页补存入口使用。
+   * 权衡：armor 仅驻留内存（不落盘、不过网），页面销毁即清除；
+   * Rust 侧此时已持有解密后的私钥，暂存不实质扩大暴露面。 */
+  @State private pendingWrap: KeyBlob | null = null
   private computer: PasswordDevice | undefined = undefined
   private host?: PasswordHost
   private observer?: PasswordSubscription
@@ -97,6 +101,7 @@ struct PasswordPage {
 
   aboutToDisappear(): void {
     this.onPageHide()
+    this.pendingWrap = null
     this.clipboard.cancel()
     if (this.copiedTimer >= 0) {
       clearTimeout(this.copiedTimer)
@@ -214,7 +219,7 @@ struct PasswordPage {
       this.enter()
       return
     }
-    const outcome = await unlockByBiometric('解锁密码库')
+    const outcome = await unlockByBiometricWithRetry('解锁密码库', (message) => { this.notice = message })
     if (!outcome.ok || !outcome.token) {
       this.notice = outcome.message
       if (!biometricAvailable() && this.online) {
@@ -300,19 +305,45 @@ struct PasswordPage {
       return
     }
     if (keyStore && biometricAvailable()) {
-      const outcome = await unlockByBiometric('保存钥匙需要验证指纹')
+      const outcome = await unlockByBiometricWithRetry('保存钥匙需要验证指纹',
+        (message) => { this.notice = message })
       if (outcome.ok && outcome.token) {
         try {
           await keyStore.wrap({ armor: key.armor, passphrase }, outcome.token)
-        } catch (_) {
+          this.pendingWrap = null
+        } catch (error) {
+          console.error(`[Password] wrap 失败 code=${(error as BusinessError).code} message=${(error as Error).message}`)
           this.notice = '本机钥匙保存失败，下次仍需联网获取'
         }
       } else {
-        this.notice = '未完成指纹验证，钥匙仅本次会话可用'
+        // 明确取消或弹窗无法拉起：钥匙暂存内存，首页可随时补存
+        this.pendingWrap = { armor: key.armor, passphrase }
+        this.notice = '未完成指纹验证，钥匙仅本次会话可用；可在首页保存'
       }
     }
     this.fetchingKey = false
     this.enter()
+  }
+
+  /** 首页补存入口：把取钥后放弃保存的钥匙重新经指纹包裹落盘 */
+  private async saveKeyNow(): Promise<void> {
+    const keyStore = this.keyStore
+    const pending = this.pendingWrap
+    if (!keyStore || !pending) return
+    const outcome = await unlockByBiometricWithRetry('保存钥匙需要验证指纹',
+      (message) => { this.notice = message })
+    if (!outcome.ok || !outcome.token) {
+      this.notice = '未完成指纹验证，钥匙仍仅本次会话可用'
+      return
+    }
+    try {
+      await keyStore.wrap(pending, outcome.token)
+      this.pendingWrap = null
+      this.notice = '钥匙已保存到本机，下次冷启动只需刷指纹'
+    } catch (error) {
+      console.error(`[Password] 补存 wrap 失败 code=${(error as BusinessError).code} message=${(error as Error).message}`)
+      this.notice = '本机钥匙保存失败，下次仍需联网获取'
+    }
   }
 
   // ── 视图切换与数据装载 ────────────────────────────────
@@ -652,6 +683,8 @@ struct PasswordPage {
         conflicts: this.conflicts,
         createDirs: this.createDirs,
         editPrefill: this.editPrefill,
+        keyUnsaved: this.pendingWrap !== null,
+        onSaveKey: () => { this.saveKeyNow() },
         onBiometric: () => { this.unlockByFingerprint() },
         onMaster: () => {
           if (this.online) {

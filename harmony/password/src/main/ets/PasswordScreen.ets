@@ -82,6 +82,9 @@ export struct PasswordScreen {
   @Prop createDirs: string[] = []
   /** 编辑态的预填请求（file 为既有条目路径，编辑不改路径）；null 表示非编辑态 */
   @Prop editPrefill: CreateEntryRequest | null = null
+  /** 有已取到但未经指纹保存的钥匙，首页显示补存提示条 */
+  @Prop keyUnsaved: boolean = false
+  onSaveKey: () => void = () => {}
   onBiometric: () => void = () => {}
   onMaster: () => void = () => {}
   onFetchKey: (passphrase: string | null) => void = () => {}
@@ -418,6 +421,26 @@ export struct PasswordScreen {
       .borderRadius(12)
       .border({ width: 1, color: PASSWORD_ICON_FIELD })
       .padding({ left: 14, right: 14 })
+      if (this.keyUnsaved) {
+        Row() {
+          Text('钥匙尚未保存到本机，下次冷启动需重新联网获取')
+            .fontSize(13)
+            .fontColor(PASSWORD_TEXT)
+            .layoutWeight(1)
+          Text('指纹保存')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PASSWORD_PRIMARY)
+            .margin({ left: 10 })
+            .onClick(() => this.onSaveKey())
+        }
+        .width('100%')
+        .padding(14)
+        .backgroundColor(PASSWORD_SURFACE)
+        .borderRadius(12)
+        .border({ width: 1, color: PASSWORD_ICON_FIELD })
+        .margin({ top: 12 })
+      }
       if (this.conflicts.length > 0) {
         Column() {
           Text('以下条目与电脑版本冲突，已保留本地：' + this.conflicts.join('、'))
