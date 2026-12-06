@@ -967,7 +967,7 @@ export struct AgentViewerScreen {
 
       if (this.preview) {
         if (this.preview.orgSource === undefined && isPreviewImage(this.preview.attachment.mime)) {
-          ConversationImagePreview({ source: this.preview.attachment.path, onClose: () => { this.preview = null } })
+          ConversationImagePreview({ attachment: this.preview.attachment, onClose: () => { this.preview = null } })
         } else {
           ConversationAttachmentPreview({ attachment: this.preview.attachment, orgSource: this.preview.orgSource,
             parseDocument: this.parseDocument, onOpenWebLink: (url: string): void => { void this.openWebLink(url) },
