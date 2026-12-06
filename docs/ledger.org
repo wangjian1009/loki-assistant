@@ -51,3 +51,19 @@ Org 的 Lisp 表格公式可以用 ~$1~ 引用第一列的账户名。Org 会把
 * 与 org-roam 的耦合
 
 账单通过 ~#+CALL~ 调用 org-roam ~tools/ledger.org~ 中的 ~ledger-update-pricedb-tony~ 生成资产价格。账单中的跨文件引用取决于该文件路径。
+
+* 导入雪球基金
+
+个人 Emacs 配置在 ~loki/org-header-mode-rules~ 中注册了账单模式。在年度 Org 账单的首个标题之前加入以下关键字，打开或保存账单时会启用 ~loki-ledger-mode~ 。
+
+#+begin_example
+,#+LOKI_LEDGER: t
+#+end_example
+
+在账单缓冲区按 ~C-c x~ 打开快捷菜单，按 ~x~ 导入雪球基金，按 ~q~ 退出。用 ~C-u C-c x x~ 指定导入起始日。分录写入相应月份，导入后由用户保存账单。
+
+导入命令通过 ~ego-browser~ 下载订单，使用 Elisp 核对金额和生成分录，并用 ~hledger~ 校验账本余额断言。
+
+默认从账单缓冲区最近一笔雪球订单的日期开始，包含当天。已记录的在途日期或零份额批次更早时，查询从更早的日期开始。首次导入从账单年份的 1 月 1 日开始，查询截止次年 1 月 1 日之前。
+
+已确认的新订单按订单号去重。已入账的零份额批次与雪球确认明细匹配后原位补齐。仍在途的订单会把最早日期写入账单头的 ~LOKI_XUEQIU_PENDING~ ，供下次查询继续跟进。

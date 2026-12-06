@@ -6,7 +6,7 @@
 (require 'subr-x)
 
 (defgroup loki-ledger nil
-  "hledger 账户价值查询。"
+  "hledger 账户查询与账单操作。"
   :group 'applications)
 
 (defcustom loki-ledger-journal-directory "~/workspace/org-roam/finance/ledger/"
@@ -61,6 +61,8 @@ PROJECT 非空时，普通项目按 MEASURE 默认使用跟踪成本或资产账
            ((string= amount "0") amount)
            (t (concat "-" amount))))
       value)))
+
+(require 'loki-ledger-mode)
 
 (provide 'loki-ledger)
 
