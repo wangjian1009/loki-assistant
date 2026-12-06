@@ -7,7 +7,7 @@ import { KeyBlob, PasswordKeyStore, PasswordKeyInvalidated } from '../PasswordKe
 import { PASSWORD_BACKGROUND, PASSWORD_TEXT } from '../PasswordTheme'
 import { appChips, digestMap, directoryOf, EntryDigest, entryTitle, filterEntries, isAppName, listItems,
   matchEntries, PasswordItem } from '../PasswordModel'
-import { MatchRow, PasswordRow, PasswordScreen, PasswordView } from '../PasswordScreen'
+import { MatchRow, PasswordCopyField, PasswordRow, PasswordScreen, PasswordView } from '../PasswordScreen'
 import { biometricAvailable, unlockByBiometricWithRetry } from '../PasswordUnlock'
 import { BusinessError } from '@kit.BasicServicesKit'
 
@@ -550,7 +550,12 @@ struct PasswordPage {
 
   private async copyText(text: string, label: string): Promise<void> {
     if (text === '') return
-    await this.clipboard.copy(text)
+    try {
+      await this.clipboard.copy(text)
+    } catch (_) {
+      this.notice = '无法写入剪贴板，请重试'
+      return
+    }
     this.copiedLabel = label
     this.notice = label + '已复制 · 剪贴板 60 秒后自动清除'
     if (this.copiedTimer >= 0) clearTimeout(this.copiedTimer)
@@ -569,10 +574,16 @@ struct PasswordPage {
     else if (field === '网址') this.copyText(entry.url ?? '', '网址')
   }
 
-  private copyRow(file: string): void {
+  private copyRow(file: string, field: PasswordCopyField = '密码'): void {
+    const lifetime = this.lifetime
     this.readEntry(file, (entry: PasswordEntry) => {
+      if (lifetime !== this.lifetime) return
       this.rememberDigest(entry)
-      this.copyText(entry.password, '密码')
+      if (field === '用户名' && !entry.login) {
+        this.notice = '此条目未保存用户名'
+        return
+      }
+      this.copyText(field === '用户名' ? entry.login ?? '' : entry.password, field)
     })
   }
 
@@ -708,6 +719,7 @@ struct PasswordPage {
         onBack: () => { this.back() },
         onReveal: () => { this.revealed = !this.revealed },
         onCopyField: (field: string) => { this.copyField(field) },
+        onCopyRow: (file: string, field: PasswordCopyField) => { this.copyRow(file, field) },
         onOpenUrl: () => {
           const url = this.entry?.url
           if (url) this.copyText(url, '网址')

@@ -15,6 +15,8 @@ export enum PasswordView {
   Edit
 }
 
+export type PasswordCopyField = '用户名' | '密码'
+
 /** 首页/目录列表中的一行：目录或条目 */
 export interface PasswordRow {
   path: string
@@ -94,6 +96,7 @@ export struct PasswordScreen {
   onBack: () => void = () => {}
   onReveal: () => void = () => {}
   onCopyField: (field: string) => void = () => {}
+  onCopyRow: (file: string, field: PasswordCopyField) => void = () => {}
   onOpenUrl: () => void = () => {}
   onCopyPassword: () => void = () => {}
   onMatch: (app: string) => void = () => {}
@@ -759,57 +762,77 @@ export struct PasswordScreen {
     Column() {
       ForEach(this.view === PasswordView.Directory ? this.dirRows : this.rows, (row: PasswordRow) => {
         Row() {
-          if (row.directory) {
-            Row() {
-              // 定稿目录图标：TINT 底上的深蓝横圆条，非系统文件夹图标
-              Row()
-                .width(16)
-                .height(11)
-                .backgroundColor(PASSWORD_PRIMARY)
-                .borderRadius(3)
+          Row() {
+            if (row.directory) {
+              Row() {
+                // 定稿目录图标：TINT 底上的深蓝横圆条，非系统文件夹图标
+                Row()
+                  .width(16)
+                  .height(11)
+                  .backgroundColor(PASSWORD_PRIMARY)
+                  .borderRadius(3)
+              }
+              .width(32)
+              .height(32)
+              .backgroundColor(PASSWORD_TINT)
+              .borderRadius(8)
+              .justifyContent(FlexAlign.Center)
+            } else {
+              this.tintIcon(row.path, row.name.substring(0, 1), 32, row.tinted)
             }
-            .width(32)
-            .height(32)
-            .backgroundColor(PASSWORD_TINT)
-            .borderRadius(8)
-            .justifyContent(FlexAlign.Center)
-          } else {
-            this.tintIcon(row.path, row.name.substring(0, 1), 32, row.tinted)
-          }
-          if (row.directory) {
-            Text(row.name)
-              .fontSize(17)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(PASSWORD_TEXT)
+            if (row.directory) {
+              Text(row.name)
+                .fontSize(17)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(PASSWORD_TEXT)
+                .layoutWeight(1)
+                .margin({ left: 10 })
+              Text(row.count.toString()).fontSize(17).fontColor(PASSWORD_MUTED).margin({ right: 10 })
+            } else {
+              Column() {
+                Text(row.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
+                if (row.subtitle !== '') {
+                  Text(row.subtitle).fontSize(13).fontColor(PASSWORD_MUTED).margin({ top: 2 })
+                }
+              }
+              .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
               .margin({ left: 10 })
-            Text(row.count.toString()).fontSize(17).fontColor(PASSWORD_MUTED).margin({ right: 10 })
-          } else {
-            Column() {
-              Text(row.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor(PASSWORD_TEXT)
-              if (row.subtitle !== '') {
-                Text(row.subtitle).fontSize(13).fontColor(PASSWORD_MUTED).margin({ top: 2 })
+              if (row.otp) {
+                Text('验证码')
+                  .fontSize(13)
+                  .fontColor(PASSWORD_OTP_TEXT)
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .backgroundColor(PASSWORD_OTP_FIELD)
+                  .borderRadius(12)
+                  .margin({ right: 10 })
               }
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-            .margin({ left: 10 })
-            if (row.otp) {
-              Text('验证码')
-                .fontSize(13)
-                .fontColor(PASSWORD_OTP_TEXT)
-                .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-                .backgroundColor(PASSWORD_OTP_FIELD)
-                .borderRadius(12)
-                .margin({ right: 10 })
-            }
           }
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([PASSWORD_FAINT])
+          .layoutWeight(1)
+          .height('100%')
+          .onClick(() => this.onOpen(row.path, row.directory))
+          if (this.view === PasswordView.Home && this.query !== '' && !row.directory) {
+            Button({ type: ButtonType.Normal }) {
+              SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(19).fontColor([PASSWORD_MUTED])
+            }
+            .width(44)
+            .height(44)
+            .padding(0)
+            .backgroundColor(Color.Transparent)
+            .accessibilityText('复制 ' + row.name + ' 的登录信息')
+            .bindMenu(this.searchCopyMenu(row.path))
+          } else {
+            Row() {
+              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([PASSWORD_FAINT])
+            }
+            .height('100%')
+            .onClick(() => this.onOpen(row.path, row.directory))
+          }
         }
         .width('100%')
         .height(56)
         .padding({ left: 12, right: 12 })
-        .onClick(() => this.onOpen(row.path, row.directory))
         Divider().color(PASSWORD_DIVIDER).margin({ left: 12, right: 12 })
       }, (row: PasswordRow) => row.path)
     }
@@ -817,6 +840,16 @@ export struct PasswordScreen {
     .backgroundColor(PASSWORD_SURFACE)
     .borderRadius(16)
     .border({ width: 1, color: PASSWORD_ICON_FIELD })
+  }
+
+  @Builder
+  searchCopyMenu(file: string) {
+    Menu() {
+      MenuItem({ content: '复制用户名' })
+        .onClick(() => this.onCopyRow(file, '用户名'))
+      MenuItem({ content: '复制密码' })
+        .onClick(() => this.onCopyRow(file, '密码'))
+    }
   }
 
   /** 图标块：应用条目彩底白字，普通条目 TINT 底深蓝字 */
