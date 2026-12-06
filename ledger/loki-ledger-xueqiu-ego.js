@@ -1,4 +1,4 @@
-// 由 loki-ledger-xueqiu 提供 options，返回已确认订单和现金宝流水。
+// 由 loki-ledger-xueqiu 提供 options，返回已确认订单、现金宝流水和持仓。
 const task = await taskSpace("雪球基金账单导入 " + Date.now());
 const page = task.page("p1");
 let completed = false;
@@ -100,7 +100,31 @@ try {
                 plan: detail.head_block?.[0]?.text || order.name, amount: String(order.amount), trades,
             });
         }
-        return { orders: output, cash, pending_dates: pending.map(row => row.date) };
+        const holdings = [];
+        if (output.length) {
+            const names = [...new Set(output.map(order => order.plan.replace(/^(?:子)?账户｜/, "")))];
+            const assets = await get("/djapi/fundx/profit/assets/gain", { gains: '["private"]' });
+            const accounts = assets.items.flatMap(item => item.invest_account_list ?? []);
+            for (const name of names) {
+                const matches = accounts.filter(account => account.invest_account_name === name);
+                if (matches.length !== 1) throw new Error("无法唯一找到雪球基金账户 " + name);
+                const summary = await get("/djapi/fundx/profit/assets/summary", {
+                    invest_account_id: matches[0].invest_account_id,
+                });
+                if (!Array.isArray(summary.items) || !summary.items.length ||
+                    summary.items.some(item => item.volume == null || item.market_value == null)) {
+                    throw new Error("雪球基金持仓明细缺失 " + name);
+                }
+                holdings.push({
+                    plan: name, date: day(Date.now()), market_value: String(summary.total_assets),
+                    funds: summary.items.map(item => ({
+                        code: item.fd_code, name: item.fd_name, shares: String(item.volume),
+                        market_value: String(item.market_value), nav_date: item.nav_date,
+                    })),
+                });
+            }
+        }
+        return { orders: output, cash, pending_dates: pending.map(row => row.date), holdings };
     }, options);
     console.log("XUEQIU_JSON " + JSON.stringify(result));
     completed = true;

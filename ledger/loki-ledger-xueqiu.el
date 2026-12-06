@@ -21,8 +21,10 @@
 (defconst loki-ledger--xueqiu-lot
   (rx line-start (+ blank) (group "资产:" (+ (not (any " \t\n"))) ":雪球基金:" (+ (not (any " \t\n"))))
       (>= 2 blank) (group (+ (any "0123456789.,"))) (+ blank)
-      (group (+? nonl)) (+ blank) "{" (group (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)) "}"
-      (+ blank) "@@" (+ blank) (group (+ (any "0123456789.,"))) (+ blank) "¥" (* blank) line-end))
+      (group (+? (not (any "\n;{}"))))
+      (optional (+ blank) "{" (group (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)) "}")
+      (+ blank) "@@" (+ blank) (group (+ (any "0123456789.,"))) (+ blank) "¥" (* blank)
+      (optional (any "=;") (* nonl)) line-end))
 
 (defcustom loki-ledger-xueqiu-bank-account "资产:现金:招行日常卡3213"
   "现金宝充值对应的 hledger 银行账户。"
@@ -72,6 +74,11 @@
   "将 NAME 的全角括号归一为半角。"
   (string-replace "）" ")" (string-replace "（" "(" name)))
 
+(defun loki-ledger--xueqiu-scheme (plan)
+  "将雪球的 PLAN 名称转为账本中的方案名。"
+  (string-replace "方案" ""
+                  (replace-regexp-in-string (rx string-start (optional "子") "账户｜") "" plan)))
+
 (defun loki-ledger--xueqiu-fund-account (name scheme)
   "根据基金 NAME 和方案 SCHEME 生成账本账户。"
   (let ((category
@@ -94,17 +101,19 @@
                (cost (match-string 5 transaction))
                (line (cons (1- (match-beginning 0)) (match-end 0)))
                (share-span (cons (match-beginning 2) (match-end 2)))
-               (date-span (cons (match-beginning 4) (match-end 4))))
+               (date-span (when (match-beginning 4)
+                            (cons (match-beginning 4) (match-end 4))))
+               (name-end (match-end 3)))
           (setq position (match-end 0))
           (push (list :key (list account (loki-ledger--xueqiu-fund-name (string-trim name "\"" "\""))
                                  (loki-ledger--xueqiu-cents cost))
                       :shares (loki-ledger--xueqiu-decimal shares "份")
-                      :line line :share-span share-span :date-span date-span)
+                      :line line :share-span share-span :date-span date-span :name-end name-end)
                 lots)))
       (nreverse lots))))
 
 (defun loki-ledger--xueqiu-index-orders (journal)
-  "从 JOURNAL 读取已入账订单号，并索引包含零份额的原分录。"
+  "索引 JOURNAL 中的订单日期，以及有买入金额但份额为零的原分录。"
   (let ((recorded (make-hash-table :test 'equal))
         (incomplete (make-hash-table :test 'equal))
         (transaction-pattern
@@ -120,12 +129,13 @@
             (let* ((id (match-string 1 transaction))
                    (has-unconfirmed-lot
                     (cl-some (lambda (lot)
-                               (equal "0" (loki-ledger--xueqiu-shares-key (plist-get lot :shares))))
+                               (and (> (nth 2 (plist-get lot :key)) 0)
+                                    (equal "0" (loki-ledger--xueqiu-shares-key (plist-get lot :shares)))))
                              (loki-ledger--xueqiu-recorded-lots transaction))))
               (when (and (gethash id recorded)
                          (or (gethash id incomplete) has-unconfirmed-lot))
                 (error "订单 %s 有多处待确认分录" id))
-              (puthash id t recorded)
+              (puthash id (substring transaction 0 10) recorded)
               (when has-unconfirmed-lot
                 (puthash id transaction incomplete)))))))
     (cons recorded incomplete)))
@@ -179,9 +189,14 @@
             (unless match (error "雪球订单 %s 无法核对已有基金份额" id))
             (setcdr group (delq match (cdr group)))))
          ((= (length (cdr group)) 1)
-          (let ((confirmed (cadr group)))
+          (let ((confirmed (cadr group))
+                (date-span (plist-get lot :date-span))
+                (name-end (plist-get lot :name-end)))
             (push (cons (plist-get lot :share-span) (car confirmed)) edits)
-            (push (cons (plist-get lot :date-span) (cdr confirmed)) edits)
+            (cond
+             (date-span (push (cons date-span (cdr confirmed)) edits))
+             ((not (equal (substring previous 0 10) (cdr confirmed)))
+              (push (cons (cons name-end name-end) (format " {%s}" (cdr confirmed))) edits)))
             (setcdr group nil)))
          ((and (null (cdr group)) (= (nth 2 key) 0))
           (push (cons (plist-get lot :line) "") edits))
@@ -278,9 +293,7 @@
       (let* ((day (alist-get 'date order))
              (id (alist-get 'id order))
              (previous (gethash id incomplete))
-             (scheme (string-replace "方案" ""
-                                     (replace-regexp-in-string (rx string-start (optional "子") "账户｜")
-                                                               "" (alist-get 'plan order)))))
+             (scheme (loki-ledger--xueqiu-scheme (alist-get 'plan order))))
         (unless (and (loki-ledger--xueqiu-date-p day)
                      (string-match-p (rx string-start (+ digit) string-end) id)
                      (string-match-p (rx string-start (+ (or word "_" "-")) string-end) scheme)
@@ -305,59 +318,83 @@
                   entries))))))
     (nreverse entries)))
 
-(defun loki-ledger-xueqiu-start-date (journal year &optional pending)
-  "按 JOURNAL 中的订单日期和 PENDING 在途日期确定 YEAR 的查询起点。"
-  (let* ((date-pattern (concat year "-[0-9]\\{2\\}-[0-9]\\{2\\}"))
-         (date-line (concat "^\\(" date-pattern "\\)\\(?:[ \t=*]\\|$\\)"))
-         (latest (concat year "-01-01"))
-         (earliest (and pending (string-match-p (concat "\\`" date-pattern "\\'") pending) pending))
-         transaction-date recorded)
-    (dolist (line (string-lines journal))
-      (cond
-       ((string-match date-line line)
-        (setq transaction-date (match-string 1 line) recorded nil))
-       ((and transaction-date (string-match-p loki-ledger--xueqiu-order-id line))
-        (setq recorded t)
-        (when (string< latest transaction-date)
-          (setq latest transaction-date)))
-       ((and recorded
-             (string-match-p "^[ \t]+资产:[^ \t]+:雪球基金:[^ \t]+[ \t]+0\\(?:\\.0+\\)?[ \t]+.*@@" line)
-             (or (not earliest) (string< transaction-date earliest)))
-        (setq earliest transaction-date))
-       ((string-match-p "^[^ \t]" line)
-        (setq transaction-date nil recorded nil))))
-    (if (and earliest (string< earliest latest)) earliest latest)))
+(defun loki-ledger--xueqiu-holding-assertions (holding)
+  "把雪球的 HOLDING 转为份额断言及市值注释。"
+  (let* ((plan (alist-get 'plan holding))
+         (scheme (loki-ledger--xueqiu-scheme plan))
+         (date (alist-get 'date holding))
+         (total (loki-ledger--xueqiu-cents (alist-get 'market_value holding)))
+         (funds (alist-get 'funds holding))
+         (seen (make-hash-table :test 'equal)))
+    (unless (and (loki-ledger--xueqiu-date-p date) funds)
+      (error "雪球基金 %s 缺少可核对的持仓快照" plan))
+    (cons (format "    ; 雪球%s持仓快照 %s，账户总市值 %s ¥" plan date
+                  (loki-ledger--xueqiu-yuan total))
+          (cl-loop for fund in funds
+                   for name = (loki-ledger--xueqiu-fund-name (alist-get 'name fund))
+                   for shares = (loki-ledger--xueqiu-decimal (alist-get 'shares fund) "份")
+                   for value = (loki-ledger--xueqiu-cents (alist-get 'market_value fund))
+                   for nav-date = (alist-get 'nav_date fund)
+                   for commodity = (decode-coding-string (json-serialize name) 'utf-8)
+                   for account = (loki-ledger--xueqiu-fund-account name scheme)
+                   do (unless (and (not (string-empty-p name)) (not (gethash name seen))
+                                   (stringp nav-date) (string-match-p (rx string-start (= 2 digit) "-"
+                                                                        (= 2 digit) string-end) nav-date))
+                        (error "雪球基金 %s 的持仓明细无效：%s" plan name))
+                   do (puthash name t seen)
+                   collect (format "    %s  0 %s = %s %s  ; 雪球市值 %s ¥，净值日期 %s"
+                                   account commodity shares commodity (loki-ledger--xueqiu-yuan value)
+                                   nav-date)))))
 
-(defun loki-ledger--xueqiu-pending-line ()
-  "查找文件头中的雪球在途起始日期行，返回是否找到。"
-  (let ((case-fold-search t)
-        (limit (save-excursion
-                 (goto-char (point-min))
-                 (if (re-search-forward "^\\*+ " nil t) (line-beginning-position) (point-max)))))
-    (goto-char (point-min))
-    (re-search-forward "^#\\+LOKI_XUEQIU_PENDING:[ \t]*\\([^ \t\n]+\\)[ \t]*$" limit t)))
+(defun loki-ledger--xueqiu-assert-last-entry (entries data journal)
+  "在 ENTRIES 的最后一笔加入 DATA 提供的持仓断言。
+同日补齐的旧分录按 JOURNAL 中的原位排序，当天新分录排在旧分录后。"
+  (when entries
+    (let* ((holdings (alist-get 'holdings data))
+           (orders (alist-get 'orders data))
+           (plans (mapcar (lambda (entry)
+                            (let ((order (cl-find (alist-get 'id entry) orders :test #'equal
+                                                  :key (lambda (row) (alist-get 'id row)))))
+                              (loki-ledger--xueqiu-scheme (alist-get 'plan order))))
+                          entries))
+           (available (mapcar (lambda (holding)
+                                (loki-ledger--xueqiu-scheme (alist-get 'plan holding)))
+                              holdings))
+           (last-date (car (sort (mapcar (lambda (entry) (alist-get 'date entry)) entries) #'string>)))
+           (last-position -1)
+           last-entry)
+      (unless (and (cl-every (lambda (plan) (member plan available)) plans)
+                   (= (length available) (length (delete-dups (copy-sequence available)))))
+        (error "雪球基金导入缺少对应方案的持仓快照"))
+      (dolist (entry entries)
+        (when (equal last-date (alist-get 'date entry))
+          (let* ((previous (alist-get 'previous entry))
+                 (position (if previous
+                               (or (string-search previous journal)
+                                   (error "找不到待补齐的雪球订单"))
+                             (length journal))))
+            (when (>= position last-position)
+              (setq last-position position last-entry entry)))))
+      (setf (alist-get 'text last-entry)
+            (concat (alist-get 'text last-entry) "\n"
+                    (string-join (mapcan #'loki-ledger--xueqiu-holding-assertions holdings) "\n")))))
+  entries)
 
-(defun loki-ledger--xueqiu-pending-date ()
-  "读取当前账单缓存的最早在途日期。"
-  (save-excursion
-    (when (loki-ledger--xueqiu-pending-line)
-      (match-string-no-properties 1))))
-
-(defun loki-ledger--xueqiu-save-pending (date)
-  "在当前账单头记录待下次确认的 DATE。"
-  (save-excursion
-    (if (loki-ledger--xueqiu-pending-line)
-        (cond
-         ((null date)
-          (delete-region (line-beginning-position) (line-beginning-position 2)))
-         ((not (equal date (match-string-no-properties 1)))
-          (replace-match date t t nil 1)))
-      (when date
-        (goto-char (point-min))
-        (when (looking-at-p ":PROPERTIES:")
-          (re-search-forward "^:END:[ \t]*$")
-          (forward-line 1))
-        (insert "#+LOKI_XUEQIU_PENDING: " date "\n")))))
+(defun loki-ledger-xueqiu-start-date (journal year)
+  "从 JOURNAL 中最近的雪球订单日回溯到 YEAR 最早的待补齐订单。"
+  (let* ((index (loki-ledger--xueqiu-index-orders journal))
+         (prefix (concat year "-"))
+         (start (concat prefix "01-01")))
+    (maphash (lambda (_id date)
+               (when (and (string-prefix-p prefix date) (string< start date))
+                 (setq start date)))
+             (car index))
+    (maphash (lambda (_id transaction)
+               (let ((date (substring transaction 0 10)))
+                 (when (and (string-prefix-p prefix date) (string< date start))
+                   (setq start date))))
+             (cdr index))
+    start))
 
 (defun loki-ledger--xueqiu-download (start end index)
   "通过 Ego 查询 START 至 END 之前的订单，用 INDEX 跳过已完整入账的订单。"
@@ -377,7 +414,8 @@
       (error "Ego 未返回雪球交易数据"))
     (let ((data (json-parse-string (match-string 1 output)
                                    :object-type 'alist :array-type 'list :null-object nil)))
-      (unless (and (assq 'orders data) (assq 'cash data) (assq 'pending_dates data))
+      (unless (and (assq 'orders data) (assq 'cash data)
+                   (assq 'pending_dates data) (assq 'holdings data))
         (error "Ego 返回的雪球交易数据缺少必要字段"))
       data)))
 
@@ -388,7 +426,8 @@
     (error "雪球导入的起止日期无效"))
   (let* ((index (loki-ledger--xueqiu-index-orders journal))
          (data (loki-ledger--xueqiu-download start end index)))
-    (list (cons 'entries (loki-ledger--xueqiu-build-entries data journal index))
+    (list (cons 'entries (loki-ledger--xueqiu-assert-last-entry
+                          (loki-ledger--xueqiu-build-entries data journal index) data journal))
           (cons 'pending_dates (alist-get 'pending_dates data)))))
 
 ;;;###autoload
@@ -405,8 +444,7 @@ FROM 指定起始日。交互时输入前缀参数可修改起始日。"
       (widen)
       (let* ((tick (buffer-chars-modified-tick))
              (journal (loki-ledger--bill-journal year))
-             (pending (loki-ledger--xueqiu-pending-date))
-             (default-start (loki-ledger-xueqiu-start-date journal year pending))
+             (default-start (loki-ledger-xueqiu-start-date journal year))
              (start (cond ((stringp from) from)
                           (from (read-string "雪球基金导入起始日（YYYY-MM-DD） " default-start))
                           (t default-start)))
@@ -417,17 +455,11 @@ FROM 指定起始日。交互时输入前缀参数可修改起始日。"
         (let* ((data (loki-ledger-xueqiu-generate-entries journal start end))
                (entries (alist-get 'entries data))
                (pending-dates (alist-get 'pending_dates data))
-               (next-pending (car (sort (if (and pending (string< pending start))
-                                            (cons pending pending-dates)
-                                          (copy-sequence pending-dates))
-                                        #'string<)))
                (updated (cl-count-if (lambda (entry) (alist-get 'previous entry)) entries)))
           (unless (and (= tick (buffer-chars-modified-tick))
                        (verify-visited-file-modtime (current-buffer)))
             (user-error "下载期间账单已变更，请重新运行导入"))
-          (atomic-change-group
-            (loki-ledger-place-entries entries year)
-            (loki-ledger--xueqiu-save-pending next-pending))
+          (loki-ledger-place-entries entries year)
           (message "雪球基金新增 %d 笔，补齐 %d 笔，查询范围内待确认 %d 笔"
                    (- (length entries) updated) updated (length pending-dates))
           (length entries))))))

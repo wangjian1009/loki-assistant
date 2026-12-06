@@ -4,6 +4,7 @@
 
 (require 'loki-ledger)
 (require 'ob-tangle)
+(require 'rx)
 
 (defun loki-ledger--bill-year ()
   "返回当前年度 Org 账单的年份，其他缓冲区返回 nil。"
@@ -54,6 +55,68 @@
                 output))
           (delete-process process))))))
 
+(defconst loki-ledger--bill-posting-amount
+  (rx string-start (+ blank)
+      (+ (not (any " \t\n;"))) (* " " (+ (not (any " \t\n;"))))
+      (group (>= 2 blank))
+      (group (optional (any "+-")) (+ (any "0-9,")) (optional "." (+ digit)))
+      (or blank string-end)))
+
+(defconst loki-ledger--bill-posting-cost
+  (rx string-start
+      (* (or (not (any "\n\"@;{}"))
+             (seq "\"" (* (or (not (any "\"\\\n")) (seq "\\" nonl))) "\"")
+             (seq "{" (* (or (not (any "}\";\n"))
+                             (seq "\"" (* (or (not (any "\"\\\n")) (seq "\\" nonl))) "\""))) "}")))
+      (or "@@" "@") (group (+ blank))
+      (optional (any "+-")) (+ (any "0-9,")) (optional "." (+ digit))
+      (+ blank) (any "¥$€£")))
+
+(defun loki-ledger--bill-align-entry (text)
+  "对齐 TEXT 中的金额和份额，并让各笔基金成本的货币符号对齐。"
+  (save-match-data
+    (let* ((lines (split-string text "\n"))
+           (amount-column 50)
+           (rows
+            (mapcar
+             (lambda (line)
+               (when (string-match loki-ledger--bill-posting-amount line)
+                 (let ((account (substring line 0 (match-beginning 1)))
+                       (amount (match-string 2 line))
+                       (rest (substring line (match-end 2))))
+                   (setq amount-column (max amount-column (+ (string-width account)
+                                                             2 (string-width amount))))
+                   (list account amount rest))))
+             lines))
+           (cost-column 0)
+           (aligned
+            (cl-mapcar
+             (lambda (line row)
+               (if (null row)
+                   (list line)
+                 (cl-destructuring-bind (account amount suffix) row
+                   (let ((prefix (concat account
+                                         (make-string (- amount-column (string-width account)
+                                                         (string-width amount)) ?\s)
+                                         amount)))
+                     (if (string-match loki-ledger--bill-posting-cost suffix)
+                         (let* ((before (concat prefix (substring suffix 0 (match-beginning 1))))
+                                (cost (substring suffix (match-end 1) (match-end 0)))
+                                (after (substring suffix (match-end 0))))
+                           (setq cost-column (max cost-column (+ (string-width before)
+                                                                 1 (string-width cost))))
+                           (list before cost after))
+                       (list (concat prefix suffix)))))))
+             lines rows)))
+      (mapconcat (lambda (line)
+                   (cl-destructuring-bind (before &optional cost after) line
+                     (if cost
+                         (concat before (make-string (- cost-column (string-width before)
+                                                         (string-width cost)) ?\s)
+                                 cost after)
+                       before)))
+                 aligned "\n"))))
+
 (defun loki-ledger--bill-place-entry (entry year)
   "按 ENTRY 的日期将分录插入 YEAR 账单的月份块。"
   (let* ((date (alist-get 'date entry))
@@ -72,8 +135,7 @@
       (unless (looking-at-p "[ \t]*#\\+begin_src[ \t]+hledger\\_>")
         (user-error "%s 块不是 hledger 源码块" month))
       (forward-line 1)
-      (let* ((start (point))
-             (end (save-excursion
+      (let* ((end (save-excursion
                     (unless (re-search-forward "^[ \t]*#\\+end_src\\b" nil t)
                       (user-error "%s 块缺少结束标记" month))
                     (line-beginning-position)))
@@ -97,31 +159,32 @@
           (while (and (re-search-forward date-line end 'move)
                       (not (string< date (match-string-no-properties 1)))))
           (beginning-of-line)
-          (when (and (> (point) start)
-                     (save-excursion (forward-line -1) (not (looking-at-p "[ \t]*$"))))
-            (insert "\n"))
-          (insert text "\n")
-          (unless (looking-at-p "[ \t]*#\\+end_src\\b")
-            (insert "\n")))))))
+          (insert text "\n"))))))
 
 (defun loki-ledger-place-entries (entries year)
   "在当前年度 Org 账单中按月放置 ENTRIES，并检查 YEAR 账本的余额断言。
 每笔分录包含 date 和 text。有 previous 时原位更新该笔分录。
-校验失败时还原这批编辑。"
+写入前对齐金额。校验失败时还原这批编辑。"
   (when entries
-    (save-excursion
-      (save-restriction
-        (widen)
-        (atomic-change-group
-          (dolist (entry entries)
-            (loki-ledger--bill-place-entry entry year))
-          (let ((journal (loki-ledger--bill-journal year))
-                (default-directory (expand-file-name loki-ledger-journal-directory)))
-            (dolist (entry entries)
-              (unless (string-match-p (concat "^" (regexp-quote (alist-get 'text entry)) "$")
-                                      journal)
-                (error "%s 分录未纳入年度账本" (alist-get 'date entry))))
-            (loki-ledger--bill-process journal "hledger" "-f" "-" "check" "assertions")))))
+    (let ((formatted
+           (mapcar (lambda (entry)
+                     (let ((copy (copy-alist entry)))
+                       (setf (alist-get 'text copy) (loki-ledger--bill-align-entry (alist-get 'text entry)))
+                       copy))
+                   entries)))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (atomic-change-group
+            (dolist (entry formatted)
+              (loki-ledger--bill-place-entry entry year))
+            (let ((journal (loki-ledger--bill-journal year))
+                  (default-directory (expand-file-name loki-ledger-journal-directory)))
+              (dolist (entry formatted)
+                (unless (string-match-p (concat "^" (regexp-quote (alist-get 'text entry)) "$")
+                                        journal)
+                  (error "%s 分录未纳入年度账本" (alist-get 'date entry))))
+              (loki-ledger--bill-process journal "hledger" "-f" "-" "check" "assertions"))))))
     (length entries)))
 
 (provide 'loki-ledger-bill)

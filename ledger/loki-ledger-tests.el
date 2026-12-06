@@ -29,34 +29,60 @@
       (should (equal called '((4)))))))
 
 (ert-deftest loki-ledger-test-xueqiu-start-date ()
-  (let ((journal (concat "2026-09-29 定投\n"
+  (let ((journal (concat "2026-09-22 定投\n"
+                         "    ; 雪球订单: 10\n"
+                         "    资产:权益:雪球基金:方案  0.00 基金 {2026-09-22} @@ 0.00 ¥\n"
+                         "2026-09-29 定投\n"
                          "    ; 雪球订单: 11\n"
-                         "    资产:权益:雪球基金:方案  0.00 基金 {2026-09-29} @@ 10 ¥\n"
+                         "    资产:权益:雪球基金:方案  0.00 基金 @@ 10 ¥\n"
+                         "2026-10-13 定投\n"
+                         "    ; 雪球订单: 21\n"
+                         "    资产:权益:雪球基金:方案  0.00 基金 {2026-10-13} @@ 10 ¥\n"
                          "2026-10-20 定投\n"
                          "    ; 雪球订单: 22\n"
                          "    资产:权益:雪球基金:方案  2.00 基金 {2026-10-20} @@ 10 ¥\n"
                          "2026-11-03 其他交易\n")))
     (should (equal (loki-ledger-xueqiu-start-date "" "2026") "2026-01-01"))
     (should (equal (loki-ledger-xueqiu-start-date journal "2026") "2026-09-29"))
-    (should (equal (loki-ledger-xueqiu-start-date journal "2026" "2026-09-22") "2026-09-22"))
+    (should (equal (sort (hash-table-keys (cdr (loki-ledger--xueqiu-index-orders journal))) #'string<)
+                   '("11" "21")))
     (should (equal (loki-ledger-xueqiu-start-date
-                    (replace-regexp-in-string "0\\.00 " "1.00 " journal) "2026")
+                    (replace-regexp-in-string "  0\\.00 基金" "  1.00 基金" journal) "2026")
                    "2026-10-20"))))
 
-(ert-deftest loki-ledger-test-xueqiu-pending-cache ()
+(ert-deftest loki-ledger-test-xueqiu-pending-leaves-buffer-intact ()
   (with-temp-buffer
     (insert ":PROPERTIES:\n:ID: 示例\n:END:\n#+TITLE: 账单\n* 原始数据\n")
-    (let ((original (buffer-string)))
-      (loki-ledger--xueqiu-save-pending "2026-09-22")
-      (should (equal (loki-ledger--xueqiu-pending-date) "2026-09-22"))
-      (should (string-prefix-p ":PROPERTIES:\n:ID: 示例\n:END:\n" (buffer-string)))
-      (loki-ledger--xueqiu-save-pending "2026-10-01")
-      (should (equal (loki-ledger--xueqiu-pending-date) "2026-10-01"))
-      (let ((tick (buffer-chars-modified-tick)))
-        (loki-ledger--xueqiu-save-pending "2026-10-01")
-        (should (= tick (buffer-chars-modified-tick))))
-      (loki-ledger--xueqiu-save-pending nil)
-      (should (equal (buffer-string) original)))))
+    (let ((tick (buffer-chars-modified-tick)))
+      (cl-letf (((symbol-function 'loki-ledger--bill-year) (lambda () "2026"))
+                ((symbol-function 'loki-ledger--bill-journal) (lambda (_year) ""))
+                ((symbol-function 'loki-ledger-xueqiu-generate-entries)
+                 (lambda (_journal _start _end) '((pending_dates "2026-09-22")))))
+        (should (= (loki-ledger-import-xueqiu) 0)))
+      (should (= tick (buffer-chars-modified-tick))))))
+
+(ert-deftest loki-ledger-test-xueqiu-last-entry-assertions ()
+  (skip-unless (executable-find "hledger"))
+  (let* ((earlier '((date . "2026-12-01") (id . "1")
+                    (text . "2026-12-01 买入\n    资产:权益:雪球基金:三分法1  2 基金甲 @@ 20 ¥\n    资产:现金  -20 ¥")))
+         (later '((date . "2026-12-02") (id . "2")
+                  (text . "2026-12-02 买入\n    资产:权益:雪球基金:三分法1  3 基金甲 @@ 30 ¥\n    资产:现金  -30 ¥")))
+         (entries (mapcar #'copy-alist (list later earlier)))
+         (data '((orders ((id . "1") (plan . "三分法方案1"))
+                         ((id . "2") (plan . "三分法方案1")))
+                 (holdings ((plan . "三分法方案1") (date . "2026-12-05") (market_value . "60")
+                            (funds ((name . "基金甲") (shares . "5") (market_value . "60")
+                                    (nav_date . "12-04"))))))))
+    (loki-ledger--xueqiu-assert-last-entry entries data "")
+    (let* ((last-text (alist-get 'text (car entries)))
+           (journal (concat "commodity 基金甲  ; lots:\n"
+                            (alist-get 'text (cadr entries)) "\n" last-text "\n")))
+      (should (equal (cadr entries) earlier))
+      (should (string-search "0 \"基金甲\" = 5 \"基金甲\"" last-text))
+      (should (string-search "账户总市值 60.00 ¥" last-text))
+      (should (equal "" (loki-ledger--bill-process journal "hledger" "-f" "-" "check" "assertions")))
+      (should-error (loki-ledger--bill-process
+                     (string-replace "= 5" "= 6" journal) "hledger" "-f" "-" "check" "assertions")))))
 
 (ert-deftest loki-ledger-test-xueqiu-convert ()
   (let* ((loki-ledger-xueqiu-bank-account "资产:现金:银行卡1234")
@@ -80,8 +106,8 @@
          (previous (string-join '("2026-09-29 雪球基金-三分法1-定投"
                                   "    ; 雪球订单: 100"
                                   "    资产:现金:银行卡1234  -0.30 ¥ = 12.34 ¥"
-                                  "    资产:商品:雪球基金:三分法1  0.00 \"示例黄金(联接)\" {2026-09-29} @@ 0.10 ¥"
-                                  "    资产:权益:雪球基金:三分法1  1.00 示例混合A {2026-09-29} @@ 0.20 ¥"
+                                  "    资产:商品:雪球基金:三分法1  0.00 \"示例黄金(联接)\" @@ 0.10 ¥"
+                                  "    资产:权益:雪球基金:三分法1  1.00 示例混合A {2026-09-29} @@ 0.20 ¥ = 1.00 示例混合A"
                                   "    资产:权益:雪球基金:三分法1  0.00 待确认基金 {2026-09-29} @@ 0.00 ¥") "\n"))
          (updated (loki-ledger--xueqiu-build-entries
                    data previous (loki-ledger--xueqiu-index-orders previous)))
@@ -120,12 +146,36 @@
                       "2026")))
         (let ((journal (loki-ledger--bill-journal "2026"))
               (before (buffer-string)))
-          (should (< (string-search new journal) (string-search updated journal)))
+          (should (string-search (concat (loki-ledger--bill-align-entry new) "\n"
+                                         (loki-ledger--bill-align-entry updated))
+                                 journal))
           (should-not (string-search previous journal))
           (should-error (loki-ledger-place-entries
                          (list (list (cons 'date "2026-10-21") (cons 'text invalid))) "2026"))
           (should (equal before (buffer-string)))
           (set-buffer-modified-p nil))))))
+
+(ert-deftest loki-ledger-test-align-entry ()
+  "用显示宽度对齐金额，并保留价格、断言和备注。"
+  (let* ((entry (string-join
+                 '("2026-11-23 买入"
+                   "    ; 备注里有 @@ 1 ¥"
+                   "    资产:现金  -31.00 ¥"
+                   "    资产:现金:结算  0 ¥ = -31.00 ¥"
+                   "    资产:基金甲  2 基金甲 {2026-11-23} @@ 10.00 ¥ = 2 基金甲"
+                   "    资产:基金乙  3 \"基金 @ 1 ¥ 份额\" @@ 21.00 ¥  ; 价格 @@ 99 ¥")
+                 "\n"))
+         (aligned (loki-ledger--bill-align-entry entry)))
+    (pcase-let ((`(,_ ,comment ,cash ,assertion ,fund-a ,fund-b) (split-string aligned "\n")))
+      (should (equal comment "    ; 备注里有 @@ 1 ¥"))
+      (should (= (string-width (substring cash 0 (string-search "¥" cash)))
+                 (string-width (substring assertion 0 (string-search "¥" assertion)))
+                 51))
+      (should (= (string-width (substring fund-a 0 (string-search "¥" fund-a)))
+                 (string-width (substring fund-b 0 (string-search "¥" fund-b (string-search "@@" fund-b))))))
+      (should (string-suffix-p "10.00 ¥ = 2 基金甲" fund-a))
+      (should (string-suffix-p "21.00 ¥  ; 价格 @@ 99 ¥" fund-b))
+      (should (equal aligned (loki-ledger--bill-align-entry aligned))))))
 
 (ert-deftest loki-ledger-test-calc ()
   "检查市值、损益、成本合计、账户前缀和符号反转。"
