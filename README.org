@@ -93,7 +93,7 @@ make emacs-load
 make emacs-test
 #+end_src
 
-~make emacs-load~ 先按 ~Package-Requires~ 安装缺失依赖，然后通过 ~emacsclient --eval~ 将 ~emacs/~ 加入 ~load-path~ ，卸载已加载的包并重新加载。
+~make emacs-load~ 先按 ~Package-Requires~ 安装缺失依赖，然后通过 ~emacsclient --eval~ 将 ~emacs/~ 和 ~ledger/~ 加入 ~load-path~ ，卸载已加载的包并重新加载。
 
 ~make emacs-test~ 重新加载包并运行 ERT，使用临时 HTTP listener 验证请求、通知与配置界面，不改动用户配置或发送系统通知。测试失败时命令返回非零退出码；不会退出 Emacs。~make test~ 执行 Mac、services 和 Chrome 插件检查，Emacs 测试通过独立入口运行。
 
@@ -153,6 +153,7 @@ make emacs-test
 - [[file:docs/icon-design.org][应用图标设计与导出资源]]
 - [[file:services/README.org][控制中心服务层]]
 - [[file:docs/emacs.org][Emacs 包使用说明]]
+- [[file:docs/ledger.org][记账工具]]
 - [[file:docs/control-center-services.org][控制中心 services 模块规划]]
 - [[file:docs/identity-network-options.org][身份组网选型与本地验证边界]]
 - [[file:services/webdav/README.org][WebDAV 节点与文件同步]]

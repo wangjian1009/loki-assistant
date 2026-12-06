@@ -107,9 +107,13 @@ emacs-load: emacs-deps
 	"$(EMACSCLIENT)" --eval "(progn \
 	  (let ((directory \"$(PROJECT_ROOT)/emacs\")) \
 	    (setq load-path (cons directory (delete directory load-path)))) \
-	  (dolist (feature '(loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
+	  (let ((directory \"$(PROJECT_ROOT)/ledger\")) \
+	    (setq load-path (cons directory (delete directory load-path)))) \
+	  (dolist (feature '(loki-ledger-tests loki-ledger ob-hledger-tests ob-hledger loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
 	    (when (featurep feature) (unload-feature feature t))) \
 	  (require 'loki-assistant) \
+	  (require 'ob-hledger) \
+	  (require 'loki-ledger) \
 	  (when (featurep 'loki-assistant-config) \
 	    (load \"$(PROJECT_ROOT)/emacs/loki-assistant-config.el\" nil t)) \
 	  (require 'loki-assistant-config) \
@@ -151,7 +155,9 @@ emacs-test: org-daily-build emacs-load
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-monitor-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-llm-usage-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-slack-chat-tests.el\" nil t) \
-	        (let ((stats (ert-run-tests-batch '(or \"^loki-assistant-llm-usage-test-\" \"^loki-assistant-test-\" \"^loki-assistant-config-test-\" \"^loki-assistant-devices-test-\" \"^loki-assistant-monitor-test-\" \"^loki-assistant-doc-test-\" \"^loki-assistant-xbloom-service-test-\" \"^loki-assistant-slack-chat-test-\"))) \
+	        (load \"$(PROJECT_ROOT)/ledger/ob-hledger-tests.el\" nil t) \
+	        (load \"$(PROJECT_ROOT)/ledger/loki-ledger-tests.el\" nil t) \
+	        (let ((stats (ert-run-tests-batch '(or \"^ob-hledger-test-\" \"^loki-ledger-test-\" \"^loki-assistant-llm-usage-test-\" \"^loki-assistant-test-\" \"^loki-assistant-config-test-\" \"^loki-assistant-devices-test-\" \"^loki-assistant-monitor-test-\" \"^loki-assistant-doc-test-\" \"^loki-assistant-xbloom-service-test-\" \"^loki-assistant-slack-chat-test-\"))) \
 	              (edna-stats \
 	               (when (require 'org-edna nil t) \
 	                 (load \"$(PROJECT_ROOT)/emacs/loki-assistant-edna-tests.el\" nil t) \

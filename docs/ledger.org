@@ -1,0 +1,53 @@
+#+TITLE: 记账工具
+
+* 概述
+
+~ledger/~ 维护 hledger 记账工具链，供 org-roam 的记账体系（账单、财报）消费。账本数据在 org-roam 的 ~finance/~ 目录，本目录只包含代码。
+
+- ~ob-hledger~ 用于在 Org Babel 源代码块中执行 hledger 查询。
+- ~loki-ledger~ 提供账户价值查询函数 ~loki-ledger-calc~ ，供财报和账单的 Org 表格调用。
+
+* 加载与测试
+
+org-roam 的 ~personal/emacs配置文件.org~ 通过 ~use-package~ 从本目录加载。需要正在运行且已启动 ~server-start~ 的 Emacs，从仓库根目录执行：
+
+#+begin_src sh
+make emacs-load
+make emacs-test
+#+end_src
+
+执行类测试依赖本机 ~hledger~ 二进制，缺失时自动跳过。
+
+* ob-hledger 用法
+
+块体为账本内容；块体为空时 hledger 使用默认账本（~LEDGER_FILE~ 等）。块体中行首的 ~include~ 行按所在 org 文件目录解析为绝对路径：
+
+#+begin_example
+,#+begin_src hledger :cmdline bal -N --tree
+include ../../finance/ledger/2026.ledger
+,#+end_src
+#+end_example
+
+- ~:cmdline~ 指定 hledger 子命令及参数，默认执行 ~bal~ 。可以用单引号或双引号包裹查询条件。
+- ~:results output~ 返回进程输出文本。使用 ~:results table~ 时，在命令行添加 ~-O csv~ ，Org 会将 CSV 转为表格。
+- hledger 非零退出时，Org 会报错并显示退出状态和进程输出。
+
+* 查询账户价值
+
+~(loki-ledger-calc account year &optional measure &key prefix project journal-dir)~ 查询指定年度账本，返回保留原有小数位的字符串。设置 ~loki-ledger-journal-directory~ 可以更改默认账本目录，单次查询可用 ~:journal-dir~ 指定目录。
+
+- 默认按当前市值估算。
+- 账户名以 ~/gain~ 结尾时查询损益。
+- 账户查询以 ~@lots~ 结尾时读取 ~Total:~ 行。~measure~ 为 ~:cost~ 时使用 ~bal -B~ 汇总批次成本，为 ~:value~ 或省略时使用 ~bal --value=now~ 汇总市值。旧版账户查询的 ~/cost~ 写法也可查询成本合计。
+
+用 ~:project t~ 查询财报「项目」列。以 ~@lots~ 结尾的项目直接填写账户查询。成本列传入 ~:cost~，估值列传入 ~:value~ 。普通项目继续使用相应的跟踪成本或资产账户前缀。
+
+Org 的 Lisp 表格公式可以用 ~$1~ 引用第一列的账户名。Org 会把列值代入为字符串。以下公式将余额写入第二列：
+
+#+begin_example
+,#+TBLFM: $2='(loki-ledger-calc $1 2026);%.2f
+#+end_example
+
+* 与 org-roam 的耦合
+
+账单通过 ~#+CALL~ 调用 org-roam ~tools/ledger.org~ 中的 ~ledger-update-pricedb-tony~ 生成资产价格。账单中的跨文件引用取决于该文件路径。

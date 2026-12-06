@@ -22,6 +22,7 @@ Loki Assistant 是个人使用的助理程序，为手机与电脑协同工作�
 - `center/`：预留的应用编排与唤起层。
 - `services/`：控制中心核心服务及 macOS LaunchAgent 管理。
 - `emacs/`：`loki-assistant` Emacs Lisp 包，提供 services HTTP 请求、通知发送和 Customize 风格的服务配置管理。
+- `ledger/`：hledger 记账工具链，提供 org-babel 语言扩展与账户查询函数，供 org-roam 记账体系消费。
 - `docs/`：需求、架构决策与跨模块协议。
 - `resources/`：跨应用共用的资源母版，按类型分目录（目前为 `svg/` 下的 SVG 母版与 `preview/` 下的设计预览）。
 - `scripts/`：跨应用开发脚本；图标导出脚本从公共母版生成各应用构建使用的资源。
