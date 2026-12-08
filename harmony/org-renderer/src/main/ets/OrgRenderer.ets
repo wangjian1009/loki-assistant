@@ -86,6 +86,8 @@ export struct OrgRenderer {
   private attached: boolean = false
   private laidOut: boolean = false
   private pendingLoad: boolean = false
+  // 系统文本选择菜单打开期间整页重载会清空选区，拷贝等菜单项随之消失，选区存在时挂起加载。
+  private selecting: boolean = false
   // 页面隐藏或应用退后台时布局宽度仍在，但 Web 没有有效绘制表面，此时加载会得到错误的 viewport 与缩放。
   private offScreen: boolean = false
   private backgrounded: boolean = false
@@ -175,7 +177,7 @@ export struct OrgRenderer {
 
   private loadContent(): void {
     if (!this.attached) return
-    if (!this.laidOut || this.notVisible()) {
+    if (!this.laidOut || this.notVisible() || this.selecting) {
       // 组件还没有宽度，或不在可见状态（页面隐藏、应用退后台）。此时加载会按错误宽度计算 viewport，恢复显示后页面缩放异常。
       this.pendingLoad = true
       return
@@ -228,6 +230,10 @@ export struct OrgRenderer {
           // 加载完成时已不可见（例如加载刚开始就退后台）则缩放可能已错，恢复可见后重载一次自愈。
           if (this.notVisible()) this.repairLoad = true
           this.onContentReady()
+        })
+        .onTextSelectionChange((text: string) => {
+          this.selecting = text.length > 0
+          if (!this.selecting) this.resumeLoad()
         })
         .onControllerAttached(() => {
           this.attached = true
