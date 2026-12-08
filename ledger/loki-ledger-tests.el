@@ -16,7 +16,7 @@
       (should-not (eq (key-binding key) 'loki-ledger-menu)))))
 
 (ert-deftest loki-ledger-test-menu ()
-  "菜单调度账单导入、雪球导入、更新价格和退出。"
+  "菜单调度账单导入、雪球导入、更新价格、分类和退出。"
   (let (called)
     (cl-letf (((symbol-function 'loki-ledger-import-bill)
                (lambda () (interactive) (push 'bill called)))
@@ -25,16 +25,137 @@
                  (interactive "P")
                  (push prefix called)))
               ((symbol-function 'loki-ledger-update-pricedb)
-               (lambda () (interactive) (push 'prices called))))
+               (lambda () (interactive) (push 'prices called)))
+              ((symbol-function 'loki-ledger-classify-start)
+               (lambda () (interactive) (push 'classify called))))
       (let ((unread-command-events (list ?i)))
         (loki-ledger-menu))
       (let ((unread-command-events (list ?x)))
         (loki-ledger-menu '(4)))
       (let ((unread-command-events (list ?p)))
         (loki-ledger-menu))
+      (let ((unread-command-events (list ?c)))
+        (loki-ledger-menu))
       (let ((unread-command-events (list ?q)))
         (loki-ledger-menu))
-      (should (equal called '(prices (4) bill))))))
+      (should (equal called '(classify prices (4) bill))))))
+
+(ert-deftest loki-ledger-test-classify-postings ()
+  "分类自动打开 Consult，按频次和最近使用排序，并保留分录格式。"
+  (require 'loki-ledger-classify)
+  (require 'consult)
+  (with-temp-buffer
+    (delay-mode-hooks (org-mode))
+    (let ((buffer-file-name (expand-file-name "2026-账单.org" temporary-file-directory)))
+      (insert "* 账单\n#+name: January\n#+begin_src hledger\n"
+              "  2026-01-01 买入\n      支出:unknown          10.00 ¥ ; 备注\n"
+              "  2026-01-02 退款\n      * 支出:return         -3.00 ¥\n"
+              "  2026-01-03 旧记录\n      支出:饮食:三餐        5.00 ¥\n"
+              "      支出:通勤             3.00 ¥\n"
+              "      支出:通勤             4.00 ¥\n"
+              "      支出:unknown:明细     2.00 ¥\n#+end_src\n"
+              "* 报表\n#+begin_example\n    支出:unknown\n    支出:报表账户\n#+end_example\n")
+      (goto-char (point-min))
+      (org-fold-subtree t)
+      (let ((steps '(next previous apply apply))
+            (amount-column nil))
+        (cl-letf (((symbol-function 'consult--read)
+                   (lambda (accounts &rest options)
+                     (should-not (plist-get options :sort))
+                     (should-not (member "支出:unknown" accounts))
+                     (should-not (member "支出:报表账户" accounts))
+                     (should-not (org-invisible-p))
+                     (pcase (pop steps)
+                       ('next
+                        (should (looking-at-p "支出:unknown"))
+                        (should (equal (car accounts) "支出:通勤"))
+                        (setq amount-column (save-excursion (search-forward "10.00") (current-column)))
+                        (call-interactively (lookup-key (plist-get options :keymap) (kbd "M-n"))))
+                       ('previous
+                        (should (looking-at-p "支出:return"))
+                        (call-interactively (lookup-key (plist-get options :keymap) (kbd "M-p"))))
+                       ('apply
+                        (if steps
+                            (should (looking-at-p "支出:unknown"))
+                          (should (looking-at-p "支出:return"))
+                          (should (equal (car accounts) "支出:饮食:三餐"))
+                          (should (= amount-column (save-excursion (search-backward "10.00")
+                                                                   (forward-char 5)
+                                                                   (current-column)))))
+                        "支出:饮食:三餐")))))
+          (loki-ledger-classify-start))
+        (should-not steps))
+      (should-not loki-ledger-classify-mode)
+      (should (string-match-p "支出:饮食:三餐 +10\\.00 ¥ ; 备注" (buffer-string)))
+      (should (string-match-p "\\* 支出:饮食:三餐 +\\(-3\\.00 ¥\\)" (buffer-string)))
+      (should (string-search "\n    支出:unknown\n" (buffer-string))))))
+
+(ert-deftest loki-ledger-test-classify-rebuild-on-start ()
+  "重新启动时按账单现状重建待分类分录和候选顺序。"
+  (require 'loki-ledger-classify)
+  (require 'consult)
+  (with-temp-buffer
+    (delay-mode-hooks (org-mode))
+    (let ((buffer-file-name (expand-file-name "2026-账单.org" temporary-file-directory)))
+      (insert "#+name: January\n#+begin_src hledger\n"
+              "  2026-01-01 待分类\n      支出:unknown  10 ¥\n"
+              "  2026-01-02 待确认退款\n      支出:return  -10 ¥\n"
+              "  2026-01-03 已分类\n      支出:通勤  5 ¥\n"
+              "      支出:通勤  6 ¥\n      支出:通勤  7 ¥\n"
+              "      来往:代付  8 ¥\n      来往  9 ¥\n      来往款  4 ¥\n#+end_src\n")
+      (goto-char (point-min))
+      (cl-letf (((symbol-function 'consult--read)
+                 (lambda (accounts &rest options)
+                   (let ((prompt (plist-get options :prompt)))
+                     (if (looking-at-p "支出:unknown")
+                         (progn
+                           (should (string-search "剩 2 条" prompt))
+                           (should (equal (car accounts) "支出:通勤"))
+                           (should (equal (cdr accounts) '("来往" "来往:代付")))
+                           "来往:代付")
+                       (should (looking-at-p "支出:return"))
+                       (should (string-search "剩 1 条" prompt))
+                       (should (equal (car accounts) "来往:代付"))
+                       (signal 'quit nil))))))
+        (loki-ledger-classify-start))
+      (goto-char (point-min))
+      (should (re-search-forward "来往:代付 +10 ¥" nil t))
+      (search-forward "#+end_src")
+      (beginning-of-line)
+      (insert "  2026-01-04 新增\n      支出:unknown  12 ¥\n")
+      (goto-char (point-min))
+      (let ((expected '("支出:return" "支出:unknown")))
+        (cl-letf (((symbol-function 'consult--read)
+                   (lambda (accounts &rest options)
+                     (should (looking-at-p (pop expected)))
+                     (should (string-search "剩 2 条" (plist-get options :prompt)))
+                     (should (equal (car accounts) "支出:通勤"))
+                     (if expected
+                         (call-interactively (lookup-key (plist-get options :keymap) (kbd "M-n")))
+                       (signal 'quit nil)))))
+          (loki-ledger-classify-start))
+        (should-not expected)))))
+
+(ert-deftest loki-ledger-test-classify-matching-context-first ()
+  "标题或备注相同的分类优先，同一笔交易的其他分录不参与推荐。"
+  (require 'loki-ledger-classify)
+  (with-temp-buffer
+    (delay-mode-hooks (org-mode))
+    (insert "#+name: January\n#+begin_src hledger\n"
+            "  2026-01-01 家常菜\n      支出:餐饮  10 ¥\n"
+            "  2026-01-02 停车 ; 广场停车场\n      支出:停车  10 ¥\n"
+            "  2026-01-03 付款\n      支出:维修  10 ¥ ; 换锁\n"
+            "  2026-01-04 交通\n      支出:通勤  10 ¥\n      支出:通勤  10 ¥\n"
+            "  2026-01-05=2026-01-06 * 家常菜\n      支出:衣服  10 ¥\n      支出:unknown\n"
+            "  2026-01-07 停车缴费\n      ; 广场停车场\n      支出:unknown\n"
+            "  2026-01-08 五金店\n      支出:return  -10 ¥\n      ; 换锁\n"
+            "  2026-01-09 新商户\n      支出:unknown\n#+end_src\n")
+    (setq loki-ledger--classify-recent '("支出:通勤"))
+    (let ((positions (loki-ledger--classify-visible-positions)))
+      (should (equal (mapcar (lambda (pos) (car (loki-ledger--classify-candidates pos)))
+                             positions)
+                     '("支出:餐饮" "支出:停车" "支出:维修" "支出:通勤")))
+      (should (equal (cadr (loki-ledger--classify-candidates (car positions))) "支出:通勤")))))
 
 (ert-deftest loki-ledger-test-investment-table-recalculate ()
   "Org 整表重算只查询一批数据，也能在账单模式重载后使用。"
@@ -106,7 +227,8 @@
     (unwind-protect
         (progn
           (with-temp-file loki-ledger-bill-import-file
-            (insert "2026-02-01 * 二月新交易\n    资产:现金  2 ¥ ; 退款: 1 ¥\n    ; 卡号: 1135\n    收入:其他\n"
+            (insert "2026-02-01 * 二月新交易\n    ; 支付宝状态: 交易关闭\n"
+                    "    资产:现金  2 ¥ ; 退款: 1 ¥\n    ; 卡号: 1135\n    收入:其他\n"
                     "2025-02-01 其他年度\n    资产:现金  1 ¥\n    收入:其他\n"
                     "2026-01-01=2026-02-01 一月新交易\n    资产:现金  1 ¥\n    收入:其他\n"))
           (with-temp-buffer
@@ -131,6 +253,7 @@
                 (should (string-search "  <<February>>\n  2026-03-01 三月原记录" (buffer-string)))
                 (should-not (string-search "一月旧交易" (buffer-string)))
                 (should-not (string-search "其他年度" (buffer-string)))
+                (should-not (string-search "支付宝状态" (buffer-string)))
                 (should (eq (key-binding (kbd "C-z")) 'undo-only))
                 (call-interactively (key-binding (kbd "C-z")))
                 (should (equal before (buffer-string)))))))

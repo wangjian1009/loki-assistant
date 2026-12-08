@@ -224,11 +224,17 @@
           (cl-incf count)))
       count)))
 
+(defconst loki-ledger--bill-alipay-status-comment
+  (rx line-start (* blank) ";" (* blank) "支付宝状态" (any ":：") (* nonl) line-end)
+  "旧版导出文件中的支付宝状态注释。")
+
 (defun loki-ledger--bill-import-months (file year)
   "读取 FILE，将 YEAR 的原始分录按月份归集。"
   (with-temp-buffer
     (let ((coding-system-for-read 'utf-8))
       (insert-file-contents file))
+    (goto-char (point-min))
+    (flush-lines loki-ledger--bill-alipay-status-comment)
     (loki-ledger--bill-inline-card-comments)
     (goto-char (point-min))
     (let ((transactions (make-vector 12 nil))

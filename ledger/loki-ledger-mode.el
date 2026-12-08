@@ -13,6 +13,9 @@
 (autoload 'loki-ledger-update-pricedb "loki-ledger-pricedb"
   "按持仓更新当前年度账单的价格。" t)
 
+(autoload 'loki-ledger-classify-start "loki-ledger-classify"
+  "手动分类当前年度账单的支出分录。" t)
+
 (autoload 'loki-ledger-project-profit "loki-ledger-investment")
 (autoload 'loki-ledger--investment-recalculate "loki-ledger-investment")
 
@@ -32,11 +35,12 @@
   "打开账单快捷菜单，将 PREFIX 传给选中的命令。"
   (interactive "P")
   (let ((current-prefix-arg prefix))
-    (pcase (read-char-choice "账单操作  [i] 导入账单文件  [x] 导入雪球基金  [p] 更新价格  [q] 退出 "
-                             '(?i ?x ?p ?q))
+    (pcase (read-char-choice "账单操作  [i] 导入账单文件  [x] 导入雪球基金  [p] 更新价格  [c] 分类支出  [q] 退出 "
+                             '(?i ?x ?p ?c ?q))
       (?i (call-interactively #'loki-ledger-import-bill))
       (?x (call-interactively #'loki-ledger-import-xueqiu))
-      (?p (call-interactively #'loki-ledger-update-pricedb)))))
+      (?p (call-interactively #'loki-ledger-update-pricedb))
+      (?c (call-interactively #'loki-ledger-classify-start)))))
 
 ;;;###autoload
 (define-minor-mode loki-ledger-mode
