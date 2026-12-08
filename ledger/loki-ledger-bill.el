@@ -6,6 +6,19 @@
 (require 'ob-tangle)
 (require 'rx)
 
+(defcustom loki-ledger-bill-import-file "~/Downloads/output.hledger"
+  "用于按月替换年度账单分录的 hledger 导出文件。"
+  :type 'file
+  :group 'loki-ledger)
+
+(defconst loki-ledger--bill-months
+  ["January" "February" "March" "April" "May" "June"
+   "July" "August" "September" "October" "November" "December"])
+
+(defconst loki-ledger--bill-transaction-date
+  (rx (group (= 4 digit)) "-" (group (or (seq "0" (any "1-9")) "10" "11" "12"))
+      "-" (= 2 digit) (or blank "=" line-end)))
+
 (defun loki-ledger--bill-year ()
   "返回当前年度 Org 账单的年份，其他缓冲区返回 nil。"
   (when (and buffer-file-name (derived-mode-p 'org-mode))
@@ -120,14 +133,12 @@
 (defun loki-ledger--bill-place-entry (entry year)
   "按 ENTRY 的日期将分录插入 YEAR 账单的月份块。"
   (let* ((date (alist-get 'date entry))
-         (months ["January" "February" "March" "April" "May" "June"
-                  "July" "August" "September" "October" "November" "December"])
          (case-fold-search t))
     (unless (and (stringp date)
                  (string-match (concat "\\`" year
                                        "-\\(0[1-9]\\|1[0-2]\\)-[0-9]\\{2\\}\\'") date))
       (error "分录日期不属于 %s 年账单" year))
-    (let* ((month (aref months (1- (string-to-number (match-string 1 date)))))
+    (let* ((month (aref loki-ledger--bill-months (1- (string-to-number (match-string 1 date)))))
            (head (org-babel-find-named-block month)))
       (unless head
         (user-error "当前账单缺少 %s 块" month))
@@ -186,6 +197,127 @@
                   (error "%s 分录未纳入年度账本" (alist-get 'date entry))))
               (loki-ledger--bill-process journal "hledger" "-f" "-" "check" "assertions"))))))
     (length entries)))
+
+(defun loki-ledger--bill-inline-card-comments ()
+  "把当前缓冲区中紧跟分录的卡号注释移到分录行尾，返回处理条数。"
+  (save-excursion
+    (goto-char (point-min))
+    (let ((pattern (rx line-start (group (+ blank))
+                       (group (not (any " \t\n;#<")) (* nonl)) "\n"
+                       (backref 1) ";" (* blank)
+                       (group "卡号" (any ":：") (* blank) (= 4 digit))
+                       (* blank) line-end))
+          (comment (rx string-start
+                       (* (or (seq "\"" (* (or (seq "\\" nonl) (not (any "\"\\\n")))) "\"")
+                              (not (any "\";\n"))))
+                       ";"))
+          (count 0))
+      (while (re-search-forward pattern nil t)
+        (let ((start (match-beginning 0))
+              (posting (string-trim-right (match-string-no-properties 2)))
+              (card (match-string-no-properties 3)))
+          (replace-match (concat (match-string-no-properties 1) posting
+                                 (if (string-match-p comment posting) ", " " ; ")
+                                 card)
+                         t t)
+          (goto-char start)
+          (cl-incf count)))
+      count)))
+
+(defun loki-ledger--bill-import-months (file year)
+  "读取 FILE，将 YEAR 的原始分录按月份归集。"
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8))
+      (insert-file-contents file))
+    (loki-ledger--bill-inline-card-comments)
+    (goto-char (point-min))
+    (let ((transactions (make-vector 12 nil))
+          (header (concat "^" loki-ledger--bill-transaction-date))
+          start month)
+      (while (re-search-forward "^[^ \t\n]" nil t)
+        (beginning-of-line)
+        (when month
+          (push (string-trim-right (buffer-substring-no-properties start (point)) "\n+")
+                (aref transactions month)))
+        (unless (looking-at header)
+          (user-error "%s 第 %d 行不是交易日期" (file-name-nondirectory file) (line-number-at-pos)))
+        (setq start (point)
+              month (and (equal (match-string-no-properties 1) year)
+                         (1- (string-to-number (match-string-no-properties 2)))))
+        (forward-line 1))
+      (when month
+        (push (string-trim-right (buffer-substring-no-properties start (point-max)) "\n+")
+              (aref transactions month)))
+      (cl-loop for records across transactions
+               for name across loki-ledger--bill-months
+               when records collect (cons name (string-join (nreverse records) "\n"))))))
+
+(defun loki-ledger--bill-month-replacement (month text)
+  "在当前账单定位 MONTH 的分录区域，并按原缩进准备 TEXT。"
+  (save-excursion
+    (let ((head (org-babel-find-named-block month))
+          (case-fold-search t))
+      (unless head
+        (user-error "当前账单缺少 %s 块" month))
+      (goto-char head)
+      (unless (looking-at-p "[ \t]*#\\+begin_src[ \t]+hledger\\_>")
+        (user-error "%s 块不是 hledger 源码块" month))
+      (forward-line 1)
+      (let* ((end (save-excursion
+                    (unless (re-search-forward "^[ \t]*#\\+end_src\\b" nil t)
+                      (user-error "%s 块缺少结束标记" month))
+                    (line-beginning-position)))
+             (transaction (concat "^\\([ \t]*\\)" loki-ledger--bill-transaction-date))
+             (reference-indent (save-excursion
+                                 (when (re-search-forward "^\\([ \t]*\\)<<[^>\n]+>>" end t)
+                                   (match-string-no-properties 1))))
+             (found (re-search-forward transaction end 'move))
+             (indent (if found (match-string-no-properties 1) (or reference-indent "  "))))
+        (beginning-of-line)
+        (let* ((start (point))
+               (finish (save-excursion
+                         (goto-char end)
+                         (skip-chars-backward " \t\n" start)
+                         (min end (line-beginning-position 2))))
+               (replacement (concat (replace-regexp-in-string "^[^\n]" (lambda (first) (concat indent first))
+                                                              text t t)
+                                    "\n")))
+          ;; 不让导出文件中的正文提前结束 Org 源码块。
+          (when (string-match-p "^[ \t]*#\\+end_src\\b" replacement)
+            (user-error "%s 的导入分录中包含 Org 源码块结束标记" month))
+          (list start (if found finish start) replacement))))))
+
+;;;###autoload
+(defun loki-ledger-import-bill ()
+  "一次替换当前年度账单中导出文件所含月份的分录。"
+  (interactive)
+  (let ((year (loki-ledger--bill-year))
+        (file (expand-file-name loki-ledger-bill-import-file)))
+    (unless year (user-error "请在年度 Org 账单缓冲区运行账单导入"))
+    (unless (verify-visited-file-modtime (current-buffer))
+      (user-error "账单文件已在磁盘上变更，请先重新读取"))
+    (unless (file-readable-p file) (user-error "无法读取账单导出文件 %s" file))
+    (let ((months (loki-ledger--bill-import-months file year)))
+      (unless months (user-error "导出文件中没有 %s 年的账单分录" year))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (let ((replacements
+                 (mapcar (lambda (month)
+                           (loki-ledger--bill-month-replacement (car month) (cdr month)))
+                         months)))
+            (undo-boundary)
+            (with-undo-amalgamate
+              (atomic-change-group
+                (pcase-dolist (`(,start ,end ,text)
+                               (sort replacements (lambda (a b) (> (car a) (car b)))))
+                  (unless (equal text (buffer-substring-no-properties start end))
+                    (goto-char start)
+                    (delete-region start end)
+                    (insert text)))))
+            (undo-boundary))))
+      (message "已导入 %d 个月的账单，按 C-z 可撤销本次导入" (length months))
+      (length months))))
 
 (provide 'loki-ledger-bill)
 

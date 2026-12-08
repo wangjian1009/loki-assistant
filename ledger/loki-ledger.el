@@ -13,17 +13,13 @@
   "存放按年份命名的 hledger 账本的目录。"
   :type 'directory)
 
-(cl-defun loki-ledger-calc (account year &optional measure &key prefix project journal-dir)
+(cl-defun loki-ledger-calc (account year &optional measure &key prefix journal-dir)
   "查询 YEAR 年账本中 ACCOUNT 的余额，返回供 Org 表格使用的文本。
 PREFIX 非空时将其加在账户名前。JOURNAL-DIR 可指定账本目录。
 ACCOUNT 以 @lots 结尾时汇总匹配账户，MEASURE 为 :cost 时查批次成本，否则查市值。
-PROJECT 非空时，普通项目按 MEASURE 默认使用跟踪成本或资产账户前缀。
 普通查询默认取市值，/gain 查询损益，/cost 查询成本合计。
 债务和收入账户的余额反转符号。"
   (let* ((lots-p (string-suffix-p "@lots" account))
-         (prefix (or prefix
-                     (when (and project (not lots-p))
-                       (if (eq measure :cost) "跟踪:投资:成本" "资产"))))
          (account (string-remove-suffix "@lots" account))
          (account (if (or (null prefix) (string-empty-p prefix))
                       account
@@ -61,6 +57,8 @@ PROJECT 非空时，普通项目按 MEASURE 默认使用跟踪成本或资产账
            ((string= amount "0") amount)
            (t (concat "-" amount))))
       value)))
+
+(autoload 'loki-ledger-investment-cash-flow "loki-ledger-cash-flow")
 
 (require 'loki-ledger-mode)
 

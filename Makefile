@@ -109,7 +109,7 @@ emacs-load: emacs-deps
 	    (setq load-path (cons directory (delete directory load-path)))) \
 	  (let ((directory \"$(PROJECT_ROOT)/ledger\")) \
 	    (setq load-path (cons directory (delete directory load-path)))) \
-	  (dolist (feature '(loki-ledger-tests loki-ledger-xueqiu loki-ledger-bill loki-ledger-mode loki-ledger ob-hledger-tests ob-hledger loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
+	  (dolist (feature '(loki-ledger-tests loki-ledger-investment loki-ledger-pricedb loki-ledger-cash-flow loki-ledger-xueqiu loki-ledger-bill loki-ledger-mode loki-ledger ob-hledger-tests ob-hledger loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
 	    (when (featurep feature) (unload-feature feature t))) \
 	  (require 'loki-assistant) \
 	  (require 'ob-hledger) \

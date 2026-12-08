@@ -16,17 +16,125 @@
       (should-not (eq (key-binding key) 'loki-ledger-menu)))))
 
 (ert-deftest loki-ledger-test-menu ()
-  "菜单选中导入时传递前缀参数，退出时结束操作。"
+  "菜单调度账单导入、雪球导入、更新价格和退出。"
   (let (called)
-    (cl-letf (((symbol-function 'loki-ledger-import-xueqiu)
+    (cl-letf (((symbol-function 'loki-ledger-import-bill)
+               (lambda () (interactive) (push 'bill called)))
+              ((symbol-function 'loki-ledger-import-xueqiu)
                (lambda (prefix)
                  (interactive "P")
-                 (push prefix called))))
+                 (push prefix called)))
+              ((symbol-function 'loki-ledger-update-pricedb)
+               (lambda () (interactive) (push 'prices called))))
+      (let ((unread-command-events (list ?i)))
+        (loki-ledger-menu))
       (let ((unread-command-events (list ?x)))
         (loki-ledger-menu '(4)))
+      (let ((unread-command-events (list ?p)))
+        (loki-ledger-menu))
       (let ((unread-command-events (list ?q)))
         (loki-ledger-menu))
-      (should (equal called '((4)))))))
+      (should (equal called '(prices (4) bill))))))
+
+(ert-deftest loki-ledger-test-investment-table-recalculate ()
+  "Org 整表重算只查询一批数据，也能在账单模式重载后使用。"
+  (require 'loki-ledger-investment)
+  (with-temp-buffer
+    (delay-mode-hooks (org-mode))
+    (insert "| 项目 | 配置 | 成本 | 市值 | 盈亏 |\n|-\n"
+            "| 基金 | ^资产:权益:基金$ | | | |\n| 股票 | ^资产:权益:股票$ | | | |\n"
+            "#+TBLFM: $3='(loki-ledger-project-profit $2 :cost);%.2f"
+            "::$4='(loki-ledger-project-profit $2 :value);%.2f::$5=$4-$3;%.2f\n")
+    (goto-char (point-min))
+    (org-table-align)
+    (let (batches)
+      (cl-letf (((symbol-function 'loki-ledger--investment-results)
+                 (lambda (projects)
+                   (push projects batches)
+                   (list (list (car projects) :cost 10 :value 12)
+                         (list (cadr projects) :cost 20 :value 17)))))
+        (org-table-recalculate '(4)))
+      (should (equal batches '(("^资产:权益:基金$" "^资产:权益:股票$"))))
+      (should (equal (mapcar (lambda (row) (nth 4 row)) (cddr (org-table-to-lisp)))
+                     '("2.00" "-3.00"))))))
+
+(ert-deftest loki-ledger-test-pricedb-incremental ()
+  "当天缺价可重查，净值公布后再执行跳过请求。"
+  (require 'loki-ledger-pricedb)
+  (let* ((asset '("基金A1" "基金" "000001.OF"))
+         (days '("2026-12-04" "2026-12-07"))
+         (today (cadr days))
+         (manual (make-hash-table :test #'equal))
+         (prices (make-hash-table :test #'equal))
+         calls)
+    (cl-letf (((symbol-function 'loki-ledger--pricedb-fetch)
+               (lambda (_kind _id start end _today)
+                 (push (cons start end) calls)
+                 (if (= (length calls) 1)
+                     '(("2026-12-04" "1.6233" "2026-12-04" nil))
+                   '(("2026-12-07" "1.5843" "2026-12-07" nil))))))
+      (loki-ledger--pricedb-refresh-asset asset days prices manual today)
+      (should (equal (loki-ledger--price-quote-day (gethash (cons "基金A1" today) prices))
+                     "2026-12-04"))
+      (let ((rendered (loki-ledger--pricedb-render prices nil)))
+        (should (string-match-p "报价日 2026-12-04" rendered))
+        (setq prices (car (loki-ledger--pricedb-read rendered))))
+      (loki-ledger--pricedb-refresh-asset asset days prices manual today)
+      (should (equal (car calls) (cons today today)))
+      (should (equal (loki-ledger--price-value (gethash (cons "基金A1" today) prices))
+                     "1.5843"))
+      (let ((rendered (loki-ledger--pricedb-render prices nil)))
+        (loki-ledger--pricedb-refresh-asset asset days prices manual today)
+        (should (= (length calls) 2))
+        (should (= (hash-table-count prices) 2))
+        (should (equal rendered (loki-ledger--pricedb-render prices nil)))))))
+
+(ert-deftest loki-ledger-test-pricedb-holdings ()
+  "查价按分录生效日和日终持仓决定。"
+  (require 'loki-ledger-pricedb)
+  (skip-unless (executable-find "hledger"))
+  (let ((journal (concat "2026-01-01 买入\n    资产:权益  1 FUND @ 10 ¥\n    资产:现金\n"
+                         "\n2026-01-10 卖出\n    资产:权益  -1 FUND @ 11 ¥  ; date:2026-01-09\n    资产:现金\n")))
+    (let ((wanted (loki-ledger--pricedb-holdings journal '(("FUND" "基金" "000001"))
+                                                 "2026" "2026-01-12")))
+      (should (equal (gethash "FUND" wanted) '("2026-01-02"))))))
+
+(ert-deftest loki-ledger-test-import-bill-undo ()
+  "同时替换多个有引用的月块，一次撤销恢复导入前的文本。"
+  (let ((org-mode-hook nil)
+        (loki-ledger-bill-import-file (make-temp-file "loki-ledger-import-" nil ".hledger")))
+    (unwind-protect
+        (progn
+          (with-temp-file loki-ledger-bill-import-file
+            (insert "2026-02-01 * 二月新交易\n    资产:现金  2 ¥ ; 退款: 1 ¥\n    ; 卡号: 1135\n    收入:其他\n"
+                    "2025-02-01 其他年度\n    资产:现金  1 ¥\n    收入:其他\n"
+                    "2026-01-01=2026-02-01 一月新交易\n    资产:现金  1 ¥\n    收入:其他\n"))
+          (with-temp-buffer
+            (org-mode)
+            (let ((buffer-file-name (expand-file-name "2026-账单.org" temporary-file-directory)))
+              (buffer-enable-undo)
+              (insert "#+name: January\n#+begin_src hledger\n  <<startup>>\n  <<pricedb>>\n\n"
+                      "  2026-01-01 一月旧交易\n      资产:现金  3 ¥\n      收入:其他\n\n#+end_src\n"
+                      "#+name: February\n#+begin_src hledger\n    <<January>>\n#+end_src\n"
+                      "#+name: March\n#+begin_src hledger\n  <<February>>\n  2026-03-01 三月原记录\n#+end_src\n"
+                      "* 导入前编辑\n")
+              (loki-ledger-mode 1)
+              (let ((before (buffer-string))
+                    (last-command nil))
+                (should (= 2 (loki-ledger-import-bill)))
+                (should (string-search "  <<startup>>\n  <<pricedb>>\n\n  2026-01-01=2026-02-01 一月新交易\n      资产:现金"
+                                       (buffer-string)))
+                (should (string-search "    <<January>>\n    2026-02-01 * 二月新交易\n        资产:现金"
+                                       (buffer-string)))
+                (should (string-search "        资产:现金  2 ¥ ; 退款: 1 ¥, 卡号: 1135\n        收入:其他"
+                                       (buffer-string)))
+                (should (string-search "  <<February>>\n  2026-03-01 三月原记录" (buffer-string)))
+                (should-not (string-search "一月旧交易" (buffer-string)))
+                (should-not (string-search "其他年度" (buffer-string)))
+                (should (eq (key-binding (kbd "C-z")) 'undo-only))
+                (call-interactively (key-binding (kbd "C-z")))
+                (should (equal before (buffer-string)))))))
+      (delete-file loki-ledger-bill-import-file))))
 
 (ert-deftest loki-ledger-test-xueqiu-start-date ()
   (let ((journal (concat "2026-09-22 定投\n"
@@ -193,16 +301,44 @@
           (let ((loki-ledger-journal-directory dir))
             (should (equal (loki-ledger-calc "资产:现金" 2026) "78.00"))
             (should (equal (loki-ledger-calc "投资:甲" 2026 nil :prefix "资产") "16.00"))
-            (should (equal (loki-ledger-calc "投资:甲" 2026 :cost :project t) "10.00"))
-            (should (equal (loki-ledger-calc "投资:甲" 2026 :value :project t) "16.00"))
+            (should (equal (loki-ledger-calc "跟踪:投资:成本:投资:甲" 2026 :cost) "10.00"))
+            (should (equal (loki-ledger-calc "资产:投资:甲" 2026 :value) "16.00"))
             (should (equal (loki-ledger-calc "资产:投资:甲/gain" 2026) "6.00"))
             (should (equal (loki-ledger-calc "收入:工资" 2026) "80.00"))
             (should (equal (loki-ledger-calc "债务:借款" 2026) "20.00"))
-            (should (equal (loki-ledger-calc "^资产:投资:.@lots" 2026 :cost :project t) "22.00"))
-            (should (equal (loki-ledger-calc "^资产:投资:.@lots" 2026 :value :project t) "40.00"))
+            (should (equal (loki-ledger-calc "^资产:投资:.@lots" 2026 :cost) "22.00"))
+            (should (equal (loki-ledger-calc "^资产:投资:.@lots" 2026 :value) "40.00"))
             (should (equal (loki-ledger-calc "^资产:现金$" 2026 :cost) "78.00")))
           (should (equal (loki-ledger-calc "投资:甲/cost" 2026 nil :prefix "资产" :journal-dir dir) "10.00"))
           (should (equal (loki-ledger-calc "资产:投资:./cost" 2026 nil :journal-dir dir) "22.00")))
+      (delete-directory dir t))))
+
+(ert-deftest loki-ledger-test-investment-cash-flow ()
+  "逐笔处理购置款、退款和净赎回，并跳过现金划转及内部调仓。"
+  (skip-unless (executable-find "hledger"))
+  (let ((dir (make-temp-file "loki-ledger-cash-flow-test-" t)))
+    (unwind-protect
+        (progn
+          (write-region
+           (concat "account 收入:被动:资本利得  ; type: G\ncommodity FUND  ; lots:\n"
+                   "\n2026-01-01 开户\n    资产:现金:银行卡  500 ¥\n    净值:期初\n"
+                   "\n2026-01-02 买入\n    资产:权益:基金账户  10 FUND {10 ¥}\n    资产:现金:银行卡\n    (跟踪:投资:新增:基金账户)  900 ¥\n"
+                   "\n2026-01-03 账户划转\n    资产:资金:券商  40 ¥\n    资产:现金:银行卡\n"
+                   "\n2026-01-04 调仓并赎回\n    资产:权益:基金账户  -5 FUND {} @ 20 ¥\n    资产:债券:基金账户  2 NEXT @ 30 ¥\n    支出:维持性:服务费  5 ¥\n    资产:现金:银行卡  35 ¥\n"
+                   "\n2026-01-05 内部调仓\n    资产:权益:基金账户  -1 FUND {} @ 20 ¥\n    资产:债券:基金账户  1 OTHER @ 20 ¥\n"
+                   "\n2026-01-06 购置费用\n    资产:现金:银行卡  -102 ¥\n    支出:不动:房产:产证  80 ¥\n    支出:运费  22 ¥\n"
+                   "\n2026-01-07 购置退款\n    资产:现金:银行卡  20 ¥\n    不动:房产\n"
+                   "\n2026-01-08 银行利息\n    资产:现金:银行卡  2 ¥\n    收入:被动:利息\n"
+                   "\n2026-01-09 贷款购置\n    资产:现金:银行卡  -10 ¥\n    资产:不动:房产  40 ¥\n    债务:贷款\n")
+           nil (expand-file-name "2026.ledger" dir))
+          (should
+           (equal (loki-ledger-investment-cash-flow 2026 :journal-dir dir)
+                  '(("分类" "项目" "金额" "来源") hline
+                    ("新增投资" "基金账户" "100.00" "账本分录")
+                    ("新增投资" "房产" "70.00" "账本分录")
+                    ("投资赎回" "基金账户" "18.42" "账本分录")
+                    ("资本利得" "基金账户" "16.58" "账本分录")
+                    ("投资收益" "利息" "2.00" "账本分录")))))
       (delete-directory dir t))))
 
 (provide 'loki-ledger-tests)

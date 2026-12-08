@@ -8,6 +8,11 @@
 - 记账查询使用 `loki-ledger-` 前缀。
 - 文件启用 `lexical-binding`；注释、docstring 与面向用户的报错文本使用中文；`ob-hledger.el` 的 GPL 许可头与上游署名保持英文原样。
 
+## 查询函数的稳定性
+
+- 保持 `loki-ledger-calc` 的调用接口和查询行为稳定。修改该函数前，先向用户说明方案及其对现有账单和财报的影响，取得明确确认后再实施。
+- 报表项目的账户前缀由 Org 表格的 `#+TBLFM` 处理。`loki-ledger-calc` 根据传入的账户查询计算结果。
+
 ## 数据边界
 
 - 账本、账单与财报数据在 org-roam（`~/workspace/org-roam/finance/`），本目录代码不得内嵌账本内容。

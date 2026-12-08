@@ -34,13 +34,13 @@ include ../../finance/ledger/2026.ledger
 
 * 查询账户价值
 
-~(loki-ledger-calc account year &optional measure &key prefix project journal-dir)~ 查询指定年度账本，返回保留原有小数位的字符串。设置 ~loki-ledger-journal-directory~ 可以更改默认账本目录，单次查询可用 ~:journal-dir~ 指定目录。
+~(loki-ledger-calc account year &optional measure &key prefix journal-dir)~ 查询指定年度账本，返回保留原有小数位的字符串。设置 ~loki-ledger-journal-directory~ 可以更改默认账本目录，单次查询可用 ~:journal-dir~ 指定目录。
 
 - 默认按当前市值估算。
 - 账户名以 ~/gain~ 结尾时查询损益。
 - 账户查询以 ~@lots~ 结尾时读取 ~Total:~ 行。~measure~ 为 ~:cost~ 时使用 ~bal -B~ 汇总批次成本，为 ~:value~ 或省略时使用 ~bal --value=now~ 汇总市值。旧版账户查询的 ~/cost~ 写法也可查询成本合计。
 
-用 ~:project t~ 查询财报「项目」列。以 ~@lots~ 结尾的项目直接填写账户查询。成本列传入 ~:cost~，估值列传入 ~:value~ 。普通项目继续使用相应的跟踪成本或资产账户前缀。
+财报「家庭重大资产明细」的表格公式为普通项目补上账户前缀。成本列用 ~跟踪:投资:成本:~ ，估值列用 ~资产:~ 。以 ~@lots~ 结尾的项目直接作为账户查询传入。
 
 Org 的 Lisp 表格公式可以用 ~$1~ 引用第一列的账户名。Org 会把列值代入为字符串。以下公式将余额写入第二列：
 
@@ -48,9 +48,15 @@ Org 的 Lisp 表格公式可以用 ~$1~ 引用第一列的账户名。Org 会把
 ,#+TBLFM: $2='(loki-ledger-calc $1 2026);%.2f
 #+end_example
 
-* 与 org-roam 的耦合
+* 更新账单价格
 
-账单通过 ~#+CALL~ 调用 org-roam ~tools/ledger.org~ 中的 ~ledger-update-pricedb-tony~ 生成资产价格。账单中的跨文件引用取决于该文件路径。
+在年度账单中按 ~C-c x p~ 按持仓补齐周五及当天的价格。「查询资产列表」配置类型、账本商品名和查询 ID。命令将查询结果按查询日分组写入 ~pricedb2~ 块。同日重跑只查询缺失、盘中或沿用旧价的项目。
+
+基金使用新浪财经日净值。股票和 USD/CNH 使用东方财富日线。USDT 使用币安 ~USDTUSD~ 的北京时间日线，按估值日可用的 USD/CNH 汇率折算。沿用价格和汇率的日期记在 ~P~ 行的注释中。保存账单后，年度账本由 Org tangle 更新。
+
+* 导入账单文件
+
+在已启用 ~loki-ledger-mode~ 的年度账单缓冲区，按 ~C-c x i~ 读取 =~/Downloads/output.hledger= 并一次替换文件中属于本年度的所有月份。各月块保留顶部的 noweb 引用，分录沿用原缩进。按一次 ~C-z~ 撤销整次导入。
 
 * 导入雪球基金
 
