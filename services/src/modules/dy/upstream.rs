@@ -1,4 +1,8 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use aes::Aes128;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,8 +17,14 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::protocol::{Error, SearchPage, Video, VideoCategory, valid_id};
-use crate::http::public_dns::{PublicAddressResolver, resolve_public_addresses};
+use super::{
+    media_cache::{MediaCache, MediaKind},
+    protocol::{Error, SearchPage, Video, VideoCategory, valid_id},
+};
+use crate::{
+    http::public_dns::{PublicAddressResolver, resolve_public_addresses},
+    process::Process,
+};
 
 const API_ROOT: &str = "https://api5.bf73s86z.cc/api.php";
 const PAGE_SIZE: usize = 15;
@@ -33,6 +43,7 @@ const HLS_RETRY_DELAYS: &[u64] = &[100, 200, 300, 450, 600];
 const DOWNLOAD_RETRY_DELAYS: &[u64] = &[500, 1500, 3000];
 const IMAGE_RETRY_DELAYS: &[u64] = &[200];
 const MAX_MEDIA_ADDRESSES: usize = 8;
+const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const USER_AGENT: &str = "Dart/3.4 (dart:io)";
 
 #[derive(Clone, Copy)]
@@ -64,6 +75,7 @@ enum MediaReadError {
     Network(reqwest::Error),
     Status(StatusCode),
     Oversize,
+    Invalid(Error),
 }
 
 impl MediaReadError {
@@ -74,7 +86,18 @@ impl MediaReadError {
     fn error(&self, fallback: Error) -> Error {
         match self {
             Self::Network(error) if error.is_timeout() => Error::Timeout,
+            Self::Invalid(error) => *error,
             _ => fallback,
+        }
+    }
+
+    fn can_fallback(&self) -> bool {
+        match self {
+            Self::Network(_) => true,
+            Self::Status(status) => {
+                status.is_server_error() || *status == StatusCode::REQUEST_TIMEOUT
+            }
+            _ => false,
         }
     }
 
@@ -103,6 +126,7 @@ impl MediaReadError {
 pub(super) struct Upstream {
     http: Option<Client>,
     media_http: Option<Client>,
+    media_cache: Process<MediaCache>,
     #[cfg(test)]
     base_url: Option<String>,
 }
@@ -142,9 +166,16 @@ impl Response {
 impl Upstream {
     pub(super) fn new() -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let cache_path = if cfg!(test) {
+            None
+        } else {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".cache/assistant/dy/media-endpoints.json"))
+        };
         Self {
             http: http_client().build().ok(),
             media_http: media_client().build().ok(),
+            media_cache: MediaCache::start(cache_path),
             #[cfg(test)]
             base_url: None,
         }
@@ -334,14 +365,14 @@ impl Upstream {
         data.get_mut("row").map(Value::take).ok_or(Error::Upstream)
     }
 
-    pub(super) async fn media_bytes(
+    pub(super) async fn fetch_media<T>(
         &self,
         url: &Url,
         limit: usize,
         transfer: MediaTransfer,
-    ) -> Result<Vec<u8>, Error> {
-        #[cfg(test)]
-        let url = &self.fixture_url(url);
+        kind: MediaKind,
+        validate: impl Fn(Vec<u8>, &Url) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let cover = matches!(transfer, MediaTransfer::Cover);
         let (accept, fallback, retries) = match transfer {
             MediaTransfer::Cover => (
@@ -352,51 +383,101 @@ impl Upstream {
             MediaTransfer::Download => ("*/*", Error::Upstream, DOWNLOAD_RETRY_DELAYS),
             MediaTransfer::Playback => ("*/*", Error::Upstream, HLS_RETRY_DELAYS),
         };
-        let mut client = self.media_http.clone().ok_or(fallback)?;
-        let attempt = async |client: &Client| {
-            let response = client
-                .get(url.clone())
+        let client = self.media_http.as_ref().ok_or(fallback)?;
+        let host = url.domain().ok_or(fallback)?;
+        let attempt = async |client: &Client, source: &Url| {
+            let request = client.get(source.clone());
+            #[cfg(test)]
+            let request = if let Some(target) = self.fixture_url(source) {
+                client
+                    .get(target)
+                    .header(reqwest::header::HOST, source.host_str().unwrap())
+            } else {
+                request
+            };
+            let response = request
                 .header(reqwest::header::ACCEPT, accept)
                 .timeout(transfer.request_timeout())
                 .send()
                 .await
                 .map_err(MediaReadError::Network)?;
-            load_bytes(response, limit).await
+            let ip = response.remote_addr().map(|address| address.ip());
+            let bytes = load_bytes(response, limit).await?;
+            let media = validate(bytes, source).map_err(MediaReadError::Invalid)?;
+            MediaCache::record(&self.media_cache, kind, source, ip);
+            Ok::<T, MediaReadError>(media)
         };
         timeout(transfer.timeout(), async {
-            let mut retries = retries.iter();
-            let mut addresses = None;
-            loop {
-                match attempt(&client).await {
-                    Ok(bytes) => return Ok(bytes),
-                    Err(error) => {
-                        // TCP 已连接也可能在 TLS 握手时被 CDN 节点重置。保留 URL
-                        // 和证书校验，直接尝试同一主机的其他公网解析地址。
-                        if let Some(host) = url.domain().filter(|_| error.connection_failed()) {
-                            if addresses.is_none() {
-                                addresses = Some(
-                                    resolve_public_addresses(host)
-                                        .await
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .take(MAX_MEDIA_ADDRESSES),
-                                );
-                            }
-                            if let Some(address) = addresses.as_mut().and_then(Iterator::next) {
-                                client = media_client()
-                                    .resolve(host, address)
-                                    .build()
-                                    .map_err(|_| fallback)?;
-                                continue;
-                            }
+            let mut error = match attempt(client, url).await {
+                Ok(media) => return Ok(media),
+                Err(error) => error,
+            };
+            if error.can_fallback() {
+                let cache_host = host.to_owned();
+                // 媒体查询参数可能带签名，保留在原域名使用。
+                let allow_other_hosts = url.query().is_none();
+                let (known_ips, mirrors) = self
+                    .media_cache
+                    .call(move |cache| cache.candidates(kind, &cache_host, allow_other_hosts))
+                    .await;
+                for ip in known_ips.iter().take(MAX_MEDIA_ADDRESSES) {
+                    if let Some(client) = self.fallback_client(host, Some(*ip))
+                        && let Ok(media) = attempt(&client, url).await
+                    {
+                        return Ok(media);
+                    }
+                }
+                for mirror in mirrors.iter().take(MAX_MEDIA_ADDRESSES) {
+                    let mut source = url.clone();
+                    if source.set_host(Some(&mirror.host)).is_err() {
+                        continue;
+                    }
+                    for ip in mirror
+                        .ips
+                        .iter()
+                        .take(MAX_MEDIA_ADDRESSES)
+                        .copied()
+                        .map(Some)
+                        .chain(std::iter::once(None))
+                    {
+                        if let Some(client) = self.fallback_client(&mirror.host, ip)
+                            && let Ok(media) = attempt(&client, &source).await
+                        {
+                            return Ok(media);
                         }
-                        let Some(delay) = retries.next().filter(|_| error.retryable(cover)) else {
-                            return Err(error.error(fallback));
-                        };
-                        sleep(Duration::from_millis(*delay)).await;
+                    }
+                }
+                // TLS 握手失败时尝试该域名本次解析出的其余公网地址。
+                let resolve_again = error.connection_failed();
+                #[cfg(test)]
+                let resolve_again = resolve_again && self.base_url.is_none();
+                if resolve_again {
+                    let addresses = resolve_public_addresses(host).await.unwrap_or_default();
+                    for ip in addresses
+                        .into_iter()
+                        .map(|address| address.ip())
+                        .filter(|ip| !known_ips.contains(ip))
+                        .take(MAX_MEDIA_ADDRESSES)
+                    {
+                        if let Some(client) = self.fallback_client(host, Some(ip))
+                            && let Ok(media) = attempt(&client, url).await
+                        {
+                            return Ok(media);
+                        }
                     }
                 }
             }
+            for delay in retries {
+                if !error.retryable(cover) {
+                    break;
+                }
+                sleep(Duration::from_millis(*delay)).await;
+                error = match attempt(client, url).await {
+                    Ok(media) => return Ok(media),
+                    Err(error) => error,
+                };
+            }
+            Err(error.error(fallback))
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -408,16 +489,19 @@ impl Upstream {
         Self {
             http: Some(Client::new()),
             media_http: Some(Client::new()),
+            media_cache: MediaCache::start(None),
             base_url: Some(base_url),
         }
     }
 
     #[cfg(test)]
-    fn fixture_url(&self, url: &Url) -> Url {
-        self.base_url.as_ref().map_or_else(
-            || url.clone(),
-            |base| Url::parse(&format!("{base}{}", url.path())).unwrap(),
-        )
+    fn fixture_url(&self, url: &Url) -> Option<Url> {
+        self.base_url.as_ref().map(|base| {
+            let mut target = Url::parse(base).unwrap();
+            target.set_path(url.path());
+            target.set_query(url.query());
+            target
+        })
     }
 
     pub(super) async fn first_image(&self, urls: &[Url]) -> Result<(Vec<u8>, &'static str), Error> {
@@ -436,20 +520,40 @@ impl Upstream {
     }
 
     async fn image(&self, url: &Url) -> Result<(Vec<u8>, &'static str), Error> {
-        let mut data = self
-            .media_bytes(url, 2 * 1024 * 1024, MediaTransfer::Cover)
-            .await?;
-        if let Some(content_type) = image_type(&data) {
-            return Ok((data, content_type));
-        }
-        let plain = cbc::Decryptor::<Aes128>::new(IMAGE_KEY.into(), IMAGE_IV.into())
-            .decrypt_padded_mut::<Pkcs7>(&mut data)
-            .map_err(|_| Error::ThumbnailUpstream)?;
-        let content_type = image_type(plain).ok_or(Error::ThumbnailUpstream)?;
-        let length = plain.len();
-        data.truncate(length);
-        Ok((data, content_type))
+        self.fetch_media(
+            url,
+            2 * 1024 * 1024,
+            MediaTransfer::Cover,
+            MediaKind::Cover,
+            |data, _| decode_image(data),
+        )
+        .await
     }
+
+    fn fallback_client(&self, host: &str, ip: Option<IpAddr>) -> Option<Client> {
+        #[cfg(test)]
+        if self.base_url.is_some() {
+            return self.media_http.clone();
+        }
+        let mut client = media_client().connect_timeout(FALLBACK_CONNECT_TIMEOUT);
+        if let Some(ip) = ip {
+            client = client.resolve(host, SocketAddr::new(ip, 0));
+        }
+        client.build().ok()
+    }
+}
+
+fn decode_image(mut data: Vec<u8>) -> Result<(Vec<u8>, &'static str), Error> {
+    if let Some(content_type) = image_type(&data) {
+        return Ok((data, content_type));
+    }
+    let plain = cbc::Decryptor::<Aes128>::new(IMAGE_KEY.into(), IMAGE_IV.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut data)
+        .map_err(|_| Error::ThumbnailUpstream)?;
+    let content_type = image_type(plain).ok_or(Error::ThumbnailUpstream)?;
+    let length = plain.len();
+    data.truncate(length);
+    Ok((data, content_type))
 }
 
 fn image_type(data: &[u8]) -> Option<&'static str> {
@@ -672,7 +776,13 @@ pub(super) mod tests {
         let url = Url::parse("https://media.tjyyjk.cn/segment.ts").unwrap();
         assert_eq!(
             upstream
-                .media_bytes(&url, 16, MediaTransfer::Download)
+                .fetch_media(
+                    &url,
+                    16,
+                    MediaTransfer::Download,
+                    MediaKind::Segment,
+                    |data, _| Ok(data)
+                )
                 .await
                 .unwrap(),
             b"segment"
@@ -704,11 +814,73 @@ pub(super) mod tests {
         let url = Url::parse("https://media.tjyyjk.cn/segment.ts").unwrap();
         assert_eq!(
             upstream
-                .media_bytes(&url, 16, MediaTransfer::Download)
+                .fetch_media(
+                    &url,
+                    16,
+                    MediaTransfer::Download,
+                    MediaKind::Segment,
+                    |data, _| Ok(data)
+                )
                 .await
                 .unwrap(),
             b"segment"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_successful_domain_for_the_same_media_kind() {
+        use axum::http::{HeaderMap, StatusCode};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/segment.ts",
+            get(|headers: HeaderMap| async move {
+                match headers["host"].to_str().unwrap() {
+                    "working.example.com" => (StatusCode::OK, "segment"),
+                    "invalid.example.com" => (StatusCode::OK, "invalid"),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let upstream = Upstream::fixture(format!("http://{address}"));
+        let fetch = async |url: &str, kind| {
+            let url = Url::parse(url).unwrap();
+            upstream
+                .fetch_media(&url, 16, MediaTransfer::Playback, kind, |data, url| {
+                    if data != b"segment" {
+                        return Err(Error::PlaybackUnsupported);
+                    }
+                    Ok(url.host_str().unwrap().to_owned())
+                })
+                .await
+        };
+        let original = "https://working.example.com/segment.ts";
+        let replaced = "https://replacement.example.com/segment.ts";
+        let kind = MediaKind::Segment;
+        assert_eq!(fetch(original, kind).await.unwrap(), "working.example.com");
+        assert_eq!(fetch(replaced, kind).await.unwrap(), "working.example.com");
+        assert_eq!(fetch(replaced, MediaKind::Key).await, Err(Error::Upstream));
+        assert_eq!(
+            fetch(
+                "https://replacement.example.com/segment.ts?token=fixture",
+                kind
+            )
+            .await,
+            Err(Error::Upstream)
+        );
+        assert_eq!(
+            fetch("https://invalid.example.com/segment.ts", kind).await,
+            Err(Error::PlaybackUnsupported)
+        );
+        let (_, mirrors) = upstream
+            .media_cache
+            .call(move |cache| cache.candidates(kind, "replacement.example.com", true))
+            .await;
+        assert_eq!(mirrors.len(), 1);
+        assert_eq!(mirrors[0].host, "working.example.com");
         server.abort();
     }
 

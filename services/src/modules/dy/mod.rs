@@ -1,4 +1,5 @@
 mod config;
+mod media_cache;
 mod playback;
 mod protocol;
 mod routes;

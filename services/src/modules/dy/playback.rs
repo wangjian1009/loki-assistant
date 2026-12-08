@@ -19,6 +19,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
+    media_cache::MediaKind,
     protocol::Error,
     upstream::{MediaTransfer, Upstream, media_url},
 };
@@ -100,8 +101,15 @@ impl Playback {
         transfer: MediaTransfer,
     ) -> Result<Media, Error> {
         let _permit = self.permit().await?;
-        let source = upstream.media_bytes(url, MAX_PLAYLIST, transfer).await?;
-        Media::parse(url, &source)
+        upstream
+            .fetch_media(
+                url,
+                MAX_PLAYLIST,
+                transfer,
+                MediaKind::Playlist,
+                |source, url| Media::parse(url, &source),
+            )
+            .await
     }
 
     async fn load_segment(&self, upstream: &Upstream, segment: &Segment) -> Result<Vec<u8>, Error> {
@@ -515,24 +523,35 @@ impl Segment {
             let key = encryption
                 .key
                 .get_or_try_init(|| async {
-                    let bytes =
-                        Zeroizing::new(upstream.media_bytes(&encryption.url, 16, transfer).await?);
-                    let key: [u8; 16] = bytes.as_slice().try_into().map_err(|_| Error::Upstream)?;
-                    Ok(Zeroizing::new(key))
+                    upstream
+                        .fetch_media(&encryption.url, 16, transfer, MediaKind::Key, |bytes, _| {
+                            let bytes = Zeroizing::new(bytes);
+                            let key: [u8; 16] =
+                                bytes.as_slice().try_into().map_err(|_| Error::Upstream)?;
+                            Ok(Zeroizing::new(key))
+                        })
+                        .await
                 })
                 .await?;
             Some((key, encryption.iv.ok_or(Error::PlaybackUnsupported)?))
         } else {
             None
         };
-        let mut data = upstream
-            .media_bytes(&self.url, MAX_SEGMENT, transfer)
-            .await?;
-        if let Some((key, iv)) = decryption {
-            decrypt(&mut data, key, iv)?;
-        }
-        normalize_transport(&mut data, decryption.is_some())?;
-        Ok(data)
+        upstream
+            .fetch_media(
+                &self.url,
+                MAX_SEGMENT,
+                transfer,
+                MediaKind::Segment,
+                |mut data, _| {
+                    if let Some((key, iv)) = decryption {
+                        decrypt(&mut data, key, iv)?;
+                    }
+                    normalize_transport(&mut data, decryption.is_some())?;
+                    Ok(data)
+                },
+            )
+            .await
     }
 }
 
