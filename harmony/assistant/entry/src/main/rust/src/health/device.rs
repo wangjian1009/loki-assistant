@@ -82,7 +82,7 @@ pub struct DeviceRegistration {
     pub name: String,
 }
 
-/// 设备档案表。与 `health_record` 同库，保证设备与读数在一个事务内一致。
+/// 设备档案表。与 `health_measurement` 同库，保证设备与读数在一个事务内一致。
 pub(super) fn ensure_table(connection: &Connection) -> HealthResult<()> {
     migrate_stable_id(connection)?;
     connection
@@ -421,7 +421,6 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health::{RecordEntry, RecordKey, SourceKind};
 
     struct Fixture(std::path::PathBuf);
     impl Fixture {
@@ -475,30 +474,25 @@ mod tests {
     }
 
     #[test]
-    fn 查询将设备来源摘要还原为稳定身份() {
+    fn 查询保留设备稳定身份() {
         let fixture = Fixture::new();
         let health = fixture.health();
         health
             .bind_device(registration("46:E6:B4:CC:20:D5"))
             .unwrap();
         health
-            .write_records(&[RecordEntry {
-                key: RecordKey {
-                    source_id: device_source_id("SN-6XP5MS01565"),
-                    stream_key: "uric_acid".to_owned(),
-                    source_record_key: "1-1".to_owned(),
+            .merge_device_measurements(&[(
+                "2026-12-03".into(),
+                super::super::diary::Measurement {
+                    metric: "uric_acid".into(),
+                    time: "07:30:00".into(),
+                    value: "278".into(),
+                    device_type: "sinocare_sn".into(),
+                    device_id: "SN-6XP5MS01565".into(),
+                    device_name: None,
+                    base: None,
                 },
-                source_kind: SourceKind::BleDevice,
-                source_name: "SN-6XP5MS01565".to_owned(),
-                metric: super::super::Metric::UricAcid,
-                record_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-                measured_at_ms: None,
-                received_at_ms: 0,
-                value_scaled: 278,
-                original_value: "278".to_owned(),
-                original_unit: "µmol/L".to_owned(),
-                measurement_key: None,
-            }])
+            )])
             .unwrap();
         let records = health
             .query(super::super::RecordQuery {

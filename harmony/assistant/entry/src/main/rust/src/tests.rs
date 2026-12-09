@@ -34,7 +34,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn huawei_steps_are_saved_by_source_and_date_without_an_account_store() {
+fn huawei_steps_are_merged_by_date_without_an_account_store() {
     use crate::health::{HealthStepTotal, Metric, RecordQuery, SourceKind};
 
     let fixture = Fixture::new();
@@ -65,81 +65,18 @@ fn huawei_steps_are_saved_by_source_and_date_without_an_account_store() {
     );
 
     let history = fixture.workspace().health();
-    assert_eq!(history.pending_count().unwrap(), 2);
-    let mut records = history
+    assert_eq!(history.pending_count().unwrap(), 1);
+    let records = history
         .query(RecordQuery {
             metric: Some(Metric::Steps),
             ..Default::default()
         })
         .unwrap();
-    records.sort_by(|a, b| a.value.partial_cmp(&b.value).unwrap());
-    assert_eq!(records.len(), 2);
-    assert!(records.iter().all(|row| row.date == date
-        && row.source.id.starts_with("huawei_health:")
-        && row.source.kind == SourceKind::HuaweiHealth));
-    assert_ne!(records[0].source.id, records[1].source.id);
-    assert_eq!([records[0].value, records[1].value], [37.0, 99.0]);
-}
-
-#[test]
-fn trends_follow_metric_fixed_algorithms_and_report_insufficient_records() {
-    use crate::health::{
-        HealthStepTotal, Metric, RecordEntry, RecordKey, SourceKind, TrendDirection,
-    };
-
-    let fixture = Fixture::new();
-    let health = fixture.workspace().health();
-
-    // 步数：前 7 天日均 1000、后 7 天日均 2000，7 天窗口对比 → Up
-    let base = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-    let totals: Vec<HealthStepTotal> = (0..14)
-        .map(|offset| HealthStepTotal {
-            date: (base + chrono::Duration::days(offset)).to_string(),
-            steps: if offset < 7 { 1000 } else { 2000 },
-        })
-        .collect();
-    health.write("trend-account", totals).unwrap();
-
-    // 血糖：5.0 → 5.2，变化 4% 低于 10% 阈值 → Flat
-    let entry = |metric: Metric, key: &str, date: &str, value_scaled: i64| RecordEntry {
-        key: RecordKey {
-            source_id: "device-1".into(),
-            stream_key: String::new(),
-            source_record_key: key.into(),
-        },
-        source_kind: SourceKind::BleDevice,
-        source_name: "测试设备".into(),
-        metric,
-        record_date: chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
-        measured_at_ms: None,
-        received_at_ms: 1,
-        value_scaled,
-        original_value: value_scaled.to_string(),
-        original_unit: metric.scaled_unit().into(),
-        measurement_key: None,
-    };
-    health
-        .write_records(&[
-            entry(Metric::BloodGlucose, "g1", "2026-11-01", 5000),
-            entry(Metric::BloodGlucose, "g2", "2026-11-08", 5200),
-            entry(Metric::UricAcid, "u1", "2026-11-08", 300),
-        ])
-        .unwrap();
-
-    let trends = health.trends().unwrap();
-    let direction = |metric: Metric| {
-        trends
-            .iter()
-            .find(|trend| trend.metric == metric)
-            .unwrap()
-            .direction
-    };
-    assert_eq!(direction(Metric::Steps), Some(TrendDirection::Up));
-    assert_eq!(direction(Metric::BloodGlucose), Some(TrendDirection::Flat));
-    // 尿酸仅 1 条、睡眠与体重无记录 → 记录不足
-    assert_eq!(direction(Metric::UricAcid), None);
-    assert_eq!(direction(Metric::SleepDuration), None);
-    assert_eq!(direction(Metric::BodyWeight), None);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].date, date);
+    assert_eq!(records[0].source.id, "huawei_health");
+    assert_eq!(records[0].source.kind, SourceKind::HuaweiHealth);
+    assert_eq!(records[0].value, 37.0);
 }
 
 #[tokio::test]

@@ -1,12 +1,6 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeSet, HashMap},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 pub mod device;
 mod diary;
@@ -29,14 +23,6 @@ pub struct HealthStepTotal {
 }
 
 // ── 核心类型 ────────────────────────────────────────────────────
-
-/// 来源三元组，唯一标识一条记录。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RecordKey {
-    pub source_id: String,
-    pub stream_key: String,
-    pub source_record_key: String,
-}
 
 /// 可存库的指标枚举。类型同时固定显示单位、时间粒度与趋势算法。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,36 +199,14 @@ impl SourceKind {
     }
 }
 
-/// 写入用的单条记录。
-#[derive(Clone, Debug)]
-pub struct RecordEntry {
-    pub key: RecordKey,
-    pub source_kind: SourceKind,
-    pub source_name: String,
-    pub metric: Metric,
-    pub record_date: NaiveDate,
-    /// 测量时刻（UTC 毫秒），日汇总为 None。
-    pub measured_at_ms: Option<i64>,
-    /// 首次收到时间（UTC 毫秒）。
-    pub received_at_ms: i64,
-    /// 归一化整数值，单位由 Metric::scaled_unit 定义。
-    pub value_scaled: i64,
-    /// 原始读数（显示用）。
-    pub original_value: String,
-    /// 原始单位。
-    pub original_unit: String,
-    /// 跨来源归并键，同一次测量的多个来源共享。
-    pub measurement_key: Option<String>,
-}
-
 /// 统一数据来源。显示名在页面层定义，Rust 记录不携带显示名。
 #[derive(Clone, Debug)]
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
 pub struct Source {
     pub kind: SourceKind,
-    /// 来源唯一标识：平台账号指纹或设备稳定身份，只代表实例，不用于显示。
+    /// 来源标识：平台类型或设备稳定身份。
     pub id: String,
-    /// 设备类型键，仅设备来源有值；图标与显示名等平台资源由页面按类型键映射。
+    /// 来源类型键，供页面映射图标与显示名。
     pub device_type: Option<String>,
 }
 
@@ -301,147 +265,9 @@ impl Health {
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(|_| STORAGE_ERROR)?;
-        connection
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS health_record (
-                 source_id          TEXT NOT NULL,
-                 stream_key         TEXT NOT NULL DEFAULT '',
-                 source_record_key  TEXT NOT NULL,
-                 source_kind        TEXT NOT NULL,
-                 source_name        TEXT NOT NULL,
-                 metric             TEXT NOT NULL,
-                 record_date        TEXT NOT NULL,
-                 measured_at_ms     INTEGER,
-                 measured_local_time TEXT,
-                 received_at_ms     INTEGER NOT NULL,
-                 value_scaled       INTEGER NOT NULL,
-                 original_value     TEXT NOT NULL,
-                 original_unit      TEXT NOT NULL,
-                 measurement_key    TEXT,
-                 pending            INTEGER NOT NULL DEFAULT 1
-                     CHECK (pending IN (0, 1)),
-                 PRIMARY KEY (source_id, stream_key, source_record_key)
-             );
-",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
         device::ensure_table(&connection)?;
-        diary::ensure_local_time_column(&connection)?;
-        // 迁移旧表
-        self.migrate_steps(&connection)?;
         self.open_diary_tables(&connection)?;
         Ok(connection)
-    }
-
-    /// 将旧 health_steps 迁移到 health_record。
-    fn migrate_steps(&self, connection: &Connection) -> HealthResult<()> {
-        let has_steps: bool = connection
-            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_steps'")
-            .map_err(|_| STORAGE_ERROR)?
-            .exists([])
-            .map_err(|_| STORAGE_ERROR)?;
-        if !has_steps {
-            return Ok(());
-        }
-        let migrated: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM health_record WHERE metric = 'steps'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        if migrated > 0 {
-            // 已迁移过，删除旧表
-            connection
-                .execute_batch("DROP TABLE health_steps")
-                .map_err(|_| STORAGE_ERROR)?;
-            return Ok(());
-        }
-        // 迁移数据
-        connection
-            .execute_batch(
-                "INSERT OR IGNORE INTO health_record
-                 (source_id, stream_key, source_record_key, source_kind, source_name,
-                  metric, record_date, measured_at_ms, received_at_ms,
-                  value_scaled, original_value, original_unit, pending)
-                 SELECT
-                     source_id, '', date, 'huawei_health', '华为运动健康',
-                     'steps', date, NULL,
-                     CAST((julianday(date) - 2440587.5) * 86400000 AS INTEGER),
-                     steps, CAST(steps AS TEXT), '步', pending
-                 FROM health_steps;",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        connection
-            .execute_batch("DROP TABLE health_steps")
-            .map_err(|_| STORAGE_ERROR)?;
-        Ok(())
-    }
-
-    // ── 通用写入 ────────────────────────────────────────────────
-
-    /// 写入多条记录。同一来源键相同内容返回 0。
-    pub fn write_records(&self, entries: &[RecordEntry]) -> HealthResult<u32> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
-        let mut connection = self.open()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| STORAGE_ERROR)?;
-        let mut changed = 0u32;
-        for entry in entries {
-            let date_str = entry.record_date.format("%Y-%m-%d").to_string();
-            let local_time = entry
-                .measured_at_ms
-                .and_then(DateTime::from_timestamp_millis)
-                .map(|time| time.with_timezone(&Local).format("%T").to_string());
-            let affected = transaction
-                .execute(
-                    "INSERT INTO health_record
-                     (source_id, stream_key, source_record_key,
-                      source_kind, source_name, metric, record_date,
-                      measured_at_ms, measured_local_time, received_at_ms, value_scaled,
-                      original_value, original_unit, measurement_key, pending)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1)
-                     ON CONFLICT (source_id, stream_key, source_record_key) DO UPDATE SET
-                         metric = excluded.metric,
-                         record_date = excluded.record_date,
-                         measured_at_ms = excluded.measured_at_ms,
-                         measured_local_time = excluded.measured_local_time,
-                         value_scaled = excluded.value_scaled,
-                         original_value = excluded.original_value,
-                         original_unit = excluded.original_unit,
-                         measurement_key = excluded.measurement_key,
-                         pending = 1
-                     WHERE health_record.value_scaled <> excluded.value_scaled
-                        OR health_record.original_value <> excluded.original_value
-                        OR health_record.record_date <> excluded.record_date
-                        OR health_record.measured_at_ms IS NOT excluded.measured_at_ms
-                        OR health_record.measured_local_time IS NULL AND excluded.measured_local_time IS NOT NULL
-                        OR health_record.original_unit <> excluded.original_unit",
-                    params![
-                        entry.key.source_id,
-                        entry.key.stream_key,
-                        entry.key.source_record_key,
-                        entry.source_kind.as_str(),
-                        entry.source_name,
-                        entry.metric.as_str(),
-                        date_str,
-                        entry.measured_at_ms,
-                        local_time,
-                        entry.received_at_ms,
-                        entry.value_scaled,
-                        entry.original_value,
-                        entry.original_unit,
-                        entry.measurement_key,
-                    ],
-                )
-                .map_err(|_| STORAGE_ERROR)?;
-            changed += affected as u32;
-        }
-        transaction.commit().map_err(|_| STORAGE_ERROR)?;
-        Ok(changed)
     }
 
     /// 唯一记录读取接口。按指标分组返回（枚举声明序），
@@ -458,24 +284,6 @@ impl Health {
         };
         let mut connection = self.open()?;
         let snapshot = connection.transaction().map_err(|_| STORAGE_ERROR)?;
-        // 设备来源的 source_id 是不可逆的身份摘要，查询时按档案还原稳定身份
-        // 与设备类型：id 代表实例，type 供页面映射显示名
-        let devices: Vec<(String, String)> = snapshot
-            .prepare("SELECT stable_id, device_type FROM health_device")
-            .map_err(|_| STORAGE_ERROR)?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|_| STORAGE_ERROR)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| STORAGE_ERROR)?;
-        let device_sources: HashMap<String, (String, String)> = devices
-            .into_iter()
-            .map(|(stable_id, device_type)| {
-                (
-                    device::device_source_id(&stable_id),
-                    (stable_id, device_type),
-                )
-            })
-            .collect();
         let mut records = Vec::new();
         for metric in metrics {
             let mut sql = String::from(
@@ -506,20 +314,13 @@ impl Health {
                 .query_map(param_refs.as_slice(), |row| {
                     let source_kind: String = row.get(1)?;
                     let value_scaled: i64 = row.get(5)?;
-                    let source_id: String = row.get(0)?;
-                    let (id, device_type) = match device_sources.get(&source_id) {
-                        Some((stable_id, device_type)) => {
-                            (stable_id.clone(), Some(device_type.clone()))
-                        }
-                        None => (source_id, row.get(7)?),
-                    };
                     Ok(MetricRecord {
                         metric,
                         value: metric.display_value(value_scaled),
                         source: Source {
                             kind: SourceKind::from_str(&source_kind).unwrap_or(SourceKind::Manual),
-                            id,
-                            device_type,
+                            id: row.get(0)?,
+                            device_type: row.get(7)?,
                         },
                         date: row.get(2)?,
                         measured_at_ms: row.get(3)?,
@@ -564,7 +365,7 @@ impl Health {
     ) -> HealthResult<Option<TrendDirection>> {
         let end: Option<String> = snapshot
             .query_row(
-                "SELECT max(record_date) FROM health_record WHERE metric = ?1",
+                "SELECT max(record_date) FROM health_readings WHERE metric = ?1",
                 params![metric.as_str()],
                 |row| row.get(0),
             )
@@ -658,17 +459,11 @@ impl Health {
             .map_err(|_| STORAGE_ERROR.to_owned())
     }
 
-    // ── 华为步数导入（兼容方法，内部使用 write_records） ──────
-
     /// 华为日汇总以来源和日期标识。重复导入相同值时保留原同步状态。
     pub fn write(&self, huawei_open_id: &str, totals: Vec<HealthStepTotal>) -> HealthResult<u32> {
         if huawei_open_id.is_empty() || huawei_open_id.len() > 512 {
             return Err("无法识别当前华为账号".into());
         }
-        let source_id = format!(
-            "huawei_health:{}",
-            URL_SAFE_NO_PAD.encode(Sha256::digest(huawei_open_id.as_bytes()))
-        );
         let mut dates = BTreeSet::new();
         for total in &totals {
             let date = NaiveDate::parse_from_str(&total.date, "%Y-%m-%d").ok();
@@ -678,34 +473,30 @@ impl Health {
                 return Err("步数记录的日期无效或重复".into());
             }
         }
-        // 用 now 近似 received_at —— 华为数据没有精确接收时间
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let entries: Vec<RecordEntry> = totals
-            .into_iter()
-            .map(|total| {
-                let date = NaiveDate::parse_from_str(&total.date, "%Y-%m-%d").unwrap();
-                RecordEntry {
-                    key: RecordKey {
-                        source_id: source_id.clone(),
-                        stream_key: String::new(),
-                        source_record_key: total.date.clone(),
-                    },
-                    source_kind: SourceKind::HuaweiHealth,
-                    source_name: "华为运动健康".into(),
-                    metric: Metric::Steps,
-                    record_date: date,
-                    measured_at_ms: None,
-                    received_at_ms: now_ms,
-                    value_scaled: total.steps as i64,
-                    original_value: total.steps.to_string(),
-                    original_unit: "步".into(),
-                    measurement_key: None,
-                }
-            })
-            .collect();
-        self.write_records(&entries)
+        if totals.is_empty() {
+            return Ok(0);
+        }
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| STORAGE_ERROR)?;
+        let mut changed = 0;
+        for total in totals {
+            changed += diary::store_measurement(
+                &transaction,
+                &total.date,
+                &diary::Measurement {
+                    metric: Metric::Steps.as_str().into(),
+                    time: String::new(),
+                    value: total.steps.to_string(),
+                    device_type: "huawei_health".into(),
+                    device_id: String::new(),
+                    device_name: Some("运动健康".into()),
+                    base: None,
+                },
+            )?;
+        }
+        transaction.commit().map_err(|_| STORAGE_ERROR)?;
+        Ok(changed)
     }
 }

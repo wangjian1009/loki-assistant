@@ -513,9 +513,9 @@ export enum SourceKind {
 
 export interface Source {
   kind: SourceKind
-  /** 来源唯一标识：平台账号指纹或设备稳定身份，只代表实例，不用于显示。 */
+  /** 来源标识：平台类型或设备稳定身份。 */
 id: string
-  /** 设备类型键，仅设备来源有值；图标与显示名等平台资源由页面按类型键映射。 */
+  /** 来源类型键，供页面映射图标与显示名。 */
 deviceType?: string
 }
 
@@ -590,7 +590,7 @@ export class Health {
   query(query: RecordQuery): Promise<Array<MetricRecord>>
   trends(): Promise<Array<MetricTrend>>
   pendingCount(): Promise<number>
-  syncDiary(progress: (update: DiarySyncProgress) => void): Promise<DiarySyncSummary>
+  syncDiary(full: boolean, progress: (update: DiarySyncProgress) => void): Promise<DiarySyncSummary>
   bindDevice(registration: DeviceRegistration): Promise<DeviceRecord>
   devices(): Promise<Array<DeviceRecord>>
   startDeviceSession(deviceId: string): Promise<HealthDeviceSession>

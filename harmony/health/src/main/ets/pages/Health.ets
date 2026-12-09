@@ -126,7 +126,7 @@ struct Health {
     }
   }
 
-  private async syncDiary(): Promise<void> {
+  private async syncDiary(full: boolean = false): Promise<void> {
     if (this.syncingDiary) {
       this.diarySyncRequested = true
       return
@@ -144,7 +144,7 @@ struct Health {
     try {
       const health = await this.module()
       if (run !== this.diarySyncRun) { return }
-      const summary = await health.syncDiary((progress: DiarySyncProgress) => {
+      const summary = await health.syncDiary(full, (progress: DiarySyncProgress) => {
         if (run === this.diarySyncRun && this.syncingDiary) {
           this.diaryPanel = { progress }
         }
@@ -190,7 +190,7 @@ struct Health {
         onNavigate: (page: HealthPage) => { this.page = page },
         onBack: () => { this.onBackPress() },
         onImport: () => { this.importSteps() },
-        onSyncDiary: () => { this.syncDiary() },
+        onSyncDiary: (full: boolean) => { this.syncDiary(full) },
         onRetry: () => { this.refresh() },
         onOpenMetric: (metric: Metric) => { this.openMetric(metric) }
       })

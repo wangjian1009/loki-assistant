@@ -389,12 +389,13 @@ impl Health {
     }
 
     #[napi(
-        ts_args_type = "progress: (update: DiarySyncProgress) => void",
+        ts_args_type = "full: boolean, progress: (update: DiarySyncProgress) => void",
         ts_return_type = "Promise<DiarySyncSummary>"
     )]
     pub fn sync_diary<'env>(
         &self,
         env: &'env Env,
+        full: bool,
         progress: Function<'_, DiarySyncProgress, ()>,
     ) -> Result<PromiseRaw<'env, DiarySyncSummary>> {
         let progress = progress
@@ -405,7 +406,7 @@ impl Health {
         let inner = self.inner.clone();
         env.spawn_future(async move {
             inner
-                .sync_diary(move |update| {
+                .sync_diary(full, move |update| {
                     progress.call(update, NonBlocking);
                 })
                 .await

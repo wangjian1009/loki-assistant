@@ -51,7 +51,7 @@ export struct HealthScreen {
   onNavigate: (page: HealthPage) => void = () => {}
   onBack: () => void = () => {}
   onImport: () => void = () => {}
-  onSyncDiary: () => void = () => {}
+  onSyncDiary: (full: boolean) => void = () => {}
   onRetry: () => void = () => {}
   /** 打开指标详情默认插件，由 pages/Health.ets 切页并取全量记录 */
   onOpenMetric: (metric: Metric) => void = () => {}
@@ -172,7 +172,11 @@ export struct HealthScreen {
       MenuItem({ content: '同步', symbolStartIcon: this.menuIcon($r('sys.symbol.arrow_clockwise')) })
         .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
         .enabled(!this.syncingDiary)
-        .onClick(() => { this.onSyncDiary() })
+        .onClick(() => { this.onSyncDiary(false) })
+      MenuItem({ content: '全量同步', symbolStartIcon: this.menuIcon($r('sys.symbol.arrow_clockwise')) })
+        .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
+        .enabled(!this.syncingDiary)
+        .onClick(() => { this.onSyncDiary(true) })
     }.backgroundColor(Color.White).radius(14)
   }
 
