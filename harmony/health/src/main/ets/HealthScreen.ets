@@ -169,10 +169,6 @@ export struct HealthScreen {
       MenuItem({ content: '运动健康', symbolStartIcon: this.menuIcon($r('sys.symbol.steps')) })
         .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
         .onClick(() => { this.onNavigate(HealthPage.Huawei) })
-      MenuItem({ content: '同步', symbolStartIcon: this.menuIcon($r('sys.symbol.arrow_clockwise')) })
-        .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
-        .enabled(!this.syncingDiary)
-        .onClick(() => { this.onSyncDiary(false) })
       MenuItem({ content: '全量同步', symbolStartIcon: this.menuIcon($r('sys.symbol.arrow_clockwise')) })
         .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
         .enabled(!this.syncingDiary)
@@ -275,6 +271,11 @@ export struct HealthScreen {
       if (this.records.length > 0 && (this.records.length >= 6 || this.search.length > 0)) {
         this.searchField()
       }
+      if (this.records.length === 0 || this.search.trim().length === 0) {
+        this.sectionHead('测量设备', this.devices.length > 0 ? '点按同步' : '')
+        DeviceSection({ devices: this.devices, runner: this.runner,
+          onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
+      }
       if (this.loading && this.records.length === 0) {
         Column({ space: 10 }) {
           LoadingProgress().width(28).height(28).color(HEALTH_ACCENT).accessibilityLevel('no')
@@ -288,27 +289,14 @@ export struct HealthScreen {
           }
         }.width('100%')
       } else if (this.records.length === 0) {
-        Column({ space: 12 }) {
-          this.emptyState('暂无健康记录', $r('sys.symbol.heart'),
-            '连接数据来源后，各指标的最新值与趋势会显示在这里。', HEALTH_PINK)
-          this.sourceRow('华为运动健康', '导入每日步数', $r('sys.symbol.steps'), '连接', true, () => {
-            this.onNavigate(HealthPage.Huawei)
-          })
-          this.sourceRow('蓝牙测量设备', '绑定设备并读取历史记录', $r('sys.symbol.bluetooth'), '添加', true, () => {
-            this.onNavigate(HealthPage.Devices)
-          })
-        }.width('100%')
+        Text('下拉同步健康记录').width('100%').textAlign(TextAlign.Center)
+          .fontSize(14).fontColor(HEALTH_MUTED).margin({ top: 40 })
       } else if (this.visibleRows().length === 0) {
         this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'), '', HEALTH_MUTED)
       } else if (this.search.trim().length > 0) {
         this.sectionHead('搜索结果', '')
         this.metricCards()
       } else {
-        if (this.devices.length > 0) {
-          this.sectionHead('测量设备', '点按同步')
-          DeviceSection({ devices: this.devices, runner: this.runner,
-            onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
-        }
         this.sectionHead('健康指标', '各指标最新值')
         this.metricCards()
       }
@@ -364,29 +352,6 @@ export struct HealthScreen {
         .accessibilityText('返回').onClick(() => { this.onBack() })
       Text(title).fontSize(34).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
     }.width('100%').height(52).margin({ bottom: 4 })
-  }
-
-  @Builder
-  private sourceRow(title: string, detail: string, icon: Resource, actionLabel: string, enabled: boolean,
-    action: () => void) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 12 }) {
-        Stack() {
-          SymbolGlyph(icon).fontSize(20).fontColor([Color.White]).accessibilityLevel('no')
-        }.width(42).height(42).borderRadius(13).backgroundColor(HEALTH_ACCENT)
-        Column({ space: 3 }) {
-          Text(title).fontSize(16).fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium).width('100%')
-          Text(detail).fontSize(13).fontColor(HEALTH_MUTED).lineHeight(18).width('100%')
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Text(actionLabel).fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT)
-        if (enabled) {
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([HEALTH_DISABLED])
-            .accessibilityLevel('no')
-        }
-      }.width('100%')
-    }.width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
-      .enabled(enabled)
-      .accessibilityText(title + '，' + detail + '，' + actionLabel).onClick(action)
   }
 
   /** 运动健康页：未连接时说明读取范围并授权，已连接时显示导入状态并触发导入。 */
@@ -529,22 +494,31 @@ export struct HealthScreen {
   }
 
   build() {
-    Scroll() {
-      Column() {
-        if (this.page === HealthPage.Overview) {
-          this.overview()
-        } else if (this.page === HealthPage.Huawei) {
-          this.huawei()
-        } else if (this.page === HealthPage.Steps) {
-          this.steps()
-        } else if (this.page === HealthPage.Metric) {
-          this.metricDetail()
-        } else if (this.page === HealthPage.Devices) {
-          this.devicePage()
-        } else {
-          this.compare(stepDays(this.stepRecords, 7), stepDays(this.stepRecords, 7, 7))
+    Refresh({ refreshing: this.page === HealthPage.Overview && this.syncingDiary }) {
+      Scroll() {
+        Column() {
+          if (this.page === HealthPage.Overview) {
+            this.overview()
+          } else if (this.page === HealthPage.Huawei) {
+            this.huawei()
+          } else if (this.page === HealthPage.Steps) {
+            this.steps()
+          } else if (this.page === HealthPage.Metric) {
+            this.metricDetail()
+          } else if (this.page === HealthPage.Devices) {
+            this.devicePage()
+          } else {
+            this.compare(stepDays(this.stepRecords, 7), stepDays(this.stepRecords, 7, 7))
+          }
+        }.width('100%').constraintSize({ maxWidth: 560 })
+          .padding({ left: 20, right: 20, top: 12, bottom: 24 })
+      }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+    }.width('100%').height('100%').backgroundColor(HEALTH_BACKGROUND)
+      .pullToRefresh(this.page === HealthPage.Overview && !this.syncingDiary)
+      .onRefreshing(() => {
+        if (this.page === HealthPage.Overview && !this.syncingDiary) {
+          this.onSyncDiary(false)
         }
-      }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 20, right: 20, top: 12, bottom: 24 })
-    }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).backgroundColor(HEALTH_BACKGROUND)
+      })
   }
 }

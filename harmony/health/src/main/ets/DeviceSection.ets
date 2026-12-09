@@ -144,18 +144,22 @@ export struct DeviceSection {
               chipSyncLabel(device.lastSyncMs) + (this.isSyncing(device) ? '，同步中' : '，点按同步'))
             .onClick(() => { this.startSync(device) })
         }, (device: DeviceRecord) => device.deviceId + '|' + device.lastSyncMs)
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 5 }) {
-            SymbolGlyph($r('sys.symbol.plus')).fontSize(13).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
-            Text('添加设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT).maxLines(1)
-          }
-        }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
-          .backgroundColor(HEALTH_FILL).borderRadius(10)
-          .enabled(!this.busy)
-          .accessibilityText('添加设备').onClick(() => { this.onAddDevice() })
-      }.padding({ left: 12, right: 12 })
+      }
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-      .width('100%').align(Alignment.Start)
+      .layoutWeight(1).align(Alignment.Start)
+  }
+
+  @Builder
+  private addButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 5 }) {
+        SymbolGlyph($r('sys.symbol.plus')).fontSize(13).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
+        Text('添加设备').fontSize(13).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT).maxLines(1)
+      }
+    }.height(44).padding({ left: 10, right: 10 })
+      .backgroundColor(HEALTH_FILL).borderRadius(10)
+      .enabled(!this.busy)
+      .accessibilityText('添加设备').onClick(() => { this.onAddDevice() })
   }
 
   /** chips 行下方推出的同步详情面板：进行中显示阶段文案，失败显示原因。 */
@@ -181,7 +185,12 @@ export struct DeviceSection {
 
   build() {
     Column() {
-      this.chips()
+      Row({ space: 8 }) {
+        if (this.devices.length > 0) {
+          this.chips()
+        }
+        this.addButton()
+      }.width('100%').padding({ left: 12, right: 12 })
       this.panel()
     }.width('100%').padding({ top: 12, bottom: 12 })
       .borderRadius(10).backgroundColor(Color.White)

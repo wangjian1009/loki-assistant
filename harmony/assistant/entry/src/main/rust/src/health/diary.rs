@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Local};
+use chrono::Local;
 use http::Method;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use tokio::{
     task::spawn_blocking,
 };
 
-use super::{Health, HealthResult, Metric, STORAGE_ERROR, device::device_source_id};
+use super::{Health, HealthResult, Metric, STORAGE_ERROR};
 use crate::{
     network::{BindingState, Network, ResponsError, ServiceRequest, ServiceState},
     service_proxy::ServiceProxy,
@@ -524,14 +524,6 @@ impl Health {
             )
             .map_err(|_| STORAGE_ERROR)?;
         connection
-            .create_scalar_function(
-                "health_fingerprint",
-                1,
-                rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                |context| Ok(fingerprint(&context.get::<String>(0)?)),
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS health_measurement (
                  date TEXT NOT NULL, metric TEXT NOT NULL, time TEXT NOT NULL,
@@ -561,18 +553,6 @@ impl Health {
                FROM health_measurement;",
             )
             .map_err(|_| STORAGE_ERROR)?;
-        let upgrade_required: bool = connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM main.sqlite_master
-                             WHERE name IN ('health_record', 'health_steps', 'health_diary_receipt'))
-                 OR EXISTS (SELECT 1 FROM sync_state.sqlite_master
-                             WHERE name IN ('health_receipt', 'health_day'))
-                 OR EXISTS (SELECT 1 FROM pragma_table_info('ble_observation', 'sync_state') WHERE name = 'value')
-                 OR NOT EXISTS (SELECT 1 FROM pragma_table_info('health_measurement') WHERE name = 'sync_pending')",
-            [], |row| row.get(0),
-        ).map_err(|_| STORAGE_ERROR)?;
-        if upgrade_required {
-            migrate_legacy_tables(connection)?;
-        }
         Ok(())
     }
 
@@ -591,179 +571,6 @@ impl Health {
         transaction.commit().map_err(|_| STORAGE_ERROR)?;
         Ok(changed)
     }
-}
-
-fn has_table(connection: &Connection, db: &str, table: &str) -> HealthResult<bool> {
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM {db}.sqlite_master WHERE name = ?1 AND type = 'table')"
-    );
-    connection
-        .query_row(&sql, [table], |row| row.get(0))
-        .map_err(|_| STORAGE_ERROR.to_owned())
-}
-
-fn has_column(connection: &Connection, db: &str, table: &str, column: &str) -> HealthResult<bool> {
-    connection
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1, ?2) WHERE name = ?3)",
-            params![table, db, column],
-            |row| row.get(0),
-        )
-        .map_err(|_| STORAGE_ERROR.to_owned())
-}
-
-fn migrate_legacy_tables(connection: &Connection) -> HealthResult<()> {
-    let transaction =
-        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| STORAGE_ERROR)?;
-    if !has_column(&transaction, "main", "health_measurement", "sync_pending")? {
-        transaction.execute_batch(
-            "ALTER TABLE main.health_measurement ADD COLUMN sync_pending INTEGER NOT NULL DEFAULT 1
-                CHECK (sync_pending IN (0, 1));
-             ALTER TABLE main.health_measurement ADD COLUMN synced_endpoint TEXT;",
-        ).map_err(|_| STORAGE_ERROR)?;
-    }
-    if has_table(&transaction, "main", "health_record")? {
-        migrate_health_records(&transaction)?;
-    }
-    if has_table(&transaction, "main", "health_steps")? {
-        transaction
-            .execute_batch(
-                "INSERT OR IGNORE INTO health_measurement
-                (date, metric, time, device_type, device_id, value, device_name)
-             SELECT date, 'steps', '', 'huawei_health', '', CAST(MAX(steps) AS TEXT), '运动健康'
-               FROM health_steps GROUP BY date;
-             DROP TABLE main.health_steps;",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-    }
-    for (db, table) in [
-        ("sync_state", "health_receipt"),
-        ("main", "health_diary_receipt"),
-    ] {
-        if has_table(&transaction, db, table)? {
-            transaction
-                .execute_batch(&format!(
-                    "UPDATE health_measurement AS m
-                    SET (synced_endpoint, sync_pending) = (
-                      SELECT r.endpoint, (r.value IS NOT m.value)
-                        FROM {db}.{table} AS r
-                       WHERE (r.date, r.metric, r.time, r.device_type, r.device_id)
-                           = (m.date, m.metric, m.time, m.device_type, m.device_id)
-                       ORDER BY (r.value IS NOT m.value), r.endpoint LIMIT 1
-                    )
-                  WHERE m.synced_endpoint IS NULL AND EXISTS (
-                      SELECT 1 FROM {db}.{table} AS r
-                       WHERE (r.date, r.metric, r.time, r.device_type, r.device_id)
-                           = (m.date, m.metric, m.time, m.device_type, m.device_id)
-                  );
-                 DROP TABLE {db}.{table};"
-                ))
-                .map_err(|_| STORAGE_ERROR)?;
-        }
-    }
-    transaction
-        .execute_batch("DROP TABLE IF EXISTS sync_state.health_day;")
-        .map_err(|_| STORAGE_ERROR)?;
-    if has_column(&transaction, "sync_state", "ble_observation", "value")? {
-        transaction
-            .execute_batch(
-                "ALTER TABLE sync_state.ble_observation RENAME COLUMN value TO fingerprint;
-             UPDATE sync_state.ble_observation SET fingerprint = health_fingerprint(fingerprint);",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-    }
-    transaction.commit().map_err(|_| STORAGE_ERROR.to_owned())
-}
-
-fn migrate_health_records(transaction: &Connection) -> HealthResult<()> {
-    let devices = {
-        let mut statement = transaction
-            .prepare("SELECT stable_id, device_type FROM health_device")
-            .map_err(|_| STORAGE_ERROR)?;
-        statement
-            .query_map([], |row| {
-                let id: String = row.get(0)?;
-                Ok((device_source_id(&id), (id, row.get::<_, String>(1)?)))
-            })
-            .map_err(|_| STORAGE_ERROR)?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-            .map_err(|_| STORAGE_ERROR)?
-    };
-    let wall_time = if has_column(transaction, "main", "health_record", "measured_local_time")? {
-        "measured_local_time"
-    } else {
-        "NULL"
-    };
-    {
-        let mut statement = transaction
-            .prepare(&format!(
-                "SELECT source_id, source_kind, source_name, metric, record_date,
-                    measured_at_ms, {wall_time}, received_at_ms, value_scaled
-               FROM health_record ORDER BY received_at_ms DESC, rowid DESC"
-            ))
-            .map_err(|_| STORAGE_ERROR)?;
-        let mut rows = statement.query([]).map_err(|_| STORAGE_ERROR)?;
-        while let Some(row) = rows.next().map_err(|_| STORAGE_ERROR)? {
-            let read = || {
-                Ok::<_, rusqlite::Error>((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            };
-            let (source, kind, name, metric, date, measured, wall, received, scaled) =
-                read().map_err(|_| STORAGE_ERROR)?;
-            let metric = Metric::from_str(&metric).ok_or("旧健康记录的指标无法识别")?;
-            let (device_type, device_id) =
-                if kind == "huawei_health" && metric.granularity() == super::TimeGranularity::Day {
-                    (kind, String::new())
-                } else if let Some((id, device_type)) = devices.get(&source) {
-                    (device_type.clone(), id.clone())
-                } else {
-                    let id = source.split_once(':').map_or(source.as_str(), |(_, id)| id);
-                    (kind, id.to_owned())
-                };
-            let time = if metric.granularity() == super::TimeGranularity::Day {
-                String::new()
-            } else {
-                wall.or_else(|| {
-                    DateTime::from_timestamp_millis(measured.unwrap_or(received))
-                        .map(|time| time.with_timezone(&Local).format("%T").to_string())
-                })
-                .ok_or("旧健康记录的采集时刻无效")?
-            };
-            let value = match metric {
-                Metric::Steps | Metric::UricAcid => scaled.to_string(),
-                _ => metric.display_value(scaled).to_string(),
-            };
-            transaction
-                .execute(
-                    "INSERT OR IGNORE INTO health_measurement
-                    (date, metric, time, device_type, device_id, value, device_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        date,
-                        metric.as_str(),
-                        time,
-                        device_type,
-                        device_id,
-                        value,
-                        name
-                    ],
-                )
-                .map_err(|_| STORAGE_ERROR)?;
-        }
-    }
-    transaction
-        .execute_batch("DROP TABLE main.health_record;")
-        .map_err(|_| STORAGE_ERROR.to_owned())
 }
 
 fn merge_device_row(connection: &Connection, date: &str, row: &Measurement) -> HealthResult<u32> {
@@ -811,70 +618,6 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("loki-health-diary-{}.db", uuid::Uuid::new_v4()));
         (Health::new(path.clone()), Cleanup(path))
-    }
-
-    #[test]
-    fn migrates_direct_imports_into_the_diary_measurement_table() {
-        let (health, cleanup) = test_health();
-        let legacy = Connection::open(&cleanup.0).unwrap();
-        legacy.execute_batch(
-            "CREATE TABLE health_record (
-                source_id TEXT, source_kind TEXT, source_name TEXT, metric TEXT,
-                record_date TEXT, measured_at_ms INTEGER, received_at_ms INTEGER, value_scaled INTEGER
-             );
-             INSERT INTO health_record VALUES
-                ('account-a', 'huawei_health', '运动健康', 'steps', '2026-12-01', NULL, 1, 101),
-                ('account-b', 'huawei_health', '运动健康', 'steps', '2026-12-01', NULL, 2, 102),
-                ('account-b', 'huawei_health', '运动健康', 'steps', '2026-12-02', NULL, 3, 103);
-             CREATE TABLE health_measurement (
-                date TEXT, metric TEXT, time TEXT, device_type TEXT, device_id TEXT, value TEXT,
-                device_name TEXT, PRIMARY KEY (date, metric, time, device_type, device_id)
-             );
-             INSERT INTO health_measurement VALUES ('2026-12-02', 'steps', '', 'huawei_health', '', '900', '运动健康');",
-        ).unwrap();
-        drop(legacy);
-        let sync_db = Connection::open(cleanup.0.with_extension("sync.db")).unwrap();
-        sync_db.execute_batch(
-            "CREATE TABLE health_receipt (endpoint TEXT, date TEXT, metric TEXT, time TEXT,
-                 device_type TEXT, device_id TEXT, value TEXT);
-             INSERT INTO health_receipt VALUES ('pc', '2026-12-02', 'steps', '', 'huawei_health', '', '900');
-             CREATE TABLE health_day (endpoint TEXT, date TEXT, revision TEXT);
-             CREATE TABLE ble_observation (date TEXT, metric TEXT, time TEXT, device_type TEXT,
-                 device_id TEXT, value TEXT);
-             INSERT INTO ble_observation VALUES ('2026-12-02', 'blood_glucose', '09:10:00',
-                 'sinocare_sn', 'SN-TEST', '7.0');",
-        ).unwrap();
-        drop(sync_db);
-
-        let rows = health
-            .query(RecordQuery {
-                metric: Some(Metric::Steps),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|row| (row.value, row.pending))
-                .collect::<Vec<_>>(),
-            [(900.0, false), (102.0, true)]
-        );
-        assert!(health.has_synced_diary("pc").unwrap());
-        let connection = health.open().unwrap();
-        for (db, table) in [
-            ("main", "health_record"),
-            ("sync_state", "health_receipt"),
-            ("sync_state", "health_day"),
-        ] {
-            assert!(!has_table(&connection, db, table).unwrap());
-        }
-        let device_state: String = connection
-            .query_row(
-                "SELECT fingerprint FROM sync_state.ble_observation",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(device_state, fingerprint("7.0"));
     }
 
     #[test]

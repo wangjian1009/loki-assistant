@@ -11,6 +11,7 @@ class ApplicationHealthHost implements HealthHost {
   constructor(application: Application) { this.application = application }
 
   async openHealth(): Promise<Health> {
+    await this.application.prepare()
     return (await this.application.workspace.open()).health()
   }
 }

@@ -4,10 +4,8 @@
 //! 与 iroh 网络设备体系（`library/service-proxy` 的 pairing 与 `DeviceType`）无关。
 //! 按 `docs/health.org` 的约定，设备配置属于本机数据，不参与日记同步。
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, params};
-use sha2::{Digest, Sha256};
 
 #[cfg(any(target_env = "ohos", test))]
 use crate::actor::Actor;
@@ -49,14 +47,6 @@ pub fn device_transport(device_type: &str) -> Option<DeviceTransport> {
         .map(|protocol| protocol.transport())
 }
 
-/// 设备来源标识：协议稳定身份的 SHA-256 摘要，入库不保存身份明文。
-pub(super) fn device_source_id(stable_id: &str) -> String {
-    format!(
-        "ble_device:{}",
-        URL_SAFE_NO_PAD.encode(Sha256::digest(stable_id.as_bytes()))
-    )
-}
-
 /// 已登记的测量设备。
 #[derive(Clone, Debug)]
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
@@ -84,7 +74,6 @@ pub struct DeviceRegistration {
 
 /// 设备档案表。与 `health_measurement` 同库，保证设备与读数在一个事务内一致。
 pub(super) fn ensure_table(connection: &Connection) -> HealthResult<()> {
-    migrate_stable_id(connection)?;
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS health_device (
@@ -95,91 +84,6 @@ pub(super) fn ensure_table(connection: &Connection) -> HealthResult<()> {
                  bound_at_ms   INTEGER NOT NULL,
                  last_sync_ms  INTEGER NOT NULL DEFAULT 0
              );",
-        )
-        .map_err(|_| STORAGE_ERROR)?;
-    Ok(())
-}
-
-/// 旧档案以蓝牙地址为主键，重建为以协议稳定身份为主键。
-///
-/// 存量行的身份由所属协议从广播名回填；协议已不在注册表时退回原地址。
-fn migrate_stable_id(connection: &Connection) -> HealthResult<()> {
-    let has_table = connection
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_device'")
-        .map_err(|_| STORAGE_ERROR)?
-        .exists([])
-        .map_err(|_| STORAGE_ERROR)?;
-    if !has_table {
-        return Ok(());
-    }
-    let migrated = connection
-        .prepare("SELECT 1 FROM pragma_table_info('health_device') WHERE name='stable_id'")
-        .map_err(|_| STORAGE_ERROR)?
-        .exists([])
-        .map_err(|_| STORAGE_ERROR)?;
-    if migrated {
-        return Ok(());
-    }
-    let rows: Vec<(String, String, String, i64, i64)> = {
-        let mut statement = connection
-            .prepare(
-                "SELECT device_id, device_type, name, bound_at_ms, last_sync_ms
-                 FROM health_device ORDER BY bound_at_ms",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(|_| STORAGE_ERROR)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| STORAGE_ERROR)?;
-        rows
-    };
-    connection
-        .execute_batch(
-            "CREATE TABLE health_device_next (
-                 stable_id     TEXT NOT NULL PRIMARY KEY,
-                 device_id     TEXT NOT NULL,
-                 device_type   TEXT NOT NULL,
-                 name          TEXT NOT NULL,
-                 bound_at_ms   INTEGER NOT NULL,
-                 last_sync_ms  INTEGER NOT NULL DEFAULT 0
-             );",
-        )
-        .map_err(|_| STORAGE_ERROR)?;
-    for (device_id, device_type, name, bound_at_ms, last_sync_ms) in rows {
-        let stable_id = DeviceType::from_str(&device_type)
-            .and_then(lookup)
-            .map(|protocol| protocol.stable_id(&device_id, Some(&name), &[]))
-            .unwrap_or_else(|| device_id.clone());
-        // 同一身份回填出多行时保留最早绑定的一行
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO health_device_next
-                 (stable_id, device_id, device_type, name, bound_at_ms, last_sync_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    stable_id,
-                    device_id,
-                    device_type,
-                    name,
-                    bound_at_ms,
-                    last_sync_ms
-                ],
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-    }
-    connection
-        .execute_batch(
-            "DROP TABLE health_device;
-             ALTER TABLE health_device_next RENAME TO health_device;",
         )
         .map_err(|_| STORAGE_ERROR)?;
     Ok(())
@@ -509,43 +413,5 @@ mod tests {
             records[0].source.device_type.as_deref(),
             Some("sinocare_sn")
         );
-    }
-
-    #[test]
-    fn 旧地址档案迁移为协议身份() {
-        let fixture = Fixture::new();
-        let path = fixture.0.join("health-cache.db");
-        {
-            let connection = Connection::open(&path).unwrap();
-            connection
-                .execute_batch(
-                    "CREATE TABLE health_device (
-                         device_id     TEXT NOT NULL PRIMARY KEY,
-                         device_type   TEXT NOT NULL,
-                         name          TEXT NOT NULL,
-                         bound_at_ms   INTEGER NOT NULL,
-                         last_sync_ms  INTEGER NOT NULL DEFAULT 0
-                     );
-                     INSERT INTO health_device
-                     (device_id, device_type, name, bound_at_ms, last_sync_ms)
-                     VALUES ('46:E6:B4:CC:20:D5', 'sinocare_sn', 'SN-6XP5MS01565', 123, 0);",
-                )
-                .unwrap();
-        }
-        let health = Health::new(path);
-        let devices = health.devices().unwrap();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].stable_id, "SN-6XP5MS01565");
-        assert_eq!(devices[0].device_id, "46:E6:B4:CC:20:D5");
-        assert_eq!(devices[0].bound_at_ms, 123);
-
-        // 迁移后按身份合并：新地址绑定不再产生第二条档案
-        health
-            .bind_device(registration("52:11:22:33:44:55"))
-            .unwrap();
-        let devices = health.devices().unwrap();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].device_id, "52:11:22:33:44:55");
-        assert_eq!(devices[0].bound_at_ms, 123);
     }
 }
