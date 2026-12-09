@@ -448,6 +448,28 @@ deviceType: string
   name: string
 }
 
+export enum DiarySyncPhase {
+  Checking = 0,
+  Downloading = 1,
+  Uploading = 2
+}
+
+export interface DiarySyncProgress {
+  phase: DiarySyncPhase
+  completed: number
+  total: number
+  date?: string
+  time?: string
+  metric?: Metric
+  records: number
+}
+
+export interface DiarySyncSummary {
+  uploaded: number
+  added: number
+  requests: number
+}
+
 export interface DeviceTransport {
   /** GATT 服务 UUID 的 16 位短标识，大写十六进制，如 `FFB0`。 */
 serviceUuid: string
@@ -467,7 +489,8 @@ export enum Metric {
   SleepDuration = 1,
   BodyWeight = 2,
   BloodGlucose = 3,
-  UricAcid = 4
+  UricAcid = 4,
+  ActiveEnergy = 5
 }
 
 export enum TrendDirection {
@@ -567,6 +590,7 @@ export class Health {
   query(query: RecordQuery): Promise<Array<MetricRecord>>
   trends(): Promise<Array<MetricTrend>>
   pendingCount(): Promise<number>
+  syncDiary(progress: (update: DiarySyncProgress) => void): Promise<DiarySyncSummary>
   bindDevice(registration: DeviceRegistration): Promise<DeviceRecord>
   devices(): Promise<Array<DeviceRecord>>
   startDeviceSession(deviceId: string): Promise<HealthDeviceSession>

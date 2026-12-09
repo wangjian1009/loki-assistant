@@ -22,7 +22,7 @@
 
 服务只面向本机 loopback。新增 HTTP 能力须使用版本化 JSON API，并在 `docs/control-center-services.org` 更新边界；不要让 HTTP 路由直接依赖 `emacsclient` 的命令行细节。
 
-`modules/doc/` 在相同路径模板上提供 `GET /doc/{id}` 与 `POST /doc/{target}`。services 通过 Emacs gateway 转交文档 ID 或捕获目标与 Org 全文，返回标准 HTTP 结果。Emacs 文档模块决定模板、归档位置、查重与索引。
+`modules/doc/` 在相同路径模板上提供 `GET /doc/{id}` 与 `POST /doc/{target}`。services 通过 Emacs gateway 转交文档 ID 或捕获目标与 Org 全文，返回标准 HTTP 结果。Emacs 文档模块决定模板、归档位置、查重与索引。稍后阅读由 `/doc/read-later/entries` 和对应条目路由处理。
 
 `modules/password/` 提供本机只读查询与绑定设备密文同步协议。服务在加载用户配置前定位 `gpg`，并从进程环境的 `PASSWORD_STORE_DIR` 或 `$HOME/.password-store` 确定密码库。业务 HTTP 提供 `GET /password/entries` 和 `GET /password/entries/{*file}`；面向已绑定设备另提供 `GET /password/sync/files`、`GET`/`HEAD /password/sync/files/{*file}`、`PUT /password/sync/files/{*file}` 和 `GET /password/key`。文件系统负责条目枚举、路径边界检查和密文的原子更新，GnuPG 命令经可注入的 `CommandRunner` 执行。密码主控通过 `gpg --show-only-session-key` 与 `gpg-agent` 交互，按密文摘要缓存会话密钥，rPGP 解密任务并行读取同一份密文快照。单项写入按路径排队。同步接口只传输密文文件：集合响应含 `generated_at`/`recipients`/`files[{path,etag,size}]`（`etag` 为 64 位小写 sha256 hex 裸值），下载返回原始密文字节并携带带双引号的强 `ETag` 响应头，HEAD 返回相同头无 body；PUT 请求体为原始密文字节，条件经真实请求头 `If-None-Match: *`（新建）/`If-Match: "<etag>"`（覆盖）表达，必须且只能提供一个否则 400，前置不符按 RFC 9110 返回 412 `password-sync-conflict`，超 64 KiB 返回 413 `password-entry-too-large`，成功 200 仅回新 `ETag` 头、响应体为空；内部前缀（`loki-assistant/`）条目不下发且拒绝写入。私钥导出的口令经可选请求头 `X-Loki-Passphrase`（UTF-8）传入，绝不进入日志、审计、通知或错误回显。密钥导出由 `export.rs` 的密钥导出 actor 收敛：后台任务脱离请求生命周期执行（任务超时 120 秒，覆盖电脑端 pinentry 人工输入），请求最多等待 1 秒，命中内存缓存或任务在 1 秒内完成则返回、未决返回 409 `password-key-exporting`；成功结果仅以 `zeroize` 驻内存缓存 5 分钟并由 actor 定时器到期清除；同一时刻只有一个后台任务，并发请求共享其结果。密钥导出属危险操作：命中缓存或发起新后台任务的请求到达与后台任务失败经共享 `NotificationService` 发送系统通知（只含设备标识、时间与中文失败原因），任务未决返回 409 的重复请求不发通知，避免客户端自动重试刷屏；actor 在请求到达（含设备标识）、任务启动、成功/失败（原因码）、缓存写入与过期等状态转换点记 info 日志；`trigger` 后台提交，不改变 HTTP 行为与时延。HTTP 不提供明文密码写入与删除；成功写入以 `loki_services::password_updates` 追加审计记录（action、相对路径、sha256、设备）。明文、私钥 armor 与 GPG 原始错误不得进入日志、通知、状态或发现元数据。测试使用临时目录及进程替身。
 
@@ -53,8 +53,9 @@ src/
 └── modules/
     ├── health/
     │   ├── mod.rs       健康模块入口和路由挂载
-    │   ├── protocol.rs  健康响应 DTO
-    │   └── routes.rs    GET /healthz handler
+    │   ├── protocol.rs  健康检查和测量同步 DTO
+    │   ├── routes.rs    /healthz 与 /health/measurements 下的查询和同步
+    │   └── service.rs   通过 Emacs 健康模块写入测量
     ├── discover/
     │   ├── mod.rs       发现模块入口和路由挂载
     │   ├── model.rs     模块元数据和 API 描述接口
@@ -139,7 +140,7 @@ src/modules/<module>/
 | `runtime`               | 读取 loopback 启动地址、启停、关闭信号和运行代次                 | 标准库、Tokio                              |
 | `services`              | 创建并持有所有业务模块，统一注册模块路由                         | `modules/*`、`runtime`                     |
 | `http`                  | loopback listener、公共 middleware、请求体限制和 server 生命周期 | `runtime`；不拥有业务协议                  |
-| `modules/health`        | 服务健康检查和基础运行状态                                       | `runtime`、`serde`                         |
+| `modules/health`        | 服务健康检查和结构化健康测量同步                                 | `runtime`、本模块协议、注入的 Emacs gateway |
 | `modules/discover`      | 返回完整模块目录、模块列表和单模块元数据                         | `linkme` 静态模块/API 描述切片             |
 | `modules/emacs`         | `emacsclient` gateway、buffer 查询和激活、通知转换、全文捕获     | 本模块 `protocol`、`CommandRunner` trait、配置服务、注入的通知服务 |
 | `modules/notification` | 系统通知发送、通用跳转封装和回执状态                           | 本模块 `protocol`、`NotificationLauncher` trait |

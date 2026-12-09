@@ -24,9 +24,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-struct Runner {
-    daily_directory: Option<PathBuf>,
-}
+struct Runner;
 
 impl CommandRunner for Runner {
     fn run<'a>(&'a self, _: &'a str, args: &'a [String]) -> ServiceFuture<'a, CommandOutput> {
@@ -47,18 +45,6 @@ impl CommandRunner for Runner {
                 "node_type": "file", "tags": [], "date": null
             });
             let reply = match request["operation"].as_str() {
-                Some("daily_directory") => {
-                    json!({"result": {"directory": self.daily_directory.as_ref().unwrap()}})
-                }
-                Some("patch_daily_blocks") if request["date"] == "2026-11-24" => {
-                    assert_eq!(request["previous_blocks"], json!([]));
-                    assert!(request.get("update").is_none());
-                    json!({"result": {"blocks": request["blocks"]}})
-                }
-                Some("patch_daily_blocks") if request["date"] == "2026-11-26" => {
-                    json!({"error": "daily-template-unavailable"})
-                }
-                Some("patch_daily_blocks") => json!({"error": "daily-block-conflict"}),
                 Some("get") => {
                     assert_eq!(request["id"], "article");
                     let mut document = document;
@@ -157,17 +143,13 @@ async fn request(
 }
 
 fn doc_router() -> Router {
-    doc_router_at(None)
-}
-
-pub(super) fn doc_router_at(daily_directory: Option<PathBuf>) -> Router {
     let mut metadata = EmacsConfig::metadata();
     metadata.items[0].default = Some(json!("/fake/emacsclient"));
     let gateway = Arc::new(EmacsService::with_runner(
         EmacsConfig::new(Arc::new(ConfigService::new(metadata))),
         Arc::new(NotificationService::new()),
         Arc::new(StatusService::new()),
-        Arc::new(Runner { daily_directory }),
+        Arc::new(Runner),
         Duration::from_secs(2),
     ));
     DocService::new(gateway).router()
@@ -317,29 +299,20 @@ async fn read_later_routes_forward_requests_and_replies_to_emacs() {
 }
 
 #[tokio::test]
-async fn discovery_exposes_the_read_later_list_and_daily_sse_to_paired_devices() {
+async fn discovery_exposes_only_doc_routes() {
     let app = crate::http::router(Arc::new(RuntimeState::default()));
-    let (status, _, body) = request(app, "GET", "/discover/modules/doc", Body::empty()).await;
+    let (status, _, body) =
+        request(app.clone(), "GET", "/discover/modules/doc", Body::empty()).await;
     assert_eq!(status, StatusCode::OK);
     let apis = body["apis"].as_array().unwrap();
-    assert_eq!(apis.len(), 8);
+    assert_eq!(apis.len(), 6);
     let remote_apis: Vec<_> = apis.iter().filter(|api| api["access"] != "local").collect();
-    assert_eq!(remote_apis.len(), 3);
-    for (method, path, sse) in [
-        ("GET", "/doc/read-later/entries", false),
-        ("GET", "/doc/daily/blocks", true),
-        ("PATCH", "/doc/daily/{date}/blocks", true),
-    ] {
-        let api = remote_apis
-            .iter()
-            .find(|api| api["method"] == method && api["path"] == path)
-            .unwrap();
-        assert_eq!(api["access"], "paired");
-        assert_eq!(api["supports_sse"], sse);
-        if sse {
-            assert_eq!(api["sse_events"][0]["event"], "daily");
-        }
-    }
+    assert_eq!(remote_apis.len(), 1);
+    let api = remote_apis[0];
+    assert_eq!(api["method"], "GET");
+    assert_eq!(api["path"], "/doc/read-later/entries");
+    assert_eq!(api["access"], "paired");
+    assert_eq!(api["supports_sse"], false);
     for method in ["DELETE", "PATCH"] {
         assert!(apis.iter().any(|api| {
             api["path"] == "/doc/read-later/entries/{id}" && api["method"] == method
@@ -350,179 +323,25 @@ async fn discovery_exposes_the_read_later_list_and_daily_sse_to_paired_devices()
             api["path"] == "/doc/{id}" && api["method"] == method && api["access"] == "local"
         }));
     }
-}
-
-async fn daily_response(
-    router: Router,
-    method: &str,
-    path: &str,
-    body: Body,
-) -> (StatusCode, Vec<Value>) {
-    let response = router
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::ACCEPT, "text/event-stream")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let (parts, body) = response.into_parts();
-    assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(parts.headers[header::CONTENT_TYPE], "text/event-stream");
-    let bytes = to_bytes(body, usize::MAX).await.unwrap();
-    let events = std::str::from_utf8(&bytes)
-        .unwrap()
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|json| serde_json::from_str(json).unwrap())
-        .collect();
-    (parts.status, events)
-}
-
-#[tokio::test]
-async fn parallel_daily_queries_stream_ordered_independent_results() {
-    let daily = tempfile::tempdir().unwrap();
-    fs::write(
-        daily.path().join("2026-11-24.org"),
-        concat!(
-            "#+FILETAGS: :daily:\n",
-            "* TODO [#A] 体重 :health:\n",
-            ":PROPERTIES:\n:HEALTH_RECORD_TYPE: metric\n:END:\n",
-            "| 68.4 kg |\n",
-            ":HEALTH_META:\n| meta |\n:END:\n",
-            "** 笔记\n内容\n",
-        )
-        .replace('\n', "\r\n"),
-    )
-    .unwrap();
-    fs::write(daily.path().join("2026-11-23.org"), "* 出门散步\n").unwrap();
-    let router = doc_router_at(Some(daily.path().to_path_buf()));
-    let (full, filtered) = tokio::join!(
-        daily_response(router.clone(), "GET", "/doc/daily/blocks", Body::empty()),
-        daily_response(
-            router.clone(),
-            "GET",
-            "/doc/daily/blocks?from=2026-11-24&tag=daily&local_tag=health&tasks=true&property=health_record_type%3Dmetric&body=68.4",
-            Body::empty(),
-        ),
-    );
-    assert_eq!(full.0, StatusCode::OK);
-    assert_eq!(full.1[0]["date"], "2026-11-23");
-    assert_eq!(full.1[1]["date"], "2026-11-24");
-    assert_eq!(full.1[1]["blocks"].as_array().unwrap().len(), 2);
-    assert_eq!(full.1[2], json!({"type": "done"}));
-
-    assert_eq!(filtered.0, StatusCode::OK);
-    assert_eq!(
-        filtered.1,
-        vec![
-            json!({"type": "blocks", "date": "2026-11-24", "blocks": [{
-                "title": "TODO [#A] 体重",
-                "tags": ["health"],
-                "properties": {"HEALTH_RECORD_TYPE": "metric"},
-                "content": "| 68.4 kg |\n:HEALTH_META:\n| meta |\n:END:\n",
-            }]}),
-            json!({"type": "done"}),
-        ]
-    );
-    let (_, _, invalid) = request(router, "GET", "/doc/daily/blocks", Body::empty()).await;
-    assert_eq!(invalid["error"]["code"], "sse-required");
-}
-
-#[tokio::test]
-async fn oversized_block_fragments_fit_in_remote_frames_and_reassemble() {
-    let daily = tempfile::tempdir().unwrap();
-    let content = "原始正文 \" \\继续\n".repeat(300_000);
-    fs::write(
-        daily.path().join("2026-11-24.org"),
-        format!("* 日记\n{content}"),
-    )
-    .unwrap();
-    let response = doc_router_at(Some(daily.path().to_path_buf()))
-        .oneshot(
-            Request::builder()
-                .uri("/doc/daily/blocks")
-                .header(header::ACCEPT, "text/event-stream")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[header::CONTENT_TYPE],
-        "text/event-stream"
-    );
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert!(bytes.len() > 4 * 1024 * 1024);
-    let events = crate::http::sse::test_util::parse_sse_frames(&bytes);
-    let mut expected = 0;
-    let mut reassembled = String::new();
-    let mut last = false;
-    let mut done = false;
-    for (index, (event, data)) in events.iter().enumerate() {
-        assert_eq!(event, "daily");
-        // 手机端 SSE 读取按单事件 1 MiB 设限，分片后 data 不得超限。
-        assert!(serde_json::to_string(data).unwrap().len() <= crate::http::sse::EVENT_LIMIT);
-        if data["type"] == "done" {
-            assert!(last);
-            assert_eq!(index, events.len() - 1);
-            done = true;
-        } else {
-            assert!(!last);
-            assert_eq!(data["type"], "block_fragment");
-            assert_eq!(data["part"], expected);
-            expected += 1;
-            last = data["last"].as_bool().unwrap();
-            reassembled.push_str(data["content"].as_str().unwrap());
-        }
+    for (method, path) in [
+        ("GET", "/doc/daily/blocks"),
+        ("PATCH", "/doc/daily/2026-11-24/blocks"),
+        ("GET", "/daily/blocks"),
+        ("PATCH", "/daily/2026-11-24/blocks"),
+        ("GET", "/discover/modules/daily"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::ACCEPT, "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
     }
-    assert!(done && expected > 1);
-    let rebuilt: Value = serde_json::from_str(&reassembled).unwrap();
-    assert_eq!(rebuilt["content"], content);
-}
-
-#[tokio::test]
-async fn patch_reports_saved_blocks_or_terminal_failure() {
-    let router = doc_router();
-    let block = json!({"title":"日记","tags":[],"properties":{},"content":"正文\n"});
-    let update = || Body::from(json!({"blocks": [block]}).to_string());
-    let (status, saved) = daily_response(
-        router.clone(),
-        "PATCH",
-        "/doc/daily/2026-11-24/blocks",
-        update(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        saved,
-        vec![
-            json!({"type": "blocks", "date": "2026-11-24", "blocks": [block]}),
-            json!({"type": "done"}),
-        ]
-    );
-    let (status, failed) = daily_response(
-        router.clone(),
-        "PATCH",
-        "/doc/daily/2026-11-25/blocks",
-        update(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0]["type"], "failed");
-    assert_eq!(failed[0]["status"], 409);
-    assert_eq!(failed[0]["code"], "daily-block-conflict");
-
-    let (_, failed) =
-        daily_response(router, "PATCH", "/doc/daily/2026-11-26/blocks", update()).await;
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0]["type"], "failed");
-    assert_eq!(failed[0]["status"], 503);
-    assert_eq!(failed[0]["code"], "daily-template-unavailable");
 }

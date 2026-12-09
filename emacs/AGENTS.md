@@ -14,6 +14,7 @@
 - `loki-assistant-devices.el` 提供 `loki-assistant-devices`，在命令选择器中选择「设备管理」即可打开。首页仅展示已绑定设备和新增入口，点击后在当前 buffer 展开 services 返回的 PNG 与绑定信息，不生成二维码或显示令牌。仅可见且等待中的邀请查询进度；收起、关闭或卸载清理计时器并取消邀请，迟到的创建响应也须撤销。`loki-assistant-devices-tests.el` 使用临时 HTTP 服务验证列表、展开、图片、解绑、过期响应和清理，纳入 `make emacs-test`。
 - `loki-assistant-edna.el` 由包入口在 Org Edna 加载后加载，提供与 Org Tasks Core 一致的星期排程与后继兄弟创建；`loki-assistant-edna-tests.el` 验证星期推进、夏令时、已有任务链、事务回滚、重复完成创建和标题尾号递增，纳入 `make emacs-test`。Edna 动作入口遵循 `org-edna-action/loki-...!` 命名，其余定义使用模块前缀。
 - `loki-assistant-doc.el` 通过 org-roam 提供按 ID 查询与全文提交。`loki-assistant-doc-capture-full` 由 Emacs 按目标选择模板和归档路径，完成保存及索引后返回结果。目标 `article` 使用文档模块自己的模板 `p`。
+- `loki-assistant-daily.el` 和 `loki-assistant-daily-blocks.el` 提供日记目录、模板及 Org 正文读写。`loki-assistant-health.el` 拥有健康测量格式和同步入口。稍后阅读与 xBloom 的日记业务规则分别由各自模块维护。
 - 新增变量、函数和 feature 统一使用 `loki-assistant-` 前缀，文件启用 `lexical-binding`。
 - 注释、docstring 和面向用户的文本使用中文；按实际功能需要拆分文件。
 

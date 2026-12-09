@@ -143,8 +143,6 @@ impl SseEvent for SyncEvent {
 
 本机 ~POST /mail/index/result/{id}~ 接收 Emacs 报告的 ~running~ 、 ~completed~ 或 ~failed~ 。运行中的计数更新可多次提交，终态仅接收一次。 [[file:control-center-services.org::*邮件模块][Emacs 索引回执]]
 
-文档模块提供 ~GET /doc/daily/blocks~ 和 ~PATCH /doc/daily/{date}/blocks~ 。两个路由声明 ~paired~ ，只使用有限 SSE 响应。查询按可选日期边界和标题条件分批推送，省略两个日期边界时查询所有按日期命名的日记。更新由 Emacs gateway 保存，再推送结果。每个请求独立发送 ~daily~ 事件， ~type~ 区分 ~blocks~ 、 ~block_fragment~ 、 ~done~ 和 ~failed~ 。Block 由 ~title~ 、 ~tags~ 、 ~properties~ 、 ~content~ 组成。请求与业务事件省略版本字段，公共错误及远程通道沿用现有封装。 [[file:control-center-services.org::*Org 日记块接口][Org 日记块 HTTP 协议]]
-
 邮件模块从托盘和 mu4e 共用的收件箱书签获取未读邮件，发布 ~mail/unread_count~ ，并按同一顺序发布主题 ~mail/unread_subjects~ 和 Message-ID ~mail/unread_message_ids~ 。本机与已绑定设备使用 ~GET /mail/messages/{*message_id}~ 整取邮件原文，响应携带强 ~ETag~ 并支持标准 HTTP ~Range~ ，使用 ~PATCH /mail/messages/{*message_id}~ 处理邮件。 [[file:control-center-services.org::*查看与处理邮件][查看与处理邮件]]
 
 [[file:../services/src/modules/mail/routes.rs::async fn start_sync][邮件同步路由源码]]
@@ -190,6 +188,10 @@ impl SseEvent for SyncEvent {
   ]
 }
 #+end_src
+
+** 健康测量同步
+
+~GET /health/measurements/days~ 读取日期及修订号，~GET /health/measurements/days/{date}~ 读取单日健康记录，~PATCH /health/measurements/days/{date}~ 提交单日的新增或变更。记录包括血糖、尿酸、体重、每日步数和活动热量。三个接口均声明 ~access = "paired"~ 。services 将请求交给 Emacs 健康模块。健康模块使用 Daily 读写 Org 正文，在原子写入中核对可选读取基线，并返回实际新增或更新的条数。 [[file:control-center-services.org::*健康测量同步][健康测量同步协议]]
 
 ** xBloom 配方查询与同步
 

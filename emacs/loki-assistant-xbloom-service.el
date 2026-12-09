@@ -2,13 +2,13 @@
 
 (require 'loki-assistant-xbloom)
 
-(defvar org-roam-dailies-directory)
-(defvar org-roam-db-update-on-save)
 (declare-function org-roam-db-query "org-roam-db" (sql &rest args))
 (declare-function org-roam-file-p "org-roam" (&optional file))
-(declare-function org-roam-dailies--list-files "org-roam-dailies" (&rest extra-files))
+(declare-function loki-assistant-daily-directory "loki-assistant-daily" ())
+(declare-function loki-assistant-daily-files "loki-assistant-daily" ())
+(declare-function loki-assistant-daily-read-file "loki-assistant-daily" (file read))
+(declare-function loki-assistant-daily-edit-file "loki-assistant-daily" (file edit &optional fail keep-buffer))
 (declare-function loki-assistant-daily-capture "loki-assistant-daily" (key prepare fail))
-(declare-function loki-assistant-daily-check-buffer "loki-assistant-daily" (buffer fail))
 
 (defcustom loki-assistant-xbloom-daily-template-key "d"
   "用于新建 xBloom 配方的 Org-roam 日记模板键。"
@@ -138,35 +138,41 @@
        (loki-assistant-xbloom--child headline "冲煮参数")
        (loki-assistant-xbloom--child headline "分段注水")))
 
+(defun loki-assistant-xbloom-service--scan-buffer (visit file daily id)
+  "在当前缓冲区的 FILE 中向 VISIT 交付匹配 ID 的 DAILY 或库配方。"
+  (when (and (or (null id)
+                 (re-search-forward (concat "^[ \t]*:ID:[ \t]+" (regexp-quote id) "[ \t]*$") nil t))
+             (progn (goto-char (point-min))
+                    (re-search-forward "^\\*+ 冲煮参数\\(?:[ \t]\\|$\\)" nil t)))
+    (org-element-map (org-element-parse-buffer 'element) 'headline
+      (lambda (headline)
+        (when (and (or (null id) (equal id (org-element-property :ID headline)))
+                   (loki-assistant-xbloom-service--recipe-p headline daily))
+          (funcall visit headline file daily))))))
+
 (defun loki-assistant-xbloom-service--scan (visit &optional id)
   "在标记为 xbloom-lib 的 Org-roam 文件和日记中调用 VISIT 处理配方标题。
 给定 ID 时只处理匹配的标题。"
-  (let* ((daily-root (expand-file-name org-roam-dailies-directory org-roam-directory))
+  (let* ((daily-root (loki-assistant-daily-directory))
          (library-files (mapcar #'car
                                 (org-roam-db-query
                                  [:select :distinct [nodes:file] :from tags
                                   :inner-join nodes :on (= tags:node-id nodes:id)
                                   :where (and (= tags:tag $s1) (= nodes:level 0))]
                                  "xbloom-lib")))
-         (daily-files (when (file-directory-p daily-root)
-                        (org-roam-dailies--list-files))))
+         (daily-files (loki-assistant-daily-files)))
     (dolist (file (sort (delete-dups (append library-files daily-files)) #'string<))
       (when (and (not (file-remote-p file))
                  (string-suffix-p ".org" file t) (file-regular-p file)
                  (org-roam-file-p file))
-        (with-temp-buffer
-          (insert-file-contents file)
-          (when (and (or (null id)
-                         (re-search-forward (concat "^[ \t]*:ID:[ \t]+" (regexp-quote id) "[ \t]*$") nil t))
-                     (progn (goto-char (point-min))
-                            (re-search-forward "^\\*+ 冲煮参数\\(?:[ \t]\\|$\\)" nil t)))
+        (if (file-in-directory-p file daily-root)
+            (loki-assistant-daily-read-file
+             file (lambda () (loki-assistant-xbloom-service--scan-buffer visit file t id)))
+          (with-temp-buffer
+            (insert-file-contents file)
             (delay-mode-hooks (org-mode))
-            (let ((daily (file-in-directory-p file daily-root)))
-              (org-element-map (org-element-parse-buffer 'element) 'headline
-                (lambda (headline)
-                  (when (and (or (null id) (equal id (org-element-property :ID headline)))
-                             (loki-assistant-xbloom-service--recipe-p headline daily))
-                    (funcall visit headline file daily)))))))))))
+            (goto-char (point-min))
+            (loki-assistant-xbloom-service--scan-buffer visit file nil id)))))))
 
 (defun loki-assistant-xbloom-service--find (id &optional missing-ok)
   "查找 ID 对应的唯一配方及其位置。MISSING-OK 允许配方不存在。"
@@ -363,23 +369,18 @@
   "更新日记中 ID 的 RECIPE，可校验 BASE-REVISION 并记录 FINGERPRINT。"
   (loki-assistant-xbloom-service--validate recipe)
   (pcase-let* ((`(,current ,file ,position) (loki-assistant-xbloom-service--find id))
-               (enable-local-variables nil)
-               (enable-local-eval nil)
-               (org-roam-db-update-on-save nil)
-               (visiting (org-find-base-buffer-visiting file))
                (saved nil)
                (replayed nil))
     (unless (equal (alist-get 'storage current) "daily")
       (loki-assistant-xbloom-service--fail "recipe-read-only"))
-    (loki-assistant-daily-check-buffer visiting #'loki-assistant-xbloom-service--daily-failure)
     (condition-case nil
-        (with-current-buffer (or visiting (find-file-noselect file))
-          (org-with-wide-buffer
+        (loki-assistant-daily-edit-file
+         file
+         (lambda ()
            (goto-char position)
            (unless (and (org-at-heading-p) (equal id (org-entry-get nil "ID")))
              (loki-assistant-xbloom-service--daily-failure 'conflict))
-           (let ((on-disk (loki-assistant-xbloom-service--record
-                           (loki-assistant-xbloom--headline) t)))
+           (let ((on-disk (loki-assistant-xbloom-service--record (loki-assistant-xbloom--headline) t)))
              (cond
               ((and fingerprint (loki-assistant-xbloom-service--synced-p fingerprint on-disk))
                (setq saved on-disk replayed t))
@@ -387,10 +388,9 @@
                     (not (equal base-revision (loki-assistant-xbloom-service--revision on-disk))))
                (loki-assistant-xbloom-service--fail "recipe-conflict"))
               (t
-               (atomic-change-group
-                 (setq saved (loki-assistant-xbloom-service--write recipe t))
-                 (loki-assistant-xbloom-service--mark-sync fingerprint saved)
-                 (save-buffer)))))))
+               (setq saved (loki-assistant-xbloom-service--write recipe t))
+               (loki-assistant-xbloom-service--mark-sync fingerprint saved)))))
+         #'loki-assistant-xbloom-service--daily-failure t)
       (error (loki-assistant-xbloom-service--fail "recipe-save-failed")))
     `((recipe . ,saved) (indexed . ,(or replayed (loki-assistant-xbloom-service--index file))))))
 
@@ -404,14 +404,14 @@
          (pcase (loki-assistant-xbloom-service--find id t)
            ('nil (loki-assistant-xbloom-service--create change id fingerprint))
            (`(,recipe ,file ,position)
-            (with-temp-buffer
-              (insert-file-contents file)
-              (delay-mode-hooks (org-mode))
-              (goto-char position)
-              (unless (and (equal (alist-get 'storage recipe) "daily")
-                           (equal (org-entry-get nil "ID") id)
-                           (loki-assistant-xbloom-service--synced-p fingerprint recipe))
-                (loki-assistant-xbloom-service--fail "recipe-conflict"))))))
+            (unless (equal (alist-get 'storage recipe) "daily")
+              (loki-assistant-xbloom-service--fail "recipe-conflict"))
+            (loki-assistant-daily-read-file
+             file (lambda ()
+                    (goto-char position)
+                    (unless (and (equal (org-entry-get nil "ID") id)
+                                 (loki-assistant-xbloom-service--synced-p fingerprint recipe))
+                      (loki-assistant-xbloom-service--fail "recipe-conflict")))))))
         ("update"
          (loki-assistant-xbloom-service--update id (plist-get change :recipe)
                                                  (plist-get change :base_revision) fingerprint))

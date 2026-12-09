@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit'
-import { DeviceRecord, Health as NativeHealth, Metric, MetricRecord, MetricTrend } from 'liblokiworkspace.so'
+import { DeviceRecord, DiarySyncProgress, Health as NativeHealth, Metric, MetricRecord,
+  MetricTrend } from 'liblokiworkspace.so'
 import { HealthPage, HealthScreen } from '../HealthScreen'
+import { DIARY_SYNC_PANEL_HEIGHT, DiarySyncPanelState } from '../DiarySyncPanel'
 import { DeviceRunner } from '../importers/device/DeviceRunner'
 import { HuaweiSteps } from '../importers/huawei/HuaweiSteps'
 
@@ -24,16 +26,23 @@ struct Health {
   /** 已绑定测量设备，首页设备条数据源 */
   @State private devices: DeviceRecord[] = []
   @State private importing: boolean = false
+  @State private syncingDiary: boolean = false
+  @State private diaryPanel: DiarySyncPanelState = {}
+  @State private diaryPanelHeight: number = 0
   @State private notice: string = ''
   @State private historyError: string = ''
   @State private loading: boolean = true
   @State private page: HealthPage = HealthPage.Overview
   private historyRequest: number = 0
+  private diarySyncRequested: boolean = false
+  private diaryPanelTimer: number = -1
+  private diarySyncRun: number = 0
   /** 页面级同步控制器：首页设备区与设备页共用，切页不中断同步 */
   private runner: DeviceRunner = new DeviceRunner({
     openHealth: () => this.module(),
     context: () => this.context(),
-    onDeviceChange: () => { this.refresh() }
+    onDeviceChange: () => { this.refresh() },
+    onMeasurementsSaved: () => { this.syncDiary() }
   })
 
   onPageShow(): void {
@@ -42,6 +51,12 @@ struct Health {
 
   aboutToDisappear(): void {
     this.runner.dispose()
+    this.diarySyncRun++
+    clearTimeout(this.diaryPanelTimer)
+    this.diaryPanelTimer = -1
+    this.syncingDiary = false
+    this.diarySyncRequested = false
+    this.diaryPanelHeight = 0
   }
 
   onBackPress(): boolean {
@@ -111,6 +126,49 @@ struct Health {
     }
   }
 
+  private async syncDiary(): Promise<void> {
+    if (this.syncingDiary) {
+      this.diarySyncRequested = true
+      return
+    }
+    const run = ++this.diarySyncRun
+    clearTimeout(this.diaryPanelTimer)
+    this.diaryPanelTimer = -1
+    this.diarySyncRequested = false
+    this.syncingDiary = true
+    this.diaryPanel = {}
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+      this.diaryPanelHeight = DIARY_SYNC_PANEL_HEIGHT
+    })
+    let linger = 200
+    try {
+      const health = await this.module()
+      if (run !== this.diarySyncRun) { return }
+      const summary = await health.syncDiary((progress: DiarySyncProgress) => {
+        if (run === this.diarySyncRun && this.syncingDiary) {
+          this.diaryPanel = { progress }
+        }
+      })
+      if (run !== this.diarySyncRun) { return }
+      this.diaryPanel = { summary }
+    } catch (error) {
+      if (run !== this.diarySyncRun) { return }
+      this.diaryPanel = { error: (error as Error).message || '请重试' }
+      linger = 1000
+    }
+    this.syncingDiary = false
+    this.diaryPanelTimer = setTimeout(() => {
+      this.diaryPanelTimer = -1
+      this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseIn }, () => {
+        this.diaryPanelHeight = 0
+      })
+      if (this.diarySyncRequested) {
+        this.syncDiary()
+      }
+    }, linger)
+    this.refresh()
+  }
+
   build() {
     Column() {
       HealthScreen({
@@ -121,6 +179,9 @@ struct Health {
         detailMetric: this.detailMetric,
         detailRecords: this.detailRecords,
         importing: this.importing,
+        syncingDiary: this.syncingDiary,
+        diaryPanel: this.diaryPanel,
+        diaryPanelHeight: this.diaryPanelHeight,
         notice: this.notice,
         historyError: this.historyError,
         loading: this.loading,
@@ -129,6 +190,7 @@ struct Health {
         onNavigate: (page: HealthPage) => { this.page = page },
         onBack: () => { this.onBackPress() },
         onImport: () => { this.importSteps() },
+        onSyncDiary: () => { this.syncDiary() },
         onRetry: () => { this.refresh() },
         onOpenMetric: (metric: Metric) => { this.openMetric(metric) }
       })

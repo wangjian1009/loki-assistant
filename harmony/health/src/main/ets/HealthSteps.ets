@@ -1,4 +1,4 @@
-import { MetricRecord } from 'liblokiworkspace.so'
+import { MetricRecord, SourceKind } from 'liblokiworkspace.so'
 
 export interface StepDay {
   date: string
@@ -14,8 +14,13 @@ export function stepDays(records: MetricRecord[], count: number, offset: number 
   const latest = records[0]
   if (!latest) { return [] }
   const indexed = new Map<string, number>()
+  const account = records.find(record => record.source.kind === SourceKind.HuaweiHealth &&
+    record.source.deviceType !== 'huawei_health')
   for (const record of records) {
-    if (record.source.id === latest.source.id) {
+    if (record.source.id === latest.source.id ||
+      (latest.source.kind === SourceKind.HuaweiHealth && record.source.kind === SourceKind.HuaweiHealth &&
+        (record.source.deviceType === 'huawei_health' ||
+          (latest.source.deviceType === 'huawei_health' && record.source.id === account?.source.id)))) {
       indexed.set(record.date, Math.round(record.value))
     }
   }

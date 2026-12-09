@@ -58,6 +58,7 @@ export function statusLabel(status: MetricStatus): string {
 
 export function metricName(metric: Metric): string {
   if (metric === Metric.Steps) { return '步数' }
+  if (metric === Metric.ActiveEnergy) { return '活动热量' }
   if (metric === Metric.SleepDuration) { return '睡眠时长' }
   if (metric === Metric.BodyWeight) { return '体重' }
   if (metric === Metric.BloodGlucose) { return '血糖' }
@@ -66,15 +67,17 @@ export function metricName(metric: Metric): string {
 
 export function metricUnit(metric: Metric): string {
   if (metric === Metric.Steps) { return '步' }
+  if (metric === Metric.ActiveEnergy) { return 'kcal' }
   if (metric === Metric.SleepDuration) { return '分钟' }
   if (metric === Metric.BodyWeight) { return 'kg' }
   if (metric === Metric.BloodGlucose) { return 'mmol/L' }
   return 'µmol/L'
 }
 
-/** 数值文案：体重、血糖保留一位小数，其余取整；平均值等派生数值同样使用 */
+/** 体重保留两位小数，血糖保留一位，其余取整 */
 export function metricValueText(metric: Metric, value: number): string {
-  if (metric === Metric.BodyWeight || metric === Metric.BloodGlucose) { return value.toFixed(1) }
+  if (metric === Metric.BodyWeight) { return value.toFixed(2) }
+  if (metric === Metric.BloodGlucose) { return value.toFixed(1) }
   return Math.round(value).toLocaleString()
 }
 
@@ -82,9 +85,11 @@ export function metricValue(record: MetricRecord): string {
   return metricValueText(record.metric, record.value)
 }
 
-/** 平台来源只显示日期，设备与手动来源到分钟；测量时刻缺失时用接收时间兜底 */
+/** 当天汇总按日期展示，单次测量显示到分钟 */
 export function recordTime(record: MetricRecord): string {
-  if (record.source.kind === SourceKind.HuaweiHealth) { return dayLabel(record.date) }
+  if (record.source.kind === SourceKind.HuaweiHealth && record.measuredAtMs === undefined) {
+    return dayLabel(record.date)
+  }
   const date = new Date(record.measuredAtMs ?? record.receivedAtMs)
   return (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
     date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
@@ -92,6 +97,7 @@ export function recordTime(record: MetricRecord): string {
 
 /** 来源显示名；context 供设备类型显示名查询 string 资源，由调用方注入 */
 export function sourceName(context: common.Context | undefined, record: MetricRecord): string {
+  if (record.source.deviceType === 'huawei_health') { return '运动健康' }
   if (record.source.kind === SourceKind.HuaweiHealth) { return '华为运动健康' }
   if (record.source.kind === SourceKind.Manual) { return '手动记录' }
   return deviceTypeNameText(context, record.source.deviceType) ?? '测量设备'

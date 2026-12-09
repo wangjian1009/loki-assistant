@@ -4,6 +4,7 @@
 
 - `assistant/` 是 Loki Assistant 手机助手的 DevEco Studio 工程根目录，包含应用配置、`entry/` 模块、构建脚本和签名材料。应用通过 Stage 模式 ArkTS 提供手机端入口，通过 iroh 与电脑完成扫码绑定和状态查询。业务 HTTP 服务在电脑本机提供。
 - `health/`、`coffee/`、`password/`、`agent-viewer/`、`dy/` 分别维护个人健康、咖啡管理、密码管理、AI 远程对话和 Dy。各应用的入口页位于各自 HAR 的 `src/main/ets/pages/`，由 entry 声明的 `UIAbility` 通过命名路由加载，并接入共用的 Workspace。各 HAR 随手机助手的 entry HAP 构建。
+- Health 的血糖和尿酸使用 Daily 健康测量行作为持久化和备份模型。蓝牙采集结果转换成同一模型后在手机合并。设备进度、连接状态和同步状态存放于设备相关的本机表，排除在健康记录备份之外。修改状态和双向同步规则见 `docs/health.org` 的「手机端健康测量与双向同步设计」。
 - `password/` 持电脑 pass 库的密文镜像与 HUKS 指纹门禁包裹的私钥材料；明文只经条目解密返回值进入界面，不落盘、不过网。同步协议与密钥流程见 `docs/password.org`。
 - `app-ui/` 维护手机助手与业务应用共用的标题栏、弹出菜单和设备连接状态样式。
 - `org-renderer/` 是 Org 与 Markdown 的复用渲染组件。调用方注入 `library/org-parser/` 的原生解析入口，两种格式共用排版样式。

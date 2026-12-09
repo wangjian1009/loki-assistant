@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::actor::Actor;
 
 use super::protocol::{DeviceTransport, Reading, Session, SessionAction, detect, lookup};
-use super::{Health, HealthResult, RecordEntry, RecordKey, STORAGE_ERROR, SourceKind};
+use super::{Health, HealthResult, STORAGE_ERROR};
 
 /// 测量设备类型，取值即协议标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,39 +244,29 @@ impl DeviceSession {
             return Ok(0);
         }
         let received_at_ms = now_ms();
-        // 按协议稳定身份计算，蓝牙地址轮换不改变读数归属
-        let source_id = device_source_id(&self.device.stable_id);
-        let entries: Vec<RecordEntry> = self
+        let measurements = self
             .readings
             .iter()
             .map(|reading| {
-                // 设备未提供测量时刻时，按首次接收时间归档
-                let measured_at_ms = reading.measured_at_ms.unwrap_or(received_at_ms);
-                let measured_at = Local
-                    .timestamp_millis_opt(measured_at_ms)
+                let time = Local
+                    .timestamp_millis_opt(reading.measured_at_ms.unwrap_or(received_at_ms))
                     .single()
-                    .unwrap_or_else(Local::now);
-                RecordEntry {
-                    key: RecordKey {
-                        source_id: source_id.clone(),
-                        // 同一次测量的多个指标按 stream_key 分流，避免相互覆盖
-                        stream_key: reading.metric.as_str().to_owned(),
-                        source_record_key: reading.measurement_id.clone(),
+                    .ok_or("测量时间无效")?;
+                Ok((
+                    time.format("%F").to_string(),
+                    super::diary::Measurement {
+                        metric: reading.metric.as_str().to_owned(),
+                        time: time.format("%T").to_string(),
+                        value: reading.original_value.clone(),
+                        device_type: self.device.device_type.clone(),
+                        device_id: self.device.stable_id.clone(),
+                        device_name: Some(self.device.name.clone()),
+                        base: None,
                     },
-                    source_kind: SourceKind::BleDevice,
-                    source_name: self.device.name.clone(),
-                    metric: reading.metric,
-                    record_date: measured_at.date_naive(),
-                    measured_at_ms: Some(measured_at_ms),
-                    received_at_ms,
-                    value_scaled: reading.value_scaled,
-                    original_value: reading.original_value.clone(),
-                    original_unit: reading.original_unit.clone(),
-                    measurement_key: Some(format!("{}:{}", source_id, reading.measurement_id)),
-                }
+                ))
             })
-            .collect();
-        let changed = self.health.write_records(&entries)?;
+            .collect::<HealthResult<Vec<_>>>()?;
+        let changed = self.health.merge_device_measurements(&measurements)?;
         self.health.mark_device_synced(&self.device.stable_id)?;
         Ok(changed)
     }
@@ -431,6 +421,7 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::{RecordEntry, RecordKey, SourceKind};
 
     struct Fixture(std::path::PathBuf);
     impl Fixture {

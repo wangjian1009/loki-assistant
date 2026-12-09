@@ -358,6 +358,9 @@ HTTP 成功仅表示处理器已响应，系统通知展示状态需用 notifica
 
 (autoload 'loki-assistant-doc-get "loki-assistant-doc")
 (autoload 'loki-assistant-doc-capture-full "loki-assistant-doc")
+(autoload 'loki-assistant-health-write "loki-assistant-health")
+(autoload 'loki-assistant-health-read "loki-assistant-health")
+(autoload 'loki-assistant-health-import-huawei "loki-assistant-health" nil t)
 
 (provide 'loki-assistant)
 ;;; loki-assistant.el ends here

@@ -137,7 +137,6 @@ impl Services {
         llm_archive: Option<PathBuf>,
         brew_log: Option<PathBuf>,
     ) -> Self {
-        let health = health::Module::new();
         let discover = discover::Module::new();
         let notification = Arc::new(notification);
         let status = Arc::new(StatusService::new());
@@ -166,6 +165,7 @@ impl Services {
             Arc::clone(&notification),
             Arc::clone(&status),
         );
+        let health = health::Module::new(emacs.service());
         let doc = doc::DocService::new(emacs.service());
         let dy = dy::DyService::new(Arc::clone(&base_config));
         let xbloom = xbloom::XbloomService::new(emacs.service(), brew_log);

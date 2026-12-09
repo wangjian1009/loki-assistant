@@ -10,8 +10,10 @@
 (require 'tabulated-list)
 
 (declare-function loki-assistant-daily-capture "loki-assistant-daily" (key prepare fail))
+(declare-function loki-assistant-daily-directory "loki-assistant-daily" ())
+(declare-function loki-assistant-daily-check-buffer "loki-assistant-daily" (buffer fail))
+(declare-function loki-assistant-daily-edit-file "loki-assistant-daily" (file edit &optional fail keep-buffer))
 (declare-function org-roam-db-clear-file "org-roam-db" (&optional file))
-(defvar org-roam-dailies-capture-templates)
 (defvar org-roam-db-location)
 
 (defcustom loki-assistant-read-later-daily-template-key "d"
@@ -87,9 +89,9 @@
 
 (defun loki-assistant-read-later--daily-root ()
   "返回日记目录的绝对路径。"
-  (unless (ignore-errors (require 'org-roam-dailies nil t))
+  (unless (ignore-errors (require 'loki-assistant-daily nil t))
     (loki-assistant-doc--fail "doc-unavailable"))
-  (expand-file-name org-roam-dailies-directory org-roam-directory))
+  (loki-assistant-daily-directory))
 
 (defun loki-assistant-read-later--require-roam ()
   "加载日记能力并补齐当前知识库的待更新索引。"
@@ -232,10 +234,8 @@
 
 (defun loki-assistant-read-later--check-buffer (buffer)
   "确认 BUFFER 没有尚未保存的编辑或未加载的磁盘修改。"
-  (when (and buffer
-             (or (buffer-modified-p buffer)
-                 (not (verify-visited-file-modtime buffer))))
-    (loki-assistant-doc--fail "read-later-daily-conflict")))
+  (loki-assistant-daily-check-buffer buffer
+    (lambda (_) (loki-assistant-doc--fail "read-later-daily-conflict"))))
 
 (defun loki-assistant-read-later--new-created ()
   "生成尚未用于稍后阅读记录的 UTC 创建时间。"
@@ -339,17 +339,12 @@
   (let ((file (loki-assistant-read-later--entry-file id))
         result)
     (condition-case nil
-        (let ((enable-local-variables nil)
-              (enable-local-eval nil)
-              (org-roam-db-update-on-save nil)
-              (visiting (org-find-base-buffer-visiting file)))
-          (loki-assistant-read-later--check-buffer visiting)
-          (with-current-buffer (or visiting (find-file-noselect file))
-            (org-with-wide-buffer
-             (loki-assistant-read-later--goto-entry id)
-             (atomic-change-group
-               (setq result (funcall update))
-               (when (buffer-modified-p) (save-buffer))))))
+        (setq result
+              (loki-assistant-daily-edit-file
+               file (lambda ()
+                      (loki-assistant-read-later--goto-entry id)
+                      (funcall update))
+               (lambda (_) (loki-assistant-doc--fail "read-later-daily-conflict")) t))
       (error (loki-assistant-doc--fail "read-later-save-failed")))
     (loki-assistant-read-later--index file)
     result))

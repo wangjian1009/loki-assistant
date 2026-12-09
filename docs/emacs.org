@@ -128,6 +128,24 @@ Loki Assistant 的界面在状态栏显示操作快捷键。按 ~C-c C-q~ 退出
 
 要更换用于定位日记文件的模板，可在 Customize 中设置 ~loki-assistant-read-later-daily-template-key~ ，默认使用 ~org-roam-dailies-capture-templates~ 中的 ~d~ 模板。每条新捕获包含网页链接标题、 ~稍后阅读~ 标签和 UTC ~CREATED~ ，省去标题的 Org ~ID~ 。删除接口移除整个 Org 子树并更新 org-roam 索引。 [[file:control-center-services.org::*稍后阅读][稍后阅读 HTTP 协议]]
 
+* Emacs 日记模块
+
+~loki-assistant-daily-read-block~ 按日期、直属标签和可选标题读取完整 Org 正文，包含子标题。找不到时返回 ~nil~ ，多处匹配时报错。~loki-assistant-daily-update-block~ 使用同一定位规则，将当前原文交给更新函数，再保存返回的整块正文。创建新块时须提供标题，缺少日期文件时使用 Org-roam 日记模板。各业务模块负责解析、生成和合并正文。
+
+* 健康日记写入
+
+Emacs 业务代码调用 ~loki-assistant-health-write~ 按日期写入血糖和尿酸，调用 ~loki-assistant-health-read~ 读取当天的设备测量。日期使用 ~YYYY-MM-DD~ ，测量列表中的每项使用 plist。写入函数保存后返回实际变更的行数。
+
+#+BEGIN_SRC emacs-lisp
+(loki-assistant-health-write
+ "2026-12-04"
+ '((:metric "blood_glucose" :time "09:41:39" :value "7.0"
+    :device-type "sinocare_sn" :device-id "SN-EXAMPLE"
+    :device-name "三诺血糖尿酸仪")))
+#+END_SRC
+
+~:metric~ 取 ~blood_glucose~ 或 ~uric_acid~ 。~:time~ 使用设备采集时的本地时刻，精确到秒。~:value~ 为十进制字符串，分别以 mmol/L 和 µmol/L 写入。~:device-type~ 和 ~:device-id~ 使用设备列表提供的类型键和原始序列号。~:device-name~ 可省略，省略时以序列号作为链接文字。 [[file:health.org::*每日健康记录][健康记录格式]]
+
 * 服务配置管理
 
 加载包后执行 ~M-x loki-assistant-config~ ，或从仓库根目录执行 ~make emacs-config~ 。菜单栏“设置”调用 services 的 ~POST /emacs/apps/open?app=config~ ，由服务打开该界面并聚焦图形 frame；目标 Emacs 需要已将本包加入 ~load-path~ 。首次连接尚未运行的 server 时，启动行为沿用 [[file:control-center-services.org::*配置和连接][Emacs gateway 的连接约定]]。

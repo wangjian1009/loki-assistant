@@ -1,4 +1,4 @@
-;;; loki-assistant-daily.el --- 通过 Org-roam 模板保存日记条目 -*- lexical-binding: t; -*-
+;;; loki-assistant-daily.el --- 本地读取和保存 Org-roam 日记 -*- lexical-binding: t; -*-
 
 (require 'cl-lib)
 (require 'org-capture)
@@ -6,6 +6,31 @@
 
 (defvar org-roam-db-update-on-save)
 (declare-function org-roam-dailies--capture "org-roam-dailies" (time &optional goto keys))
+(declare-function org-roam-dailies--list-files "org-roam-dailies" (&rest extra-files))
+(autoload 'loki-assistant-daily-read-block "loki-assistant-daily-blocks")
+(autoload 'loki-assistant-daily-read-blocks "loki-assistant-daily-blocks")
+(autoload 'loki-assistant-daily-update-block "loki-assistant-daily-blocks")
+(define-error 'loki-assistant-daily-conflict "日记有冲突的修改" 'user-error)
+
+(defun loki-assistant-daily-directory ()
+  "返回本机日记目录。"
+  (let ((root (expand-file-name org-roam-dailies-directory org-roam-directory)))
+    (when (file-remote-p root)
+      (user-error "日记目录须位于本机"))
+    root))
+
+(defun loki-assistant-daily-files ()
+  "返回当前 Org-roam 知识库的日记文件。"
+  (when (file-directory-p (loki-assistant-daily-directory))
+    (org-roam-dailies--list-files)))
+
+(defun loki-assistant-daily-read-file (file read)
+  "读取按其他方式定位的已保存日记 FILE，在临时 Org 缓冲区调用 READ。"
+  (with-temp-buffer
+    (insert-file-contents file)
+    (delay-mode-hooks (org-mode))
+    (goto-char (point-min))
+    (funcall read)))
 
 (defun loki-assistant-daily-check-buffer (buffer fail)
   "确认 BUFFER 已保存且与磁盘一致，冲突时调用 FAIL。"
@@ -14,6 +39,35 @@
                  (not (verify-visited-file-modtime buffer))))
     (funcall fail 'conflict)))
 
+(defun loki-assistant-daily-edit-file (file edit &optional fail keep-buffer)
+  "在已定位的日记 FILE 中执行 EDIT，原子保存后返回其结果。
+遇到未保存或并发修改时调用 FAIL，参数为 conflict。
+KEEP-BUFFER 非空时保留新打开的日记缓冲区。"
+  (let* ((visiting (org-find-base-buffer-visiting file))
+         (enable-local-variables nil)
+         (enable-local-eval nil)
+         (org-roam-db-update-on-save nil)
+         (conflict (lambda (&rest _)
+                     (when fail (funcall fail 'conflict))
+                     (signal 'loki-assistant-daily-conflict nil)))
+         (buffer (or visiting (find-file-noselect file))))
+    (unwind-protect
+        (with-current-buffer buffer
+          (loki-assistant-daily-check-buffer buffer conflict)
+          (org-with-wide-buffer
+           (save-excursion
+             (cl-letf (((symbol-function 'ask-user-about-lock) conflict)
+                       ((symbol-function 'ask-user-about-supersession-threat) conflict))
+               (atomic-change-group
+                 (prog1 (funcall edit)
+                   (when (buffer-modified-p)
+                     (unless (verify-visited-file-modtime buffer) (funcall conflict))
+                     (save-buffer))))))))
+      (unless (or visiting keep-buffer)
+        (with-current-buffer buffer
+          (set-buffer-modified-p nil))
+        (kill-buffer buffer)))))
+
 (defun loki-assistant-daily-capture (key prepare fail &optional time expected-name)
   "使用模板 KEY 将条目写入 TIME 对应的日记，默认使用当天。
 在占位标题上调用 PREPARE 填充内容，失败时通过 FAIL 报告原因。
@@ -21,7 +75,7 @@ EXPECTED-NAME 非空时，目标须为此名称且尚未创建。返回已保存
   (let* ((template (assoc key org-roam-dailies-capture-templates))
          (target (plist-get (nthcdr 4 template) :target))
          (root (file-name-as-directory
-                (file-truename (expand-file-name org-roam-dailies-directory org-roam-directory))))
+                (file-truename (loki-assistant-daily-directory))))
          (get-buffer (symbol-function 'org-capture-target-buffer))
          (org-capture-entry nil)
          (org-capture-plist nil)

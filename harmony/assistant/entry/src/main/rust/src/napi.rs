@@ -16,7 +16,7 @@ use loki_service_proxy::{
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env, Error, Result, Status,
-    bindgen_prelude::{FnArgs, Function, Object, Uint8Array, spawn},
+    bindgen_prelude::{FnArgs, Function, Object, PromiseRaw, Uint8Array, spawn},
     threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
 };
 use serde::Serialize;
@@ -29,10 +29,11 @@ use crate::{
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
         BleAdvertisement as RustBleAdvertisement, DeviceRecord, DeviceRegistration,
-        DeviceScan as RustDeviceScan, DeviceTransport, Health as RustHealth, HealthStepTotal,
-        Metric, MetricRecord, MetricTrend, Reading as RustReading, RecordQuery as RustRecordQuery,
-        SessionAction as RustSessionAction, detect_device_type as rust_detect_device_type,
-        device::DeviceSessionHandle, device_transport as rust_device_transport,
+        DeviceScan as RustDeviceScan, DeviceTransport, DiarySyncProgress, DiarySyncSummary,
+        Health as RustHealth, HealthStepTotal, Metric, MetricRecord, MetricTrend,
+        Reading as RustReading, RecordQuery as RustRecordQuery, SessionAction as RustSessionAction,
+        detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
+        device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
     network::{
@@ -385,6 +386,31 @@ impl Health {
     pub async fn pending_count(&self) -> Result<u32> {
         let inner = self.inner.clone();
         blocking(move || inner.pending_count()).await
+    }
+
+    #[napi(
+        ts_args_type = "progress: (update: DiarySyncProgress) => void",
+        ts_return_type = "Promise<DiarySyncSummary>"
+    )]
+    pub fn sync_diary<'env>(
+        &self,
+        env: &'env Env,
+        progress: Function<'_, DiarySyncProgress, ()>,
+    ) -> Result<PromiseRaw<'env, DiarySyncSummary>> {
+        let progress = progress
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let inner = self.inner.clone();
+        env.spawn_future(async move {
+            inner
+                .sync_diary(move |update| {
+                    progress.call(update, NonBlocking);
+                })
+                .await
+                .map_err(Error::from_reason)
+        })
     }
 
     #[napi]

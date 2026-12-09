@@ -109,7 +109,7 @@ emacs-load: emacs-deps
 	    (setq load-path (cons directory (delete directory load-path)))) \
 	  (let ((directory \"$(PROJECT_ROOT)/ledger\")) \
 	    (setq load-path (cons directory (delete directory load-path)))) \
-	  (dolist (feature '(loki-ledger-tests loki-ledger-classify loki-ledger-investment loki-ledger-pricedb loki-ledger-cash-flow loki-ledger-xueqiu loki-ledger-bill loki-ledger-mode loki-ledger ob-hledger-tests ob-hledger loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
+	  (dolist (feature '(loki-ledger-tests loki-ledger-classify loki-ledger-investment loki-ledger-pricedb loki-ledger-cash-flow loki-ledger-xueqiu loki-ledger-bill loki-ledger-mode loki-ledger ob-hledger-tests ob-hledger loki-assistant-llm-usage-tests loki-assistant-llm-usage loki-assistant-slack-chat-tests loki-assistant-devices-tests loki-assistant-devices loki-assistant-xbloom-service-tests loki-assistant-xbloom-service loki-assistant-xbloom loki-assistant-health-tests loki-assistant-health loki-assistant-daily-blocks loki-assistant-daily loki-assistant-doc-tests loki-assistant-read-later loki-assistant-doc loki-assistant-capture-tests loki-assistant-capture loki-assistant-edna-tests loki-assistant-edna loki-assistant-monitor-tests loki-assistant-config-tests loki-assistant-monitor loki-assistant-command-menu loki-assistant)) \
 	    (when (featurep feature) (unload-feature feature t))) \
 	  (require 'loki-assistant) \
 	  (require 'ob-hledger) \
@@ -148,6 +148,7 @@ emacs-test: org-daily-build emacs-load
 	      (progn \
 	        (loki-assistant-monitor-mode -1) \
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-doc-tests.el\" nil t) \
+	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-health-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-xbloom-service-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-config-tests.el\" nil t) \
@@ -157,7 +158,7 @@ emacs-test: org-daily-build emacs-load
 	        (load \"$(PROJECT_ROOT)/emacs/loki-assistant-slack-chat-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/ledger/ob-hledger-tests.el\" nil t) \
 	        (load \"$(PROJECT_ROOT)/ledger/loki-ledger-tests.el\" nil t) \
-	        (let ((stats (ert-run-tests-batch '(or \"^ob-hledger-test-\" \"^loki-ledger-test-\" \"^loki-assistant-llm-usage-test-\" \"^loki-assistant-test-\" \"^loki-assistant-config-test-\" \"^loki-assistant-devices-test-\" \"^loki-assistant-monitor-test-\" \"^loki-assistant-doc-test-\" \"^loki-assistant-xbloom-service-test-\" \"^loki-assistant-slack-chat-test-\"))) \
+	        (let ((stats (ert-run-tests-batch '(or \"^ob-hledger-test-\" \"^loki-ledger-test-\" \"^loki-assistant-llm-usage-test-\" \"^loki-assistant-test-\" \"^loki-assistant-config-test-\" \"^loki-assistant-devices-test-\" \"^loki-assistant-monitor-test-\" \"^loki-assistant-doc-test-\" \"^loki-assistant-health-test-\" \"^loki-assistant-xbloom-service-test-\" \"^loki-assistant-slack-chat-test-\"))) \
 	              (edna-stats \
 	               (when (require 'org-edna nil t) \
 	                 (load \"$(PROJECT_ROOT)/emacs/loki-assistant-edna-tests.el\" nil t) \

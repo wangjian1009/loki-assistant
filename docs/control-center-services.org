@@ -31,7 +31,7 @@
 | ~modules/password~               | 枚举本地密码库条目并解密 OpenPGP 文件，向绑定设备同步密文与导出私钥 | 已实现，本机只读、绑定设备密文同步 |
 | [[file:slack.org][modules/slack]]                    | 工作区注册、实时消息接收、提及和私信通知、消息查询和发送    | 已实现首期与网页会话接入         |
 | ~modules/notification~           | 通用系统通知、应用内跳转封装和提交回执                      | 已实现                           |
-| ~modules/health~                 | 服务健康检查                                                | 已实现                           |
+| ~modules/health~                 | 服务健康检查与设备测量同步                                  | 已实现                           |
 | ~platform/macos~                 | 托盘登录启动的 LaunchAgent 管理                             | 已实现基础能力                   |
 | ~apps/center~                    | 菜单栏显示 services 状态                                    | 已实现最小入口                   |
 | ~emacs/loki-assistant-config.el~ | Customize 风格的服务配置管理                                | 已实现                           |
@@ -89,6 +89,9 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | 方法 | 路径 | 返回内容 |
 |------+------|----------|
 | GET | ~/healthz~ | services 健康状态 |
+| GET | ~/health/measurements/days~ | 列出有健康测量或活动汇总的日期及修订号 |
+| GET | ~/health/measurements/days/{date}~ | 读取单日测量和修订号 |
+| PATCH | ~/health/measurements/days/{date}~ | 更新单日测量并返回写入条数 |
 | POST | ~/network/pairings~ | 创建绑定邀请并返回二维码 PNG 的 Base64 与数据 |
 | GET | ~/network/pairings/{id}~ | 查询绑定进度，不返回令牌 |
 | DELETE | ~/network/pairings/{id}~ | 取消尚未完成的绑定邀请 |
@@ -110,8 +113,6 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | GET | ~/doc/read-later/entries~ | 查询未读网页链接 |
 | PATCH | ~/doc/read-later/entries/{id}~ | 请求体 ~{"read":true}~ 按稍后阅读标识标记已读 |
 | DELETE | ~/doc/read-later/entries/{id}~ | 删除整个稍后阅读条目 |
-| GET | ~/doc/daily/blocks~ | 按日期与标题条件通过 SSE 查询 Org 日记块 |
-| PATCH | ~/doc/daily/{date}/blocks~ | 合并指定日期的 Org 日记块并通过 SSE 返回结果 |
 | GET | ~/xbloom/recipes~ | 本机和已绑定设备可查询 Org 配方库和日记中的配方 |
 | GET | ~/dy/search~ | 按关键词分页搜索视频 |
 | GET | ~/dy/media/{id}/thumb~ | 按视频 ID 获取封面原始字节 |
@@ -427,7 +428,6 @@ SSE 请求通过 ~Accept: text/event-stream~ 请求头声明，本机与远程�
 | 文档链接 | ~GET /doc/{id}/links~ | ~outgoing~ 和 ~incoming~ 各返回去重后的可访问文档 ID，~references~ 提供 ~ROAM_REFS~ 中的 HTTP(S) 来源 URL | 后续 |
 | 网页文章 | ~POST /doc/article~ | 直接保存网页全文，返回文档摘要 | 已实现 |
 | 稍后阅读 | ~/doc/read-later/entries~ | 捕获网页链接、查询未读记录、标记已读及删除记录 | 已实现 |
-| Org 日记块 | ~/doc/daily/blocks~ 、 ~/doc/daily/{date}/blocks~ | 按条件查询 Org 标题块，按日期合并更新，通过 SSE 返回结果 | 已实现 |
 
 HTTP 方法决定路径段的含义。services 对 ~GET /doc/{id}~ 和 ~POST /doc/{target}~ 在同一路由模板上注册不同方法的处理器。~GET /doc/article~ 查询 ID 为 ~article~ 的文档，~POST /doc/article~ 将目标 ~article~ 交给 Emacs。新增提交目标由 Emacs 注册。
 
@@ -604,107 +604,36 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 | 503 | ~read-later-template-unavailable~ | 日记模板缺失或目标超出日记目录 |
 | 503 | ~doc-unavailable~ | 目标 Emacs 缺少文档模块、org-roam 或 Dailies |
 
-** Org 日记块接口
+* 健康测量同步
 
-接口归属 services 的 ~doc~ 模块。路由声明 ~access = "paired"~ ，本机和经绑定认证的设备均可使用。本机与绑定设备均通过 ~Accept: text/event-stream~ 请求头声明。响应携带 ~Cache-Control: no-store~ 。请求与业务事件省略版本字段，公共错误响应和绑定通道封装沿用既有协议。
+本机和已绑定设备通过 ~/health/measurements/days~ 按日期读写日记中的血糖、尿酸、体重、每日步数和活动热量。~GET /health/measurements/days~ 返回 ~{"days": [...]}~ ，每项包含日期 ~date~ 及 64 位小写 SHA-256 十六进制修订号 ~revision~ 。清单列出当前有健康记录的日期，供手机与本地修订号比较。
 
-services 经 Emacs gateway 获取 Org-roam 日记目录，读取磁盘上已保存的 Org 文件，更新交由 Emacs 完成。日期取文件名。存在多个同日文件时返回冲突，新建文件使用 Org-roam 日记模板。
+~GET /health/measurements/days/{date}~ 返回该日的 ~date~ 、 ~revision~ 和完整 ~measurements~ 数组。该日没有健康记录时返回 HTTP 200、空数组及 UTF-8 文本 ~[]~ 的 SHA-256 修订号。
 
-*** 事件流
+~PATCH /health/measurements/days/{date}~ 的请求体包含非空 ~measurements~ 数组。三个接口的响应均携带 ~Cache-Control: no-store~ 。
 
-每个请求独立返回一条 HTTP 200 SSE 响应流，事件名为 ~daily~ ， ~data~ 是 UTF-8 JSON，按 ~type~ 区分数据和完成状态。
+| 字段 | 格式 |
+|------+------|
+| 路径中的 ~date~ | 测量或活动汇总所属的本地日期，格式为 ~YYYY-MM-DD~ |
+| ~measurements[].metric~ | ~blood_glucose~ 、 ~uric_acid~ 、 ~body_weight~ 、 ~steps~ 或 ~active_energy~ |
+| ~measurements[].time~ | 单次测量填本地时刻 ~HH:MM:SS~ ，每日步数和活动热量填空字符串 |
+| ~measurements[].value~ | 十进制字符串，血糖单位为 mmol/L，尿酸单位为 µmol/L，体重单位为 kg，步数单位为步，活动热量单位为 kcal |
+| ~measurements[].device_type~ | 来源类型键，例如 ~sinocare_sn~ 或 ~huawei_health~ |
+| ~measurements[].device_id~ | 原始设备编号，例如设备序列号或华为导出的 ~deviceCode~ 。来源为 ~huawei_health~ 且汇总数据没有设备编号时填空字符串 |
+| ~measurements[].device_name~ | 可选链接文字，省略时使用原始设备编号或来源类型 |
+| ~measurements[].base~ | 可选写入前提。~{"value": "7.0"}~ 要求原值为指定读数，~{"value": null}~ 要求该测量尚未存在 |
 
-| ~type~ | 其他字段 | 含义 |
-|--------+----------+------|
-| ~blocks~ | ~date~ 、 ~blocks~ | 同一天的一个或多个 Block，按查询或更新顺序推送 |
-| ~block_fragment~ | ~date~ 、 ~part~ 、 ~last~ 、 ~content~ | 单块超过事件帧容量时，按顺序发送完整 Block JSON 的 UTF-8 字符串片段。~part~ 从 0 开始，~last~ 表示最后一片 |
-| ~done~ | 无 | 查询完成或写入已确认 |
-| ~failed~ | ~status~ 、 ~code~ 、 ~message~ | 流建立后发生的错误。~status~ 是对应的 HTTP 状态码 |
+手机按目标电脑记录上次确认的读数，比较后提交新增或变化的记录。Emacs 健康模块按日期、指标、采集时间和来源链接匹配单次测量，按日期、指标和来源链接匹配每日汇总，并通过 Daily 更新健康测量表。当前读数与目标读数相同时按成功处理，适用于回执丢失后的重试。提交 ~base~ 时在同一次原子更新中核对前提，发生冲突则拒绝整批保存。省略 ~base~ 时沿用直接写入语义。保存后返回 HTTP 200 和 ~{"changed": N}~ ，其中 ~changed~ 为实际新增或更新条数。手机在收到成功回执后确认该批次。
 
-日期使用 ~YYYY-MM-DD~ 。同一块的分片连续发送，拼接 ~content~ 后按 JSON 解析得到 Block。每条编码事件最多 1 MiB，响应流可以包含多条事件。空结果直接产生 ~done~ 。请求在 ~done~ 或 ~failed~ 后关闭。客户端以收到 ~done~ 为成功依据。流建立前的错误使用标准 HTTP 错误。 [[file:service-client.org::*SSE 远程请求][SSE 远程请求]]
+| HTTP 状态 | 错误码 | 原因 |
+|-----------+--------+------|
+| 400 | ~invalid-request~ | 请求格式或测量数据无效 |
+| 409 | ~health-daily-conflict~ | 日记存在未保存的修改、并发修改或记录冲突 |
+| 502 | ~health-save-failed~ | Emacs 无法读写健康日记 |
+| 503 | ~health-unavailable~ 、 ~emacs-unavailable~ | 目标 Emacs 缺少健康日记模块或 server 不可用 |
+| 504 | ~emacs-timeout~ | Emacs 未在时限内完成操作 |
 
-*** Block
-
-| 字段 | 类型 | 含义 |
-|------+------+------|
-| ~title~ | string | Org 标题文本，包含任务状态与优先级，标题级别与末尾标签独立处理 |
-| ~tags~ | array<string> | 标题的直属标签，空列表为 ~[]~ |
-| ~properties~ | object<string, string> | 标题直属 Org 属性，属性键按 ASCII 转为大写。无属性为 ~{}~ ，空值保留为 ~""~ |
-| ~content~ | string | 标题后的直属 Org 正文，到下一条任意层级的标题之前。直属 ~PROPERTIES~ 抽屉映射到 ~properties~ ，正文保留其他抽屉、表格和列表等源码，换行统一为 LF |
-
-块的正文可以是空字符串。更新以 ~properties~ 写回直属 ~PROPERTIES~ 抽屉。~content~ 解析出其他标题或直属 ~PROPERTIES~ 抽屉时返回参数错误。
-
-*** 查询
-
-~GET /doc/daily/blocks~ 通过 HTTP 查询参数提供以下筛选，语义与 ~org-daily~ 一致。日期按日记文件名匹配，范围包含首尾两日。 [[file:org-daily.org][org-daily 查询规则]]
-
-| 参数 | 类型 | 匹配规则 |
-|------+------+----------|
-| ~from~ 、 ~to~ | 可选日期 | ~YYYY-MM-DD~ ，省略某端时该端无界。两端均给出时， ~from~ 须早于或等于 ~to~ 。两端均省略时，按其他筛选条件查询所有按日期命名的日记文件 |
-| ~tag~ | 可重复字符串 | 精确匹配直属标签，以及从父标题、文件和本地 ~SETUPFILE~ 继承的标签，区分大小写 |
-| ~local_tag~ | 可重复字符串 | 只匹配当前标题的直属标签，区分大小写 |
-| ~property~ | 可重复字符串 | ~KEY~ 检查直属属性存在， ~KEY=VALUE~ 精确匹配属性值， ~KEY=~ 匹配空值。键按 ASCII 忽略大小写，值区分大小写 |
-| ~where~ | 字符串 | 标签和属性表达式，支持 ~tag:TAG~ 、 ~prop:KEY~ 、 ~prop:KEY=VALUE~ 、 ~NOT~ 、 ~AND~ 、 ~OR~ 和括号 |
-| ~title~ | 字符串 | 匹配标题源文本，去掉任务状态、优先级和末尾标签后匹配 |
-| ~body~ | 字符串 | 匹配直属正文的分析文本，省略抽屉、计划行、注释及 Org 指令 |
-| ~fixed_strings~ | 布尔值 | ~true~ 时按字面匹配 ~title~ 和 ~body~ ，默认 ~false~ 并使用 Rust 正则表达式 |
-| ~ignore_case~ | 布尔值 | ~true~ 时忽略 ~title~ 和 ~body~ 的大小写，默认 ~false~ |
-| ~tasks~ | 布尔值 | ~true~ 时只匹配带任务状态的标题，包括已完成项，默认 ~false~ |
-| ~state~ | 可重复字符串 | 匹配任一个任务状态，区分大小写，状态名沿用日记和本地 ~SETUPFILE~ |
-
-各类条件同时生效。重复的 ~tag~ 、 ~local_tag~ 和 ~property~ 须全部匹配。布尔值在查询串中使用 ~true~ 或 ~false~ 。参数值按 UTF-8 URL 编码，重复项分别传递同名参数。例如 ~property=HEALTH_RECORD_TYPE%3Dmetric~ 匹配健康指标属性。日记目录和输出形态由服务端配置及接口定义决定。
-
-服务端按日期升序读取，每个文件内按标题出现顺序推送匹配块。子标题作为独立块按同样条件匹配。无查询条件时读取全部按日期命名的日记。有匹配块的日期才产生数据事件。每次查询独立处理，可以并行发起多个查询。
-
-~GET /doc/daily/blocks?local_tag=health~ 读取所有日期的健康块，供健康应用首次同步和手动全量同步。~GET /doc/daily/blocks?from=2026-12-01&to=2026-12-01&local_tag=health~ 读取指定日期的健康块。 [[file:health.org::*每日 Org 文件][日记健康块格式]]
-
-#+begin_src text
-event: daily
-data: {"type":"blocks","date":"2026-12-01","blocks":[{"title":"健康指标","tags":["health"],"properties":{"HEALTH_SCHEMA":"1","HEALTH_RECORD_TYPE":"metric"},"content":"| 体重 | 09:38 | 68.4 kg | 蓝牙体重秤 |\n"}]}
-
-event: daily
-data: {"type":"done"}
-#+end_src
-
-*** 更新
-
-~PATCH /doc/daily/{date}/blocks~ 接收非空 ~blocks~ 数组。可选的 ~previous_blocks~ 使用同样的 Block 结构，提供调用方查询时读到的原块，每个原块对应一个请求目标。两个数组各自最多包含同一目标一次。保存成功后按请求顺序推送保存后的目标块，再发出 ~done~ 。中断后可读取目标日核对是否已经提交。
-
-- 普通块按日期和精确标题定位，多处同名返回冲突。新块追加为一级标题。更新已有块时保留级别和子标题。当前块与提交内容一致时直接返回成功，与 ~previous_blocks~ 中对应原块一致时更新标签、直属属性和直属正文，其余情况返回冲突。
-- 健康块从 ~properties.HEALTH_RECORD_TYPE~ 识别，同一日期和类型定位一个块。块缺失时创建一级标题并写入 ~health~ 标签。按 ~HEALTH_META~ 抽屉中的来源三元组归并提交的行，使用其中的删除标记撤回。已有相同内容的行和已撤回的记录可直接重试。更正或撤回已有记录时，对照 ~previous_blocks~ 中同键行的原值。保留其他表格行、手写内容及既有块的标题和标签。文件中的版本与行键由服务端维护。 [[file:health.org::*同步所需的字段][健康元数据定义]]
-- 同一日期的操作串行处理。验证全部块后保存一次。与已有文件内容冲突的 Emacs 未保存修改或外部磁盘更新返回冲突。Org 正文按文本保存。
-
-#+begin_src json
-{
-  "blocks": [{
-    "title": "出门散步",
-    "tags": ["日记"],
-    "properties": {"MOOD": ""},
-    "content": "晚饭后去公园走了两圈。\n"
-  }],
-  "previous_blocks": [{
-    "title": "出门散步",
-    "tags": ["日记"],
-    "properties": {},
-    "content": "晚饭后去公园走了一圈。\n"
-  }]
-}
-#+end_src
-
-*** 错误
-
-| HTTP | 错误码 | 条件 |
-|------+--------+------|
-| 400 | ~invalid-request~ | 日期、查询参数、表达式、正则或更新结构无效 |
-| 406 | ~sse-required~ | 请求未选择 SSE 响应 |
-| 409 | ~daily-block-conflict~ | 同日文件不唯一、目标块不唯一、更新原值不匹配或日记仍有并发修改 |
-| 502 | ~document-read-failed~ | 无法读取日记 |
-| 502 | ~daily-save-failed~ | 无法写入日记 |
-| 503 | ~doc-unavailable~ | Emacs 或日记功能不可用 |
-| 503 | ~daily-template-unavailable~ | 新建日期所需的日记模板不可用 |
-| 504 | ~emacs-timeout~ | Emacs 日记操作超时 |
-
-绑定与 gateway 错误沿用现有协议。
+[[file:health.org::*本机保存与日记同步][健康日记同步]]
 
 * xBloom 模块
 

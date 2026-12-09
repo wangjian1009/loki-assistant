@@ -1,287 +1,160 @@
-;;; loki-assistant-daily-blocks.el --- 读写日记标题块 -*- lexical-binding: t; -*-
+;;; loki-assistant-daily-blocks.el --- 日记块的内部写入机制 -*- lexical-binding: t; -*-
 
-(require 'cl-lib)
 (require 'org)
 (require 'org-element)
+(require 'subr-x)
 (require 'loki-assistant-daily)
-(require 'loki-assistant-doc)
 
-(defvar org-roam-directory)
-(defvar org-roam-dailies-directory)
 (defvar org-roam-dailies-capture-templates)
-(defvar org-roam-db-update-on-save)
 (declare-function org-roam-db-update-file "org-roam-db" (&optional file-path))
-(autoload 'loki-assistant-daily--merge-health "loki-assistant-daily-health")
-
-(defun loki-assistant-daily--root ()
-  "返回 Org-roam 日记的本地目录。"
-  (let ((root (expand-file-name org-roam-dailies-directory org-roam-directory)))
-    (when (file-remote-p root)
-      (loki-assistant-doc--fail "doc-unavailable"))
-    root))
-
-(defun loki-assistant-daily-directory ()
-  "向文档服务返回 Org-roam 日记目录。"
-  (catch 'loki-assistant-doc-error
-    (list (list 'result (cons 'directory (loki-assistant-daily--root))))))
 
 (defun loki-assistant-daily--file (root date)
-  "读取 ROOT 中唯一对应 DATE 的日记路径。"
+  "返回 ROOT 内 DATE 对应的唯一日记文件。"
   (when (file-directory-p root)
     (let ((files (directory-files-recursively
                   root (rx string-start (literal date) ".org" string-end))))
       (when (cdr files)
-        (loki-assistant-doc--fail "daily-block-conflict"))
+        (user-error "同一日期存在多份日记"))
       (when-let* ((file (car files)))
         (unless (and (file-regular-p file)
                      (equal (file-truename file)
                             (expand-file-name (file-relative-name file root)
                                               (file-truename root))))
-          (loki-assistant-doc--fail "daily-block-conflict"))
+          (user-error "日记路径无效"))
         file))))
 
-(defun loki-assistant-daily--properties (pairs)
-  "将直属属性 PAIRS 转成键顺序稳定的 JSON 对象。"
-  (let ((properties (make-hash-table :test 'equal)))
-    (dolist (pair (sort pairs (lambda (a b) (string< (car a) (car b)))))
-      (puthash (car pair) (cdr pair) properties))
-    properties))
+(defun loki-assistant-daily--block (tag title)
+  "返回有直属 TAG 且匹配可选 TITLE 的唯一标题。"
+  (let* ((headings
+          (org-element-map (org-element-parse-buffer) 'headline
+            (lambda (headline)
+              (when (and (or (null title) (equal title (org-element-property :raw-value headline)))
+                         (member tag (org-element-property :tags headline)))
+                headline)))))
+    (when (cdr headings)
+      (signal 'loki-assistant-daily-conflict '("同一天有多个匹配的日记块")))
+    (car headings)))
 
-(defun loki-assistant-daily--equal (a b)
-  "比较日记块 A 和 B 的内容。"
-  (equal (json-serialize a) (json-serialize b)))
+(defun loki-assistant-daily--body-start (heading)
+  "返回 HEADING 的标题行之后的位置。"
+  (save-excursion
+    (goto-char (org-element-property :begin heading))
+    (line-beginning-position 2)))
 
-(defun loki-assistant-daily--headings ()
-  "返回各标题的起点、块、正文起点和正文终点。"
-  (org-element-map (org-element-parse-buffer) 'headline
-    (lambda (headline)
-      (let* ((begin (org-element-property :begin headline))
-             (section (car (org-element-contents headline)))
-             (body (save-excursion (goto-char begin) (line-beginning-position 2)))
-             (end (if (eq (org-element-type section) 'section)
-                      (org-element-property :end section) body))
-             (drawer (and (eq (org-element-type section) 'section)
-                          (org-element-map section 'property-drawer #'identity nil t)))
-             (text (if drawer
-                       (concat (buffer-substring-no-properties
-                                body (org-element-property :begin drawer))
-                               (buffer-substring-no-properties
-                                (org-element-property :end drawer) end))
-                     (buffer-substring-no-properties body end)))
-             (pairs (when drawer
-                      (org-element-map drawer 'node-property
-                        (lambda (property)
-                          (cons (upcase (org-element-property :key property))
-                                (org-element-property :value property)))))))
-        (list begin
-              (list :title (save-excursion
-                             (goto-char begin)
-                             (looking-at org-heading-regexp)
-                             (string-trim-right
-                              (replace-regexp-in-string
-                               "[ \t]+:[[:alnum:]_@#%:]+:\\'" ""
-                               (string-trim (match-string-no-properties 2)))))
-                    :tags (vconcat (org-element-property :tags headline))
-                    :properties (loki-assistant-daily--properties pairs)
-                    :content text)
-              body end)))))
-
-(defun loki-assistant-daily--insert-body (block)
-  "在当前位置插入 BLOCK 的直属属性与正文。"
-  (let ((properties (plist-get block :properties)))
-    (unless (zerop (hash-table-count properties))
-      (insert ":PROPERTIES:\n")
-      (maphash (lambda (key value) (insert ":" key ": " value "\n")) properties)
-      (insert ":END:\n")))
-  (insert (plist-get block :content)))
-
-(defun loki-assistant-daily--insert (block)
-  "在当前位置插入一级标题 BLOCK。"
-  (insert "* " (plist-get block :title))
-  (when (> (length (plist-get block :tags)) 0)
-    (insert " :" (mapconcat #'identity (plist-get block :tags) ":") ":"))
-  (insert "\n")
-  (loki-assistant-daily--insert-body block))
-
-(defun loki-assistant-daily--input (block)
-  "校验并规范化提交的 BLOCK。"
-  (let ((title (plist-get block :title))
-        (tags (plist-get block :tags))
-        (properties (plist-get block :properties))
-        (content (plist-get block :content))
-        pairs)
-    (unless (and (stringp title) (not (string-blank-p title))
-                 (equal title (string-trim title))
-                 (not (string-match-p "[[:cntrl:]]\\|\\(?:^\\|[ \t]\\):[[:alnum:]_@#%:]+:\\'" title))
-                 (vectorp tags)
-                 (seq-every-p (lambda (tag)
-                                (and (stringp tag)
-                                     (string-match-p (rx string-start (+ (any alnum "_@#%")) string-end) tag)))
-                              tags)
-                 (or (null properties) (proper-list-p properties))
-                 (stringp content) (not (string-match-p "[\000\r]" content)))
-      (loki-assistant-doc--fail "invalid-request"))
-    (while properties
-      (let* ((name (pop properties))
-             (key (and (keywordp name) (upcase (substring (symbol-name name) 1))))
-             (value (pop properties)))
-        (unless (and key (string-match-p (rx string-start (+ (any "A-Z0-9_@#%.-")) string-end) key)
-                     (not (assoc key pairs))
-                     (stringp value) (not (string-match-p "[[:cntrl:]]" value)))
-          (loki-assistant-doc--fail "invalid-request"))
-        (push (cons key (string-trim value)) pairs)))
-    (let ((block (list :title title :tags tags
-                       :properties (loki-assistant-daily--properties pairs)
-                       :content (if (or (string-empty-p content) (string-suffix-p "\n" content))
-                                    content (concat content "\n")))))
-      (with-temp-buffer
-        (delay-mode-hooks (org-mode))
-        (loki-assistant-daily--insert block)
-        (let* ((headings (loki-assistant-daily--headings))
-               (parsed (cadar headings)))
-          (unless (and (= (length headings) 1)
-                       (equal title (plist-get parsed :title))
-                       (loki-assistant-daily--equal block parsed))
-            (loki-assistant-doc--fail "invalid-request"))))
-      block)))
-
-(defun loki-assistant-daily--target (block)
-  "从 BLOCK 得到健康类型或普通标题。"
-  (if-let* ((type (gethash "HEALTH_RECORD_TYPE" (plist-get block :properties))))
-      (progn
-        (unless (member type '("metric" "medication" "exercise"))
-          (loki-assistant-doc--fail "invalid-request"))
-        (cons 'health type))
-    (cons 'title (plist-get block :title))))
-
-(defun loki-assistant-daily--matches (target block)
-  "检查现有 BLOCK 是否对应 TARGET。"
-  (let ((type (gethash "HEALTH_RECORD_TYPE" (plist-get block :properties))))
-    (pcase (car target)
-      ('health (equal (cdr target) type))
-      ('title (and (not type) (equal (cdr target) (plist-get block :title)))))))
-
-(defun loki-assistant-daily--inputs (blocks)
-  "返回 BLOCKS 中每个待更新目标及规范化后的块。"
-  (unless (vectorp blocks)
-    (loki-assistant-doc--fail "invalid-request"))
-  (let (entries)
-    (seq-doseq (input blocks)
-      (let* ((block (loki-assistant-daily--input input))
-             (target (loki-assistant-daily--target block)))
-        (when (assoc target entries)
-          (loki-assistant-doc--fail "invalid-request"))
-        (push (cons target block) entries)))
-    (nreverse entries)))
-
-(defun loki-assistant-daily--apply (updates previous)
-  "核对并应用 UPDATES 和 PREVIOUS，按提交顺序返回保存后的块。"
-  (let ((headings (loki-assistant-daily--headings)) edits results)
-    (dolist (entry updates)
-      (let* ((target (car entry))
-             (block (cdr entry))
-             (matches (seq-filter (lambda (heading)
-                                    (loki-assistant-daily--matches target (cadr heading)))
-                                  headings))
-             (heading (car matches))
-             (current (cadr heading))
-             (original (cdr (assoc target previous)))
-             (merged
-              (cond
-               ((cdr matches) (loki-assistant-doc--fail "daily-block-conflict"))
-               ((eq (car target) 'health)
-                (loki-assistant-daily--merge-health current original block))
-               ((or (loki-assistant-daily--equal current block)
-                    (loki-assistant-daily--equal current original)) block)
-               (t (loki-assistant-doc--fail "daily-block-conflict")))))
-        (unless (loki-assistant-daily--equal current merged)
-          (push (cons heading merged) edits))
-        (push merged results)))
-    ;; 从文件末尾向前替换，避免较早的修改移动尚待更新的标题。
-    (dolist (edit (sort (seq-filter #'car edits)
-                        (lambda (a b) (> (caar a) (caar b)))))
-      (cl-destructuring-bind (begin current body end) (car edit)
-        (let ((block (cdr edit)))
-          (delete-region body end)
-          (goto-char body)
-          (loki-assistant-daily--insert-body block)
-          (unless (equal (plist-get current :tags) (plist-get block :tags))
-            (goto-char begin)
-            (org-set-tags (append (plist-get block :tags) nil))))))
-    (dolist (edit (nreverse edits))
-      (unless (car edit)
+(defun loki-assistant-daily--replace-block (tag title update)
+  "用 UPDATE 的结果更新 TITLE 和直属 TAG 对应的完整正文。"
+  (let* ((heading (loki-assistant-daily--block tag title))
+         (start (when heading (loki-assistant-daily--body-start heading)))
+         (end (when heading (org-element-property :end heading)))
+         (body (when heading (buffer-substring-no-properties start end)))
+         replacement)
+    (unless (or heading title)
+      (user-error "找不到要更新的日记块"))
+    (setq replacement (funcall update body))
+    (unless (stringp replacement)
+      (user-error "日记块更新须返回 Org 正文"))
+    (unless (or (equal replacement body)
+                (and (null heading) (string-empty-p replacement)))
+      (unless (or (string-empty-p replacement) (string-suffix-p "\n" replacement))
+        (setq replacement (concat replacement "\n")))
+      (let ((level (if heading (org-element-property :level heading) 1)))
+        (with-temp-buffer
+          (insert replacement)
+          (delay-mode-hooks (org-mode))
+          (when (org-element-map (org-element-parse-buffer) 'headline
+                  (lambda (child) (<= (org-element-property :level child) level)) nil t)
+            (user-error "日记块正文包含块外标题"))))
+      (if heading
+          (progn
+            (delete-region start end)
+            (goto-char start))
         (goto-char (point-max))
         (unless (bolp) (insert "\n"))
-        (loki-assistant-daily--insert (cdr edit))))
-    (vconcat (nreverse results))))
+        (let ((start (point)))
+          (insert "* " title "\n")
+          (goto-char start)
+          (org-set-tags (list tag)))
+        (forward-line 1))
+      (insert replacement))
+    replacement))
 
-(defun loki-assistant-daily--patch-existing (file updates previous)
-  "在 FILE 内校验并保存 UPDATES，返回更新结果。"
-  (let* ((visiting (org-find-base-buffer-visiting file))
-         (enable-local-variables nil)
-         (enable-local-eval nil)
-         (org-roam-db-update-on-save nil)
-         (conflict (lambda (&rest _) (loki-assistant-doc--fail "daily-block-conflict")))
-         (buffer (or visiting (find-file-noselect file))))
-    (unwind-protect
-        (with-current-buffer buffer
-          (loki-assistant-daily-check-buffer buffer conflict)
-          (org-with-wide-buffer
-           (cl-letf (((symbol-function 'ask-user-about-lock) conflict)
-                     ((symbol-function 'ask-user-about-supersession-threat) conflict))
-             (atomic-change-group
-               (let ((result (loki-assistant-daily--apply updates previous)))
-                 (when (buffer-modified-p)
-                   (unless (verify-visited-file-modtime buffer) (funcall conflict))
-                   (save-buffer))
-                 result)))))
-      (unless visiting
-        (with-current-buffer buffer
-          (set-buffer-modified-p nil))
-        (kill-buffer buffer)))))
+(defun loki-assistant-daily--validate-date (date)
+  "确认 DATE 为有效的自然日。"
+  (unless (and (stringp date)
+               (string-match-p (rx string-start (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)
+                                   string-end)
+                               date)
+               (equal date (ignore-errors
+                             (format-time-string "%F" (date-to-time (concat date "T00:00:00Z")) t))))
+    (user-error "日记日期须为有效的 YYYY-MM-DD")))
 
-(defun loki-assistant-daily--patch-new (date updates previous)
-  "用日记模板创建 DATE 的文件并写入 UPDATES。"
-  (when previous (loki-assistant-doc--fail "daily-block-conflict"))
-  (let* ((time (org-read-date nil t (concat date " 12:00")))
-         (key (caar org-roam-dailies-capture-templates))
+(defun loki-assistant-daily-read-block (date tag &optional title)
+  "按 DATE、直属 TAG 和可选 TITLE 读取已保存的完整 Org 正文。
+正文包含子标题。找不到日记或块时返回 nil。多处匹配时报告错误。"
+  (loki-assistant-daily--validate-date date)
+  (when-let* ((file (loki-assistant-daily--file (loki-assistant-daily-directory) date)))
+    (loki-assistant-daily-read-file
+     file (lambda () (loki-assistant-daily--read-body tag title)))))
+
+(defun loki-assistant-daily--read-body (tag title)
+  "读取当前日记中匹配 TAG 与 TITLE 的完整正文。"
+  (when-let* ((heading (loki-assistant-daily--block tag title)))
+    (buffer-substring-no-properties (loki-assistant-daily--body-start heading)
+                                     (org-element-property :end heading))))
+
+(defun loki-assistant-daily-read-blocks (tag title visit)
+  "向 VISIT 逐个提供匹配 TAG 和 TITLE 的日记日期与完整正文。"
+  (let ((dates (make-hash-table :test #'equal))
+        (root (loki-assistant-daily-directory)))
+    (dolist (file (loki-assistant-daily-files))
+      (when (and (not (file-remote-p file)) (file-in-directory-p file root)
+                 (string-match-p (rx string-start (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)
+                                     ".org" string-end)
+                                 (file-name-nondirectory file)))
+        (let ((date (file-name-base file)))
+          (when (gethash date dates)
+            (signal 'loki-assistant-daily-conflict '("同一日期存在多份日记")))
+          (puthash date t dates)
+          (when-let* ((body (loki-assistant-daily-read-file
+                             file (lambda () (loki-assistant-daily--read-body tag title)))))
+            (funcall visit date body)))))))
+
+(defun loki-assistant-daily-update-block (date tag title update)
+  "在 DATE 上原子更新 TITLE 和直属 TAG 对应的完整 Org 正文。
+调用 UPDATE 时传入原文或 nil，其返回值为替换后的完整正文。
+TITLE 为 nil 时仅按标签定位已有块。创建时须指定标题。
+缺少日记时使用模板。保存后返回正文。"
+  (unless (and (or (null title)
+                   (and (stringp title) (not (string-blank-p title))
+                        (equal title (string-trim title))
+                        (not (string-match-p
+                              (rx (or cntrl (seq blank ":" (+ (any alnum "_@#%:")) ":" string-end)))
+                              title))))
+               (stringp tag)
+               (string-match-p (rx string-start (+ (any alnum "_@#%")) string-end) tag))
+    (user-error "日记块标题或标签无效"))
+  (loki-assistant-daily--validate-date date)
+  (let* ((file (loki-assistant-daily--file (loki-assistant-daily-directory) date))
+         (apply-edit (lambda () (loki-assistant-daily--replace-block tag title update)))
          result)
-    (cons
-     (loki-assistant-daily-capture
-      key
-      (lambda ()
-        (org-with-wide-buffer
-         (delete-region (line-beginning-position) (line-beginning-position 2))
-         (setq result (loki-assistant-daily--apply updates nil))))
-      (lambda (reason)
-        (loki-assistant-doc--fail
-         (pcase reason
-           ('template "daily-template-unavailable")
-           ('conflict "daily-block-conflict")
-           (_ "daily-save-failed"))))
-      time (concat date ".org"))
-     result)))
-
-(defun loki-assistant-daily-patch (request)
-  "处理日记块更新 REQUEST，保存成功后返回相应的块。"
-  (catch 'loki-assistant-doc-error
-    (condition-case nil
-        (let* ((date (plist-get request :date))
-               (updates (loki-assistant-daily--inputs (plist-get request :blocks)))
-               (previous (when (plist-get request :previous_blocks)
-                           (loki-assistant-daily--inputs (plist-get request :previous_blocks)))))
-          (unless (and (stringp date) (loki-assistant-doc--date date) updates
-                       (seq-every-p (lambda (entry) (assoc (car entry) updates)) previous))
-            (loki-assistant-doc--fail "invalid-request"))
-          (let* ((root (loki-assistant-daily--root))
-                 (existing (loki-assistant-daily--file root date))
-                 (saved (if existing
-                            (cons existing
-                                  (loki-assistant-daily--patch-existing existing updates previous))
-                          (loki-assistant-daily--patch-new date updates previous))))
-            (ignore-errors (org-roam-db-update-file (car saved)))
-            (list (list 'result (cons 'blocks (cdr saved))))))
-      (error (loki-assistant-doc--fail "daily-save-failed")))))
+    (if file
+        (setq result (loki-assistant-daily-edit-file file apply-edit))
+      (unless title (user-error "找不到要更新的日记块"))
+      (setq file
+            (loki-assistant-daily-capture
+             (caar org-roam-dailies-capture-templates)
+             (lambda ()
+               (org-with-wide-buffer
+                (delete-region (line-beginning-position) (line-beginning-position 2))
+                (setq result (funcall apply-edit))))
+             (lambda (reason)
+               (pcase reason
+                 ('template (user-error "日记模板不可用"))
+                 ('conflict (signal 'loki-assistant-daily-conflict nil))
+                 (_ (user-error "保存日记失败"))))
+             (org-read-date nil t (concat date " 12:00")) (concat date ".org"))))
+    (ignore-errors (org-roam-db-update-file file))
+    result))
 
 (provide 'loki-assistant-daily-blocks)
 ;;; loki-assistant-daily-blocks.el ends here

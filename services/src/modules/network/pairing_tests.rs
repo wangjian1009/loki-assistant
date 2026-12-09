@@ -461,17 +461,6 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             Duration::from_secs(30),
         ),
     ));
-    let daily_directory = tempfile::tempdir().unwrap();
-    fs::write(
-        daily_directory.path().join("2026-11-23.org"),
-        "* 体重 :health:\n68.4 kg\n",
-    )
-    .unwrap();
-    fs::write(
-        daily_directory.path().join("2026-11-24.org"),
-        "* 散步 :exercise:\n42 分钟\n* 晚餐\n喝汤\n",
-    )
-    .unwrap();
     let password_store = tempfile::tempdir().unwrap();
     fs::create_dir_all(password_store.path().join("example.com")).unwrap();
     fs::write(
@@ -511,9 +500,6 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         .merge(fixture.status.router())
         .merge(crate::modules::mail::relay_test_sync_router())
         .merge(crate::modules::password::Module::with_service(password_service).router())
-        .merge(crate::modules::doc::relay_test_daily_router(
-            daily_directory.path().to_path_buf(),
-        ))
         .merge(emacs.router());
     let weak = Arc::downgrade(&service);
     service.set_remote_dispatcher(Arc::new(super::remote::HttpDispatcher::new(move || {
@@ -973,7 +959,6 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         );
     }
     check_remote_metadata_and_permissions(network.clone(), &fixture, &remote_config_service).await;
-    check_bound_daily_queries(network.clone()).await;
     check_bound_password(&endpoint, &remote, &binding_token, password_store.path()).await;
     check_service_proxy(
         network.clone(),
@@ -1368,59 +1353,6 @@ async fn check_service_proxy(
     .unwrap();
     listener.abort();
     assert_eq!(sync.messages, ["同步测试邮件。"]);
-}
-
-async fn check_bound_daily_queries(network: Arc<loki_mobile_network::network::Network>) {
-    use loki_mobile_network::{
-        daily::{Block, Daily, Query},
-        service_proxy::ServiceProxy,
-    };
-    use tokio::sync::{mpsc, oneshot};
-
-    let proxy = ServiceProxy::new(network, tokio::runtime::Handle::current());
-    let endpoint = proxy.snapshot().endpoint_id.unwrap();
-    let daily = Daily::new(proxy);
-    let start = |query| {
-        let (blocks, received) = mpsc::unbounded_channel::<(String, Block)>();
-        let (end, completed) = oneshot::channel();
-        let handle = daily
-            .query(
-                &endpoint,
-                query,
-                move |date, block| blocks.send((date.to_owned(), block)).unwrap(),
-                move |result| end.send(result).unwrap(),
-            )
-            .unwrap();
-        (handle, received, completed)
-    };
-    let (_all, mut all, all_done) = start(Query::default());
-    let (_one, mut one, one_done) = start(Query {
-        from: Some("2026-11-24".into()),
-        to: Some("2026-11-24".into()),
-        local_tag: vec!["exercise".into()],
-        ..Query::default()
-    });
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let (all_finished, one_finished) = tokio::join!(all_done, one_done);
-        all_finished.unwrap().unwrap();
-        one_finished.unwrap().unwrap();
-
-        let first = all.try_recv().unwrap();
-        assert_eq!(first.0, "2026-11-23");
-        assert_eq!(first.1.title, "体重");
-        let second = all.try_recv().unwrap();
-        assert_eq!(second.0, "2026-11-24");
-        assert_eq!(second.1.title, "散步");
-        let third = all.try_recv().unwrap();
-        assert_eq!(third.0, "2026-11-24");
-        assert_eq!(third.1.title, "晚餐");
-        assert!(all.try_recv().is_err());
-        assert_eq!(one.try_recv().unwrap(), second);
-        assert!(one.try_recv().is_err());
-    })
-    .await
-    .unwrap();
 }
 
 /// emacsclient gateway 替身：只应答 Agent Shell 附件上传，按 handler 契约回引用。
@@ -1836,21 +1768,10 @@ async fn check_remote_metadata_and_permissions(
     );
     let doc = get("/discover/modules/doc").await.unwrap().data;
     let apis = doc["apis"].as_array().unwrap();
-    assert_eq!(apis.len(), 3);
-    for (method, path, sse) in [
-        ("GET", "/doc/read-later/entries", false),
-        ("GET", "/doc/daily/blocks", true),
-        ("PATCH", "/doc/daily/{date}/blocks", true),
-    ] {
-        let api = apis
-            .iter()
-            .find(|api| api["method"] == method && api["path"] == path)
-            .unwrap();
-        assert_eq!(api["supports_sse"], sse);
-    }
-    let error = get("/doc/daily/blocks").await.unwrap_err();
-    assert!(matches!(error, ResponsError::Services(error)
-        if error.status == 406 && error.code == "sse-required"));
+    assert_eq!(apis.len(), 1);
+    assert_eq!(apis[0]["method"], "GET");
+    assert_eq!(apis[0]["path"], "/doc/read-later/entries");
+    assert_eq!(apis[0]["supports_sse"], false);
     // password 开放 paired 同步/导出后进入远端目录，只读查询仍不下发。
     let password = get("/discover/modules/password").await.unwrap().data;
     let password_apis = password["apis"].as_array().unwrap();

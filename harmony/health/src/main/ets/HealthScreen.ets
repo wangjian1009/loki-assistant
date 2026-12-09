@@ -1,6 +1,7 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
 import { DeviceRecord, Metric, MetricRecord, MetricTrend, TrendDirection } from 'liblokiworkspace.so'
 import { DeviceSection } from './DeviceSection'
+import { DiarySyncPanel, DiarySyncPanelState } from './DiarySyncPanel'
 import { HealthButton } from './HealthButton'
 import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BAR, HEALTH_BORDER, HEALTH_DANGER,
@@ -38,6 +39,9 @@ export struct HealthScreen {
   /** 选中指标的全量记录，详情默认插件数据源 */
   @Prop detailRecords: MetricRecord[] = []
   @Prop importing: boolean = false
+  @Prop syncingDiary: boolean = false
+  @Prop diaryPanel: DiarySyncPanelState = {}
+  @Prop diaryPanelHeight: number = 0
   @Prop notice: string = ''
   @Prop historyError: string = ''
   @Prop loading: boolean = false
@@ -47,6 +51,7 @@ export struct HealthScreen {
   onNavigate: (page: HealthPage) => void = () => {}
   onBack: () => void = () => {}
   onImport: () => void = () => {}
+  onSyncDiary: () => void = () => {}
   onRetry: () => void = () => {}
   /** 打开指标详情默认插件，由 pages/Health.ets 切页并取全量记录 */
   onOpenMetric: (metric: Metric) => void = () => {}
@@ -62,6 +67,7 @@ export struct HealthScreen {
 
   private metricIcon(metric: Metric): Resource {
     if (metric === Metric.Steps) { return $r('sys.symbol.steps') }
+    if (metric === Metric.ActiveEnergy) { return $r('sys.symbol.flame') }
     if (metric === Metric.SleepDuration) { return $r('sys.symbol.moon') }
     if (metric === Metric.BodyWeight) { return $r('sys.symbol.body_fat_scale') }
     if (metric === Metric.BloodGlucose) { return $r('sys.symbol.blood_glucose') }
@@ -71,6 +77,7 @@ export struct HealthScreen {
   /** 指标图标底色，对齐 Apple 健康各类别图标的着色：实心色块配白色符号 */
   private metricColor(metric: Metric): string {
     if (metric === Metric.Steps) { return '#007AFF' }         // systemBlue
+    if (metric === Metric.ActiveEnergy) { return HEALTH_PINK }
     if (metric === Metric.SleepDuration) { return '#5856D6' } // systemIndigo
     if (metric === Metric.BodyWeight) { return '#FF9500' }    // systemOrange
     if (metric === Metric.BloodGlucose) { return HEALTH_PINK }
@@ -114,7 +121,7 @@ export struct HealthScreen {
 
   /** 有详情入口的指标：步数走独立设计的步数页，Instant 粒度指标走默认插件；睡眠暂不接入 */
   private hasDetail(metric: Metric): boolean {
-    return metric === Metric.Steps || metric === Metric.BodyWeight ||
+    return metric === Metric.Steps || metric === Metric.ActiveEnergy || metric === Metric.BodyWeight ||
       metric === Metric.BloodGlucose || metric === Metric.UricAcid
   }
 
@@ -162,6 +169,10 @@ export struct HealthScreen {
       MenuItem({ content: '运动健康', symbolStartIcon: this.menuIcon($r('sys.symbol.steps')) })
         .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
         .onClick(() => { this.onNavigate(HealthPage.Huawei) })
+      MenuItem({ content: '同步', symbolStartIcon: this.menuIcon($r('sys.symbol.arrow_clockwise')) })
+        .contentFont({ size: 15 }).contentFontColor(HEALTH_TEXT)
+        .enabled(!this.syncingDiary)
+        .onClick(() => { this.onSyncDiary() })
     }.backgroundColor(Color.White).radius(14)
   }
 
@@ -253,7 +264,10 @@ export struct HealthScreen {
   @Builder
   private overview() {
     Column({ space: 10 }) {
-      this.overviewHeader()
+      Column() {
+        this.overviewHeader()
+        DiarySyncPanel({ state: this.diaryPanel, panelHeight: this.diaryPanelHeight })
+      }.width('100%')
       if (this.records.length > 0 && (this.records.length >= 6 || this.search.length > 0)) {
         this.searchField()
       }

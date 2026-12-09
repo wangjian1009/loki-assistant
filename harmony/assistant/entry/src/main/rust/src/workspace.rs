@@ -15,7 +15,6 @@ use loki_service_proxy::dy::{Dy, DyLibrary};
 use loki_service_proxy::{
     agent_shell::{AgentShell, AgentShellSession},
     alert::Alert,
-    daily::Daily,
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
     download::Download,
     mail::{Mail, MailActivity, MailStatus},
@@ -238,13 +237,18 @@ impl Workspace {
         )
         .map_err(|_| "无法启动工作空间")?;
         let mail = Mail::new(proxy.clone());
+        let health = Health::new(options.directory.join("health-cache.db")).with_diary_sync(
+            network.clone(),
+            proxy.clone(),
+            &executor,
+        );
         Ok(Self {
             #[cfg(target_env = "ohos")]
             agent_conversations,
             network,
             proxy,
             mail,
-            health: Health::new(options.directory.join("health-cache.db")),
+            health,
             #[cfg(feature = "assistant_private")]
             dy_library: OnceLock::new(),
             #[cfg(feature = "assistant_private")]
@@ -340,10 +344,6 @@ impl Workspace {
 
     pub fn mail(&self) -> Mail {
         self.mail.clone()
-    }
-
-    pub fn daily(&self) -> Daily {
-        Daily::new(self.proxy.clone())
     }
 
     pub fn health(&self) -> Health {

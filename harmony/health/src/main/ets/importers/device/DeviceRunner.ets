@@ -39,6 +39,7 @@ export interface DeviceRunnerHost {
   context: () => common.UIAbilityContext | undefined
   /** 绑定档案或读数变化回调，页面据此刷新设备列表与记录 */
   onDeviceChange: () => void
+  onMeasurementsSaved: () => void
 }
 
 export class DeviceRunner {
@@ -230,6 +231,7 @@ export class DeviceRunner {
         '同步完成 · 新增 ' + changed.toString() + ' 条'
       this.status = ''
       this.host.onDeviceChange()
+      this.host.onMeasurementsSaved()
     } catch (error) {
       this.status = ''
       this.error = (error as Error).message || '同步失败'

@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::NaiveDate;
+use chrono::{DateTime, Local, NaiveDate};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,12 +9,14 @@ use std::{
 };
 
 pub mod device;
+mod diary;
 pub mod protocol;
 pub mod scan;
 
 pub use device::{
     DeviceRecord, DeviceRegistration, DeviceSession, detect_device_type, device_transport,
 };
+pub use diary::{DiarySyncProgress, DiarySyncSummary};
 pub use protocol::{DeviceTransport, Reading, SessionAction};
 pub use scan::{BleAdvertisement, DeviceScan, DiscoveredDevice};
 
@@ -45,17 +47,19 @@ pub enum Metric {
     BodyWeight,
     BloodGlucose,
     UricAcid,
+    ActiveEnergy,
 }
 
 impl Metric {
     /// 全部指标，按声明序。
-    pub fn all() -> [Metric; 5] {
+    pub fn all() -> [Metric; 6] {
         [
             Metric::Steps,
             Metric::SleepDuration,
             Metric::BodyWeight,
             Metric::BloodGlucose,
             Metric::UricAcid,
+            Metric::ActiveEnergy,
         ]
     }
 
@@ -66,6 +70,7 @@ impl Metric {
             Metric::BodyWeight => "body_weight",
             Metric::BloodGlucose => "blood_glucose",
             Metric::UricAcid => "uric_acid",
+            Metric::ActiveEnergy => "active_energy",
         }
     }
 
@@ -76,6 +81,7 @@ impl Metric {
             "body_weight" => Some(Metric::BodyWeight),
             "blood_glucose" => Some(Metric::BloodGlucose),
             "uric_acid" => Some(Metric::UricAcid),
+            "active_energy" => Some(Metric::ActiveEnergy),
             _ => None,
         }
     }
@@ -88,6 +94,7 @@ impl Metric {
             Metric::BodyWeight => "g",
             Metric::BloodGlucose => "0.001 mmol/L",
             Metric::UricAcid => "µmol/L",
+            Metric::ActiveEnergy => "cal",
         }
     }
 
@@ -99,13 +106,14 @@ impl Metric {
             Metric::BodyWeight => "kg",
             Metric::BloodGlucose => "mmol/L",
             Metric::UricAcid => "µmol/L",
+            Metric::ActiveEnergy => "kcal",
         }
     }
 
     /// 时间粒度，随类型固定。
     pub fn granularity(&self) -> TimeGranularity {
         match self {
-            Metric::Steps | Metric::SleepDuration => TimeGranularity::Day,
+            Metric::Steps | Metric::SleepDuration | Metric::ActiveEnergy => TimeGranularity::Day,
             Metric::BodyWeight | Metric::BloodGlucose | Metric::UricAcid => {
                 TimeGranularity::Instant
             }
@@ -116,10 +124,12 @@ impl Metric {
     pub fn trend_algorithm(&self) -> TrendAlgorithm {
         match self {
             // 天指标：近 7 天日均对比前 7 天日均，相对变化 5% 起判。
-            Metric::Steps | Metric::SleepDuration => TrendAlgorithm::PeriodAverage {
-                window_days: 7,
-                threshold: 0.05,
-            },
+            Metric::Steps | Metric::SleepDuration | Metric::ActiveEnergy => {
+                TrendAlgorithm::PeriodAverage {
+                    window_days: 7,
+                    threshold: 0.05,
+                }
+            }
             // 体重日噪声约 0.35%，1% 阈值滤掉单日波动。
             Metric::BodyWeight => TrendAlgorithm::LastTwo { threshold: 0.01 },
             // 测量误差与生理波动大，10% 以下的箭头没有信息量。
@@ -132,7 +142,9 @@ impl Metric {
         match self {
             Metric::Steps | Metric::UricAcid => value_scaled as f64,
             Metric::SleepDuration => value_scaled as f64 / 60_000.0,
-            Metric::BodyWeight | Metric::BloodGlucose => value_scaled as f64 / 1_000.0,
+            Metric::BodyWeight | Metric::BloodGlucose | Metric::ActiveEnergy => {
+                value_scaled as f64 / 1_000.0
+            }
         }
     }
 }
@@ -269,6 +281,7 @@ pub struct RecordQuery {
 #[derive(Clone)]
 pub struct Health {
     path: PathBuf,
+    diary_sync: Option<tokio::sync::mpsc::Sender<diary::SyncRequest>>,
 }
 
 type HealthResult<T> = Result<T, String>;
@@ -277,7 +290,10 @@ const STORAGE_ERROR: &str = "无法读写本机健康记录";
 
 impl Health {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            diary_sync: None,
+        }
     }
 
     fn open(&self) -> HealthResult<Connection> {
@@ -296,6 +312,7 @@ impl Health {
                  metric             TEXT NOT NULL,
                  record_date        TEXT NOT NULL,
                  measured_at_ms     INTEGER,
+                 measured_local_time TEXT,
                  received_at_ms     INTEGER NOT NULL,
                  value_scaled       INTEGER NOT NULL,
                  original_value     TEXT NOT NULL,
@@ -304,12 +321,15 @@ impl Health {
                  pending            INTEGER NOT NULL DEFAULT 1
                      CHECK (pending IN (0, 1)),
                  PRIMARY KEY (source_id, stream_key, source_record_key)
-             );",
+             );
+",
             )
             .map_err(|_| STORAGE_ERROR)?;
         device::ensure_table(&connection)?;
+        diary::ensure_local_time_column(&connection)?;
         // 迁移旧表
         self.migrate_steps(&connection)?;
+        self.open_diary_tables(&connection)?;
         Ok(connection)
     }
 
@@ -372,35 +392,23 @@ impl Health {
         let mut changed = 0u32;
         for entry in entries {
             let date_str = entry.record_date.format("%Y-%m-%d").to_string();
-            let existing = transaction
-                .query_row(
-                    "SELECT value_scaled, original_value FROM health_record
-                     WHERE source_id = ?1 AND stream_key = ?2 AND source_record_key = ?3",
-                    params![
-                        entry.key.source_id,
-                        entry.key.stream_key,
-                        entry.key.source_record_key
-                    ],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                )
-                .ok();
-            if let Some((val, orig)) = existing {
-                if val == entry.value_scaled && orig == entry.original_value {
-                    continue;
-                }
-            }
-            transaction
+            let local_time = entry
+                .measured_at_ms
+                .and_then(DateTime::from_timestamp_millis)
+                .map(|time| time.with_timezone(&Local).format("%T").to_string());
+            let affected = transaction
                 .execute(
                     "INSERT INTO health_record
                      (source_id, stream_key, source_record_key,
                       source_kind, source_name, metric, record_date,
-                      measured_at_ms, received_at_ms, value_scaled,
+                      measured_at_ms, measured_local_time, received_at_ms, value_scaled,
                       original_value, original_unit, measurement_key, pending)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1)
                      ON CONFLICT (source_id, stream_key, source_record_key) DO UPDATE SET
                          metric = excluded.metric,
                          record_date = excluded.record_date,
                          measured_at_ms = excluded.measured_at_ms,
+                         measured_local_time = excluded.measured_local_time,
                          value_scaled = excluded.value_scaled,
                          original_value = excluded.original_value,
                          original_unit = excluded.original_unit,
@@ -408,7 +416,10 @@ impl Health {
                          pending = 1
                      WHERE health_record.value_scaled <> excluded.value_scaled
                         OR health_record.original_value <> excluded.original_value
-                        OR health_record.record_date <> excluded.record_date",
+                        OR health_record.record_date <> excluded.record_date
+                        OR health_record.measured_at_ms IS NOT excluded.measured_at_ms
+                        OR health_record.measured_local_time IS NULL AND excluded.measured_local_time IS NOT NULL
+                        OR health_record.original_unit <> excluded.original_unit",
                     params![
                         entry.key.source_id,
                         entry.key.stream_key,
@@ -418,6 +429,7 @@ impl Health {
                         entry.metric.as_str(),
                         date_str,
                         entry.measured_at_ms,
+                        local_time,
                         entry.received_at_ms,
                         entry.value_scaled,
                         entry.original_value,
@@ -426,7 +438,7 @@ impl Health {
                     ],
                 )
                 .map_err(|_| STORAGE_ERROR)?;
-            changed += 1;
+            changed += affected as u32;
         }
         transaction.commit().map_err(|_| STORAGE_ERROR)?;
         Ok(changed)
@@ -468,8 +480,8 @@ impl Health {
         for metric in metrics {
             let mut sql = String::from(
                 "SELECT source_id, source_kind, record_date,
-                        measured_at_ms, received_at_ms, value_scaled, pending
-                 FROM health_record WHERE metric = ?",
+                        measured_at_ms, received_at_ms, value_scaled, pending, device_type
+                 FROM health_readings WHERE metric = ?",
             );
             let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> =
                 vec![Box::new(metric.as_str().to_owned())];
@@ -499,7 +511,7 @@ impl Health {
                         Some((stable_id, device_type)) => {
                             (stable_id.clone(), Some(device_type.clone()))
                         }
-                        None => (source_id, None),
+                        None => (source_id, row.get(7)?),
                     };
                     Ok(MetricRecord {
                         metric,
@@ -585,7 +597,7 @@ impl Health {
         snapshot
             .query_row(
                 "SELECT count(DISTINCT record_date), coalesce(avg(value_scaled), 0)
-                 FROM health_record
+                 FROM health_readings
                  WHERE metric = ?1 AND record_date >= ?2 AND record_date <= ?3",
                 params![
                     metric.as_str(),
@@ -605,7 +617,7 @@ impl Health {
     ) -> HealthResult<Option<TrendDirection>> {
         let mut statement = snapshot
             .prepare(
-                "SELECT value_scaled FROM health_record
+                "SELECT value_scaled FROM health_readings
                  WHERE metric = ?1
                  ORDER BY record_date DESC, measured_at_ms DESC, received_at_ms DESC, source_id
                  LIMIT 2",
@@ -639,7 +651,7 @@ impl Health {
         let connection = self.open()?;
         connection
             .query_row(
-                "SELECT count(*) FROM health_record WHERE pending = 1",
+                "SELECT count(*) FROM health_readings WHERE pending = 1",
                 [],
                 |row| row.get(0),
             )
