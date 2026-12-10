@@ -295,22 +295,31 @@
 (ert-deftest loki-ledger-test-xueqiu-last-entry-assertions ()
   (skip-unless (executable-find "hledger"))
   (let* ((earlier '((date . "2026-12-01") (id . "1")
-                    (text . "2026-12-01 买入\n    资产:权益:雪球基金:三分法1  2 基金甲 @@ 20 ¥\n    资产:现金  -20 ¥")))
-         (later '((date . "2026-12-02") (id . "2")
-                  (text . "2026-12-02 买入\n    资产:权益:雪球基金:三分法1  3 基金甲 @@ 30 ¥\n    资产:现金  -30 ¥")))
-         (entries (mapcar #'copy-alist (list later earlier)))
+                    (text . "2026-12-01 买入\n    资产:权益:雪球基金:三分法1  2 基金甲 @@ 20 ¥\n    资产:权益:雪球基金:三分法1  1 基金乙 @@ 10 ¥\n    资产:现金  -30 ¥")))
+         (later (list '(date . "2026-12-02") '(id . "2")
+                      (cons 'text
+                            (string-join '("2026-12-02 买入"
+                                           "    ; 雪球订单: 2"
+                                           "    资产:权益:雪球基金:三分法1  1 基金甲 @@ 10 ¥ = 3 基金甲"
+                                           "    资产:权益:雪球基金:三分法1  2 \"基金甲\" {2026-12-03} @@ 20 ¥ ; 原注释"
+                                           "    资产:现金  -30 ¥") "\n"))))
+         (entries (list later (copy-alist earlier)))
          (data '((orders ((id . "1") (plan . "三分法方案1"))
                          ((id . "2") (plan . "三分法方案1")))
-                 (holdings ((plan . "三分法方案1") (date . "2026-12-05") (market_value . "60")
-                            (funds ((name . "基金甲") (shares . "5") (market_value . "60")
-                                    (nav_date . "12-04"))))))))
+                 (holdings ((plan . "三分法方案1")
+                            (funds ((name . "基金甲") (shares . "5"))
+                                   ((name . "基金乙") (shares . "1"))))))))
     (loki-ledger--xueqiu-assert-last-entry entries data "")
     (let* ((last-text (alist-get 'text (car entries)))
-           (journal (concat "commodity 基金甲  ; lots:\n"
+           (journal (concat "commodity 基金甲  ; lots:\ncommodity 基金乙  ; lots:\n"
                             (alist-get 'text (cadr entries)) "\n" last-text "\n")))
       (should (equal (cadr entries) earlier))
-      (should (string-search "0 \"基金甲\" = 5 \"基金甲\"" last-text))
-      (should (string-search "账户总市值 60.00 ¥" last-text))
+      (should (equal (split-string last-text "\n")
+                     '("2026-12-02 买入"
+                       "    ; 雪球订单: 2"
+                       "    资产:权益:雪球基金:三分法1  1 基金甲 @@ 10 ¥ = 3 基金甲"
+                       "    资产:权益:雪球基金:三分法1  2 \"基金甲\" {2026-12-03} @@ 20 ¥ = 5 \"基金甲\" ; 原注释"
+                       "    资产:现金  -30 ¥")))
       (should (equal "" (loki-ledger--bill-process journal "hledger" "-f" "-" "check" "assertions")))
       (should-error (loki-ledger--bill-process
                      (string-replace "= 5" "= 6" journal) "hledger" "-f" "-" "check" "assertions")))))
@@ -393,8 +402,8 @@
                    "    ; 备注里有 @@ 1 ¥"
                    "    资产:现金  -31.00 ¥"
                    "    资产:现金:结算  0 ¥ = -31.00 ¥"
-                   "    资产:基金甲  2 基金甲 {2026-11-23} @@ 10.00 ¥ = 2 基金甲"
-                   "    资产:基金乙  3 \"基金 @ 1 ¥ 份额\" @@ 21.00 ¥  ; 价格 @@ 99 ¥")
+                   "    资产:基金甲  2 基金甲 {2026-11-23} @@   10.00 ¥ = 2 基金甲"
+                   "    资产:基金乙  3 \"基金 @ 1 ¥ 份额\" @   7.125 ¥  ; 价格 @@ 99 ¥")
                  "\n"))
          (aligned (loki-ledger--bill-align-entry entry)))
     (pcase-let ((`(,_ ,comment ,cash ,assertion ,fund-a ,fund-b) (split-string aligned "\n")))
@@ -402,10 +411,10 @@
       (should (= (string-width (substring cash 0 (string-search "¥" cash)))
                  (string-width (substring assertion 0 (string-search "¥" assertion)))
                  51))
-      (should (= (string-width (substring fund-a 0 (string-search "¥" fund-a)))
-                 (string-width (substring fund-b 0 (string-search "¥" fund-b (string-search "@@" fund-b))))))
-      (should (string-suffix-p "10.00 ¥ = 2 基金甲" fund-a))
-      (should (string-suffix-p "21.00 ¥  ; 价格 @@ 99 ¥" fund-b))
+      (should (= (string-width (substring fund-a 0 (string-search ".00 ¥" fund-a)))
+                 (string-width (substring fund-b 0 (string-search ".125 ¥" fund-b)))))
+      (should (string-suffix-p "@@ 10.00 ¥ = 2 基金甲" fund-a))
+      (should (string-suffix-p "@ 7.125 ¥  ; 价格 @@ 99 ¥" fund-b))
       (should (equal aligned (loki-ledger--bill-align-entry aligned))))))
 
 (ert-deftest loki-ledger-test-calc ()

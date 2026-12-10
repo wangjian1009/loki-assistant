@@ -81,12 +81,12 @@
              (seq "\"" (* (or (not (any "\"\\\n")) (seq "\\" nonl))) "\"")
              (seq "{" (* (or (not (any "}\";\n"))
                              (seq "\"" (* (or (not (any "\"\\\n")) (seq "\\" nonl))) "\""))) "}")))
-      (or "@@" "@") (group (+ blank))
-      (optional (any "+-")) (+ (any "0-9,")) (optional "." (+ digit))
-      (+ blank) (any "¥$€£")))
+      (group (or "@@" "@")) (* blank)
+      (group (group (optional (any "+-")) (+ (any "0-9,"))) (optional "." (+ digit))
+             (+ blank) (any "¥$€£"))))
 
 (defun loki-ledger--bill-align-entry (text)
-  "对齐 TEXT 中的金额和份额，并让各笔基金成本的货币符号对齐。"
+  "对齐 TEXT 中的金额和份额，并让各笔基金成本的小数点对齐。"
   (save-match-data
     (let* ((lines (split-string text "\n"))
            (amount-column 50)
@@ -113,19 +113,22 @@
                                                          (string-width amount)) ?\s)
                                          amount)))
                      (if (string-match loki-ledger--bill-posting-cost suffix)
-                         (let* ((before (concat prefix (substring suffix 0 (match-beginning 1))))
-                                (cost (substring suffix (match-end 1) (match-end 0)))
-                                (after (substring suffix (match-end 0))))
+                         (let* ((operator (match-string 1 suffix))
+                                (cost (concat operator " " (match-string 2 suffix)))
+                                (decimal-offset (+ (length operator) 1 (length (match-string 3 suffix))))
+                                (after (substring suffix (match-end 0)))
+                                (before (concat prefix (string-trim-right
+                                                        (substring suffix 0 (match-beginning 1))))))
                            (setq cost-column (max cost-column (+ (string-width before)
-                                                                 1 (string-width cost))))
-                           (list before cost after))
+                                                                 1 decimal-offset)))
+                           (list before cost after decimal-offset))
                        (list (concat prefix suffix)))))))
              lines rows)))
       (mapconcat (lambda (line)
-                   (cl-destructuring-bind (before &optional cost after) line
+                   (cl-destructuring-bind (before &optional cost after decimal-offset) line
                      (if cost
                          (concat before (make-string (- cost-column (string-width before)
-                                                         (string-width cost)) ?\s)
+                                                         decimal-offset) ?\s)
                                  cost after)
                        before)))
                  aligned "\n"))))

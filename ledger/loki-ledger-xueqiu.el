@@ -23,8 +23,8 @@
       (>= 2 blank) (group (+ (any "0123456789.,"))) (+ blank)
       (group (+? (not (any "\n;{}"))))
       (optional (+ blank) "{" (group (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)) "}")
-      (+ blank) "@@" (+ blank) (group (+ (any "0123456789.,"))) (+ blank) "¥" (* blank)
-      (optional (any "=;") (* nonl)) line-end))
+      (+ blank) "@@" (+ blank) (group (+ (any "0123456789.,"))) (+ blank) "¥"
+      (group (* blank) (optional (any "=;") (* nonl))) line-end))
 
 (defcustom loki-ledger-xueqiu-bank-account "资产:现金:招行日常卡3213"
   "现金宝充值对应的 hledger 银行账户。"
@@ -103,12 +103,14 @@
                (share-span (cons (match-beginning 2) (match-end 2)))
                (date-span (when (match-beginning 4)
                             (cons (match-beginning 4) (match-end 4))))
+               (suffix-start (match-beginning 6))
                (name-end (match-end 3)))
           (setq position (match-end 0))
           (push (list :key (list account (loki-ledger--xueqiu-fund-name (string-trim name "\"" "\""))
                                  (loki-ledger--xueqiu-cents cost))
                       :shares (loki-ledger--xueqiu-decimal shares "份")
-                      :line line :share-span share-span :date-span date-span :name-end name-end)
+                      :line line :share-span share-span :date-span date-span
+                      :name-end name-end :suffix-start suffix-start)
                 lots)))
       (nreverse lots))))
 
@@ -319,32 +321,52 @@
     (nreverse entries)))
 
 (defun loki-ledger--xueqiu-holding-assertions (holding)
-  "把雪球的 HOLDING 转为份额断言及市值注释。"
+  "把雪球的 HOLDING 转为各基金的份额断言数据。"
   (let* ((plan (alist-get 'plan holding))
          (scheme (loki-ledger--xueqiu-scheme plan))
-         (date (alist-get 'date holding))
-         (total (loki-ledger--xueqiu-cents (alist-get 'market_value holding)))
          (funds (alist-get 'funds holding))
          (seen (make-hash-table :test 'equal)))
-    (unless (and (loki-ledger--xueqiu-date-p date) funds)
+    (unless funds
       (error "雪球基金 %s 缺少可核对的持仓快照" plan))
-    (cons (format "    ; 雪球%s持仓快照 %s，账户总市值 %s ¥" plan date
-                  (loki-ledger--xueqiu-yuan total))
-          (cl-loop for fund in funds
-                   for name = (loki-ledger--xueqiu-fund-name (alist-get 'name fund))
-                   for shares = (loki-ledger--xueqiu-decimal (alist-get 'shares fund) "份")
-                   for value = (loki-ledger--xueqiu-cents (alist-get 'market_value fund))
-                   for nav-date = (alist-get 'nav_date fund)
-                   for commodity = (decode-coding-string (json-serialize name) 'utf-8)
-                   for account = (loki-ledger--xueqiu-fund-account name scheme)
-                   do (unless (and (not (string-empty-p name)) (not (gethash name seen))
-                                   (stringp nav-date) (string-match-p (rx string-start (= 2 digit) "-"
-                                                                        (= 2 digit) string-end) nav-date))
-                        (error "雪球基金 %s 的持仓明细无效：%s" plan name))
-                   do (puthash name t seen)
-                   collect (format "    %s  0 %s = %s %s  ; 雪球市值 %s ¥，净值日期 %s"
-                                   account commodity shares commodity (loki-ledger--xueqiu-yuan value)
-                                   nav-date)))))
+    (cl-loop for fund in funds
+             for name = (loki-ledger--xueqiu-fund-name (alist-get 'name fund))
+             for shares = (loki-ledger--xueqiu-decimal (alist-get 'shares fund) "份")
+             for commodity = (decode-coding-string (json-serialize name) 'utf-8)
+             for account = (loki-ledger--xueqiu-fund-account name scheme)
+             do (when (or (string-empty-p name) (gethash name seen))
+                  (error "雪球基金 %s 的持仓明细无效：%s" plan name))
+             do (puthash name t seen)
+             collect (list (list account name) commodity (format "= %s %s" shares commodity)))))
+
+(defun loki-ledger--xueqiu-merge-holdings (transaction holdings)
+  "把 HOLDINGS 的份额断言写入 TRANSACTION 的对应成交行。"
+  (let* ((assertions (mapcan #'loki-ledger--xueqiu-holding-assertions holdings))
+         (lots (make-hash-table :test 'equal))
+         edits
+         extra-postings)
+    ;; 同一基金分批成交时，在最后一行检查累计份额。
+    (dolist (lot (loki-ledger--xueqiu-recorded-lots transaction))
+      (puthash (take 2 (plist-get lot :key)) lot lots))
+    (cl-loop for (key commodity assertion) in assertions
+             for lot = (gethash key lots)
+             when lot
+             do (let* ((start (plist-get lot :suffix-start))
+                       (end (cdr (plist-get lot :line)))
+                       (suffix (string-trim-left (substring transaction start end))))
+                  (if (string-prefix-p "=" suffix)
+                      ;; 保留成交行已有的断言，在同笔交易内检查最新份额。
+                      (push (format "    %s  0 %s %s" (car key) commodity assertion)
+                            extra-postings)
+                    (push (cons start assertion) edits))))
+    (with-temp-buffer
+      (insert transaction)
+      (dolist (edit (sort edits (lambda (left right) (> (car left) (car right)))))
+        (goto-char (1+ (car edit)))
+        (insert " " (cdr edit)))
+      (goto-char (point-max))
+      (dolist (posting (nreverse extra-postings))
+        (insert "\n" posting))
+      (buffer-string))))
 
 (defun loki-ledger--xueqiu-assert-last-entry (entries data journal)
   "在 ENTRIES 的最后一笔加入 DATA 提供的持仓断言。
@@ -376,8 +398,7 @@
             (when (>= position last-position)
               (setq last-position position last-entry entry)))))
       (setf (alist-get 'text last-entry)
-            (concat (alist-get 'text last-entry) "\n"
-                    (string-join (mapcan #'loki-ledger--xueqiu-holding-assertions holdings) "\n")))))
+            (loki-ledger--xueqiu-merge-holdings (alist-get 'text last-entry) holdings))))
   entries)
 
 (defun loki-ledger-xueqiu-start-date (journal year)

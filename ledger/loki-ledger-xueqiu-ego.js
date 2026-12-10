@@ -112,14 +112,13 @@ try {
                     invest_account_id: matches[0].invest_account_id,
                 });
                 if (!Array.isArray(summary.items) || !summary.items.length ||
-                    summary.items.some(item => item.volume == null || item.market_value == null)) {
+                    summary.items.some(item => item.volume == null)) {
                     throw new Error("雪球基金持仓明细缺失 " + name);
                 }
                 holdings.push({
-                    plan: name, date: day(Date.now()), market_value: String(summary.total_assets),
+                    plan: name,
                     funds: summary.items.map(item => ({
                         code: item.fd_code, name: item.fd_name, shares: String(item.volume),
-                        market_value: String(item.market_value), nav_date: item.nav_date,
                     })),
                 });
             }
