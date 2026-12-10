@@ -250,6 +250,7 @@
        date "health" "健康测量" (lambda (body) (concat body "\n** 子标题\n说明。\n")))
       (should (= (loki-assistant-health-import-huawei export) 1))
       (let ((body (loki-assistant-daily-read-block date "health" "锻炼")))
+        (should (equal (loki-assistant-health--huawei-workout-type 257) "户外步行"))
         (should (= (loki-assistant-health-import-huawei motion) 0))
         (should (equal (loki-assistant-daily-read-block date "health" "锻炼") body))
         (should (string-suffix-p "** 子标题\n说明。\n\n"
@@ -289,7 +290,7 @@
           (goto-char (org-element-property :post-affiliated table))
           (should
            (equal (cdr (org-table-to-lisp))
-                  '(hline ("未识别（5）" "23:59:59.123" "2025-12-02 00:01:59.456"
+                  '(hline ("户外步行" "23:59:59.123" "2025-12-02 00:01:59.456"
                            "00:01:01.234" "1.25 km" "75 kcal" "" "138 bpm"
                            "[[health:huawei_health][运动健康]]")))))))))
 

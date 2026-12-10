@@ -5,6 +5,7 @@
  * 用于行级操作（同步、绑定）与次级操作，不出现通栏大按钮。
  */
 import { HEALTH_ACCENT, HEALTH_DISABLED, HEALTH_FILL, HEALTH_MUTED, HEALTH_SHADE } from './HealthTrend'
+import { DETAIL, DETAIL_CONTROL_REGION } from './details/HealthDetailStyle'
 
 @Component
 export struct HealthButton {
@@ -12,6 +13,7 @@ export struct HealthButton {
   @Prop disabled: boolean = false
   @Prop active: boolean = true
   @Prop primary: boolean = false
+  @Prop detail: boolean = false
   /** 无底文字按钮样式 */
   @Prop text: boolean = false
   action: () => void = () => {}
@@ -32,11 +34,13 @@ export struct HealthButton {
 
   build() {
     Button({ type: ButtonType.Normal }) {
-      Text(this.label).fontSize(this.primary ? 15 : 14).fontWeight(FontWeight.Medium)
+      Text(this.label).fontSize(this.detail ? DETAIL.body : (this.primary ? 15 : 14)).fontWeight(FontWeight.Medium)
         .fontColor(this.labelColor())
-    }.height(this.text ? 32 : 44)
-      .padding({ left: this.text ? 8 : (this.primary ? 20 : 14), right: this.text ? 8 : (this.primary ? 20 : 14) })
-      .borderRadius(this.text ? 8 : 12)
+    }.height(this.detail ? DETAIL.controlHeight : (this.text ? 32 : 44))
+      .padding({ left: this.detail ? DETAIL.cardInset : (this.text ? 8 : (this.primary ? 20 : 14)),
+        right: this.detail ? DETAIL.cardInset : (this.text ? 8 : (this.primary ? 20 : 14)) })
+      .borderRadius(this.detail ? DETAIL.controlRadius : (this.text ? 8 : 12))
+      .responseRegion(this.detail ? DETAIL_CONTROL_REGION : { width: '100%', height: '100%' })
       .backgroundColor(this.buttonBackgroundColor())
       .enabled(!this.disabled).accessibilityText(this.label).onClick(() => { this.action() })
   }

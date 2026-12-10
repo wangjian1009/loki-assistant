@@ -13,6 +13,8 @@ import { DeviceRunner } from './importers/device/DeviceRunner'
 import { DeviceSync } from './importers/device/DeviceSync'
 import { WorkoutCard } from './WorkoutCard'
 import { OverviewTime, overviewClockLabel, overviewDateLabel } from './OverviewTime'
+import { WorkoutHistory } from './details/WorkoutHistory'
+import { DETAIL } from './details/HealthDetailStyle'
 
 /** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
 const HEALTH_PINK: string = '#FF2D55'
@@ -338,14 +340,9 @@ export struct HealthScreen {
 
   @Builder
   private workoutHistory() {
-    Column({ space: 10 }) {
-      this.backHeader('运动记录')
-      Column() {
-        ForEach(this.workouts, (record: WorkoutRecord, index: number) => {
-          if (index > 0) { Divider().color(HEALTH_BORDER).margin({ left: 56 }) }
-          WorkoutCard({ record: record, expanded: true })
-        }, (record: WorkoutRecord) => record.date + '|' + record.startTime + '|' + record.source)
-      }.width('100%').borderRadius(10).backgroundColor(Color.White)
+    Column({ space: DETAIL.sectionGap }) {
+      this.backHeader('运动记录', true)
+      WorkoutHistory({ records: this.workouts })
     }.width('100%')
   }
 
@@ -385,14 +382,16 @@ export struct HealthScreen {
   // ── 子页面 ───────────────────────────────────────────────
 
   @Builder
-  private backHeader(title: string) {
+  private backHeader(title: string, detail: boolean = false) {
     Row({ space: 6 }) {
       Button({ type: ButtonType.Normal }) {
-        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([HEALTH_ACCENT])
-      }.width(44).height(44).padding(0).borderRadius(14).backgroundColor(Color.Transparent)
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(detail ? DETAIL.glyph : 19).fontColor([HEALTH_ACCENT])
+      }.width(DETAIL.touchHeight).height(DETAIL.touchHeight).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText('返回').onClick(() => { this.onBack() })
-      Text(title).fontSize(34).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).layoutWeight(1)
-    }.width('100%').height(52).margin({ bottom: 4 })
+      Text(title).fontSize(detail ? DETAIL.title : 34).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+        .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.width('100%').constraintSize({ minHeight: detail ? DETAIL.touchHeight : 52 })
+      .margin({ bottom: detail ? 0 : 4 })
   }
 
   /** 运动健康页：未连接时说明读取范围并授权，已连接时显示导入状态并触发导入。 */
@@ -430,23 +429,23 @@ export struct HealthScreen {
 
   @Builder
   private stepChart(days: StepDay[]) {
-    Column({ space: 12 }) {
+    Column({ space: DETAIL.controlGap }) {
       Row() {
-        Text('步').fontSize(13).fontColor(HEALTH_MUTED)
+        Text('步').fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
         Blank()
-        Text('最高刻度 ' + stepScale(days).toLocaleString()).fontSize(12).fontColor(HEALTH_MUTED)
+        Text('最高刻度 ' + stepScale(days).toLocaleString()).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
       }.width('100%')
       DailyBars({ days, maximum: stepScale(days), graphHeight: 132, selected: this.selectedDay,
         gradient: true, onSelect: (index: number) => { this.selectedDay = index } })
       Row() {
-        Text(dayLabel(days[0].date)).fontSize(12).fontColor(HEALTH_MUTED)
+        Text(dayLabel(days[0].date)).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
         Blank()
-        Text(dayLabel(days[days.length - 1].date)).fontSize(12).fontColor(HEALTH_MUTED)
+        Text(dayLabel(days[days.length - 1].date)).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
       }.width('100%')
       if (this.selectedDay >= 0 && this.selectedDay < days.length) {
-        Text(this.dayValue(days[this.selectedDay])).fontSize(14).fontColor(HEALTH_TEXT).width('100%')
+        Text(this.dayValue(days[this.selectedDay])).fontSize(DETAIL.body).fontColor(HEALTH_TEXT).width('100%')
       }
-    }.width('100%').padding(16).backgroundColor(Color.White).borderRadius(10)
+    }.width('100%').padding(DETAIL.cardInset).backgroundColor(Color.White).borderRadius(DETAIL.cardRadius)
   }
 
   private dayValue(day: StepDay): string {
@@ -462,31 +461,36 @@ export struct HealthScreen {
 
   @Builder
   private steps() {
-    Column({ space: 14 }) {
-      this.backHeader('步数')
-      Row({ space: 8 }) {
-        HealthButton({ label: '趋势', active: !this.showRecords, action: () => { this.showRecords = false } })
-        HealthButton({ label: '记录', active: this.showRecords, action: () => { this.showRecords = true } })
+    Column({ space: DETAIL.sectionGap }) {
+      this.backHeader('步数', true)
+      Row({ space: DETAIL.controlGap }) {
+        HealthButton({ label: '趋势', detail: true, active: !this.showRecords,
+          action: () => { this.showRecords = false } })
+        HealthButton({ label: '记录', detail: true, active: this.showRecords,
+          action: () => { this.showRecords = true } })
       }.width('100%')
-      Row({ space: 8 }) {
-        HealthButton({ label: '最近 7 天', active: this.range === 7,
+      Row({ space: DETAIL.controlGap }) {
+        HealthButton({ label: '最近 7 天', detail: true, active: this.range === 7,
           action: () => { this.range = 7; this.selectedDay = -1 } })
-        HealthButton({ label: '最近 30 天', active: this.range === 30,
+        HealthButton({ label: '最近 30 天', detail: true, active: this.range === 30,
           action: () => { this.range = 30; this.selectedDay = -1 } })
       }.width('100%')
       if (this.stepRecords.length === 0) {
-        Text('此时段无记录').fontSize(14).fontColor(HEALTH_MUTED)
+        Text('此时段无记录').fontSize(DETAIL.body).fontColor(HEALTH_MUTED)
       } else if (this.showRecords) {
         ForEach(this.visibleRecords(), (record: MetricRecord) => {
           Row() {
             Column({ space: 4 }) {
-              Text(record.date).fontSize(14).fontColor(HEALTH_TEXT)
-              Text(this.sourceName(record)).fontSize(12).fontColor(HEALTH_MUTED)
+              Text(record.date).fontSize(DETAIL.body).fontColor(HEALTH_TEXT)
+              Text(this.sourceName(record)).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
             }.alignItems(HorizontalAlign.Start)
             Blank()
-            Text(Math.round(record.value).toLocaleString() + ' 步').fontSize(16)
-              .fontColor(HEALTH_TEXT).fontWeight(FontWeight.Medium)
-          }.width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
+            Text() {
+              Span(Math.round(record.value).toLocaleString()).fontSize(DETAIL.value)
+                .fontColor(HEALTH_TEXT).fontWeight(FontWeight.Bold)
+              Span(' 步').fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
+            }
+          }.width('100%').padding(DETAIL.cardInset).borderRadius(DETAIL.cardRadius).backgroundColor(Color.White)
         }, (record: MetricRecord) => record.date + '|' + record.source.id + '|' + record.value)
       } else {
         this.stepChart(stepDays(this.stepRecords, this.range))
@@ -496,20 +500,21 @@ export struct HealthScreen {
 
   @Builder
   private comparisonChart(days: StepDay[], color: string, scale: number, gradient: boolean) {
-    Column({ space: 10 }) {
+    Column({ space: DETAIL.controlGap }) {
       Text(dayLabel(days[0].date) + ' – ' + dayLabel(days[days.length - 1].date)).width('100%')
-        .fontSize(14).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
+        .fontSize(DETAIL.body).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
       DailyBars({ days, color, gradient, maximum: scale, graphHeight: 94, selected: this.compareDay,
         onSelect: (index: number) => { this.compareDay = index } })
-      Text(this.dayValue(days[this.compareDay])).width('100%').fontSize(13).fontColor(HEALTH_MUTED)
-    }.width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
+      Text(this.dayValue(days[this.compareDay])).width('100%').fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
+    }.width('100%').padding(DETAIL.cardInset).borderRadius(DETAIL.cardRadius).backgroundColor(Color.White)
   }
 
   @Builder
   private compare(current: StepDay[], previous: StepDay[]) {
-    Column({ space: 14 }) {
-      this.backHeader('对照查看')
-      Text('步数 · 两段各 7 天').width('100%').fontSize(16).fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT)
+    Column({ space: DETAIL.sectionGap }) {
+      this.backHeader('对照查看', true)
+      Text('步数 · 两段各 7 天').width('100%').fontSize(DETAIL.section)
+        .fontWeight(FontWeight.Medium).fontColor(HEALTH_ACCENT)
       if (current.length > 0) {
         this.comparisonChart(current, HEALTH_BAR, stepScale(current.concat(previous)), true)
         this.comparisonChart(previous, HEALTH_PREVIOUS, stepScale(current.concat(previous)), false)
@@ -528,10 +533,15 @@ export struct HealthScreen {
   /** 指标详情默认插件页：体重、血糖、尿酸等无独立设计详情的指标 */
   @Builder
   private metricDetail() {
-    Column({ space: 14 }) {
-      this.backHeader(metricName(this.detailMetric))
+    Column({ space: DETAIL.sectionGap }) {
+      this.backHeader(metricName(this.detailMetric), true)
       MetricDetailPlugin({ metric: this.detailMetric, records: this.detailRecords })
     }.width('100%')
+  }
+
+  private pageInset(): number {
+    return this.page === HealthPage.Steps || this.page === HealthPage.Metric ||
+      this.page === HealthPage.Workouts || this.page === HealthPage.Compare ? DETAIL.pageInset : 20
   }
 
   build() {
@@ -554,7 +564,7 @@ export struct HealthScreen {
             this.compare(stepDays(this.stepRecords, 7), stepDays(this.stepRecords, 7, 7))
           }
         }.width('100%').constraintSize({ maxWidth: 560 })
-          .padding({ left: 20, right: 20, top: 12, bottom: 24 })
+          .padding({ left: this.pageInset(), right: this.pageInset(), top: 12, bottom: 24 })
       }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
     }.width('100%').height('100%').backgroundColor(HEALTH_BACKGROUND)
       .pullToRefresh(this.page === HealthPage.Overview && !this.syncingDiary)
