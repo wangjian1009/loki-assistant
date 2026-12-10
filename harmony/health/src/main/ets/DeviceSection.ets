@@ -11,13 +11,14 @@ import { HEALTH_ACCENT, HEALTH_BORDER, HEALTH_DANGER, HEALTH_FILL, HEALTH_MUTED,
   HEALTH_TEXT } from './HealthTrend'
 import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './importers/device/DeviceAppearance'
 import { DeviceRunner } from './importers/device/DeviceRunner'
+import { localDate } from './details/MetricPeriod'
+import { OverviewTime, overviewClockLabel, overviewDateLabel } from './OverviewTime'
 
 /** 设备条上的上次同步时间文案 */
-function chipSyncLabel(lastSyncMs: number): string {
+function chipSyncLabel(lastSyncMs: number, today: string): string {
   if (lastSyncMs === 0) { return '尚未同步' }
   const date = new Date(lastSyncMs)
-  return '同步于 ' + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
-    date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
+  return '同步于 ' + overviewDateLabel(localDate(date), today) + ' ' + overviewClockLabel(date)
 }
 
 /** 详情面板展开高度：上间距 12 + 分隔线 1 + 内容行 44 */
@@ -31,6 +32,7 @@ const PANEL_ANIM_MS: number = 220
 export struct DeviceSection {
   /** 已绑定测量设备 */
   @Prop devices: DeviceRecord[] = []
+  @Prop today: string = ''
   /** 页面级同步控制器，由 HealthScreen 注入 */
   runner: DeviceRunner | null = null
   /** 「＋ 添加设备」跳转设备页 */
@@ -117,6 +119,15 @@ export struct DeviceSection {
   }
 
   @Builder
+  private syncTime(date: Date) {
+    Row({ space: 3 }) {
+      Text('同步于').fontSize(10).fontColor(HEALTH_MUTED)
+      OverviewTime({ date: localDate(date), today: this.today, time: overviewClockLabel(date),
+        textSize: 10 })
+    }
+  }
+
+  @Builder
   private chips() {
     Scroll() {
       Row({ space: 8 }) {
@@ -133,7 +144,11 @@ export struct DeviceSection {
                 Text(deviceTypeName(device.deviceType) ?? device.name)
                   .fontSize(13).fontWeight(FontWeight.Medium)
                   .fontColor(HEALTH_TEXT).maxLines(1)
-                Text(chipSyncLabel(device.lastSyncMs)).fontSize(10).fontColor(HEALTH_MUTED).maxLines(1)
+                if (device.lastSyncMs > 0) {
+                  this.syncTime(new Date(device.lastSyncMs))
+                } else {
+                  Text('尚未同步').fontSize(10).fontColor(HEALTH_MUTED)
+                }
               }.alignItems(HorizontalAlign.Start)
             }
           }.padding({ left: 10, right: 10, top: 6, bottom: 6 })
@@ -141,7 +156,7 @@ export struct DeviceSection {
             .enabled(!this.busy)
             .accessibilityText((deviceTypeNameText(this.getUIContext().getHostContext(),
               device.deviceType) ?? device.name) + '，' +
-              chipSyncLabel(device.lastSyncMs) + (this.isSyncing(device) ? '，同步中' : '，点按同步'))
+              chipSyncLabel(device.lastSyncMs, this.today) + (this.isSyncing(device) ? '，同步中' : '，点按同步'))
             .onClick(() => { this.startSync(device) })
         }, (device: DeviceRecord) => device.deviceId + '|' + device.lastSyncMs)
       }

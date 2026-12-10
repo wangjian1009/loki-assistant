@@ -7,11 +7,12 @@ import { dayLabel, StepDay, stepDays, stepScale } from './HealthSteps'
 import { DailyBars, HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BAR, HEALTH_BORDER, HEALTH_DANGER,
   HEALTH_DISABLED, HEALTH_MUTED, HEALTH_PREVIOUS, HEALTH_SHADE, HEALTH_TEXT } from './HealthTrend'
 import { MetricDetailPlugin } from './details/MetricDetailPlugin'
-import { metricName, metricUnit, metricValue, recordTime,
+import { metricName, metricUnit, metricValue,
   sourceName as recordSourceName } from './details/MetricMeta'
 import { DeviceRunner } from './importers/device/DeviceRunner'
 import { DeviceSync } from './importers/device/DeviceSync'
 import { WorkoutCard } from './WorkoutCard'
+import { OverviewTime, overviewClockLabel, overviewDateLabel } from './OverviewTime'
 
 /** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
 const HEALTH_PINK: string = '#FF2D55'
@@ -35,6 +36,7 @@ export struct HealthScreen {
   /** 全量步数记录 */
   @Prop stepRecords: MetricRecord[] = []
   @Prop workouts: WorkoutRecord[] = []
+  @Prop today: string = ''
   /** 已绑定测量设备 */
   @Prop devices: DeviceRecord[] = []
   /** 详情默认插件的选中指标，由 pages/Health.ets 注入 */
@@ -65,7 +67,7 @@ export struct HealthScreen {
   @State private compareDay: number = 6
 
   // ── 指标与记录的展示映射 ──────────────────────────────────
-  // 共享映射（名称、单位、数值、时间、来源）在 details/MetricMeta.ets，
+  // 共享映射（名称、单位、数值、来源）在 details/MetricMeta.ets，
   // 首页与详情默认插件共用；这里只保留首页特有的图标映射。
 
   private metricIcon(metric: Metric): Resource {
@@ -136,9 +138,15 @@ export struct HealthScreen {
   private rowAccessibility(record: MetricRecord): string {
     const trend = this.trendOf(record.metric)
     const trendText = trend === undefined ? '记录不足' : this.trendLabel(trend)
+    const clock = this.metricClock(record)
     return metricName(record.metric) + '，' + metricValue(record) + ' ' +
-      metricUnit(record.metric) + '，' + this.sourceName(record) + ' ' + recordTime(record) +
+      metricUnit(record.metric) + '，' + this.sourceName(record) + '，' +
+      overviewDateLabel(record.date, this.today) + (clock.length > 0 ? ' ' + clock : '') +
       '，' + trendText + this.rowDetailText(record.metric)
+  }
+
+  private metricClock(record: MetricRecord): string {
+    return record.measuredAtMs === undefined ? '' : overviewClockLabel(new Date(record.measuredAtMs))
   }
 
   private openSteps(): void {
@@ -227,7 +235,8 @@ export struct HealthScreen {
             Text(this.sourceName(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
               .padding({ left: 6, right: 6, top: 2, bottom: 2 })
               .borderRadius(6).backgroundColor(HEALTH_SHADE)
-            Text(recordTime(record)).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            OverviewTime({ date: record.date, today: this.today, time: this.metricClock(record) })
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Column({ space: 4 }) {
@@ -276,7 +285,7 @@ export struct HealthScreen {
       }
       if (this.records.length === 0 || this.search.trim().length === 0) {
         this.sectionHead('测量设备')
-        DeviceSection({ devices: this.devices, runner: this.runner,
+        DeviceSection({ devices: this.devices, today: this.today, runner: this.runner,
           onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
         if (this.workouts.length > 0 || (!this.loading && this.historyError.length === 0)) {
           this.workoutSection()
@@ -316,7 +325,7 @@ export struct HealthScreen {
     this.sectionHead('运动记录')
     if (this.workouts.length > 0) {
       Button({ type: ButtonType.Normal }) {
-        WorkoutCard({ record: this.workouts[0] })
+        WorkoutCard({ record: this.workouts[0], today: this.today })
       }.width('100%').padding(0).borderRadius(10).backgroundColor(Color.White)
         .accessibilityDescription('查看全部运动记录')
         .onClick(() => { this.onNavigate(HealthPage.Workouts) })

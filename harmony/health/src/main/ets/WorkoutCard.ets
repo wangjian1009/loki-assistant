@@ -1,10 +1,12 @@
 import { WorkoutRecord } from 'liblokiworkspace.so'
 import { HEALTH_ACCENT, HEALTH_MUTED, HEALTH_TEXT } from './HealthTrend'
+import { OverviewTime } from './OverviewTime'
 
 @Component
 export struct WorkoutCard {
   @Prop record: WorkoutRecord
   @Prop expanded: boolean = false
+  @Prop today: string = ''
 
   private summary(): string {
     return [this.record.duration, this.record.distance, this.record.energy]
@@ -26,8 +28,16 @@ export struct WorkoutCard {
       }.width(34).height(34).borderRadius(10).backgroundColor(HEALTH_ACCENT)
       Column({ space: 4 }) {
         Text(this.record.activity).fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-        Text(this.record.date + ' ' + this.record.startTime + ' · ' + this.record.sourceName)
-          .fontSize(11).fontColor(HEALTH_MUTED)
+        if (this.today.length > 0) {
+          Row({ space: 4 }) {
+            OverviewTime({ date: this.record.date, today: this.today, time: this.record.startTime.slice(0, 5) })
+            Text('· ' + this.record.sourceName).fontSize(11).fontColor(HEALTH_MUTED).maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        } else {
+          Text(this.record.date + ' ' + this.record.startTime + ' · ' + this.record.sourceName)
+            .fontSize(11).fontColor(HEALTH_MUTED)
+        }
         Text(this.summary()).fontSize(13).fontColor(HEALTH_TEXT)
         if (this.expanded) {
           Text('结束 ' + this.record.endTime).fontSize(12).fontColor(HEALTH_MUTED)

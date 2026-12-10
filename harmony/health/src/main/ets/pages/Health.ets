@@ -5,6 +5,7 @@ import { HealthPage, HealthScreen } from '../HealthScreen'
 import { DIARY_SYNC_PANEL_HEIGHT, DiarySyncPanelState } from '../DiarySyncPanel'
 import { DeviceRunner } from '../importers/device/DeviceRunner'
 import { HuaweiSteps } from '../importers/huawei/HuaweiSteps'
+import { localDate, todayString } from '../details/MetricPeriod'
 
 export interface HealthHost {
   openHealth(): Promise<NativeHealth>
@@ -34,7 +35,9 @@ struct Health {
   @State private historyError: string = ''
   @State private loading: boolean = true
   @State private page: HealthPage = HealthPage.Overview
+  @State private today: string = todayString()
   private historyRequest: number = 0
+  private midnightTimer: number = -1
   private diaryPanelTimer: number = -1
   private diarySyncRun: number = 0
   /** 页面级同步控制器：首页设备区与设备页共用，切页不中断同步 */
@@ -45,10 +48,24 @@ struct Health {
   })
 
   onPageShow(): void {
+    this.refreshToday()
     this.refresh()
   }
 
+  onPageHide(): void {
+    clearTimeout(this.midnightTimer)
+  }
+
+  private refreshToday(): void {
+    clearTimeout(this.midnightTimer)
+    const now = new Date()
+    this.today = localDate(now)
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+    this.midnightTimer = setTimeout(() => { this.refreshToday() }, tomorrow.getTime() - now.getTime())
+  }
+
   aboutToDisappear(): void {
+    clearTimeout(this.midnightTimer)
     this.runner.dispose()
     this.diarySyncRun++
     clearTimeout(this.diaryPanelTimer)
@@ -169,6 +186,7 @@ struct Health {
         trends: this.trends,
         stepRecords: this.stepRecords,
         workouts: this.workouts,
+        today: this.today,
         devices: this.devices,
         detailMetric: this.detailMetric,
         detailRecords: this.detailRecords,
