@@ -44,6 +44,11 @@
         (goto-char (point-min))
         (should (re-search-forward "^\\* 健康测量 +:health:$" nil t))
         (should (= (current-column) 60))
+        (save-excursion
+          (forward-line -1)
+          (should (looking-at-p "^$")))
+        (forward-line 1)
+        (should (looking-at-p (regexp-quote "#+NAME: health_measurements")))
         (goto-char (point-max))
         (insert "\n说明。\n\n#+NAME: health_other\n| 内容 |\n| 保留 |\n\n** 子标题\n正文。\n")
         (save-buffer))
@@ -70,6 +75,37 @@
         (should (search-forward "7.2 mmol/L" nil t))
         (should-not (search-forward "7.0 mmol/L" nil t))
         (should (search-forward "说明。\n\n#+NAME: health_other\n| 内容 |\n| 保留 |\n\n** 子标题\n正文。" nil t))))))
+
+(ert-deftest loki-assistant-health-test-today-block-keeps-capture-time ()
+  (loki-assistant-health-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (org-roam-dailies-capture-templates
+            '(("d" "日记" entry "* %?\n%U\n%a"
+               :target (file+head "%<%F>.org" "#+TITLE: 日记\n"))))
+           (date "2026-12-10")
+           (now (encode-time 0 47 13 10 12 2026))
+           (created (format-time-string (org-time-stamp-format t t) now))
+           (measurement '(:metric "blood_glucose" :time "09:41:39" :value "7.0"
+                          :device-type "sinocare_sn" :device-id "SN-TEST1")))
+      (cl-letf (((symbol-function 'current-time) (lambda () now)))
+        (should (= (loki-assistant-health-write date (list measurement)) 1))
+        (should (string-prefix-p
+                 (concat created "\n#+NAME: health_measurements\n")
+                 (loki-assistant-daily-read-block date "health" "健康测量")))
+        (setq now (time-add now 60))
+        (let ((body (concat (format-time-string (org-time-stamp-format t t) now) "\n正文。\n")))
+          (should (equal (loki-assistant-daily-update-block
+                          date "test" "新块" (lambda (_) "正文。\n"))
+                         body))
+          (should (equal (loki-assistant-daily-read-block date "test" "新块") body)))
+        (should (= (loki-assistant-health-write
+                    date (list (plist-put (copy-sequence measurement) :value "7.2"))) 1))
+        (should (equal (plist-get (car (loki-assistant-health-read date)) :value) "7.2"))
+        (let ((body (loki-assistant-daily-read-block date "health" "健康测量")))
+          (should (string-prefix-p (concat created "\n") body))
+          (should (= (loki-assistant-health-write
+                      date (list (plist-put (copy-sequence measurement) :value "7.2"))) 0))
+          (should (equal (loki-assistant-daily-read-block date "health" "健康测量") body)))))))
 
 (ert-deftest loki-assistant-health-test-request-replays-without-another-row ()
   (loki-assistant-health-test--with-library
@@ -216,7 +252,7 @@
       (let ((body (loki-assistant-daily-read-block date "health" "锻炼")))
         (should (= (loki-assistant-health-import-huawei motion) 0))
         (should (equal (loki-assistant-daily-read-block date "health" "锻炼") body))
-        (should (string-suffix-p "** 子标题\n说明。\n"
+        (should (string-suffix-p "** 子标题\n说明。\n\n"
                                  (loki-assistant-daily-read-block date "health" "健康测量")))
         (should-not (string-match-p "health_workouts"
                                     (loki-assistant-daily-read-block date "health" "健康测量")))

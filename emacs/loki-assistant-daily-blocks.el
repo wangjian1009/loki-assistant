@@ -41,9 +41,11 @@
     (goto-char (org-element-property :begin heading))
     (line-beginning-position 2)))
 
-(defun loki-assistant-daily--replace-block (tag title update)
-  "用 UPDATE 的结果更新 TITLE 和直属 TAG 对应的完整正文。"
+(defun loki-assistant-daily--replace-block (date tag title update)
+  "更新 DATE 中 TITLE 和直属 TAG 对应的正文。
+标题前留空行，正文紧接标题。当天新建的块记录创建时间。"
   (let* ((heading (loki-assistant-daily--block tag title))
+         (heading-start (when heading (org-element-property :begin heading)))
          (start (when heading (loki-assistant-daily--body-start heading)))
          (end (when heading (org-element-property :end heading)))
          (body (when heading (buffer-substring-no-properties start end)))
@@ -53,6 +55,7 @@
     (setq replacement (funcall update body))
     (unless (stringp replacement)
       (user-error "日记块更新须返回 Org 正文"))
+    (setq replacement (string-trim-left replacement (rx (+ (seq (* (any " \t")) "\n")))))
     (unless (or (equal replacement body)
                 (and (null heading) (string-empty-p replacement)))
       (unless (or (string-empty-p replacement) (string-suffix-p "\n" replacement))
@@ -70,12 +73,29 @@
             (goto-char start))
         (goto-char (point-max))
         (unless (bolp) (insert "\n"))
-        (let ((start (point)))
-          (insert "* " title "\n")
-          (goto-char start)
-          (org-set-tags (list tag)))
+        (setq heading-start (point))
+        (insert "* " title "\n")
+        (goto-char heading-start)
+        (org-set-tags (list tag))
         (forward-line 1))
-      (insert replacement))
+      (unless (bolp) (insert "\n"))
+      (let ((body-start (point)))
+        (insert replacement)
+        (unless heading
+          (let ((now (current-time)))
+            (when (equal date (format-time-string "%F" now))
+              (goto-char heading-start)
+              (org-end-of-meta-data)
+              (insert (format-time-string (org-time-stamp-format t t) now) "\n")
+              (setq replacement (buffer-substring-no-properties body-start (point-max))))))))
+    (when heading-start
+      (save-excursion
+        (goto-char heading-start)
+        (unless (and (not (bobp))
+                     (save-excursion
+                       (forward-line -1)
+                       (looking-at-p (rx (* (any " \t")) eol))))
+          (insert "\n"))))
     replacement))
 
 (defun loki-assistant-daily--validate-date (date)
@@ -122,7 +142,7 @@
 (defun loki-assistant-daily-update-block (date tag title update)
   "在 DATE 上原子更新 TITLE 和直属 TAG 对应的完整 Org 正文。
 调用 UPDATE 时传入原文或 nil，其返回值为替换后的完整正文。
-TITLE 为 nil 时仅按标签定位已有块。创建时须指定标题。
+TITLE 为 nil 时仅按标签定位已有块。创建时须指定标题，当天的新块记录创建时间。
 缺少日记时使用模板。保存后返回正文。"
   (unless (and (or (null title)
                    (and (stringp title) (not (string-blank-p title))
@@ -135,7 +155,7 @@ TITLE 为 nil 时仅按标签定位已有块。创建时须指定标题。
     (user-error "日记块标题或标签无效"))
   (loki-assistant-daily--validate-date date)
   (let* ((file (loki-assistant-daily--file (loki-assistant-daily-directory) date))
-         (apply-edit (lambda () (loki-assistant-daily--replace-block tag title update)))
+         (apply-edit (lambda () (loki-assistant-daily--replace-block date tag title update)))
          result)
     (if file
         (setq result (loki-assistant-daily-edit-file file apply-edit))
