@@ -42,7 +42,7 @@
       (should (= (loki-assistant-health-write date (list glucose urate)) 2))
       (with-current-buffer (find-file-noselect file)
         (goto-char (point-min))
-        (should (re-search-forward "^\\* 健康 +:health:$" nil t))
+        (should (re-search-forward "^\\* 健康测量 +:health:$" nil t))
         (should (= (current-column) 60))
         (goto-char (point-max))
         (insert "\n说明。\n\n#+NAME: health_other\n| 内容 |\n| 保留 |\n\n** 子标题\n正文。\n")
@@ -96,7 +96,7 @@
         (should (= (length measurements) 1))
         (should (equal (plist-get (car measurements) :device-id) "SN-SYNC0001"))))))
 
-(ert-deftest loki-assistant-health-test-lists-revisions-and-reads-one-day ()
+(ert-deftest loki-assistant-health-test-lists-dates-and-reads-one-day ()
   (loki-assistant-health-test--with-library
     (let* ((org-roam-dailies-directory "journal/")
            (org-roam-dailies-capture-templates
@@ -106,14 +106,12 @@
            (measurement '(:metric "blood_glucose" :time "09:41:39" :value "7.0"
                           :device-type "sinocare_sn" :device-id "SN-SYNC0001")))
       (should (= (loki-assistant-health-write date (list measurement)) 1))
-      (let* ((days (alist-get 'days (loki-assistant-health--list-days)))
-             (revision (alist-get 'revision (aref days 0)))
+      (let* ((days (loki-assistant-health--read-days date date))
              (correction (plist-put (copy-sequence measurement) :value "7.4")))
         (should (= (length days) 1))
-        (should-not (alist-get 'measurements (aref days 0)))
-        (should (equal revision
-                       (alist-get 'revision
-                                  (loki-assistant-health--day date (loki-assistant-health-read date)))))
+        (should (equal (alist-get 'date (aref days 0)) date))
+        (should (equal (alist-get 'workouts (aref days 0)) []))
+        (should (equal (loki-assistant-health--read-days nil "2026-12-03") []))
         (should (= (loki-assistant-health-write date (list correction)) 1))
         (should-error
          (loki-assistant-health-write
@@ -121,7 +119,6 @@
          :type 'loki-assistant-daily-conflict)
         (let* ((updated (loki-assistant-health--day date (loki-assistant-health-read date)))
                (row (aref (alist-get 'measurements updated) 0)))
-          (should-not (equal revision (alist-get 'revision updated)))
           (should (equal (alist-get 'value row) "7.4")))))))
 
 (ert-deftest loki-assistant-health-test-imports-huawei-weight-repeatedly ()
@@ -171,12 +168,10 @@
                        '(("00:10:00" "1101") ("00:10:01" "1101")
                          ("00:10:00" "2202") ("00:10:02" "1101")))))
       (should (= (loki-assistant-health-import-huawei export) 0))
-      (let* ((days (alist-get 'days (loki-assistant-health--list-days)))
-             (day (loki-assistant-health--day date (loki-assistant-health-read date)))
-             (measurements (alist-get 'measurements day)))
+      (let* ((days (loki-assistant-health--read-days nil nil))
+             (measurements (alist-get 'measurements (aref days 0))))
         (should (= (length days) 1))
         (should (equal (alist-get 'date (aref days 0)) date))
-        (should (equal (alist-get 'revision (aref days 0)) (alist-get 'revision day)))
         (should (= (length measurements) 4))
         (should (equal (alist-get 'metric (aref measurements 0)) "body_weight"))
         (should (equal (alist-get 'value (aref measurements 0)) "70.25")))
@@ -186,6 +181,81 @@
       (should (equal (mapcar (lambda (row) (plist-get row :value))
                              (loki-assistant-health-read date))
                      '("70.5" "69.8" "69.9" "68.75"))))))
+
+(ert-deftest loki-assistant-health-test-imports-huawei-workouts-repeatedly ()
+  (loki-assistant-health-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (coding-system-for-write 'utf-8-unix)
+           (org-roam-dailies-capture-templates
+            '(("d" "日记" entry "* %?"
+               :target (file+head "%<%F>.org" "#+TITLE: 日记\n"))))
+           (export (expand-file-name "export" root))
+           (motion (expand-file-name "Motion path detail data & description" export))
+           (file (expand-file-name "motion path detail data1_0.json" motion))
+           (date "2025-12-01")
+           (measurement '(:metric "steps" :time "" :value "3000"
+                          :device-type "huawei_health" :device-id "" :device-name "运动健康"))
+           (workout '((type . 30001) (subType . 5) (timeZone . "+0800")
+                      (startTime . 1764604799123) (endTime . 1764604919456)
+                      (detailData . "轨迹明细")))
+           (summary '((totalTime . 61234) (totalDistance . 1250) (totalCalories . 72000)
+                      (avgHeartRate . 0) (maxHeartRate . 138) (abnormalTrack . 0)))
+           (with-summary (lambda (row stats)
+                           (cons (cons 'summaryData (json-serialize stats)) row)))
+           (abnormal (funcall with-summary
+                              '((type . 30001) (subType . 4) (timeZone . "+0800")
+                                (startTime . 1764604798000) (endTime . 1764604919456))
+                              '((abnormalTrack . 1)))))
+      (make-directory motion t)
+      (with-temp-file file
+        (insert (json-serialize (vector (funcall with-summary workout summary) abnormal))))
+      (should (= (loki-assistant-health-write date (list measurement)) 1))
+      (loki-assistant-daily-update-block
+       date "health" "健康测量" (lambda (body) (concat body "\n** 子标题\n说明。\n")))
+      (should (= (loki-assistant-health-import-huawei export) 1))
+      (let ((body (loki-assistant-daily-read-block date "health" "锻炼")))
+        (should (= (loki-assistant-health-import-huawei motion) 0))
+        (should (equal (loki-assistant-daily-read-block date "health" "锻炼") body))
+        (should (string-suffix-p "** 子标题\n说明。\n"
+                                 (loki-assistant-daily-read-block date "health" "健康测量")))
+        (should-not (string-match-p "health_workouts"
+                                    (loki-assistant-daily-read-block date "health" "健康测量")))
+        (should-not (string-match-p "轨迹明细" body)))
+      (with-temp-file (expand-file-name "motion path detail data2_0.json" motion)
+        (insert (json-serialize
+                 (vector (funcall with-summary
+                                  (cons '(modifiedTime . 1764604919456) workout)
+                                  (cons '(totalCalories . 75000) (remq (assq 'totalCalories summary) summary)))))))
+      (should (= (loki-assistant-health-import-huawei export) 1))
+      (should (= (loki-assistant-health-import-huawei export) 0))
+      (should (equal (loki-assistant-health-read date) (list measurement)))
+      (should-not (loki-assistant-daily-read-block "2025-12-02" "health" "锻炼"))
+      (let* ((request (expand-file-name "health-request.json" root))
+             (read-response
+              (lambda (data)
+                (with-temp-file request (insert (json-serialize data)))
+                (alist-get 'result
+                           (json-parse-string
+                            (decode-coding-string
+                             (base64-decode-string (loki-assistant-health-request request)) 'utf-8)
+                            :object-type 'alist))))
+             (day (funcall read-response `((operation . "read_full_day") (date . ,date))))
+             (days (funcall read-response `((operation . "read_days") (from . ,date) (through . ,date)))))
+        (should (equal days (vector day)))
+        (should (equal (alist-get 'date day) date))
+        (should (equal (alist-get 'value (aref (alist-get 'measurements day) 0)) "3000"))
+        (should (equal (alist-get 'energy (aref (alist-get 'workouts day) 0)) "75 kcal"))
+        (should (equal
+                 (funcall read-response '((operation . "read_full_day") (date . "2025-12-02")))
+                 '((date . "2025-12-02") (measurements . []) (workouts . [])))))
+      (loki-assistant-health--with-content (loki-assistant-daily-read-block date "health" "锻炼")
+        (let ((table (loki-assistant-health--table-element loki-assistant-health--workout-table)))
+          (goto-char (org-element-property :post-affiliated table))
+          (should
+           (equal (cdr (org-table-to-lisp))
+                  '(hline ("未识别（5）" "23:59:59.123" "2025-12-02 00:01:59.456"
+                           "00:01:01.234" "1.25 km" "75 kcal" "" "138 bpm"
+                           "[[health:huawei_health][运动健康]]")))))))))
 
 (provide 'loki-assistant-health-tests)
 ;;; loki-assistant-health-tests.el ends here

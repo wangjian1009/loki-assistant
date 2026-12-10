@@ -56,7 +56,8 @@ const QUERY_HELP: &str = r#"筛选规则
   org-daily --body '复盘|结论' --where 'prop:NOTE="" OR NOT prop:NOTE' --format summary
 
 输出与退出码
-  文件按日期倒序，同一文件按标题顺序输出。--format jsonl 每条记录输出一个 JSON 对象，
+  文件默认按日期倒序，--ascending 改为日期升序，同一文件按标题顺序输出。
+  --format jsonl 每条记录输出一个 JSON 对象，
   字段为 date、file、line、level、title、outline、state、tags、properties、body。
   无日期的文件排在最后，其 JSON date 字段为 null。
   退出码 0 表示命中，1 表示无匹配，2 表示参数错误或读取失败。"#;
@@ -84,6 +85,10 @@ struct Args {
     /// 同时查询非日期命名的 .org 文件
     #[arg(long, conflicts_with_all = ["from", "to"])]
     include_undated: bool,
+
+    /// 按日期从远到近输出
+    #[arg(long)]
+    ascending: bool,
 
     /// 标题正则表达式
     #[arg(long, value_name = "PATTERN")]
@@ -128,6 +133,10 @@ struct Args {
     /// 输出格式
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+
+    /// JSONL 的 body 保留标题下的完整 Org 源文，包含子标题
+    #[arg(long)]
+    org_source: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -268,18 +277,33 @@ fn pattern(args: &Args, value: Option<&str>, flag: &str) -> Result<Option<Regex>
 fn search(args: &Args, output: &mut impl Write) -> Result<bool> {
     let title_pattern = pattern(args, args.title.as_deref(), "--title")?;
     let body_pattern = pattern(args, args.body.as_deref(), "--body")?;
-    let collect_body = body_pattern.is_some() || matches!(args.format, Format::Jsonl);
+    let collect_body =
+        body_pattern.is_some() || (!args.org_source && matches!(args.format, Format::Jsonl));
     let root = match args.dir.as_deref() {
         Some(dir) => dir.to_path_buf(),
         None => default_dir()?,
     };
-    let candidates = dates::candidates(&root, args.from, args.to, args.include_undated)?;
+    let candidates = dates::candidates(
+        &root,
+        args.from,
+        args.to,
+        args.include_undated,
+        args.ascending,
+    )?;
     let mut configs = ConfigReader::new();
     let mut summary = Summary::default();
     let mut found = false;
     for (date, path) in candidates {
         let source = org::read_source(&path)?;
-        let mut sections = Sections::new(&source);
+        let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+        let line_offsets = args.org_source.then(|| {
+            let mut offsets = vec![0];
+            for line in source.split_inclusive('\n') {
+                offsets.push(offsets.last().unwrap() + line.len());
+            }
+            offsets
+        });
+        let mut sections = Sections::new(source);
         let config = configs.read(&path, sections.preamble())?;
         let mut parents: Vec<Heading<'_>> = Vec::new();
         while let Some((line, level, raw, section)) = sections.next(collect_body) {
@@ -338,7 +362,10 @@ fn search(args: &Args, output: &mut impl Write) -> Result<bool> {
                             state: heading.state,
                             tags,
                             properties: section.properties,
-                            body,
+                            body: line_offsets.as_ref().map_or(body, |offsets| {
+                                let end = sections.subtree_end(level).unwrap_or(offsets.len() - 1);
+                                &source[offsets[line]..offsets[end]]
+                            }),
                         };
                         match args.format {
                             Format::Summary => summary.add(&entry),

@@ -1,6 +1,7 @@
 ;;; loki-assistant-daily.el --- 本地读取和保存 Org-roam 日记 -*- lexical-binding: t; -*-
 
 (require 'cl-lib)
+(require 'json)
 (require 'org-capture)
 (require 'org-roam-dailies)
 
@@ -11,6 +12,55 @@
 (autoload 'loki-assistant-daily-read-blocks "loki-assistant-daily-blocks")
 (autoload 'loki-assistant-daily-update-block "loki-assistant-daily-blocks")
 (define-error 'loki-assistant-daily-conflict "日记有冲突的修改" 'user-error)
+
+(defconst loki-assistant-daily--search-program
+  (expand-file-name "../dist/org-daily"
+                    (file-name-directory (or load-file-name buffer-file-name))))
+
+(defun loki-assistant-daily-search-stream (filters on-row on-done)
+  "通过 org-daily 异步查询 FILTERS，返回可取消的进程。
+ON-ROW 接收每个完整 JSONL 对象。ON-DONE 接收 nil 或失败条件。"
+  (let* ((root (loki-assistant-daily-directory))
+         (installed (expand-file-name "~/.local/bin/org-daily"))
+         (program (or (and (file-executable-p installed) installed)
+                      (executable-find "org-daily")
+                      loki-assistant-daily--search-program))
+         (pending "")
+         failure
+         stderr)
+    (if (not (file-exists-p root))
+        (progn (funcall on-done nil) nil)
+      (setq stderr (generate-new-buffer " *org-daily stderr*"))
+      (condition-case err
+          (make-process
+           :name "org-daily-search"
+           :command (append (list program "--dir" root "--format" "jsonl") filters)
+           :connection-type 'pipe :coding 'utf-8-unix :noquery t :stderr stderr
+           :filter
+           (lambda (process chunk)
+             (when (not failure)
+               (condition-case err
+                   (let ((lines (split-string (concat pending chunk) "\n")))
+                     (setq pending (car (last lines)))
+                     (dolist (line (butlast lines))
+                       (funcall on-row (json-parse-string line :object-type 'alist :null-object nil))))
+                 (error
+                  (setq failure err)
+                  (delete-process process)))))
+           :sentinel
+           (lambda (process _event)
+             (when (memq (process-status process) '(exit signal failed))
+               (kill-buffer stderr)
+               (funcall on-done
+                        (or failure
+                            (unless (and (eq (process-status process) 'exit)
+                                         (memq (process-exit-status process) '(0 1))
+                                         (equal pending ""))
+                              '(error "org-daily 查询失败")))))))
+        (error
+         (kill-buffer stderr)
+         (funcall on-done err)
+         nil)))))
 
 (defun loki-assistant-daily-directory ()
   "返回本机日记目录。"

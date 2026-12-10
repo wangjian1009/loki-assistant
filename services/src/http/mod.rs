@@ -9,6 +9,10 @@ pub mod sse;
 #[derive(Clone, Copy)]
 pub(crate) struct RemoteRequest;
 
+/// 请求所用入口允许的单次响应体字节数。
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseBodyLimit(pub(crate) usize);
+
 use axum::{Router, middleware};
 
 use crate::{modules::network::remote::strip_device_headers, runtime::RuntimeState};

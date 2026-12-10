@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit'
 import { DeviceRecord, DiarySyncProgress, Health as NativeHealth, Metric, MetricRecord,
-  MetricTrend } from 'liblokiworkspace.so'
+  MetricTrend, WorkoutRecord } from 'liblokiworkspace.so'
 import { HealthPage, HealthScreen } from '../HealthScreen'
 import { DIARY_SYNC_PANEL_HEIGHT, DiarySyncPanelState } from '../DiarySyncPanel'
 import { DeviceRunner } from '../importers/device/DeviceRunner'
@@ -19,6 +19,7 @@ struct Health {
   @State private trends: MetricTrend[] = []
   /** 全量步数记录，步数详情与对照页数据源 */
   @State private stepRecords: MetricRecord[] = []
+  @State private workouts: WorkoutRecord[] = []
   /** 详情默认插件的选中指标 */
   @State private detailMetric: Metric = Metric.UricAcid
   /** 选中指标的全量记录，详情默认插件数据源 */
@@ -34,15 +35,13 @@ struct Health {
   @State private loading: boolean = true
   @State private page: HealthPage = HealthPage.Overview
   private historyRequest: number = 0
-  private diarySyncRequested: boolean = false
   private diaryPanelTimer: number = -1
   private diarySyncRun: number = 0
   /** 页面级同步控制器：首页设备区与设备页共用，切页不中断同步 */
   private runner: DeviceRunner = new DeviceRunner({
     openHealth: () => this.module(),
     context: () => this.context(),
-    onDeviceChange: () => { this.refresh() },
-    onMeasurementsSaved: () => { this.syncDiary() }
+    onDeviceChange: () => { this.refresh() }
   })
 
   onPageShow(): void {
@@ -55,7 +54,6 @@ struct Health {
     clearTimeout(this.diaryPanelTimer)
     this.diaryPanelTimer = -1
     this.syncingDiary = false
-    this.diarySyncRequested = false
     this.diaryPanelHeight = 0
   }
 
@@ -86,12 +84,14 @@ struct Health {
       const records = await health.query({ perMetricLimit: 1 })
       const trends = await health.trends()
       const stepRecords = await health.query({ metric: Metric.Steps })
+      const workouts = await health.workouts()
       const detailRecords = detail === undefined ? [] : await health.query({ metric: detail })
       const devices = await health.devices()
       if (request === this.historyRequest) {
         this.records = records
         this.trends = trends
         this.stepRecords = stepRecords
+        this.workouts = workouts
         if (detail !== undefined) { this.detailRecords = detailRecords }
         this.devices = devices
       }
@@ -126,15 +126,11 @@ struct Health {
     }
   }
 
-  private async syncDiary(full: boolean = false): Promise<void> {
-    if (this.syncingDiary) {
-      this.diarySyncRequested = true
-      return
-    }
+  private async syncDiary(full: boolean): Promise<void> {
+    if (this.syncingDiary) { return }
     const run = ++this.diarySyncRun
     clearTimeout(this.diaryPanelTimer)
     this.diaryPanelTimer = -1
-    this.diarySyncRequested = false
     this.syncingDiary = true
     this.diaryPanel = {}
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
@@ -162,9 +158,6 @@ struct Health {
       this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseIn }, () => {
         this.diaryPanelHeight = 0
       })
-      if (this.diarySyncRequested) {
-        this.syncDiary()
-      }
     }, linger)
     this.refresh()
   }
@@ -175,6 +168,7 @@ struct Health {
         records: this.records,
         trends: this.trends,
         stepRecords: this.stepRecords,
+        workouts: this.workouts,
         devices: this.devices,
         detailMetric: this.detailMetric,
         detailRecords: this.detailRecords,

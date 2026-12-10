@@ -32,7 +32,7 @@ use crate::{
         DeviceScan as RustDeviceScan, DeviceTransport, DiarySyncProgress, DiarySyncSummary,
         Health as RustHealth, HealthStepTotal, Metric, MetricRecord, MetricTrend,
         Reading as RustReading, RecordQuery as RustRecordQuery, SessionAction as RustSessionAction,
-        detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
+        WorkoutRecord, detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
         device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
@@ -380,6 +380,12 @@ impl Health {
     pub async fn trends(&self) -> Result<Vec<MetricTrend>> {
         let inner = self.inner.clone();
         blocking(move || inner.trends()).await
+    }
+
+    #[napi]
+    pub async fn workouts(&self) -> Result<Vec<WorkoutRecord>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.workouts()).await
     }
 
     #[napi]

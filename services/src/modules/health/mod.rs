@@ -16,23 +16,23 @@ use crate::runtime::RuntimeState;
 static HEALTH_MODULE: ModuleRegistration = ModuleRegistration {
     id: "health",
     name: "服务健康",
-    description: "提供服务健康状态，并同步手机与健康日记之间的测量。",
+    description: "提供服务健康状态及按日期查询和同步健康日记。",
     version: env!("CARGO_PKG_VERSION"),
 };
 
 #[derive(Clone, Debug)]
 pub struct Module {
-    measurements: service::HealthService,
+    diary: service::HealthService,
 }
 
 impl Module {
     pub fn new(emacs: Arc<EmacsService>) -> Self {
         Self {
-            measurements: service::HealthService::new(emacs),
+            diary: service::HealthService::new(emacs),
         }
     }
 
     pub fn router(&self, runtime: Arc<RuntimeState>) -> Router {
-        routes::router(runtime).merge(self.measurements.router())
+        routes::router(runtime).merge(self.diary.router())
     }
 }

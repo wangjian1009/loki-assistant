@@ -37,6 +37,7 @@ use tower::ServiceExt;
 use super::{protocol::NetworkError, relay::RelaySession, service::RelayContext};
 use crate::{
     http::{
+        ResponseBodyLimit,
         error::{ErrorSource, response as api_error},
         sse,
     },
@@ -96,6 +97,8 @@ const BINDINGS_PATH: &str = "/network/bindings";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 请求体统一上限 4 MiB。
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
+/// 远程通道的 JSON 响应体上限。
+const RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// hyper 请求头缓冲防御上限；手机端另行预检 ≤16 KiB。
 const HEADER_BUF_LIMIT: usize = 64 * 1024;
 
@@ -647,6 +650,8 @@ impl RequestDispatcher for HttpDispatcher {
             headers.insert(REMOTE_DEVICES_HEADER, device);
             let mut http = builder.body(axum::body::Body::from(request.body)).unwrap();
             http.extensions_mut().insert(crate::http::RemoteRequest);
+            http.extensions_mut()
+                .insert(ResponseBodyLimit(RESPONSE_BODY_LIMIT));
             http.extensions_mut()
                 .insert(AuthenticatedPeer(context.peer_id));
             // 请求体已在通道层完整收集并限长，axum 层无需再次限制。

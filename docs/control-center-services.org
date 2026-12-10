@@ -89,9 +89,11 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | 方法 | 路径 | 返回内容 |
 |------+------|----------|
 | GET | ~/healthz~ | services 健康状态 |
-| GET | ~/health/measurements/days~ | 列出有健康测量或活动汇总的日期及修订号 |
-| GET | ~/health/measurements/days/{date}~ | 读取单日测量和修订号 |
-| PATCH | ~/health/measurements/days/{date}~ | 更新单日测量并返回写入条数 |
+| GET | ~/health/days~ | 按日期范围读取分日的测量和锻炼，支持 SSE |
+| GET | ~/health/days/{date}~ | 读取单日的测量和锻炼 |
+| GET | ~/health/days/{date}/measurements~ | 读取单日测量 |
+| PATCH | ~/health/days/{date}/measurements~ | 更新单日测量并返回写入条数 |
+| GET | ~/health/days/{date}/workouts~ | 读取单日锻炼摘要 |
 | POST | ~/network/pairings~ | 创建绑定邀请并返回二维码 PNG 的 Base64 与数据 |
 | GET | ~/network/pairings/{id}~ | 查询绑定进度，不返回令牌 |
 | DELETE | ~/network/pairings/{id}~ | 取消尚未完成的绑定邀请 |
@@ -604,13 +606,29 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 | 503 | ~read-later-template-unavailable~ | 日记模板缺失或目标超出日记目录 |
 | 503 | ~doc-unavailable~ | 目标 Emacs 缺少文档模块、org-roam 或 Dailies |
 
-* 健康测量同步
+* 健康日记同步
 
-本机和已绑定设备通过 ~/health/measurements/days~ 按日期读写日记中的血糖、尿酸、体重、每日步数和活动热量。~GET /health/measurements/days~ 返回 ~{"days": [...]}~ ，每项包含日期 ~date~ 及 64 位小写 SHA-256 十六进制修订号 ~revision~ 。清单列出当前有健康记录的日期，供手机与本地修订号比较。
+本机和已绑定设备通过 ~/health/days~ 按日期查询健康日记。~GET /health/days~ 默认返回 HTTP 200 和 JSON 对象。~days~ 是按日期升序排列的数组，每项包含 ~date~ 、 ~measurements~ 和 ~workouts~ 。数组仅包含有健康测量或锻炼记录的日期，匹配范围没有记录时返回 ~{"days":[],"has_more":false}~ 。日期使用 ~YYYY-MM-DD~ 。可独立传入 ~from~ 和 ~through~ ，分别限定起始日期和结束日期，两端均包含。省略任一边界时对应方向不限。
 
-~GET /health/measurements/days/{date}~ 返回该日的 ~date~ 、 ~revision~ 和完整 ~measurements~ 数组。该日没有健康记录时返回 HTTP 200、空数组及 UTF-8 文本 ~[]~ 的 SHA-256 修订号。
+Health 按当前入口提供的响应体预算返回能容纳的完整日期。已绑定设备的通道预算为 4 MiB，计入 JSON 响应的全部字节。本机 loopback 入口目前省略此预算。~has_more~ 为真表示原查询范围内还有日期，且 ~days~ 至少包含一项。客户端将末个返回日期的次日设为新的 ~from~ ，保留原来的 ~through~ ，直到 ~has_more~ 为假。首个日期的完整数据超出预算时返回 HTTP 422 ~health-range-too-large~ 。客户端可分别尝试读取该日期的测量和锻炼。 [[file:core-module-interface.org::*HTTP 查询响应原则][HTTP 查询响应原则]]
 
-~PATCH /health/measurements/days/{date}~ 的请求体包含非空 ~measurements~ 数组。三个接口的响应均携带 ~Cache-Control: no-store~ 。
+Emacs Health 通过 Daily 按日期、直属标签 ~health~ 和标题读取「健康测量」和「锻炼」块。~GET /health/days/{date}~ 返回单日对象，字段与 ~days~ 数组中的元素一致。~GET /health/days/{date}/measurements~ 返回 ~date~ 和完整 ~measurements~ 数组。~GET /health/days/{date}/workouts~ 返回 ~date~ 和完整 ~workouts~ 数组。该日缺少对应数据时返回 HTTP 200，其中该类记录为空数组。单日查询的完整响应超出预算时返回 HTTP 422 ~health-range-too-large~ ，错误消息包含日期。健康日记接口的响应均携带 ~Cache-Control: no-store~ 。
+
+** 日期范围流式查询
+
+~GET /health/days~ 携带 ~Accept: text/event-stream~ 时返回 HTTP 200 和 SSE。Emacs Daily 异步调用 ~org-daily~ 按日期升序读取日记，Health 逐日解析并将有健康记录的日期交给 services 转发。事件名为 ~health-days~ ，每个事件的 ~data~ 为一个 JSON 对象。
+
+| ~type~ | 字段 | 含义 |
+|--------+------+------|
+| ~day~ | ~day~ | 单日对象，结构与 JSON 响应的 ~days~ 元素一致 |
+| ~complete~ | 无 | 指定日期范围已查询完毕，空范围也发送该事件 |
+| ~error~ | ~code~ 、 ~message~ | 查询失败并结束流 |
+
+客户端接收 ~complete~ 后可确认查询完整。提前断开连接时将结果视为未完成。流空闲时服务每 15 秒发送 SSE 注释心跳。单个 SSE 事件（包括帧头）最大 1 MiB，超限时发送 ~error~ ，错误码为 ~health-range-too-large~ 。
+
+** 健康测量
+
+~PATCH /health/days/{date}/measurements~ 的请求体包含非空 ~measurements~ 数组。
 
 | 字段 | 格式 |
 |------+------|
@@ -623,12 +641,29 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 | ~measurements[].device_name~ | 可选链接文字，省略时使用原始设备编号或来源类型 |
 | ~measurements[].base~ | 可选写入前提。~{"value": "7.0"}~ 要求原值为指定读数，~{"value": null}~ 要求该测量尚未存在 |
 
-手机按目标电脑记录上次确认的读数，比较后提交新增或变化的记录。Emacs 健康模块按日期、指标、采集时间和来源链接匹配单次测量，按日期、指标和来源链接匹配每日汇总，并通过 Daily 更新健康测量表。当前读数与目标读数相同时按成功处理，适用于回执丢失后的重试。提交 ~base~ 时在同一次原子更新中核对前提，发生冲突则拒绝整批保存。省略 ~base~ 时沿用直接写入语义。保存后返回 HTTP 200 和 ~{"changed": N}~ ，其中 ~changed~ 为实际新增或更新条数。手机在收到成功回执后确认该批次。
+手机读取电脑当前的记录，与本机记录比较后按天提交新增或变化的记录。Emacs Health 按日期、指标、采集时间和来源链接匹配单次测量，按日期、指标和来源链接匹配每日汇总，并通过 Daily 更新「健康测量」块的 ~health_measurements~ 表。当前读数与目标读数相同时按成功处理，适用于回执丢失后的重试。提交 ~base~ 时在同一次原子更新中核对前提，发生冲突则拒绝整批保存。省略 ~base~ 时沿用直接写入语义。保存后返回 HTTP 200 和 ~{"changed": N}~ ，其中 ~changed~ 为实际新增或更新条数。手机在收到成功回执后确认该批次。
+
+** 锻炼
+
+锻炼从「锻炼」块的 ~health_workouts~ 表读取。~date~ 是运动开始时的本地日期。手机按日期、完整开始时间和来源匹配单次运动。
+
+| 字段 | 格式 |
+|------+------|
+| ~activity~ | 运动名称 |
+| ~start_time~ | 本地时刻 ~HH:MM:SS~ ，有毫秒时保留毫秒 |
+| ~end_time~ | 本地时刻，跨天时带结束日期 |
+| ~duration~ | 运动时长文本，形式为 ~HH:MM:SS~ 或带小数秒 |
+| ~distance~ 、 ~energy~ | 距离和热量的带单位文本，缺失为 ~null~ |
+| ~average_heart_rate~ 、 ~max_heart_rate~ | 平均和最高心率的带单位文本，缺失为 ~null~ |
+| ~source~ 、 ~source_name~ | 来源链接目标中的标识和链接文字 |
+
+** 错误响应
 
 | HTTP 状态 | 错误码 | 原因 |
 |-----------+--------+------|
-| 400 | ~invalid-request~ | 请求格式或测量数据无效 |
+| 400 | ~invalid-request~ | 日期、日期范围或测量请求无效 |
 | 409 | ~health-daily-conflict~ | 日记存在未保存的修改、并发修改或记录冲突 |
+| 422 | ~health-range-too-large~ | 当前入口的响应预算无法容纳首个完整日期或单日查询结果 |
 | 502 | ~health-save-failed~ | Emacs 无法读写健康日记 |
 | 503 | ~health-unavailable~ 、 ~emacs-unavailable~ | 目标 Emacs 缺少健康日记模块或 server 不可用 |
 | 504 | ~emacs-timeout~ | Emacs 未在时限内完成操作 |

@@ -1,6 +1,14 @@
 #+TITLE: 核心模块接口
 #+STARTUP: content hidestars indent
 
+* HTTP 查询响应原则
+
+业务接口按资源定义日期、时间或分类等查询边界。有序范围查询遇到单次响应预算时，HTTP 200 可返回预算内连续且完整的业务单元，并用响应体中的布尔字段 ~has_more~ 明确标记原范围内是否还有结果。~has_more~ 为真时至少返回一个完整单元，调用方以已返回的末个单元推进原查询的起始边界，继续使用原结束边界。业务模块在接口协议中定义单元、排序和边界推进规则。共享 HTTP 层只提供传输能力和响应预算。
+
+服务入口通过请求扩展向业务路由提供适用于本次请求的响应体字节预算。业务路由按最终响应体的实际字节数选取完整单元并计入响应结构本身的开销。首个业务单元超出预算时，业务路由通过明确的非 2xx 状态和业务错误码告知调用方需缩小查询。已绑定设备的通道提供 JSON 响应体预算，本机 loopback 入口目前省略该预算。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
+
+耗时查询可通过 ~Accept: text/event-stream~ 请求 SSE。服务读取到一个完整业务单元后立即发送，调用方逐个解析。有限查询用明确的完成事件确认结果齐全，打开流后发生的查询错误通过终止事件传递。传输根据最近收到的数据判断空闲时间，连接期间收到数据即重新计时。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
+
 * 模块与 API 元数据
 ** 程序接口
 #+begin_src rust
@@ -189,9 +197,9 @@ impl SseEvent for SyncEvent {
 }
 #+end_src
 
-** 健康测量同步
+** 健康日记同步
 
-~GET /health/measurements/days~ 读取日期及修订号，~GET /health/measurements/days/{date}~ 读取单日健康记录，~PATCH /health/measurements/days/{date}~ 提交单日的新增或变更。记录包括血糖、尿酸、体重、每日步数和活动热量。三个接口均声明 ~access = "paired"~ 。services 将请求交给 Emacs 健康模块。健康模块使用 Daily 读写 Org 正文，在原子写入中核对可选读取基线，并返回实际新增或更新的条数。 [[file:control-center-services.org::*健康测量同步][健康测量同步协议]]
+~GET /health/days~ 默认返回按日期分组的测量和锻炼记录，包含 ~days~ 数组和 ~has_more~ 。使用 ~from~ 和 ~through~ 限定闭区间。携带 ~Accept: text/event-stream~ 时逐日接收 ~health-days~ 事件。~GET /health/days/{date}~ 返回单日对象，结构与 ~days~ 元素一致。~GET /health/days/{date}/measurements~ 读取单日测量，~GET /health/days/{date}/workouts~ 读取单日锻炼。~PATCH /health/days/{date}/measurements~ 提交单日新增或变更的测量。接口均声明 ~access = "paired"~ 。services 将请求交给 Emacs Health。Health 使用 Daily 按日期和直属标签 ~health~ 读取「健康测量」和「锻炼」块，在原子写入测量时核对可选读取基线，并返回实际新增或更新的条数。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
 
 ** xBloom 配方查询与同步
 

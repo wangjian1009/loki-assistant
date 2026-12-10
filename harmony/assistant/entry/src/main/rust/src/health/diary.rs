@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use http::Method;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,12 @@ use tokio::{
     task::spawn_blocking,
 };
 
-use super::{Health, HealthResult, Metric, STORAGE_ERROR};
+use super::{Health, HealthResult, Metric, STORAGE_ERROR, workout::store_workout};
 use crate::{
-    network::{BindingState, Network, ResponsError, ServiceRequest, ServiceState},
+    network::{
+        BindingState, Network, QueryParameter, ResponsError, ServiceRequest, ServiceState,
+        SseEvent, SseUpdate,
+    },
     service_proxy::ServiceProxy,
 };
 use sha2::{Digest, Sha256};
@@ -44,6 +47,7 @@ pub struct DiarySyncProgress {
     pub date: Option<String>,
     pub time: Option<String>,
     pub metric: Option<Metric>,
+    pub workout: Option<String>,
     pub records: u32,
 }
 
@@ -82,27 +86,134 @@ fn fingerprint(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(value.as_bytes()))
 }
 
-fn read_measurement_day(date: &str) -> String {
-    format!("{MEASUREMENT_DAYS}/{date}")
+fn measurement_day_path(date: &str) -> String {
+    format!("{HEALTH_DAYS}/{date}/measurements")
 }
 
 #[derive(Deserialize)]
 struct Day {
     date: String,
     measurements: Vec<Measurement>,
+    workouts: Vec<super::WorkoutRecord>,
 }
 
 #[derive(Deserialize)]
-struct DayList {
-    days: Vec<DayDate>,
+struct DaysResponse {
+    days: Vec<Day>,
+    has_more: bool,
 }
 
 #[derive(Deserialize)]
-struct DayDate {
-    date: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HealthStreamEvent {
+    Day { day: Day },
+    Complete,
+    Error { message: String },
 }
 
-const MEASUREMENT_DAYS: &str = "/health/measurements/days";
+async fn stream_health_days(
+    target: &ServiceState,
+    proxy: &ServiceProxy,
+    progress: &ProgressObserver,
+) -> HealthResult<Vec<Day>> {
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let events = sender.clone();
+    let request = proxy.request_sse::<SseEvent<HealthStreamEvent>>(
+        target.generation,
+        ServiceRequest::get(HEALTH_DAYS),
+        move |update| {
+            if let SseUpdate::Event(event) = update {
+                let result = if event.event == "health-days" {
+                    Ok(event.data)
+                } else {
+                    Err("电脑返回了未知的健康同步事件".to_owned())
+                };
+                let _ = events.send(result.map(Some));
+            }
+        },
+        move |result| {
+            let _ = sender.send(result.map(|()| None).map_err(|error| error.to_string()));
+        },
+    );
+    let result = async {
+        let mut days: Vec<Day> = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            match event? {
+                Some(HealthStreamEvent::Day { day }) => {
+                    if days
+                        .last()
+                        .is_some_and(|previous| previous.date >= day.date)
+                    {
+                        return Err("电脑返回了无效的健康日期顺序".to_owned());
+                    }
+                    report_download(progress, &day, days.len() + 1, 0);
+                    days.push(day);
+                }
+                Some(HealthStreamEvent::Complete) => return Ok(days),
+                Some(HealthStreamEvent::Error { message }) => return Err(message),
+                None => break,
+            }
+        }
+        Err("电脑提前结束了健康数据传输".to_owned())
+    }
+    .await;
+    request.cancel();
+    result
+}
+
+fn report_download(progress: &ProgressObserver, day: &Day, count: usize, total: usize) {
+    let mut update = DiarySyncProgress::batch(
+        DiarySyncPhase::Downloading,
+        count,
+        total,
+        &day.date,
+        &day.measurements,
+    );
+    update.records += day.workouts.len() as u32;
+    if day.measurements.is_empty()
+        && let Some(workout) = day.workouts.first()
+    {
+        update.time = Some(workout.start_time.clone());
+        update.workout = Some(workout.activity.clone());
+    }
+    progress(update);
+}
+
+impl DaysResponse {
+    fn next_from(&self, from: Option<&str>, through: Option<&str>) -> HealthResult<Option<String>> {
+        let invalid = || "电脑返回了无效的健康日期范围".to_owned();
+        if self
+            .days
+            .windows(2)
+            .any(|days| days[0].date >= days[1].date)
+            || self
+                .days
+                .first()
+                .is_some_and(|day| from.is_some_and(|from| day.date.as_str() < from))
+            || self
+                .days
+                .last()
+                .is_some_and(|day| through.is_some_and(|through| day.date.as_str() > through))
+        {
+            return Err(invalid());
+        }
+        if !self.has_more {
+            return Ok(None);
+        }
+        let last = &self.days.last().ok_or_else(invalid)?.date;
+        let next = NaiveDate::parse_from_str(last, "%Y-%m-%d")
+            .ok()
+            .and_then(|date| date.succ_opt())
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .filter(|date| {
+                date.len() == 10 && through.is_none_or(|through| date.as_str() <= through)
+            })
+            .ok_or_else(invalid)?;
+        Ok(Some(next))
+    }
+}
+
+const HEALTH_DAYS: &str = "/health/days";
 #[derive(Deserialize)]
 struct Receipt {
     changed: usize,
@@ -126,6 +237,7 @@ impl DiarySyncProgress {
                 .filter(|row| !row.time.is_empty())
                 .map(|row| row.time.clone()),
             metric: row.and_then(|row| Metric::from_str(&row.metric)),
+            workout: None,
             records: rows.len() as u32,
         }
     }
@@ -225,56 +337,43 @@ impl Health {
             date: None,
             time: None,
             metric: None,
+            workout: None,
             records: 0,
         });
         let endpoint = target.endpoint_id.clone();
-        summary.requests += 1;
-        let manifest = proxy
-            .request::<DayList>(target.generation, ServiceRequest::get(MEASUREMENT_DAYS))
-            .await
-            .map_err(|error| error.to_string())?
-            .data;
-        let download_days: Vec<_> = manifest
-            .days
-            .into_iter()
-            .filter(|entry| {
-                range
-                    .as_ref()
-                    .is_none_or(|(from, to)| from <= &entry.date && &entry.date <= to)
-            })
-            .collect();
+        let mut from = range.as_ref().map(|(from, _)| from.clone());
+        let through = range.as_ref().map(|(_, through)| through.as_str());
         let mut days = Vec::new();
-        let download_total = download_days.len();
-        if let Some(first) = download_days.first() {
-            progress(DiarySyncProgress::batch(
-                DiarySyncPhase::Downloading,
-                0,
-                download_total,
-                &first.date,
-                &[],
-            ));
-        }
-        for (index, entry) in download_days.into_iter().enumerate() {
+        if range.is_none() {
             summary.requests += 1;
-            let day = proxy
-                .request::<Day>(
-                    target.generation,
-                    ServiceRequest::get(read_measurement_day(&entry.date)),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-                .data;
-            if day.date != entry.date {
-                return Err("电脑返回了其他日期的测量".into());
+            days = stream_health_days(target, proxy, progress).await?;
+        } else {
+            loop {
+                let mut request = ServiceRequest::get(HEALTH_DAYS);
+                request.query = [("from", from.as_deref()), ("through", through)]
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        value.map(|value| QueryParameter {
+                            name: name.into(),
+                            value: value.into(),
+                        })
+                    })
+                    .collect();
+                summary.requests += 1;
+                let response = proxy
+                    .request::<DaysResponse>(target.generation, request)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .data;
+                from = response.next_from(from.as_deref(), through)?;
+                days.extend(response.days);
+                if from.is_none() {
+                    break;
+                }
             }
-            progress(DiarySyncProgress::batch(
-                DiarySyncPhase::Downloading,
-                index + 1,
-                download_total,
-                &day.date,
-                &day.measurements,
-            ));
-            days.push(day);
+            for (index, day) in days.iter().enumerate() {
+                report_download(progress, day, index + 1, days.len());
+            }
         }
         let store = self.clone();
         let snapshot_endpoint = endpoint.clone();
@@ -303,7 +402,7 @@ impl Health {
                     target.generation,
                     ServiceRequest {
                         method: Method::PATCH,
-                        path: read_measurement_day(&date),
+                        path: measurement_day_path(&date),
                         query: vec![],
                         headers: vec![],
                         body: Some(body),
@@ -334,7 +433,8 @@ impl Health {
     fn has_synced_diary(&self, endpoint: &str) -> HealthResult<bool> {
         self.open()?
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM health_measurement WHERE synced_endpoint = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM health_measurement WHERE synced_endpoint = ?1
+                                UNION ALL SELECT 1 FROM health_workout WHERE synced_endpoint = ?1)",
                 [endpoint],
                 |row| row.get(0),
             )
@@ -354,12 +454,16 @@ impl Health {
         let from = range.map(|(from, _)| from.as_str());
         let to = range.map(|(_, to)| to.as_str());
         let mut remote_rows = BTreeMap::new();
+        let mut added = 0;
         for day in days {
             if range.is_some_and(|(from, to)| &day.date < from || &day.date > to) {
                 continue;
             }
             for row in day.measurements {
                 remote_rows.insert(measurement_key(&day.date, &row), row);
+            }
+            for row in day.workouts {
+                added += store_workout(&transaction, endpoint, &day.date, row)?;
             }
         }
 
@@ -424,7 +528,6 @@ impl Health {
                 }
             }
         }
-        let mut added = 0;
         for ((date, ..), row) in remote_rows {
             added += store_measurement(&transaction, &date, &row)?;
             mark_synced(&transaction, endpoint, &date, &row)?;
@@ -533,6 +636,14 @@ impl Health {
                  synced_endpoint TEXT,
                  PRIMARY KEY (date, metric, time, device_type, device_id)
              );
+             CREATE TABLE IF NOT EXISTS health_workout (
+                 date TEXT NOT NULL, activity TEXT NOT NULL,
+                 start_time TEXT NOT NULL, end_time TEXT NOT NULL, duration TEXT NOT NULL,
+                 distance TEXT, energy TEXT, average_heart_rate TEXT, max_heart_rate TEXT,
+                 source TEXT NOT NULL, source_name TEXT NOT NULL,
+                 synced_endpoint TEXT NOT NULL,
+                 PRIMARY KEY (date, start_time, source)
+             );
              CREATE TABLE IF NOT EXISTS sync_state.ble_observation (
                  date TEXT NOT NULL, metric TEXT NOT NULL, time TEXT NOT NULL,
                  device_type TEXT NOT NULL, device_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -621,6 +732,89 @@ mod tests {
     }
 
     #[test]
+    fn continues_reading_from_the_next_calendar_day() {
+        let response = |dates: &[&str], has_more| DaysResponse {
+            days: dates
+                .iter()
+                .map(|date| Day {
+                    date: (*date).into(),
+                    measurements: vec![],
+                    workouts: vec![],
+                })
+                .collect(),
+            has_more,
+        };
+        let through = Some("2025-01-03");
+        let from = response(&["2024-12-29", "2024-12-31"], true)
+            .next_from(Some("2024-12-28"), through)
+            .unwrap();
+        assert_eq!(from.as_deref(), Some("2025-01-01"));
+        let ended = response(&["2025-01-03"], false)
+            .next_from(from.as_deref(), through)
+            .unwrap();
+        assert!(ended.is_none());
+        assert!(response(&[], true).next_from(None, through).is_err());
+        assert!(
+            response(&["2025-01-03"], true)
+                .next_from(from.as_deref(), through)
+                .is_err()
+        );
+        assert!(
+            response(&["2024-12-31"], true)
+                .next_from(from.as_deref(), through)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn merges_workout_only_days_without_duplicate_rows() {
+        let (health, _cleanup) = test_health();
+        let workout_day = |date: &str, duration: &str| {
+            serde_json::from_value::<Day>(serde_json::json!({
+                "date": date,
+                "measurements": [],
+                "workouts": [{
+                    "activity": "泳池游泳",
+                    "start_time": "23:59:59.123",
+                    "end_time": "2026-12-05 00:10:00",
+                    "duration": duration,
+                    "source": "huawei_health",
+                    "source_name": "运动健康"
+                }]
+            }))
+            .unwrap()
+        };
+        let date = "2026-12-04";
+        let range = ("2026-12-01".to_owned(), "2026-12-07".to_owned());
+        let (uploads, added) = health
+            .merge_diary(
+                "pc",
+                vec![
+                    workout_day("2026-11-30", "00:02:00"),
+                    workout_day(date, "00:10:00"),
+                ],
+                Some(&range),
+            )
+            .unwrap();
+        assert!(uploads.is_empty());
+        assert_eq!(added, 1);
+        assert!(health.has_synced_diary("pc").unwrap());
+        assert!(!health.has_synced_diary("other-pc").unwrap());
+        for duration in ["00:11:00", "00:11:00"] {
+            let (_, added) = health
+                .merge_diary("pc", vec![workout_day(date, duration)], Some(&range))
+                .unwrap();
+            assert_eq!(added, 0);
+        }
+        let workouts = health.workouts().unwrap();
+        assert_eq!(workouts.len(), 1);
+        assert_eq!(workouts[0].date, date);
+        assert_eq!(workouts[0].start_time, "23:59:59.123");
+        assert_eq!(workouts[0].duration, "00:11:00");
+        assert!(workouts[0].distance.is_none());
+    }
+
+    #[test]
     fn ordinary_sync_keeps_historical_edits_for_full_sync() {
         let (health, _cleanup) = test_health();
         let days = || {
@@ -653,6 +847,7 @@ mod tests {
             .filter(|day| range.0 <= day.date && day.date <= range.1)
             .map(|day| Day {
                 date: day.date,
+                workouts: vec![],
                 measurements: vec![Measurement {
                     metric: "steps".into(),
                     time: String::new(),
@@ -683,6 +878,7 @@ mod tests {
                 };
                 Day {
                     date: format!("2026-12-{day:02}"),
+                    workouts: vec![],
                     measurements: [("steps", steps), ("active_energy", energy)]
                         .into_iter()
                         .map(|(metric, value)| Measurement {
@@ -723,6 +919,7 @@ mod tests {
         let day = |measurements| Day {
             date: date.into(),
             measurements,
+            workouts: vec![],
         };
         let record = row("09:10:00", "7.0");
         health

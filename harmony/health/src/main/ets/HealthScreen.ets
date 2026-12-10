@@ -1,5 +1,5 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { DeviceRecord, Metric, MetricRecord, MetricTrend, TrendDirection } from 'liblokiworkspace.so'
+import { DeviceRecord, Metric, MetricRecord, MetricTrend, TrendDirection, WorkoutRecord } from 'liblokiworkspace.so'
 import { DeviceSection } from './DeviceSection'
 import { DiarySyncPanel, DiarySyncPanelState } from './DiarySyncPanel'
 import { HealthButton } from './HealthButton'
@@ -11,6 +11,7 @@ import { metricName, metricUnit, metricValue, recordTime,
   sourceName as recordSourceName } from './details/MetricMeta'
 import { DeviceRunner } from './importers/device/DeviceRunner'
 import { DeviceSync } from './importers/device/DeviceSync'
+import { WorkoutCard } from './WorkoutCard'
 
 /** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
 const HEALTH_PINK: string = '#FF2D55'
@@ -21,7 +22,8 @@ export enum HealthPage {
   Metric,
   Compare,
   Devices,
-  Huawei
+  Huawei,
+  Workouts
 }
 
 @Component
@@ -32,6 +34,7 @@ export struct HealthScreen {
   @Prop trends: MetricTrend[] = []
   /** 全量步数记录 */
   @Prop stepRecords: MetricRecord[] = []
+  @Prop workouts: WorkoutRecord[] = []
   /** 已绑定测量设备 */
   @Prop devices: DeviceRecord[] = []
   /** 详情默认插件的选中指标，由 pages/Health.ets 注入 */
@@ -272,9 +275,12 @@ export struct HealthScreen {
         this.searchField()
       }
       if (this.records.length === 0 || this.search.trim().length === 0) {
-        this.sectionHead('测量设备', this.devices.length > 0 ? '点按同步' : '')
+        this.sectionHead('测量设备')
         DeviceSection({ devices: this.devices, runner: this.runner,
           onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
+        if (this.workouts.length > 0 || (!this.loading && this.historyError.length === 0)) {
+          this.workoutSection()
+        }
       }
       if (this.loading && this.records.length === 0) {
         Column({ space: 10 }) {
@@ -289,30 +295,56 @@ export struct HealthScreen {
           }
         }.width('100%')
       } else if (this.records.length === 0) {
-        Text('下拉同步健康记录').width('100%').textAlign(TextAlign.Center)
-          .fontSize(14).fontColor(HEALTH_MUTED).margin({ top: 40 })
+        if (this.workouts.length > 0) {
+          Text('下拉同步健康记录').width('100%').textAlign(TextAlign.Center)
+            .fontSize(14).fontColor(HEALTH_MUTED).margin({ top: 16 })
+        }
       } else if (this.visibleRows().length === 0) {
         this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'), '', HEALTH_MUTED)
       } else if (this.search.trim().length > 0) {
-        this.sectionHead('搜索结果', '')
+        this.sectionHead('搜索结果')
         this.metricCards()
       } else {
-        this.sectionHead('健康指标', '各指标最新值')
+        this.sectionHead('健康指标')
         this.metricCards()
       }
     }.width('100%')
   }
 
-  /** 分区小标题行：左标题、右说明。 */
   @Builder
-  private sectionHead(title: string, detail: string) {
-    Row() {
-      Text(title).fontSize(13).fontColor(HEALTH_MUTED)
-      Blank()
-      if (detail.length > 0) {
-        Text(detail).fontSize(12).fontColor(HEALTH_MUTED)
-      }
-    }.width('100%').padding({ left: 2, right: 10, top: 3 })
+  private workoutSection() {
+    this.sectionHead('运动记录')
+    if (this.workouts.length > 0) {
+      Button({ type: ButtonType.Normal }) {
+        WorkoutCard({ record: this.workouts[0] })
+      }.width('100%').padding(0).borderRadius(10).backgroundColor(Color.White)
+        .accessibilityDescription('查看全部运动记录')
+        .onClick(() => { this.onNavigate(HealthPage.Workouts) })
+    } else {
+      Text(this.records.length > 0 ? '暂无运动记录' : '下拉同步健康记录')
+        .width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
+        .fontSize(14).fontColor(HEALTH_MUTED)
+    }
+  }
+
+  @Builder
+  private workoutHistory() {
+    Column({ space: 10 }) {
+      this.backHeader('运动记录')
+      Column() {
+        ForEach(this.workouts, (record: WorkoutRecord, index: number) => {
+          if (index > 0) { Divider().color(HEALTH_BORDER).margin({ left: 56 }) }
+          WorkoutCard({ record: record, expanded: true })
+        }, (record: WorkoutRecord) => record.date + '|' + record.startTime + '|' + record.source)
+      }.width('100%').borderRadius(10).backgroundColor(Color.White)
+    }.width('100%')
+  }
+
+  /** 首页分区标题。 */
+  @Builder
+  private sectionHead(title: string) {
+    Text(title).width('100%').fontSize(13).fontColor(HEALTH_MUTED)
+      .padding({ left: 2, top: 3 })
   }
 
   /** 指标最新值行合组单卡，行间细分隔线。 */
@@ -507,6 +539,8 @@ export struct HealthScreen {
             this.metricDetail()
           } else if (this.page === HealthPage.Devices) {
             this.devicePage()
+          } else if (this.page === HealthPage.Workouts) {
+            this.workoutHistory()
           } else {
             this.compare(stepDays(this.stepRecords, 7), stepDays(this.stepRecords, 7, 7))
           }

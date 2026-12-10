@@ -26,7 +26,7 @@
 (defun loki-assistant-daily--block (tag title)
   "返回有直属 TAG 且匹配可选 TITLE 的唯一标题。"
   (let* ((headings
-          (org-element-map (org-element-parse-buffer) 'headline
+          (org-element-map (org-element-parse-buffer 'headline) 'headline
             (lambda (headline)
               (when (and (or (null title) (equal title (org-element-property :raw-value headline)))
                          (member tag (org-element-property :tags headline)))

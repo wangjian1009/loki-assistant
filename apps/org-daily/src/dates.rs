@@ -24,6 +24,7 @@ pub fn candidates(
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     include_undated: bool,
+    ascending: bool,
 ) -> Result<Vec<(Option<NaiveDate>, PathBuf)>> {
     ensure!(
         !matches!((from, to), (Some(from), Some(to)) if from > to),
@@ -60,7 +61,13 @@ pub fn candidates(
             files.push((date, entry.into_path()));
         }
     }
-    files.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    files.sort_unstable_by(|left, right| {
+        let dates = match (ascending, left.0, right.0) {
+            (true, Some(left), Some(right)) => left.cmp(&right),
+            _ => right.0.cmp(&left.0),
+        };
+        dates.then(left.1.cmp(&right.1))
+    });
     Ok(files)
 }
 

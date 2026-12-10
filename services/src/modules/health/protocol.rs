@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::runtime::RuntimeState;
+use crate::{http::sse::SseEvent, runtime::RuntimeState};
 
 pub const SERVICE_NAME: &str = "loki-services";
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -44,14 +45,47 @@ pub(super) fn valid_date(value: &str) -> bool {
             .is_ok_and(|date| date.format("%Y-%m-%d").to_string() == value)
 }
 
-fn valid_revision(revision: &str) -> bool {
-    revision.len() == 64
-        && revision
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DayRange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+impl DayRange {
+    pub fn valid(&self) -> bool {
+        self.from.as_deref().is_none_or(valid_date)
+            && self.through.as_deref().is_none_or(valid_date)
+            && self.from.as_deref().is_none_or(|from| {
+                self.through
+                    .as_deref()
+                    .is_none_or(|through| from <= through)
+            })
+    }
+
+    pub fn contains(&self, date: &str) -> bool {
+        self.from.as_deref().is_none_or(|from| from <= date)
+            && self
+                .through
+                .as_deref()
+                .is_none_or(|through| date <= through)
+    }
+
+    pub fn valid_days(&self, days: &[FullHealthDay]) -> bool {
+        let mut dates = BTreeSet::new();
+        days.iter().all(|day| {
+            valid_date(&day.date)
+                && self.contains(&day.date)
+                && dates.insert(&day.date)
+                && !day.is_empty()
+                && valid_read_measurements(&day.measurements)
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Measurement {
     pub metric: Metric,
@@ -69,7 +103,7 @@ pub(super) struct Measurement {
     pub base: Option<MeasurementBase>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MeasurementBase {
     #[serde(deserialize_with = "Option::deserialize")]
@@ -83,44 +117,73 @@ fn deserialize_base<'de, D: Deserializer<'de>>(
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct MeasurementDays {
-    pub days: Vec<DayRevision>,
-}
-
-impl MeasurementDays {
-    pub fn valid(&self) -> bool {
-        let mut dates = BTreeSet::new();
-        self.days.iter().all(|day| {
-            valid_date(&day.date) && valid_revision(&day.revision) && dates.insert(&day.date)
-        })
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct DayRevision {
-    pub date: String,
-    pub revision: String,
-}
-
-#[derive(Deserialize, Serialize)]
 pub(super) struct MeasurementDay {
     pub date: String,
-    pub revision: String,
     pub measurements: Vec<Measurement>,
 }
 
 impl MeasurementDay {
     pub fn valid_for(&self, date: &str) -> bool {
-        self.date == date
-            && valid_revision(&self.revision)
-            && self
-                .measurements
-                .iter()
-                .all(|measurement| measurement.base.is_none())
+        self.date == date && valid_read_measurements(&self.measurements)
     }
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(super) struct FullHealthDay {
+    pub date: String,
+    pub measurements: Vec<Measurement>,
+    pub workouts: Vec<Workout>,
+}
+
+impl FullHealthDay {
+    pub fn valid_for(&self, date: &str) -> bool {
+        self.date == date && valid_read_measurements(&self.measurements)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.measurements.is_empty() && self.workouts.is_empty()
+    }
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum HealthDaysEvent {
+    Day { day: FullHealthDay },
+    Complete,
+    Error { code: String, message: String },
+}
+
+impl SseEvent for HealthDaysEvent {
+    const EVENT: &'static str = "health-days";
+}
+
+fn valid_read_measurements(measurements: &[Measurement]) -> bool {
+    measurements
+        .iter()
+        .all(|measurement| measurement.base.is_none())
+}
+
 #[derive(Deserialize, Serialize)]
+pub(super) struct WorkoutDay {
+    pub date: String,
+    pub workouts: Vec<Workout>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(super) struct Workout {
+    pub activity: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub duration: String,
+    pub distance: Option<String>,
+    pub energy: Option<String>,
+    pub average_heart_rate: Option<String>,
+    pub max_heart_rate: Option<String>,
+    pub source: String,
+    pub source_name: String,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Metric {
     BloodGlucose,

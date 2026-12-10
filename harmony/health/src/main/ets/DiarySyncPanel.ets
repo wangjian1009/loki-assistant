@@ -36,6 +36,7 @@ export struct DiarySyncPanel {
     const parts: string[] = [progress.date]
     if (progress.time !== undefined) { parts.push(progress.time) }
     if (progress.metric !== undefined) { parts.push(metricName(progress.metric)) }
+    if (progress.workout !== undefined) { parts.push(progress.workout) }
     if (progress.records > 1) { parts.push('共 ' + progress.records + ' 条') }
     return parts.join(' · ')
   }

@@ -6,6 +6,7 @@ pub mod device;
 mod diary;
 pub mod protocol;
 pub mod scan;
+mod workout;
 
 pub use device::{
     DeviceRecord, DeviceRegistration, DeviceSession, detect_device_type, device_transport,
@@ -13,6 +14,7 @@ pub use device::{
 pub use diary::{DiarySyncProgress, DiarySyncSummary};
 pub use protocol::{DeviceTransport, Reading, SessionAction};
 pub use scan::{BleAdvertisement, DeviceScan, DiscoveredDevice};
+pub use workout::WorkoutRecord;
 
 // ── NAPI 导出：步数专用（华为导入兼容） ────────────────────────────
 

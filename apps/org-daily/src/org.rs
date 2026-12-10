@@ -173,6 +173,7 @@ pub struct Section<'a> {
     pub body: Vec<&'a str>,
 }
 
+#[derive(Clone)]
 pub struct Sections<'a> {
     lines: Peekable<std::iter::Enumerate<Lines<'a>>>,
 }
@@ -193,6 +194,17 @@ impl<'a> Sections<'a> {
         let (number, line) = self.lines.next()?;
         let (level, title) = headline(line).expect("上一节停在标题行");
         Some((number + 1, level, title, self.section(false, collect_body)))
+    }
+
+    pub fn subtree_end(&self, level: usize) -> Option<usize> {
+        let mut sections = self.clone();
+        while let Some(&(index, line)) = sections.lines.peek() {
+            if headline(line).is_some_and(|(next, _)| next <= level) {
+                return Some(index);
+            }
+            sections.next(false);
+        }
+        None
     }
 
     fn section(&mut self, preamble: bool, collect_body: bool) -> Section<'a> {

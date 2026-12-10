@@ -47,7 +47,7 @@ Loki Assistant 是个人使用的助理程序，为手机与电脑协同工作�
 - 使用 OpenPencil 技能维护界面设计，界面设计尽量拆分避免冲突。
 - 资源母版统一维护在顶层 `resources/`（当前为 `svg/` 下的 SVG 母版），`make export-resources` 从母版生成符合各平台要求的资源并按平台构建要求放置到各应用目录；构建只消费已导出资源，不手工修改生成文件。
 - 当前已实现 services 服务骨架、服务发现、配置模块、LaunchAgent 管理、Mac 菜单栏状态入口和 Emacs 服务配置界面。文档须区分计划能力与已实现能力，不提供尚不存在的构建或安装命令。
-- services HTTP 接口以 `docs/control-center-services.org` 和各模块元数据为准。
+- services HTTP 接口以 `docs/control-center-services.org` 和各模块元数据为准，通用设计原则见 `docs/core-module-interface.org`。
 - 仅运行与改动有关的检查；不为纯文档变更添加实现测试。
 - services 网络模块已实现本地身份持久化与按配置注册中转。HarmonyOS 手机端提供首页设备管理、扫码绑定与电脑状态查询，使用持久化随机身份；具体辅助能力、正式跨设备同步和独立后台服务仍按后续阶段规划。
 

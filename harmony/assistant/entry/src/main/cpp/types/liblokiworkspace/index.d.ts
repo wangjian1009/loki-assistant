@@ -461,6 +461,7 @@ export interface DiarySyncProgress {
   date?: string
   time?: string
   metric?: Metric
+  workout?: string
   records: number
 }
 
@@ -477,6 +478,20 @@ serviceUuid: string
 characteristicUuid: string
   /** 需协商的 MTU。默认 ATT 载荷 20 字节装不下单帧历史响应。 */
 mtu: number
+}
+
+export interface WorkoutRecord {
+  date: string
+  activity: string
+  startTime: string
+  endTime: string
+  duration: string
+  distance?: string
+  energy?: string
+  averageHeartRate?: string
+  maxHeartRate?: string
+  source: string
+  sourceName: string
 }
 
 export interface HealthStepTotal {
@@ -589,6 +604,7 @@ export class Health {
   write(huaweiOpenId: string, totals: Array<HealthStepTotal>): Promise<number>
   query(query: RecordQuery): Promise<Array<MetricRecord>>
   trends(): Promise<Array<MetricTrend>>
+  workouts(): Promise<Array<WorkoutRecord>>
   pendingCount(): Promise<number>
   syncDiary(full: boolean, progress: (update: DiarySyncProgress) => void): Promise<DiarySyncSummary>
   bindDevice(registration: DeviceRegistration): Promise<DeviceRecord>

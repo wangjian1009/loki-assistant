@@ -51,6 +51,41 @@ fn dates_are_inclusive_and_exclude_files_before_reading() {
 }
 
 #[test]
+fn ascending_jsonl_preserves_the_org_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let subtree = "\n#+NAME: health_measurements\n| 指标 | 读数 |\n** 子标题\n正文\n";
+    write(root, "2025-12-02.org", "* 健康测量 :health:\n");
+    write(
+        root,
+        "2025-12-01.org",
+        format!("* 健康测量 :health:\n{subtree}* 其他记录\n"),
+    );
+    let output = query(
+        root,
+        &[
+            "--ascending",
+            "--org-source",
+            "--local-tag",
+            "health",
+            "--format",
+            "jsonl",
+        ],
+    );
+    assert_status(&output, 0);
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["date"], "2025-12-01");
+    assert_eq!(rows[0]["body"], subtree);
+    assert_eq!(rows[1]["date"], "2025-12-02");
+    assert_eq!(rows[1]["body"], "");
+}
+
+#[test]
 fn metadata_and_body_match_one_heading_without_mixing_children() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

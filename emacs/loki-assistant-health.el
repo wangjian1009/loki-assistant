@@ -1,4 +1,4 @@
-;;; loki-assistant-health.el --- 读写日记中的健康测量 -*- lexical-binding: t; -*-
+;;; loki-assistant-health.el --- 读写日记中的健康记录 -*- lexical-binding: t; -*-
 
 (require 'cl-lib)
 (require 'json)
@@ -9,6 +9,11 @@
 
 (defconst loki-assistant-health--table "health_measurements")
 (defconst loki-assistant-health--header '("指标" "采集时间" "读数" "来源"))
+(defconst loki-assistant-health--measurement-title "健康测量")
+(defconst loki-assistant-health--workout-title "锻炼")
+(defconst loki-assistant-health--workout-table "health_workouts")
+(defconst loki-assistant-health--workout-header
+  '("运动" "开始" "结束" "运动时长" "距离" "消耗" "平均心率" "最高心率" "来源"))
 (defconst loki-assistant-health--metrics '(("blood_glucose" "血糖" "mmol/L")
                                          ("uric_acid" "尿酸" "µmol/L")
                                          ("body_weight" "体重" "kg")
@@ -56,36 +61,46 @@
                   (if (string-empty-p id) type (concat type "/" id))
                   name))))
 
+(defun loki-assistant-health--source-key (source)
+  "从 SOURCE 链接提取来源标识。"
+  (when (and source
+             (string-match (rx string-start "[[health:" (group (+ (not (any "]")))) "]")
+                           source))
+    (match-string 1 source)))
+
 (defun loki-assistant-health--key (row)
   "从 ROW 提取指标、采集时间和设备链接。"
-  (let ((source (nth 3 row)))
-    (when (and (= (length row) 4) source
-               (string-match (rx string-start "[[health:" (group (+ (not (any "]")))) "]")
-                             source))
-      (list (car row) (cadr row) (match-string 1 source)))))
+  (when-let* (((= (length row) 4))
+              (source (loki-assistant-health--source-key (nth 3 row))))
+    (list (car row) (cadr row) source)))
+
+(defun loki-assistant-health--workout-key (row)
+  "从 ROW 提取运动的开始时间和来源标识。"
+  (when-let* (((= (length row) 9))
+              (source (loki-assistant-health--source-key (nth 8 row))))
+    (list (cadr row) source)))
 
 (defun loki-assistant-health--insert-row (row)
   "在当前位置写入表格 ROW。"
   (insert "| " (string-join row " | ") " |\n"))
 
-(defun loki-assistant-health--table-element ()
-  "返回当前健康块直属正文中的测量表。"
+(defun loki-assistant-health--table-element (name)
+  "返回当前健康块直属正文中名为 NAME 的表。"
   (let ((tables
-         (org-element-map (org-element-parse-buffer) 'table
+         (org-element-map (org-element-parse-buffer 'greater-element) 'table
            (lambda (table)
              (when (and (eq (org-element-type (org-element-property :parent table)) 'section)
-                        (equal (org-element-property :name table)
-                               loki-assistant-health--table))
+                        (equal (org-element-property :name table) name))
                table)))))
     (when (cdr tables)
-      (user-error "同一健康块中存在多个 health_measurements 表"))
+      (user-error "同一健康块中存在多个 %s 表" name))
     (car tables)))
 
-(defun loki-assistant-health--table-rows ()
-  "读取当前位置的测量表数据行。"
+(defun loki-assistant-health--table-rows (name header)
+  "读取当前位置的 NAME 表并验证 HEADER。"
   (let ((rows (org-table-to-lisp)))
-    (unless (equal (car rows) loki-assistant-health--header)
-      (user-error "health_measurements 的表头无效"))
+    (unless (equal (car rows) header)
+      (user-error "%s 的表头无效" name))
     (cdr rows)))
 
 (defmacro loki-assistant-health--with-content (content &rest body)
@@ -94,7 +109,7 @@
   `(with-temp-buffer
      (insert (or ,content ""))
      (delay-mode-hooks (org-mode))
-     (let* ((element (car (org-element-contents (org-element-parse-buffer))))
+     (let* ((element (car (org-element-contents (org-element-parse-buffer 'greater-element))))
             (end (if (eq (org-element-type element) 'section)
                      (org-element-property :end element)
                    (point-min))))
@@ -131,46 +146,45 @@
 (defun loki-assistant-health-read (date)
   "返回 DATE 日记中的设备测量，使用与写入一致的 plist 字段。"
   (loki-assistant-health--read-content
-   (loki-assistant-daily-read-block date "health" "健康")))
+   (loki-assistant-daily-read-block date "health" loki-assistant-health--measurement-title)))
 
 (defun loki-assistant-health--read-content (content)
   "解析 CONTENT 中的测量表。"
   (loki-assistant-health--with-content content
-    (when-let* ((table (loki-assistant-health--table-element)))
+    (when-let* ((table (loki-assistant-health--table-element loki-assistant-health--table)))
       (goto-char (org-element-property :post-affiliated table))
       (delq nil (mapcar #'loki-assistant-health--measurement
-                        (loki-assistant-health--table-rows))))))
+                        (loki-assistant-health--table-rows
+                         loki-assistant-health--table loki-assistant-health--header))))))
 
-(defun loki-assistant-health--merge (rows bases)
-  "将 ROWS 合并到当前健康块，返回实际写入的行数。"
-  (let* ((table (loki-assistant-health--table-element))
+(defun loki-assistant-health--merge-table (name header rows row-key merge-row)
+  "将 ROWS 合并到 NAME 表，返回 (新增数 . 更新数)。
+HEADER 为表头，ROW-KEY 提取行标识。MERGE-ROW 根据新行和原行返回写入内容。"
+  (let* ((table (loki-assistant-health--table-element name))
          (existing (make-hash-table :test 'equal))
          updates additions start end)
     (when table
       (goto-char (org-element-property :post-affiliated table))
       (setq start (point) end (copy-marker (org-table-end) t))
-      (let ((contents (loki-assistant-health--table-rows)))
+      (let ((contents (loki-assistant-health--table-rows name header)))
         (forward-line 1)
         (dolist (cells contents)
           (when-let* (((consp cells))
-                      (key (loki-assistant-health--key cells)))
+                      (key (funcall row-key cells)))
             (push (cons (point) cells) (gethash key existing)))
           (forward-line 1))))
     (dolist (row rows)
-      (let* ((key (loki-assistant-health--key row))
+      (let* ((key (funcall row-key row))
              (matches (gethash key existing))
-             (base (gethash key bases 'unconditional)))
+             (old-row (cdar matches)))
         (when (cdr matches)
-          (signal 'loki-assistant-daily-conflict '("健康表中存在多条相同时间和来源的测量")))
-        (when (and (not (eq base 'unconditional))
-                   (not (equal (nth 2 row) (nth 2 (cdar matches))))
-                   (not (equal base (nth 2 (cdar matches)))))
-          (signal 'loki-assistant-daily-conflict '("健康测量在电脑上已更改")))
-        (cond
-         ((null matches) (push row additions))
-         ((not (equal (nth 2 row) (nth 2 (cdar matches))))
-          (push (cons (caar matches) (append (seq-take row 3) (nthcdr 3 (cdar matches))))
-                updates)))))
+          (signal 'loki-assistant-daily-conflict
+                  (list (format "%s 表中存在多条相同标识的记录" name))))
+        (let ((merged (funcall merge-row row old-row)))
+          (cond
+           ((null matches) (push merged additions))
+           ((not (equal merged old-row))
+            (push (cons (caar matches) merged) updates))))))
     (when (or additions updates)
       (if table
           (dolist (update (sort updates (lambda (a b) (> (car a) (car b)))))
@@ -179,9 +193,9 @@
             (loki-assistant-health--insert-row (cdr update)))
         (goto-char (point-max))
         (unless (bolp) (insert "\n"))
-        (insert "\n#+NAME: " loki-assistant-health--table "\n")
+        (insert "\n#+NAME: " name "\n")
         (setq start (point))
-        (loki-assistant-health--insert-row loki-assistant-health--header)
+        (loki-assistant-health--insert-row header)
         (insert "|-\n")
         (setq end (point)))
       (goto-char end)
@@ -191,7 +205,30 @@
         (mapc #'loki-assistant-health--insert-row additions))
       (goto-char start)
       (org-table-align))
-    (+ (length additions) (length updates))))
+    (cons (length additions) (length updates))))
+
+(defun loki-assistant-health--write-table (date title update)
+  "通过 Daily 在 DATE 的 TITLE 块中执行表格更新 UPDATE。"
+  (let (changed)
+    (loki-assistant-daily-update-block
+     date "health" title
+     (lambda (body)
+       (loki-assistant-health--with-content body
+         (setq changed (funcall update))
+         (org-with-wide-buffer (buffer-string)))))
+    changed))
+
+(defun loki-assistant-health--merge-measurement (row old bases)
+  "根据 BASES 将测量 ROW 与 OLD 合并。"
+  (let ((base (gethash (loki-assistant-health--key row) bases 'unconditional)))
+    (when (and (not (eq base 'unconditional))
+               (not (equal (nth 2 row) (nth 2 old)))
+               (not (equal base (nth 2 old))))
+      (signal 'loki-assistant-daily-conflict '("健康测量在电脑上已更改")))
+    (cond
+     ((null old) row)
+     ((equal (nth 2 row) (nth 2 old)) old)
+     (t (append (seq-take row 3) (nthcdr 3 old))))))
 
 (defun loki-assistant-health-write (date measurements)
   "将 DATE 当天的 MEASUREMENTS 写入健康日记并返回变更条数。
@@ -199,6 +236,12 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
 :device-type、:device-id 和可选 :device-name 的 plist。
 时间采用设备采集时的本地 HH:MM:SS，读数以既定单位的十进制字符串传入。
 同一日期、指标、采集时间和设备标识的测量可以重复提交。"
+  (pcase-let ((`(,added . ,updated)
+               (loki-assistant-health--write-day date measurements nil)))
+    (+ added updated)))
+
+(defun loki-assistant-health--write-day (date measurements workouts)
+  "按 DATE 合并 MEASUREMENTS 和 WORKOUTS，返回 (新增数 . 更新数)。"
   (let ((seen (make-hash-table :test 'equal))
         (bases (make-hash-table :test 'equal)) rows)
     (dolist (measurement measurements)
@@ -216,15 +259,38 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
               (user-error "同一笔健康测量提交了不同读数"))
           (puthash key row seen)
           (push row rows))))
-    (let ((changed 0))
-      (when rows
-        (loki-assistant-daily-update-block
-         date "health" "健康"
-         (lambda (body)
-           (loki-assistant-health--with-content body
-             (setq changed (loki-assistant-health--merge (nreverse rows) bases))
-             (org-with-wide-buffer (buffer-substring-no-properties (point-min) (point-max)))))))
-      changed)))
+    (let ((measurements-changed
+           (if rows
+               (loki-assistant-health--write-table
+                date loki-assistant-health--measurement-title
+                (lambda ()
+                  (loki-assistant-health--merge-table
+                   loki-assistant-health--table loki-assistant-health--header
+                   (nreverse rows) #'loki-assistant-health--key
+                   (lambda (row old) (loki-assistant-health--merge-measurement row old bases)))))
+             '(0 . 0)))
+          (workouts-changed
+           (if workouts
+               (loki-assistant-health--write-table
+                date loki-assistant-health--workout-title
+                (lambda ()
+                  (loki-assistant-health--merge-table
+                   loki-assistant-health--workout-table loki-assistant-health--workout-header
+                   workouts #'loki-assistant-health--workout-key (lambda (row _) row))))
+             '(0 . 0))))
+      (cons (+ (car measurements-changed) (car workouts-changed))
+            (+ (cdr measurements-changed) (cdr workouts-changed))))))
+
+(defun loki-assistant-health--huawei-zone-offset (zone)
+  "将华为导出使用的 ZONE 时区偏移换算成秒。"
+  (when (and (stringp zone)
+             (string-match-p (rx string-start (any "+-")
+                                 (or (seq (any "01") digit) (seq "2" (any "0-3")))
+                                 (any "0-5") digit string-end)
+                             zone))
+    (* (if (eq (aref zone 0) ?-) -1 1)
+       (+ (* 3600 (string-to-number (substring zone 1 3)))
+          (* 60 (string-to-number (substring zone 3)))))))
 
 (defun loki-assistant-health--huawei-weight (record sample)
   "将华为 RECORD 中的体重采样点 SAMPLE 转成带日期的测量。"
@@ -237,19 +303,11 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
                   (plist-get (json-parse-string value :object-type 'plist :null-object nil)
                              :bodyWeight)))))
     (let ((millis (plist-get sample :startTime))
-          (zone (plist-get record :timeZone))
+          (offset (loki-assistant-health--huawei-zone-offset (plist-get record :timeZone)))
           (device (plist-get record :deviceCode)))
-      (unless (and (numberp weight) (> weight 0) (integerp millis)
-                   (stringp zone)
-                   (string-match-p (rx string-start (any "+-")
-                                       (or (seq (any "01") digit) (seq "2" (any "0-3")))
-                                       (any "0-5") digit string-end)
-                                   zone))
+      (unless (and (numberp weight) (> weight 0) (integerp millis) offset)
         (user-error "运动健康体重记录的读数、采集时间或时区无效"))
-      (let* ((offset (* (if (eq (aref zone 0) ?-) -1 1)
-                        (+ (* 3600 (string-to-number (substring zone 1 3)))
-                           (* 60 (string-to-number (substring zone 3))))))
-             (time (seconds-to-time (/ millis 1000)))
+      (let* ((time (seconds-to-time (/ millis 1000)))
              (measurement
               (list :metric "body_weight" :time (format-time-string "%T" time offset)
                     :value (string-remove-suffix ".0" (number-to-string weight))
@@ -258,6 +316,88 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
                     :device-name "运动健康")))
         (loki-assistant-health--row measurement)
         (cons (format-time-string "%F" time offset) measurement)))))
+
+(defun loki-assistant-health--huawei-workout-type (code)
+  "按华为运动类型 CODE 返回日记显示名。"
+  (pcase code
+    ((or 4 258) "户外跑步")
+    ((or 102 262) "泳池游泳")
+    ((or 117 279) "自由训练")
+    (281 "室内步行")
+    (_ (format "未识别（%d）" code))))
+
+(defun loki-assistant-health--millisecond-suffix (millis)
+  "为 MILLIS 的非零毫秒部分生成后缀。"
+  (let ((fraction (% millis 1000)))
+    (if (zerop fraction) "" (format ".%03d" fraction))))
+
+(defun loki-assistant-health--workout-quantity (value divisor unit)
+  "以 UNIT 表示 VALUE 除以 DIVISOR 后的值，缺失时返回空串。"
+  (if (and (numberp value) (> value 0))
+      (format "%s %s"
+              (string-remove-suffix ".0" (number-to-string (/ value (float divisor))))
+              unit)
+    ""))
+
+(defun loki-assistant-health--huawei-workout (record)
+  "将华为运动 RECORD 转为 (日期 开始时间 行或跳过说明)。"
+  (let* ((start (plist-get record :startTime))
+         (end (plist-get record :endTime))
+         (offset (loki-assistant-health--huawei-zone-offset (plist-get record :timeZone)))
+         (code (plist-get record :subType))
+         (summary (json-parse-string (plist-get record :summaryData) :object-type 'plist))
+         (abnormal (plist-get summary :abnormalTrack)))
+    (unless (and offset (integerp start) (> start 0) (integerp end) (> end start)
+                 (integerp code))
+      (user-error "运动健康记录的起止时间、时区或类型无效"))
+    (let* ((date (format-time-string "%F" (/ start 1000) offset))
+           (start-time (concat (format-time-string "%T" (/ start 1000) offset)
+                               (loki-assistant-health--millisecond-suffix start)))
+           (type (loki-assistant-health--huawei-workout-type code)))
+      (list date start-time
+            (if (and (integerp abnormal) (not (zerop abnormal)))
+                (format "%s %s %s（%s）" date start-time type
+                        (if (= abnormal 1) "配速异常" (format "轨迹异常 %d" abnormal)))
+              (let* ((duration (plist-get summary :totalTime))
+                     (end-date (format-time-string "%F" (/ end 1000) offset))
+                     (end-time (concat (format-time-string "%T" (/ end 1000) offset)
+                                       (loki-assistant-health--millisecond-suffix end))))
+                (unless (and (integerp duration) (> duration 0))
+                  (user-error "%s %s 的运动时长无效" date start-time))
+                (list type start-time
+                      (if (equal end-date date) end-time (concat end-date " " end-time))
+                      (concat (format "%02d:%02d:%02d" (/ duration 3600000)
+                                      (% (/ duration 60000) 60) (% (/ duration 1000) 60))
+                              (loki-assistant-health--millisecond-suffix duration))
+                      (loki-assistant-health--workout-quantity (plist-get summary :totalDistance) 1000 "km")
+                      (loki-assistant-health--workout-quantity (plist-get summary :totalCalories) 1000 "kcal")
+                      (loki-assistant-health--workout-quantity (plist-get summary :avgHeartRate) 1 "bpm")
+                      (loki-assistant-health--workout-quantity (plist-get summary :maxHeartRate) 1 "bpm")
+                      "[[health:huawei_health][运动健康]]")))))))
+
+(defun loki-assistant-health--huawei-workouts (files)
+  "读取 FILES 中的运动摘要，返回 (按天分组的行 . 跳过说明)。"
+  (let ((seen (make-hash-table :test 'equal))
+        (days (make-hash-table :test 'equal)) skipped)
+    (dolist (file files)
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix))
+          (insert-file-contents file))
+        (dolist (record (json-parse-buffer :object-type 'plist :array-type 'list))
+          (when (eq (plist-get record :type) 30001)
+            (pcase-let* ((`(,date ,start ,result) (loki-assistant-health--huawei-workout record))
+                         (key (cons date start))
+                         (previous (gethash key seen))
+                         (modified (or (plist-get record :modifiedTime) 0)))
+              (when (or (null previous) (>= modified (car previous)))
+                (puthash key (cons modified result) seen)))))))
+    (maphash (lambda (key value)
+               (let ((result (cdr value)))
+                 (if (stringp result)
+                     (push result skipped)
+                   (push result (gethash (car key) days)))))
+             seen)
+    (cons days (sort skipped #'string<))))
 
 (defun loki-assistant-health--huawei-activity (directory workbook)
   "读取 DIRECTORY 的每日活动。WORKBOOK 存在时使用 xlrd 解析汇总表。"
@@ -274,24 +414,30 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
       (goto-char (point-min))
       (json-parse-buffer :array-type 'list))))
 
+(defun loki-assistant-health--huawei-files (directory export prefix)
+  "在 EXPORT 的 PREFIX 明细目录或 DIRECTORY 中查找华为 JSON 分片。"
+  (let ((detail (expand-file-name (concat prefix " & description") export)))
+    (directory-files (if (file-directory-p detail) detail directory) t
+                     (rx string-start (literal (downcase prefix))
+                         (* digit) (optional "_" (+ digit)) ".json" string-end))))
+
 (defun loki-assistant-health-import-huawei (directory)
-  "导入 DIRECTORY 中的体重、每日步数和活动热量，返回变更条数。"
+  "导入 DIRECTORY 中的体重、每日活动和单次运动，返回变更条数。"
   (interactive (list (read-directory-name "运动健康导出的解压目录: " nil nil t)))
-  (let* ((export (if (equal (file-name-nondirectory (directory-file-name directory))
-                             "Health detail data & description")
+  (let* ((export (if (member (file-name-nondirectory (directory-file-name directory))
+                            '("Health detail data & description" "Motion path detail data & description"))
                      (file-name-directory (directory-file-name directory))
                    directory))
-         (detail (expand-file-name "Health detail data & description" export))
-         (files (directory-files (if (file-directory-p detail) detail directory) t
-                                 (rx string-start "health detail data"
-                                     (* digit) (optional "_" (+ digit)) ".json" string-end)))
+         (files (loki-assistant-health--huawei-files directory export "Health detail data"))
+         (motion (loki-assistant-health--huawei-files directory export "Motion path detail data"))
          (days (make-hash-table :test 'equal))
          (workbook (file-exists-p
                     (expand-file-name
                      "SportsHealth data & desciption/user health daily samplestat.xls" export)))
          activity-detail
-         (changed 0))
-    (unless (or files workbook)
+         (added 0)
+         (updated 0))
+    (unless (or files motion workbook)
       (user-error "所选目录中找不到运动健康导出文件"))
     (dolist (file files)
       (with-temp-buffer
@@ -317,13 +463,22 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
             (push (list :metric (car total) :time "" :value (cdr total)
                         :device-type "huawei_health" :device-id "" :device-name "运动健康")
                   (gethash date days))))))
-    (when (zerop (hash-table-count days))
-      (user-error "运动健康导出中没有可导入的数据"))
-    (dolist (date (sort (hash-table-keys days) #'string<))
-      (cl-incf changed (loki-assistant-health-write date (nreverse (gethash date days)))))
-    (when (called-interactively-p 'interactive)
-      (message "运动健康导入完成，新增或更新 %d 条" changed))
-    changed))
+    (pcase-let* ((`(,workouts . ,skipped) (loki-assistant-health--huawei-workouts motion))
+                 (dates (delete-dups (append (hash-table-keys days) (hash-table-keys workouts)))))
+      (unless (or dates skipped)
+        (user-error "运动健康导出中没有可导入的数据"))
+      (dolist (date (sort dates #'string<))
+        (pcase-let ((`(,day-added . ,day-updated)
+                     (loki-assistant-health--write-day
+                      date (nreverse (gethash date days))
+                      (sort (gethash date workouts) (lambda (a b) (string< (cadr a) (cadr b)))))))
+          (cl-incf added day-added)
+          (cl-incf updated day-updated)))
+      (when (called-interactively-p 'interactive)
+        (message "运动健康导入完成，新增 %d 条，更新 %d 条，跳过 %d 条%s"
+                 added updated (length skipped)
+                 (if skipped (concat "。" (string-join skipped "、")) ""))))
+    (+ added updated)))
 
 (defun loki-assistant-health--wire-measurement (row)
   "转换测量 ROW 为同步接口字段。"
@@ -335,22 +490,125 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
     (device_name . ,(plist-get row :device-name))))
 
 (defun loki-assistant-health--day (date rows)
-  "返回 DATE 的测量及其内容修订号。"
-  (let* ((measurements (vconcat (mapcar #'loki-assistant-health--wire-measurement rows)))
-         (revision (secure-hash 'sha256 (encode-coding-string
-                                          (json-serialize measurements) 'utf-8))))
-    `((date . ,date) (revision . ,revision) (measurements . ,measurements))))
+  "返回 DATE 的测量。"
+  `((date . ,date)
+    (measurements . ,(vconcat (mapcar #'loki-assistant-health--wire-measurement rows)))))
 
-(defun loki-assistant-health--list-days ()
-  "返回存在可同步测量的日期及修订号。"
-  (let (days)
-    (loki-assistant-daily-read-blocks
-     "health" "健康"
-     (lambda (date content)
-       (when-let* ((rows (loki-assistant-health--read-content content))
-                   (day (loki-assistant-health--day date rows)))
-         (push (seq-take day 2) days))))
-    `((days . ,(vconcat (sort days (lambda (a b) (string< (cdar a) (cdar b)))))))))
+(defun loki-assistant-health--read-workout-content (content)
+  "返回 CONTENT 中运动表的同步记录。"
+  (loki-assistant-health--with-content content
+    (let ((name loki-assistant-health--workout-table))
+      (when-let* ((table (loki-assistant-health--table-element name)))
+        (goto-char (org-element-property :post-affiliated table))
+        (cl-loop for row in (loki-assistant-health--table-rows
+                             name loki-assistant-health--workout-header)
+                 when (consp row)
+                 collect
+                 (pcase-let ((`(,activity ,start ,end ,duration ,distance ,energy ,average ,peak ,link)
+                              row))
+                   (unless (and link
+                                (string-match
+                                 (rx string-start "[[health:"
+                                     (group (+ (not (any "]")))) "]["
+                                     (group (+ (not (any "]")))) "]]" string-end)
+                                 link))
+                     (user-error "%s 存在无效来源" name))
+                   (cl-flet ((optional (value) (if (string-empty-p value) :null value)))
+                     `((activity . ,activity) (start_time . ,start) (end_time . ,end)
+                       (duration . ,duration) (distance . ,(optional distance))
+                       (energy . ,(optional energy)) (average_heart_rate . ,(optional average))
+                       (max_heart_rate . ,(optional peak)) (source . ,(match-string 1 link))
+                       (source_name . ,(match-string 2 link))))))))))
+
+(defun loki-assistant-health--read-workouts (date)
+  "返回 DATE 日记中的运动摘要。"
+  (loki-assistant-health--read-workout-content
+   (loki-assistant-daily-read-block date "health" loki-assistant-health--workout-title)))
+
+(defun loki-assistant-health--full-day (date measurements workouts)
+  "把 DATE 的 MEASUREMENTS 和 WORKOUTS 转成同步用的日期对象。"
+  (append (loki-assistant-health--day date measurements)
+          `((workouts . ,(vconcat workouts)))))
+
+(defun loki-assistant-health--stream-days (socket from through)
+  "将 FROM 至 THROUGH 的健康日期逐条写入本机 SOCKET。"
+  (let* (search date seen measurements workouts
+          (pipe (make-network-process
+                 :name "loki-health-stream" :family 'local :service socket
+                 :coding 'utf-8-unix :noquery t
+                 :sentinel (lambda (process _event)
+                             (when (and (not (process-live-p process))
+                                        search (process-live-p search))
+                               (delete-process search))))))
+    (cl-labels
+        ((send (event)
+           (process-send-string pipe (concat (json-serialize event) "\n")))
+         (flush-day ()
+           (when (or measurements workouts)
+             (send `((type . "day")
+                     (day . ,(loki-assistant-health--full-day date measurements workouts)))))))
+      (setq search
+            (loki-assistant-daily-search-stream
+             (append (list "--ascending" "--org-source" "--local-tag" "health"
+                           "--title" "^(健康测量|锻炼)$")
+                     (when from (list "--from" from))
+                     (when through (list "--to" through)))
+             (lambda (entry)
+               (let ((next (alist-get 'date entry))
+                     (title (alist-get 'title entry))
+                     (body (alist-get 'body entry)))
+                 (unless (and (stringp next) (stringp body)
+                              (member title (list loki-assistant-health--measurement-title
+                                                  loki-assistant-health--workout-title))
+                              (or (null date) (not (string< next date))))
+                   (error "org-daily 返回了无效的健康记录"))
+                 (unless (equal next date)
+                   (flush-day)
+                   (setq date next seen nil measurements nil workouts nil))
+                 (when (member title seen)
+                   (signal 'loki-assistant-daily-conflict '("同一天有多个匹配的日记块")))
+                 (push title seen)
+                 (if (equal title loki-assistant-health--measurement-title)
+                     (setq measurements (loki-assistant-health--read-content body))
+                   (setq workouts (loki-assistant-health--read-workout-content body)))))
+             (lambda (failure)
+               (when (process-live-p pipe)
+                 (unwind-protect
+                     (condition-case nil
+                         (if failure
+                             (let ((conflict (eq (car failure) 'loki-assistant-daily-conflict)))
+                               (send `((type . "error")
+                                       (code . ,(if conflict "health-daily-conflict" "health-save-failed"))
+                                       (message . ,(if conflict "同一天有多个匹配的日记块"
+                                                     "无法读取健康日记")))))
+                           (flush-day)
+                           (send '((type . "complete"))))
+                       (error nil))
+                   (delete-process pipe)))))))
+    t))
+
+(defun loki-assistant-health--read-days (from through)
+  "返回 FROM 至 THROUGH 内有测量或锻炼的日期对象数组，包含两端。"
+  (let ((days (make-hash-table :test 'equal)))
+    (pcase-dolist (`(,title ,kind ,read)
+                   (list (list loki-assistant-health--measurement-title
+                               'measurements #'loki-assistant-health--read-content)
+                         (list loki-assistant-health--workout-title
+                               'workouts #'loki-assistant-health--read-workout-content)))
+      (loki-assistant-daily-read-blocks
+       "health" title
+       (lambda (date content)
+         (when-let* (((or (null from) (not (string< date from))))
+                     ((or (null through) (not (string< through date))))
+                     (rows (funcall read content)))
+           (push (cons kind rows) (gethash date days))))))
+    (vconcat
+     (cl-loop for date in (sort (hash-table-keys days) #'string<)
+              for day = (gethash date days)
+              for measurements = (alist-get 'measurements day)
+              for workouts = (alist-get 'workouts day)
+              when (or measurements workouts)
+              collect (loki-assistant-health--full-day date measurements workouts)))))
 
 (defun loki-assistant-health-request (file)
   "从 FILE 读取健康同步请求，返回 Base64 编码的 JSON 回执。"
@@ -365,10 +623,22 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
          (reply
           (condition-case nil
               (cond
-               ((equal (plist-get request :operation) "list_days")
-                `((result . ,(loki-assistant-health--list-days))))
+               ((and (equal (plist-get request :operation) "stream_days")
+                     (stringp (plist-get request :socket)))
+                `((result . ,(loki-assistant-health--stream-days
+                              (plist-get request :socket)
+                              (plist-get request :from) (plist-get request :through)))))
+               ((equal (plist-get request :operation) "read_days")
+                `((result . ,(loki-assistant-health--read-days
+                              (plist-get request :from) (plist-get request :through)))))
                ((and (equal (plist-get request :operation) "read_day") (stringp date))
                 `((result . ,(loki-assistant-health--day date (loki-assistant-health-read date)))))
+               ((and (equal (plist-get request :operation) "read_workouts") (stringp date))
+                `((result . ((date . ,date) (workouts . ,(vconcat (loki-assistant-health--read-workouts date)))))))
+               ((and (equal (plist-get request :operation) "read_full_day") (stringp date))
+                `((result . ,(loki-assistant-health--full-day date
+                                                               (loki-assistant-health-read date)
+                                                               (loki-assistant-health--read-workouts date)))))
                ((and (stringp date) (consp measurements))
                   `((result
                      (changed .

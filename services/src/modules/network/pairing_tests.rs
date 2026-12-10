@@ -847,6 +847,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     assert_eq!(echoed.data["id"], "phone test");
     assert_eq!(echoed.data["device"], mobile_id);
     assert_eq!(echoed.data["remote_device"], mobile_id);
+    assert_eq!(echoed.data["response_body_limit"], 4 * 1024 * 1024);
     let query = echoed.data["query"].as_str().unwrap();
     assert_eq!(
         url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>()[0].1,
@@ -1958,6 +1959,7 @@ async fn echo_channel(
     axum::extract::Path(id): axum::extract::Path<String>,
     query: axum::extract::RawQuery,
     headers: axum::http::HeaderMap,
+    limit: Option<axum::Extension<crate::http::ResponseBodyLimit>>,
     body: axum::body::Bytes,
 ) -> impl axum::response::IntoResponse {
     (
@@ -1965,7 +1967,8 @@ async fn echo_channel(
         axum::Json(
             json!({"id":id,"query":query.0,"body":String::from_utf8(body.to_vec()).unwrap(),
                 "device":headers.get("x-loki-device").and_then(|value| value.to_str().ok()),
-                "remote_device":headers.get("x-loki-remote-devices").and_then(|value| value.to_str().ok())}),
+                "remote_device":headers.get("x-loki-remote-devices").and_then(|value| value.to_str().ok()),
+                "response_body_limit":limit.map(|axum::Extension(limit)| limit.0)}),
         ),
     )
 }
@@ -1984,8 +1987,9 @@ async fn query_channel(
     id: axum::extract::Path<String>,
     query: axum::extract::RawQuery,
     headers: axum::http::HeaderMap,
+    limit: Option<axum::Extension<crate::http::ResponseBodyLimit>>,
 ) -> impl axum::response::IntoResponse {
-    echo_channel(id, query, headers, axum::body::Bytes::new()).await
+    echo_channel(id, query, headers, limit, axum::body::Bytes::new()).await
 }
 
 #[derive(Debug, schemars::JsonSchema, serde::Serialize, serde::Deserialize)]
