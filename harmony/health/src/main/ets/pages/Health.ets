@@ -153,7 +153,7 @@ struct Health {
     this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
       this.diaryPanelHeight = DIARY_SYNC_PANEL_HEIGHT
     })
-    let linger = 200
+    let linger = 2000
     try {
       const health = await this.module()
       if (run !== this.diarySyncRun) { return }
@@ -167,7 +167,7 @@ struct Health {
     } catch (error) {
       if (run !== this.diarySyncRun) { return }
       this.diaryPanel = { error: (error as Error).message || '请重试' }
-      linger = 1000
+      linger = 5000
     }
     this.syncingDiary = false
     this.diaryPanelTimer = setTimeout(() => {

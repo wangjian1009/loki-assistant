@@ -13,8 +13,7 @@ use tokio::{
 };
 
 use super::protocol::{
-    DayRange, Failure, FullHealthDay, HealthDaysEvent, MeasurementDay, Reply, SavedMeasurements,
-    SyncMeasurements, WorkoutDay, valid_date,
+    DayRange, Failure, HealthDaysEvent, Reply, SavedMeasurements, SyncMeasurements, valid_date,
 };
 use crate::{
     http::sse,
@@ -40,26 +39,11 @@ pub(super) enum SyncError {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-enum ReadRequest {
-    ReadDays {
-        #[serde(flatten)]
-        range: DayRange,
-    },
-    StreamDays {
-        socket: PathBuf,
-        #[serde(flatten)]
-        range: DayRange,
-    },
-    ReadDay {
-        date: String,
-    },
-    ReadFullDay {
-        date: String,
-    },
-    ReadWorkouts {
-        date: String,
-    },
+struct StreamDaysRequest {
+    operation: &'static str,
+    socket: PathBuf,
+    #[serde(flatten)]
+    range: DayRange,
 }
 
 pub(super) struct HealthDaysStream {
@@ -92,6 +76,7 @@ impl HealthDaysStream {
                         .last_date
                         .as_ref()
                         .is_some_and(|last| last >= &day.date)
+                    || !day.matches_kind(self.range.kind)
                     || day.is_empty()
                     || !day.valid_for(&day.date)
                 {
@@ -124,17 +109,6 @@ impl HealthService {
         Ok(saved)
     }
 
-    pub async fn read_days(&self, range: DayRange) -> Result<Vec<FullHealthDay>, SyncError> {
-        let request = ReadRequest::ReadDays {
-            range: range.clone(),
-        };
-        let days: Vec<FullHealthDay> = self.call(request).await?;
-        if !range.valid_days(&days) {
-            return Err(SyncError::InvalidReply);
-        }
-        Ok(days)
-    }
-
     pub async fn stream_days(&self, range: DayRange) -> Result<HealthDaysStream, SyncError> {
         // 短路径适配 Unix socket 的平台长度上限，随机目录只允许当前用户访问。
         let directory = tempfile::Builder::new()
@@ -145,7 +119,8 @@ impl HealthService {
         let socket = directory.path().join("stream.sock");
         let listener = UnixListener::bind(&socket).map_err(|_| SyncError::StreamUnavailable)?;
         if !self
-            .call::<bool>(ReadRequest::StreamDays {
+            .call::<bool>(StreamDaysRequest {
+                operation: "stream_days",
                 socket,
                 range: range.clone(),
             })
@@ -162,36 +137,6 @@ impl HealthService {
             range,
             last_date: None,
         })
-    }
-
-    pub async fn read_day(&self, date: String) -> Result<MeasurementDay, SyncError> {
-        let day: MeasurementDay = self
-            .call(ReadRequest::ReadDay { date: date.clone() })
-            .await?;
-        if !day.valid_for(&date) {
-            return Err(SyncError::InvalidReply);
-        }
-        Ok(day)
-    }
-
-    pub async fn read_full_day(&self, date: String) -> Result<FullHealthDay, SyncError> {
-        let day: FullHealthDay = self
-            .call(ReadRequest::ReadFullDay { date: date.clone() })
-            .await?;
-        if !day.valid_for(&date) {
-            return Err(SyncError::InvalidReply);
-        }
-        Ok(day)
-    }
-
-    pub async fn read_workouts(&self, date: String) -> Result<WorkoutDay, SyncError> {
-        let day: WorkoutDay = self
-            .call(ReadRequest::ReadWorkouts { date: date.clone() })
-            .await?;
-        if day.date != date {
-            return Err(SyncError::InvalidReply);
-        }
-        Ok(day)
     }
 
     async fn call<T: DeserializeOwned + Send + 'static>(

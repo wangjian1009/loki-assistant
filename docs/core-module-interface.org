@@ -199,7 +199,9 @@ impl SseEvent for SyncEvent {
 
 ** 健康日记同步
 
-~GET /health/days~ 默认返回按日期分组的测量和锻炼记录，包含 ~days~ 数组和 ~has_more~ 。使用 ~from~ 和 ~through~ 限定闭区间。携带 ~Accept: text/event-stream~ 时逐日接收 ~health-days~ 事件。~GET /health/days/{date}~ 返回单日对象，结构与 ~days~ 元素一致。~GET /health/days/{date}/measurements~ 读取单日测量，~GET /health/days/{date}/workouts~ 读取单日锻炼。~PATCH /health/days/{date}/measurements~ 提交单日新增或变更的测量。接口均声明 ~access = "paired"~ 。services 将请求交给 Emacs Health。Health 使用 Daily 按日期和直属标签 ~health~ 读取「健康测量」和「锻炼」块，在原子写入测量时核对可选读取基线，并返回实际新增或更新的条数。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
+健康日记通过 ~GET /health/days~ 统一查询。携带 ~Accept: text/event-stream~ 逐日接收 ~health-days~ 事件。~from~ 和 ~through~ 限定闭区间，两者相同时查询单日。~kind~ 可指定 ~measurements~ 或 ~workouts~ ，省略时查询两类。Services 通过同一个 Emacs Health ~stream_days~ 请求读取符合条件的日记块。
+
+~PATCH /health/days/{date}/measurements~ 提交单日新增或变更的测量。Emacs Health 在原子写入时核对可选读取基线，并返回实际新增或更新的条数。查询和写入接口均声明 ~access = "paired"~ 。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
 
 ** xBloom 配方查询与同步
 

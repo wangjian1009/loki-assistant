@@ -12,7 +12,7 @@ use tower::ServiceExt;
 
 use super::service::HealthService;
 use crate::{
-    http::{ResponseBodyLimit, sse::test_util::next_sse_event},
+    http::sse::test_util::next_sse_event,
     modules::{
         config::service::ConfigService,
         emacs::{
@@ -27,6 +27,7 @@ use crate::{
 #[derive(Debug, Default)]
 struct SavedBatchRunner {
     next_health_day: Option<Arc<Notify>>,
+    interrupt_stream: bool,
 }
 
 impl CommandRunner for SavedBatchRunner {
@@ -58,73 +59,38 @@ impl CommandRunner for SavedBatchRunner {
                         0
                     );
                     let mut socket = UnixStream::connect(path).await.unwrap();
+                    let from = request["from"].as_str();
                     let through = request["through"].as_str();
-                    assert_eq!(request["from"], "2025-12-04");
-                    assert!(matches!(through, Some("2025-12-04" | "2025-12-05")));
-                    let complete = through == Some("2025-12-05");
+                    let kind = request["kind"].as_str().map(str::to_owned);
+                    let expected = ["2025-12-04", "2025-12-05"]
+                        .into_iter()
+                        .filter(|date| {
+                            from.is_none_or(|from| from <= *date)
+                                && through.is_none_or(|through| *date <= through)
+                        })
+                        .collect::<Vec<_>>();
+                    let interrupted = self.interrupt_stream;
                     let next_health_day = self.next_health_day.clone();
                     tokio::spawn(async move {
-                        write_stream_event(&mut socket, day_event("2025-12-04")).await;
-                        if complete {
-                            next_health_day.unwrap().notified().await;
-                            write_stream_event(&mut socket, day_event("2025-12-05")).await;
+                        for (index, date) in expected.into_iter().enumerate() {
+                            if index > 0
+                                && let Some(ready) = &next_health_day
+                            {
+                                ready.notified().await;
+                            }
+                            let mut event = day_event(date);
+                            match kind.as_deref() {
+                                Some("measurements") => event["day"]["workouts"] = json!([]),
+                                Some("workouts") => event["day"]["measurements"] = json!([]),
+                                _ => {}
+                            }
+                            write_stream_event(&mut socket, event).await;
+                        }
+                        if !interrupted {
                             write_stream_event(&mut socket, json!({"type": "complete"})).await;
                         }
                     });
                     json!({"result": true})
-                }
-                Some("read_days") => {
-                    let days = match (request["from"].as_str(), request["through"].as_str()) {
-                        (None, None) => {
-                            assert_eq!(request, json!({"operation": "read_days"}));
-                            json!([full_day("2025-12-05"), full_day("2025-12-04")])
-                        }
-                        (Some("2025-12-05"), Some("2025-12-05")) => {
-                            assert_eq!(
-                                request,
-                                json!({"operation": "read_days", "from": "2025-12-05", "through": "2025-12-05"})
-                            );
-                            json!([full_day("2025-12-05")])
-                        }
-                        (Some("2025-12-04"), Some("2025-12-05")) => {
-                            assert_eq!(
-                                request,
-                                json!({"operation": "read_days", "from": "2025-12-04", "through": "2025-12-05"})
-                            );
-                            json!([full_day("2025-12-04"), full_day("2025-12-05")])
-                        }
-                        (None, Some("2025-12-01")) => {
-                            assert_eq!(
-                                request,
-                                json!({"operation": "read_days", "through": "2025-12-01"})
-                            );
-                            json!([])
-                        }
-                        (Some("2025-12-05"), None) => {
-                            assert_eq!(
-                                request,
-                                json!({"operation": "read_days", "from": "2025-12-05"})
-                            );
-                            json!([full_day("2025-12-05")])
-                        }
-                        range => panic!("不应将该日期范围交给 Emacs：{range:?}"),
-                    };
-                    json!({"result": days})
-                }
-                Some("read_full_day") => {
-                    let date = request["date"].as_str().unwrap();
-                    assert_eq!(request, json!({"operation": "read_full_day", "date": date}));
-                    json!({"result": full_day(date)})
-                }
-                Some("read_day") => {
-                    let date = request["date"].as_str().unwrap();
-                    assert_eq!(request, json!({"operation": "read_day", "date": date}));
-                    json!({"result": measurement_day(date)})
-                }
-                Some("read_workouts") => {
-                    let date = request["date"].as_str().unwrap();
-                    assert_eq!(request, json!({"operation": "read_workouts", "date": date}));
-                    json!({"result": workout_day(date)})
                 }
                 None => {
                     let date = request["date"].as_str().unwrap();
@@ -246,10 +212,6 @@ async fn write_stream_event(socket: &mut UnixStream, event: Value) {
         .unwrap();
 }
 
-fn range_result(days: Vec<Value>, has_more: bool) -> Value {
-    json!({"days": days, "has_more": has_more})
-}
-
 fn sync_measurements(date: &str) -> Value {
     let mut measurements = measurement();
     if date == "2025-12-06" {
@@ -281,6 +243,7 @@ async fn health_date_query_sends_each_day_before_the_next_is_ready() {
     let next_health_day = Arc::new(Notify::new());
     let app = router_with_runner(SavedBatchRunner {
         next_health_day: Some(next_health_day.clone()),
+        ..SavedBatchRunner::default()
     });
     let response = app
         .oneshot(
@@ -313,15 +276,18 @@ async fn health_date_query_sends_each_day_before_the_next_is_ready() {
 
 #[tokio::test]
 async fn health_date_query_reports_emacs_stream_closed_before_completion() {
-    let response = router()
-        .oneshot(
-            Request::get("/health/days?from=2025-12-04&through=2025-12-04")
-                .header(header::ACCEPT, "text/event-stream")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = router_with_runner(SavedBatchRunner {
+        interrupt_stream: true,
+        ..SavedBatchRunner::default()
+    })
+    .oneshot(
+        Request::get("/health/days?from=2025-12-04&through=2025-12-04")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let mut frames = response.into_body().into_data_stream();
     let mut buffer = String::new();
     let (_, data) = next_sse_event(&mut frames, &mut buffer).await;
@@ -374,207 +340,144 @@ async fn measurement_sync_forwards_daily_batches_and_returns_only_saved_results(
 }
 
 #[tokio::test]
-async fn health_routes_query_dates_and_read_daily_measurements_and_workouts() {
+async fn health_uses_one_stream_for_all_date_and_kind_queries() {
     let app = router();
-    for (path, expected_status, expected_body) in [
+    for (uri, mut events) in [
         (
             "/health/days",
-            StatusCode::OK,
-            range_result(vec![full_day("2025-12-04"), full_day("2025-12-05")], false),
+            vec![day_event("2025-12-04"), day_event("2025-12-05")],
         ),
-        (
-            "/health/days?from=2025-12-05&through=2025-12-05",
-            StatusCode::OK,
-            range_result(vec![full_day("2025-12-05")], false),
-        ),
-        (
-            "/health/days?from=2025-12-04&through=2025-12-05",
-            StatusCode::OK,
-            range_result(vec![full_day("2025-12-04"), full_day("2025-12-05")], false),
-        ),
+        ("/health/days?through=2025-12-03", vec![]),
         (
             "/health/days?from=2025-12-05",
-            StatusCode::OK,
-            range_result(vec![full_day("2025-12-05")], false),
-        ),
-        (
-            "/health/days?through=2025-12-01",
-            StatusCode::OK,
-            range_result(vec![], false),
-        ),
-        (
-            "/health/days/2025-12-04",
-            StatusCode::OK,
-            full_day("2025-12-04"),
-        ),
-        (
-            "/health/days/2025-12-05",
-            StatusCode::OK,
-            full_day("2025-12-05"),
-        ),
-        (
-            "/health/days/2025-12-06",
-            StatusCode::OK,
-            full_day("2025-12-06"),
-        ),
-        (
-            "/health/days/2025-12-04/measurements",
-            StatusCode::OK,
-            measurement_day("2025-12-04"),
-        ),
-        (
-            "/health/days/2025-12-05/measurements",
-            StatusCode::OK,
-            measurement_day("2025-12-05"),
-        ),
-        (
-            "/health/days/2025-12-04/workouts",
-            StatusCode::OK,
-            workout_day("2025-12-04"),
-        ),
-        (
-            "/health/days/2025-12-05/workouts",
-            StatusCode::OK,
-            workout_day("2025-12-05"),
-        ),
-        (
-            "/health/days/2025-02-29/measurements",
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-        ),
-        (
-            "/health/days/2025-02-29",
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-        ),
-        (
-            "/health/days/2025-02-29/workouts",
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-        ),
-        (
-            "/health/days?from=2025-02-29",
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-        ),
-        (
-            "/health/days?from=2025-12-05&through=2025-12-04",
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-        ),
-    ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected_status);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        if expected_status == StatusCode::OK {
-            assert_eq!(body, expected_body);
-        } else {
-            assert_eq!(body["error"]["code"], "invalid-request");
-        }
-    }
-    for retired in [
-        "/health/measurements/query",
-        "/health/measurements/sync",
-        "/health/measurements/days",
-        "/health/measurements/days/2025-12-04",
-    ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(retired).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-}
-
-#[tokio::test]
-async fn health_range_fits_complete_days_in_the_response_limit() {
-    let first = full_day("2025-12-04");
-    let second = full_day("2025-12-05");
-    let partial = range_result(vec![first.clone()], true);
-    let complete = range_result(vec![first, second.clone()], false);
-    let remaining = range_result(vec![second], false);
-    let empty = range_result(vec![], false);
-    let app = router();
-
-    for (uri, limit, expected) in [
-        ("/health/days", partial.to_string().len(), partial),
-        ("/health/days", complete.to_string().len(), complete),
-        (
-            "/health/days?from=2025-12-05",
-            remaining.to_string().len(),
-            remaining,
-        ),
-        (
-            "/health/days?through=2025-12-01",
-            empty.to_string().len(),
-            empty,
+            vec![day_event("2025-12-05")],
         ),
     ] {
         let response = app
             .clone()
             .oneshot(
                 Request::get(uri)
-                    .extension(ResponseBodyLimit(limit))
+                    .header(header::ACCEPT, "text/event-stream")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-        let bytes = to_bytes(response.into_body(), limit).await.unwrap();
-        assert_eq!(bytes.len(), limit);
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        let mut frames = response.into_body().into_data_stream();
+        let mut buffer = String::new();
+        events.push(json!({"type": "complete"}));
+        for expected in events {
+            assert_eq!(
+                next_sse_event(&mut frames, &mut buffer).await,
+                ("health-days".to_owned(), expected)
+            );
+        }
+        assert!(frames.next().await.is_none());
+    }
+    for (kind, unused) in [("measurements", "workouts"), ("workouts", "measurements")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/health/days?from=2025-12-04&through=2025-12-04&kind={kind}"
+                ))
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut frames = response.into_body().into_data_stream();
+        let mut buffer = String::new();
+        let mut expected = day_event("2025-12-04");
+        expected["day"][unused] = json!([]);
+        assert_eq!(next_sse_event(&mut frames, &mut buffer).await.1, expected);
+        assert_eq!(
+            next_sse_event(&mut frames, &mut buffer).await.1,
+            json!({"type": "complete"})
+        );
+        assert!(frames.next().await.is_none());
     }
 }
 
 #[tokio::test]
-async fn health_reads_report_when_a_single_date_exceeds_the_response_limit() {
-    let partial = range_result(vec![full_day("2025-12-04")], true);
+async fn health_rejects_old_query_routes_invalid_dates_and_non_stream_requests() {
     let app = router();
-    for (uri, result_len) in [
-        ("/health/days", partial.to_string().len()),
+    for (uri, accept, status, code) in [
         (
-            "/health/days/2025-12-04",
-            full_day("2025-12-04").to_string().len(),
+            "/health/days",
+            "application/json",
+            StatusCode::NOT_ACCEPTABLE,
+            Some("health-sse-required"),
         ),
         (
-            "/health/days/2025-12-04/measurements",
-            measurement_day("2025-12-04").to_string().len(),
+            "/health/days?from=2025-02-29",
+            "text/event-stream",
+            StatusCode::BAD_REQUEST,
+            Some("invalid-request"),
+        ),
+        (
+            "/health/days?from=2025-12-05&through=2025-12-04",
+            "text/event-stream",
+            StatusCode::BAD_REQUEST,
+            Some("invalid-request"),
+        ),
+        (
+            "/health/days?kind=unknown",
+            "text/event-stream",
+            StatusCode::BAD_REQUEST,
+            Some("invalid-request"),
+        ),
+        (
+            "/health/days/2025-12-04",
+            "text/event-stream",
+            StatusCode::NOT_FOUND,
+            None,
         ),
         (
             "/health/days/2025-12-04/workouts",
-            workout_day("2025-12-04").to_string().len(),
+            "text/event-stream",
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "/health/days/2025-12-04/measurements",
+            "text/event-stream",
+            StatusCode::METHOD_NOT_ALLOWED,
+            None,
+        ),
+        (
+            "/health/measurements/query",
+            "text/event-stream",
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "/health/measurements/sync",
+            "text/event-stream",
+            StatusCode::NOT_FOUND,
+            None,
         ),
     ] {
         let response = app
             .clone()
             .oneshot(
                 Request::get(uri)
-                    .extension(ResponseBodyLimit(result_len - 1))
+                    .header(header::ACCEPT, accept)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["code"], "health-range-too-large");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("2025-12-04")
-        );
+        assert_eq!(response.status(), status, "{uri}");
+        if let Some(code) = code {
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+                code
+            );
+        }
     }
 }

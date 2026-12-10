@@ -32,6 +32,18 @@ export function workoutSeconds(duration: string): number {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : 0
 }
 
+/** 单次运动的显示时长取整到分钟。 */
+export function workoutDurationLabel(duration: string): string {
+  const seconds = workoutSeconds(duration)
+  if (seconds === 0) { return '—' }
+  const minutes = Math.floor(seconds / 60)
+  if (minutes === 0) { return '不到 1 分钟' }
+  const hours = Math.floor(minutes / 60)
+  const remainder = minutes % 60
+  if (hours === 0) { return minutes.toString() + ' 分钟' }
+  return hours.toString() + ' 小时' + (remainder > 0 ? ' ' + remainder.toString() + ' 分钟' : '')
+}
+
 function quantity(value: string | undefined, unit: string): number | null {
   const suffix = ' ' + unit
   if (!value || !value.endsWith(suffix)) { return null }

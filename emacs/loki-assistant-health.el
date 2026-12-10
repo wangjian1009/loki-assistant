@@ -490,11 +490,6 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
     (device_id . ,(plist-get row :device-id))
     (device_name . ,(plist-get row :device-name))))
 
-(defun loki-assistant-health--day (date rows)
-  "返回 DATE 的测量。"
-  `((date . ,date)
-    (measurements . ,(vconcat (mapcar #'loki-assistant-health--wire-measurement rows)))))
-
 (defun loki-assistant-health--read-workout-content (content)
   "返回 CONTENT 中运动表的同步记录。"
   (loki-assistant-health--with-content content
@@ -521,19 +516,19 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
                        (max_heart_rate . ,(optional peak)) (source . ,(match-string 1 link))
                        (source_name . ,(match-string 2 link))))))))))
 
-(defun loki-assistant-health--read-workouts (date)
-  "返回 DATE 日记中的运动摘要。"
-  (loki-assistant-health--read-workout-content
-   (loki-assistant-daily-read-block date "health" loki-assistant-health--workout-title)))
-
 (defun loki-assistant-health--full-day (date measurements workouts)
   "把 DATE 的 MEASUREMENTS 和 WORKOUTS 转成同步用的日期对象。"
-  (append (loki-assistant-health--day date measurements)
-          `((workouts . ,(vconcat workouts)))))
+  `((date . ,date)
+    (measurements . ,(vconcat (mapcar #'loki-assistant-health--wire-measurement measurements)))
+    (workouts . ,(vconcat workouts))))
 
-(defun loki-assistant-health--stream-days (socket from through)
-  "将 FROM 至 THROUGH 的健康日期逐条写入本机 SOCKET。"
-  (let* (search date seen measurements workouts
+(defun loki-assistant-health--stream-days (socket from through kind)
+  "将 FROM 至 THROUGH 中匹配 KIND 的健康日期逐条写入本机 SOCKET。"
+  (let* ((title-filter (pcase kind
+                         ("measurements" "^健康测量$")
+                         ("workouts" "^锻炼$")
+                         (_ "^(健康测量|锻炼)$")))
+         search date seen measurements workouts
           (pipe (make-network-process
                  :name "loki-health-stream" :family 'local :service socket
                  :coding 'utf-8-unix :noquery t
@@ -551,7 +546,7 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
       (setq search
             (loki-assistant-daily-search-stream
              (append (list "--ascending" "--org-source" "--local-tag" "health"
-                           "--title" "^(健康测量|锻炼)$")
+                           "--title" title-filter)
                      (when from (list "--from" from))
                      (when through (list "--to" through)))
              (lambda (entry)
@@ -588,29 +583,6 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
                    (delete-process pipe)))))))
     t))
 
-(defun loki-assistant-health--read-days (from through)
-  "返回 FROM 至 THROUGH 内有测量或锻炼的日期对象数组，包含两端。"
-  (let ((days (make-hash-table :test 'equal)))
-    (pcase-dolist (`(,title ,kind ,read)
-                   (list (list loki-assistant-health--measurement-title
-                               'measurements #'loki-assistant-health--read-content)
-                         (list loki-assistant-health--workout-title
-                               'workouts #'loki-assistant-health--read-workout-content)))
-      (loki-assistant-daily-read-blocks
-       "health" title
-       (lambda (date content)
-         (when-let* (((or (null from) (not (string< date from))))
-                     ((or (null through) (not (string< through date))))
-                     (rows (funcall read content)))
-           (push (cons kind rows) (gethash date days))))))
-    (vconcat
-     (cl-loop for date in (sort (hash-table-keys days) #'string<)
-              for day = (gethash date days)
-              for measurements = (alist-get 'measurements day)
-              for workouts = (alist-get 'workouts day)
-              when (or measurements workouts)
-              collect (loki-assistant-health--full-day date measurements workouts)))))
-
 (defun loki-assistant-health-request (file)
   "从 FILE 读取健康同步请求，返回 Base64 编码的 JSON 回执。"
   (let* ((request (condition-case nil
@@ -625,22 +597,14 @@ DATE 为 YYYY-MM-DD。每条测量是含 :metric、:time、:value、
           (condition-case nil
               (cond
                ((and (equal (plist-get request :operation) "stream_days")
-                     (stringp (plist-get request :socket)))
+                     (stringp (plist-get request :socket))
+                     (member (plist-get request :kind) '(nil "measurements" "workouts")))
                 `((result . ,(loki-assistant-health--stream-days
                               (plist-get request :socket)
-                              (plist-get request :from) (plist-get request :through)))))
-               ((equal (plist-get request :operation) "read_days")
-                `((result . ,(loki-assistant-health--read-days
-                              (plist-get request :from) (plist-get request :through)))))
-               ((and (equal (plist-get request :operation) "read_day") (stringp date))
-                `((result . ,(loki-assistant-health--day date (loki-assistant-health-read date)))))
-               ((and (equal (plist-get request :operation) "read_workouts") (stringp date))
-                `((result . ((date . ,date) (workouts . ,(vconcat (loki-assistant-health--read-workouts date)))))))
-               ((and (equal (plist-get request :operation) "read_full_day") (stringp date))
-                `((result . ,(loki-assistant-health--full-day date
-                                                               (loki-assistant-health-read date)
-                                                               (loki-assistant-health--read-workouts date)))))
-               ((and (stringp date) (consp measurements))
+                              (plist-get request :from) (plist-get request :through)
+                              (plist-get request :kind)))))
+               ((and (null (plist-get request :operation))
+                     (stringp date) (consp measurements))
                   `((result
                      (changed .
                               ,(loki-assistant-health-write

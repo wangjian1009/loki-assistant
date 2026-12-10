@@ -4,7 +4,7 @@ import { dayLabel } from './HealthSteps'
 import { OverviewTime } from './OverviewTime'
 import { WorkoutIcon } from './WorkoutIcon'
 import { DETAIL } from './details/HealthDetailStyle'
-import { workoutDistance, workoutEnergy, workoutSeconds } from './details/WorkoutHistoryData'
+import { workoutDistance, workoutDurationLabel, workoutEnergy, workoutSeconds } from './details/WorkoutHistoryData'
 
 const HISTORY_SECONDARY: string = '#64646B'
 
@@ -14,7 +14,7 @@ export struct WorkoutCard {
   @Prop today: string = ''
 
   private summary(): string {
-    return [this.record.duration, this.record.distance, this.record.energy]
+    return [workoutDurationLabel(this.record.duration), this.record.distance, this.record.energy]
       .filter(value => value !== undefined && value.length > 0)
       .join(' · ')
   }
@@ -42,7 +42,7 @@ export struct WorkoutHistoryRow {
   @Prop record: WorkoutRecord
 
   private details(): string {
-    const labels = [this.record.sourceName, '结束 ' + this.record.endTime]
+    const labels = [this.record.sourceName]
     const energy = workoutEnergy(this.record)
     if (workoutDistance(this.record) > 0 && energy !== null) {
       labels.push(Math.round(energy).toLocaleString() + ' 千卡')
@@ -81,15 +81,17 @@ export struct WorkoutHistoryRow {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Baseline }) {
           if (workoutDistance(this.record) > 0) {
             this.mainValue(Math.round(workoutDistance(this.record) * 1000).toLocaleString(), '米')
-            Text(this.record.duration.split('.')[0]).fontSize(DETAIL.body).fontColor(HEALTH_TEXT).margin({ left: DETAIL.controlGap })
+            Text(workoutDurationLabel(this.record.duration)).fontSize(DETAIL.body)
+              .fontColor(HEALTH_TEXT).margin({ left: DETAIL.controlGap })
             if (this.record.activity === '泳池游泳' || this.record.activity === '户外跑步') {
               Text(this.pace()).fontSize(DETAIL.metadata).fontColor(HISTORY_SECONDARY).margin({ left: DETAIL.controlGap })
             }
           } else if (workoutEnergy(this.record) !== null) {
             this.mainValue(Math.round(workoutEnergy(this.record) ?? 0).toLocaleString(), '千卡')
-            Text(this.record.duration.split('.')[0]).fontSize(DETAIL.body).fontColor(HEALTH_TEXT).margin({ left: DETAIL.controlGap })
+            Text(workoutDurationLabel(this.record.duration)).fontSize(DETAIL.body)
+              .fontColor(HEALTH_TEXT).margin({ left: DETAIL.controlGap })
           } else {
-            this.mainValue(this.record.duration.split('.')[0], '')
+            this.mainValue(workoutDurationLabel(this.record.duration), '')
           }
         }.width('100%')
         Text(this.details()).fontSize(DETAIL.metadata).fontColor(HISTORY_SECONDARY)

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{Local, NaiveDate};
+use chrono::Local;
 use http::Method;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -98,12 +98,6 @@ struct Day {
 }
 
 #[derive(Deserialize)]
-struct DaysResponse {
-    days: Vec<Day>,
-    has_more: bool,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum HealthStreamEvent {
     Day { day: Day },
@@ -114,13 +108,27 @@ enum HealthStreamEvent {
 async fn stream_health_days(
     target: &ServiceState,
     proxy: &ServiceProxy,
+    range: Option<&(String, String)>,
     progress: &ProgressObserver,
 ) -> HealthResult<Vec<Day>> {
+    let mut request = ServiceRequest::get(HEALTH_DAYS);
+    if let Some((from, through)) = range {
+        request.query = vec![
+            QueryParameter {
+                name: "from".into(),
+                value: from.clone(),
+            },
+            QueryParameter {
+                name: "through".into(),
+                value: through.clone(),
+            },
+        ];
+    }
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = sender.clone();
     let request = proxy.request_sse::<SseEvent<HealthStreamEvent>>(
         target.generation,
-        ServiceRequest::get(HEALTH_DAYS),
+        request,
         move |update| {
             if let SseUpdate::Event(event) = update {
                 let result = if event.event == "health-days" {
@@ -140,13 +148,8 @@ async fn stream_health_days(
         while let Some(event) = receiver.recv().await {
             match event? {
                 Some(HealthStreamEvent::Day { day }) => {
-                    if days
-                        .last()
-                        .is_some_and(|previous| previous.date >= day.date)
-                    {
-                        return Err("电脑返回了无效的健康日期顺序".to_owned());
-                    }
-                    report_download(progress, &day, days.len() + 1, 0);
+                    validate_download_day(&day, days.last(), range)?;
+                    report_download(progress, &day, days.len() + 1);
                     days.push(day);
                 }
                 Some(HealthStreamEvent::Complete) => return Ok(days),
@@ -161,11 +164,25 @@ async fn stream_health_days(
     result
 }
 
-fn report_download(progress: &ProgressObserver, day: &Day, count: usize, total: usize) {
+fn validate_download_day(
+    day: &Day,
+    previous: Option<&Day>,
+    range: Option<&(String, String)>,
+) -> HealthResult<()> {
+    if previous.is_some_and(|previous| previous.date >= day.date) {
+        return Err("电脑返回了无效的健康日期顺序".to_owned());
+    }
+    if range.is_some_and(|(from, through)| &day.date < from || &day.date > through) {
+        return Err("电脑返回了无效的健康日期范围".to_owned());
+    }
+    Ok(())
+}
+
+fn report_download(progress: &ProgressObserver, day: &Day, count: usize) {
     let mut update = DiarySyncProgress::batch(
         DiarySyncPhase::Downloading,
         count,
-        total,
+        0,
         &day.date,
         &day.measurements,
     );
@@ -177,40 +194,6 @@ fn report_download(progress: &ProgressObserver, day: &Day, count: usize, total: 
         update.workout = Some(workout.activity.clone());
     }
     progress(update);
-}
-
-impl DaysResponse {
-    fn next_from(&self, from: Option<&str>, through: Option<&str>) -> HealthResult<Option<String>> {
-        let invalid = || "电脑返回了无效的健康日期范围".to_owned();
-        if self
-            .days
-            .windows(2)
-            .any(|days| days[0].date >= days[1].date)
-            || self
-                .days
-                .first()
-                .is_some_and(|day| from.is_some_and(|from| day.date.as_str() < from))
-            || self
-                .days
-                .last()
-                .is_some_and(|day| through.is_some_and(|through| day.date.as_str() > through))
-        {
-            return Err(invalid());
-        }
-        if !self.has_more {
-            return Ok(None);
-        }
-        let last = &self.days.last().ok_or_else(invalid)?.date;
-        let next = NaiveDate::parse_from_str(last, "%Y-%m-%d")
-            .ok()
-            .and_then(|date| date.succ_opt())
-            .map(|date| date.format("%Y-%m-%d").to_string())
-            .filter(|date| {
-                date.len() == 10 && through.is_none_or(|through| date.as_str() <= through)
-            })
-            .ok_or_else(invalid)?;
-        Ok(Some(next))
-    }
 }
 
 const HEALTH_DAYS: &str = "/health/days";
@@ -341,40 +324,8 @@ impl Health {
             records: 0,
         });
         let endpoint = target.endpoint_id.clone();
-        let mut from = range.as_ref().map(|(from, _)| from.clone());
-        let through = range.as_ref().map(|(_, through)| through.as_str());
-        let mut days = Vec::new();
-        if range.is_none() {
-            summary.requests += 1;
-            days = stream_health_days(target, proxy, progress).await?;
-        } else {
-            loop {
-                let mut request = ServiceRequest::get(HEALTH_DAYS);
-                request.query = [("from", from.as_deref()), ("through", through)]
-                    .into_iter()
-                    .filter_map(|(name, value)| {
-                        value.map(|value| QueryParameter {
-                            name: name.into(),
-                            value: value.into(),
-                        })
-                    })
-                    .collect();
-                summary.requests += 1;
-                let response = proxy
-                    .request::<DaysResponse>(target.generation, request)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .data;
-                from = response.next_from(from.as_deref(), through)?;
-                days.extend(response.days);
-                if from.is_none() {
-                    break;
-                }
-            }
-            for (index, day) in days.iter().enumerate() {
-                report_download(progress, day, index + 1, days.len());
-            }
-        }
+        summary.requests += 1;
+        let days = stream_health_days(target, proxy, range.as_ref(), progress).await?;
         let store = self.clone();
         let snapshot_endpoint = endpoint.clone();
         let scope = range.clone();
@@ -732,38 +683,22 @@ mod tests {
     }
 
     #[test]
-    fn continues_reading_from_the_next_calendar_day() {
-        let response = |dates: &[&str], has_more| DaysResponse {
-            days: dates
-                .iter()
-                .map(|date| Day {
-                    date: (*date).into(),
-                    measurements: vec![],
-                    workouts: vec![],
-                })
-                .collect(),
-            has_more,
+    fn stream_checks_day_order_and_requested_range() {
+        let day = |date: &str| Day {
+            date: date.into(),
+            measurements: vec![],
+            workouts: vec![],
         };
-        let through = Some("2025-01-03");
-        let from = response(&["2024-12-29", "2024-12-31"], true)
-            .next_from(Some("2024-12-28"), through)
-            .unwrap();
-        assert_eq!(from.as_deref(), Some("2025-01-01"));
-        let ended = response(&["2025-01-03"], false)
-            .next_from(from.as_deref(), through)
-            .unwrap();
-        assert!(ended.is_none());
-        assert!(response(&[], true).next_from(None, through).is_err());
-        assert!(
-            response(&["2025-01-03"], true)
-                .next_from(from.as_deref(), through)
-                .is_err()
-        );
-        assert!(
-            response(&["2024-12-31"], true)
-                .next_from(from.as_deref(), through)
-                .is_err()
-        );
+        let range = ("2024-12-28".into(), "2025-01-03".into());
+        let first = day("2024-12-28");
+        let last = day("2025-01-03");
+        assert!(validate_download_day(&first, None, Some(&range)).is_ok());
+        assert!(validate_download_day(&last, Some(&first), Some(&range)).is_ok());
+        assert!(validate_download_day(&first, Some(&first), Some(&range)).is_err());
+        assert!(validate_download_day(&first, Some(&last), Some(&range)).is_err());
+        assert!(validate_download_day(&day("2024-12-27"), None, Some(&range)).is_err());
+        assert!(validate_download_day(&day("2025-01-04"), Some(&last), Some(&range)).is_err());
+        assert!(validate_download_day(&day("2024-12-27"), None, None).is_ok());
     }
 
     #[test]

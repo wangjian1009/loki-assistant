@@ -2,6 +2,7 @@
 
 (require 'ert)
 (require 'loki-assistant-health)
+(require 'loki-assistant-daily-blocks)
 
 (defmacro loki-assistant-health-test--with-library (&rest body)
   "在临时 Org-roam 知识库中执行 BODY。"
@@ -24,6 +25,47 @@
              (with-current-buffer buffer (set-buffer-modified-p nil))
              (kill-buffer buffer))))
        (delete-directory root t))))
+
+(defun loki-assistant-health-test--stream-days (root &optional from through kind)
+  "经 ROOT 中的本地 socket 读取测试日期流。"
+  (let* ((socket (expand-file-name "stream.sock" root))
+         (request (expand-file-name "stream.json" root))
+         (pending "")
+         clients events done
+         (server
+          (make-network-process
+           :name "loki-health-test-stream" :family 'local :service socket
+           :server t :noquery t :coding 'utf-8-unix
+           :log (lambda (_ client _) (push client clients))
+           :filter
+           (lambda (_ chunk)
+             (setq pending (concat pending chunk))
+             (let ((lines (split-string pending "\n")))
+               (setq pending (car (last lines)))
+               (dolist (line (butlast lines))
+                 (let ((event (json-parse-string line :object-type 'alist)))
+                   (push event events)
+                   (when (member (alist-get 'type event) '("complete" "error"))
+                     (setq done t)))))))))
+    (unwind-protect
+        (progn
+          (with-temp-file request
+            (insert (json-serialize
+                     `((operation . "stream_days") (socket . ,socket)
+                       ,@(when from `((from . ,from)))
+                       ,@(when through `((through . ,through)))
+                       ,@(when kind `((kind . ,kind)))))))
+          (should (equal (base64-decode-string (loki-assistant-health-request request))
+                         "{\"result\":true}"))
+          (let ((deadline (+ (float-time) 5)))
+            (while (and (not done) (< (float-time) deadline))
+              (accept-process-output nil 0.05)))
+          (should (equal (alist-get 'type (car events)) "complete"))
+          (vconcat (mapcar (lambda (event) (alist-get 'day event))
+                           (nreverse (cdr events)))))
+      (mapc #'delete-process clients)
+      (delete-process server)
+      (when (file-exists-p socket) (delete-file socket)))))
 
 (ert-deftest loki-assistant-health-test-writes-named-table ()
   (loki-assistant-health-test--with-library
@@ -132,7 +174,7 @@
         (should (= (length measurements) 1))
         (should (equal (plist-get (car measurements) :device-id) "SN-SYNC0001"))))))
 
-(ert-deftest loki-assistant-health-test-lists-dates-and-reads-one-day ()
+(ert-deftest loki-assistant-health-test-streams-date-range-and-checks-write-base ()
   (loki-assistant-health-test--with-library
     (let* ((org-roam-dailies-directory "journal/")
            (org-roam-dailies-capture-templates
@@ -142,18 +184,18 @@
            (measurement '(:metric "blood_glucose" :time "09:41:39" :value "7.0"
                           :device-type "sinocare_sn" :device-id "SN-SYNC0001")))
       (should (= (loki-assistant-health-write date (list measurement)) 1))
-      (let* ((days (loki-assistant-health--read-days date date))
+      (let* ((days (loki-assistant-health-test--stream-days root date date))
              (correction (plist-put (copy-sequence measurement) :value "7.4")))
         (should (= (length days) 1))
         (should (equal (alist-get 'date (aref days 0)) date))
         (should (equal (alist-get 'workouts (aref days 0)) []))
-        (should (equal (loki-assistant-health--read-days nil "2026-12-03") []))
+        (should (equal (loki-assistant-health-test--stream-days root nil "2026-12-03") []))
         (should (= (loki-assistant-health-write date (list correction)) 1))
         (should-error
          (loki-assistant-health-write
           date (list (plist-put (copy-sequence measurement) :base-value "7.0")))
          :type 'loki-assistant-daily-conflict)
-        (let* ((updated (loki-assistant-health--day date (loki-assistant-health-read date)))
+        (let* ((updated (aref (loki-assistant-health-test--stream-days root date date) 0))
                (row (aref (alist-get 'measurements updated) 0)))
           (should (equal (alist-get 'value row) "7.4")))))))
 
@@ -204,7 +246,7 @@
                        '(("00:10:00" "1101") ("00:10:01" "1101")
                          ("00:10:00" "2202") ("00:10:02" "1101")))))
       (should (= (loki-assistant-health-import-huawei export) 0))
-      (let* ((days (loki-assistant-health--read-days nil nil))
+      (let* ((days (loki-assistant-health-test--stream-days root))
              (measurements (alist-get 'measurements (aref days 0))))
         (should (= (length days) 1))
         (should (equal (alist-get 'date (aref days 0)) date))
@@ -267,24 +309,20 @@
       (should (= (loki-assistant-health-import-huawei export) 0))
       (should (equal (loki-assistant-health-read date) (list measurement)))
       (should-not (loki-assistant-daily-read-block "2025-12-02" "health" "锻炼"))
-      (let* ((request (expand-file-name "health-request.json" root))
-             (read-response
-              (lambda (data)
-                (with-temp-file request (insert (json-serialize data)))
-                (alist-get 'result
-                           (json-parse-string
-                            (decode-coding-string
-                             (base64-decode-string (loki-assistant-health-request request)) 'utf-8)
-                            :object-type 'alist))))
-             (day (funcall read-response `((operation . "read_full_day") (date . ,date))))
-             (days (funcall read-response `((operation . "read_days") (from . ,date) (through . ,date)))))
-        (should (equal days (vector day)))
+      (let* ((days (loki-assistant-health-test--stream-days root date date))
+             (day (aref days 0))
+             (measurements (alist-get 'measurements day))
+             (workouts (alist-get 'workouts day)))
+        (should (= (length days) 1))
         (should (equal (alist-get 'date day) date))
-        (should (equal (alist-get 'value (aref (alist-get 'measurements day) 0)) "3000"))
-        (should (equal (alist-get 'energy (aref (alist-get 'workouts day) 0)) "75 kcal"))
-        (should (equal
-                 (funcall read-response '((operation . "read_full_day") (date . "2025-12-02")))
-                 '((date . "2025-12-02") (measurements . []) (workouts . [])))))
+        (should (equal (alist-get 'value (aref measurements 0)) "3000"))
+        (should (equal (alist-get 'energy (aref workouts 0)) "75 kcal"))
+        (should (equal (loki-assistant-health-test--stream-days root date date "measurements")
+                       (vector `((date . ,date) (measurements . ,measurements) (workouts . [])))))
+        (should (equal (loki-assistant-health-test--stream-days root date date "workouts")
+                       (vector `((date . ,date) (measurements . []) (workouts . ,workouts)))))
+        (should (equal (loki-assistant-health-test--stream-days root "2025-12-02" "2025-12-02")
+                       [])))
       (loki-assistant-health--with-content (loki-assistant-daily-read-block date "health" "锻炼")
         (let ((table (loki-assistant-health--table-element loki-assistant-health--workout-table)))
           (goto-char (org-element-property :post-affiliated table))

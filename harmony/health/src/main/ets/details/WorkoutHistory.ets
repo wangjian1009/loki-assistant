@@ -1,5 +1,4 @@
 import { WorkoutRecord } from 'liblokiworkspace.so'
-import { HealthButton } from '../HealthButton'
 import { HEALTH_BORDER, HEALTH_MUTED, HEALTH_SHADE, HEALTH_TEXT } from '../HealthTrend'
 import { WorkoutHistoryRow } from '../WorkoutCard'
 import { DETAIL, DETAIL_CONTROL_REGION } from './HealthDetailStyle'
@@ -7,6 +6,7 @@ import { WorkoutActivityTotals, WorkoutHistoryData, WorkoutMonth, WorkoutTotals,
   workoutHistoryData } from './WorkoutHistoryData'
 
 const PAGE_SIZE: number = 20
+const PRELOAD_DISTANCE: number = 160
 
 @Component
 export struct WorkoutHistory {
@@ -166,18 +166,37 @@ export struct WorkoutHistory {
     }.width('100%')
   }
 
+  @Builder
+  private recordsList() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column({ space: DETAIL.sectionGap }) {
+        ForEach(this.history.months.filter(group => group.offset < this.visibleCount), (group: WorkoutMonth) => {
+          this.month(group)
+        }, (group: WorkoutMonth) => this.historyRevision.toString() + '|' + group.month)
+      }.width('100%')
+      if (this.visibleCount < this.history.totals.count) {
+        // 每批重新监听列表末尾，折叠月份后即使末尾仍可见也能继续加载。
+        ForEach([this.visibleCount], (limit: number) => {
+          Blank().width('100%').height(PRELOAD_DISTANCE).hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no')
+            .onVisibleAreaChange([0.01], (visible: boolean) => {
+              if (visible && limit === this.visibleCount && limit < this.history.totals.count) {
+                this.visibleCount = Math.min(limit + PAGE_SIZE, this.history.totals.count)
+              }
+            })
+        }, (limit: number) => this.historyRevision.toString() + '|' + limit.toString())
+      }
+    }.width('100%')
+  }
+
   build() {
     Column({ space: DETAIL.sectionGap }) {
       this.filters()
       this.overview(this.history.totals)
       if (this.history.totals.count === 0) {
         Text('没有符合条件的运动记录').fontSize(DETAIL.body).fontColor(HEALTH_MUTED).padding(DETAIL.cardInset)
-      }
-      ForEach(this.history.months.filter(group => group.offset < this.visibleCount), (group: WorkoutMonth) => {
-        this.month(group)
-      }, (group: WorkoutMonth) => this.historyRevision.toString() + '|' + group.month)
-      if (this.visibleCount < this.history.totals.count) {
-        HealthButton({ label: '加载更早记录', detail: true, active: false, action: () => { this.visibleCount += PAGE_SIZE } })
+      } else {
+        this.recordsList()
       }
     }.width('100%')
   }

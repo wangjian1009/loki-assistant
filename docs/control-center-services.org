@@ -89,11 +89,8 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | 方法 | 路径 | 返回内容 |
 |------+------|----------|
 | GET | ~/healthz~ | services 健康状态 |
-| GET | ~/health/days~ | 按日期范围读取分日的测量和锻炼，支持 SSE |
-| GET | ~/health/days/{date}~ | 读取单日的测量和锻炼 |
-| GET | ~/health/days/{date}/measurements~ | 读取单日测量 |
+| GET | ~/health/days~ | 通过 SSE 按日期和类型读取测量与锻炼 |
 | PATCH | ~/health/days/{date}/measurements~ | 更新单日测量并返回写入条数 |
-| GET | ~/health/days/{date}/workouts~ | 读取单日锻炼摘要 |
 | POST | ~/network/pairings~ | 创建绑定邀请并返回二维码 PNG 的 Base64 与数据 |
 | GET | ~/network/pairings/{id}~ | 查询绑定进度，不返回令牌 |
 | DELETE | ~/network/pairings/{id}~ | 取消尚未完成的绑定邀请 |
@@ -608,23 +605,27 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 
 * 健康日记同步
 
-本机和已绑定设备通过 ~/health/days~ 按日期查询健康日记。~GET /health/days~ 默认返回 HTTP 200 和 JSON 对象。~days~ 是按日期升序排列的数组，每项包含 ~date~ 、 ~measurements~ 和 ~workouts~ 。数组仅包含有健康测量或锻炼记录的日期，匹配范围没有记录时返回 ~{"days":[],"has_more":false}~ 。日期使用 ~YYYY-MM-DD~ 。可独立传入 ~from~ 和 ~through~ ，分别限定起始日期和结束日期，两端均包含。省略任一边界时对应方向不限。
-
-Health 按当前入口提供的响应体预算返回能容纳的完整日期。已绑定设备的通道预算为 4 MiB，计入 JSON 响应的全部字节。本机 loopback 入口目前省略此预算。~has_more~ 为真表示原查询范围内还有日期，且 ~days~ 至少包含一项。客户端将末个返回日期的次日设为新的 ~from~ ，保留原来的 ~through~ ，直到 ~has_more~ 为假。首个日期的完整数据超出预算时返回 HTTP 422 ~health-range-too-large~ 。客户端可分别尝试读取该日期的测量和锻炼。 [[file:core-module-interface.org::*HTTP 查询响应原则][HTTP 查询响应原则]]
-
-Emacs Health 通过 Daily 按日期、直属标签 ~health~ 和标题读取「健康测量」和「锻炼」块。~GET /health/days/{date}~ 返回单日对象，字段与 ~days~ 数组中的元素一致。~GET /health/days/{date}/measurements~ 返回 ~date~ 和完整 ~measurements~ 数组。~GET /health/days/{date}/workouts~ 返回 ~date~ 和完整 ~workouts~ 数组。该日缺少对应数据时返回 HTTP 200，其中该类记录为空数组。单日查询的完整响应超出预算时返回 HTTP 422 ~health-range-too-large~ ，错误消息包含日期。健康日记接口的响应均携带 ~Cache-Control: no-store~ 。
-
 ** 日期范围流式查询
 
-~GET /health/days~ 携带 ~Accept: text/event-stream~ 时返回 HTTP 200 和 SSE。Emacs Daily 异步调用 ~org-daily~ 按日期升序读取日记，Health 逐日解析并将有健康记录的日期交给 services 转发。事件名为 ~health-days~ ，每个事件的 ~data~ 为一个 JSON 对象。
+本机和已绑定设备通过 ~GET /health/days~ 查询健康日记。请求须携带 ~Accept: text/event-stream~ 。查询成功返回 HTTP 200 和 SSE。健康日记接口的响应均携带 ~Cache-Control: no-store~ 。
+
+| 查询参数 | 含义 |
+|----------+------|
+| ~from~ | 可选起始日期，含当天，格式为 ~YYYY-MM-DD~ |
+| ~through~ | 可选结束日期，含当天，格式为 ~YYYY-MM-DD~ |
+| ~kind~ | 可选记录类型。~measurements~ 为健康测量，~workouts~ 为锻炼。省略时查询两类 |
+
+省略日期边界时对应方向不限。查询单日时把 ~from~ 和 ~through~ 设为同一个日期。
+
+Services 通过同一个 Emacs Health ~stream_days~ 请求传入筛选条件。Daily 调用 ~org-daily~ 按日期升序读取直属标签为 ~health~ 的「健康测量」和「锻炼」块，Health 解析符合条件的记录。事件名为 ~health-days~ ，每个事件的 ~data~ 为一个 JSON 对象。
 
 | ~type~ | 字段 | 含义 |
 |--------+------+------|
-| ~day~ | ~day~ | 单日对象，结构与 JSON 响应的 ~days~ 元素一致 |
+| ~day~ | ~day~ | 包含 ~date~ 、 ~measurements~ 和 ~workouts~ 的单日对象。未请求的类型返回空数组 |
 | ~complete~ | 无 | 指定日期范围已查询完毕，空范围也发送该事件 |
 | ~error~ | ~code~ 、 ~message~ | 查询失败并结束流 |
 
-客户端接收 ~complete~ 后可确认查询完整。提前断开连接时将结果视为未完成。流空闲时服务每 15 秒发送 SSE 注释心跳。单个 SSE 事件（包括帧头）最大 1 MiB，超限时发送 ~error~ ，错误码为 ~health-range-too-large~ 。
+流只发送含匹配记录的日期。客户端接收 ~complete~ 后可确认查询完整。提前断开连接时将结果视为未完成。流空闲时服务每 15 秒发送 SSE 注释心跳。单个 SSE 事件（包括帧头）最大 1 MiB，超限时发送 ~error~ ，错误码为 ~health-range-too-large~ 。
 
 ** 健康测量
 
@@ -659,11 +660,13 @@ Emacs Health 通过 Daily 按日期、直属标签 ~health~ 和标题读取「�
 
 ** 错误响应
 
+流建立前按下表返回 HTTP 错误。流建立后通过 ~error~ 事件报告读取失败。
+
 | HTTP 状态 | 错误码 | 原因 |
 |-----------+--------+------|
-| 400 | ~invalid-request~ | 日期、日期范围或测量请求无效 |
+| 400 | ~invalid-request~ | 日期、日期范围、查询类型或测量请求无效 |
+| 406 | ~health-sse-required~ | 查询请求未接受 ~text/event-stream~ |
 | 409 | ~health-daily-conflict~ | 日记存在未保存的修改、并发修改或记录冲突 |
-| 422 | ~health-range-too-large~ | 当前入口的响应预算无法容纳首个完整日期或单日查询结果 |
 | 502 | ~health-save-failed~ | Emacs 无法读写健康日记 |
 | 503 | ~health-unavailable~ 、 ~emacs-unavailable~ | 目标 Emacs 缺少健康日记模块或 server 不可用 |
 | 504 | ~emacs-timeout~ | Emacs 未在时限内完成操作 |

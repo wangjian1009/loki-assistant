@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -52,6 +50,8 @@ pub(super) struct DayRange {
     pub from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<HealthQueryKind>,
 }
 
 impl DayRange {
@@ -71,17 +71,6 @@ impl DayRange {
                 .through
                 .as_deref()
                 .is_none_or(|through| date <= through)
-    }
-
-    pub fn valid_days(&self, days: &[FullHealthDay]) -> bool {
-        let mut dates = BTreeSet::new();
-        days.iter().all(|day| {
-            valid_date(&day.date)
-                && self.contains(&day.date)
-                && dates.insert(&day.date)
-                && !day.is_empty()
-                && valid_read_measurements(&day.measurements)
-        })
     }
 }
 
@@ -116,16 +105,11 @@ fn deserialize_base<'de, D: Deserializer<'de>>(
     MeasurementBase::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct MeasurementDay {
-    pub date: String,
-    pub measurements: Vec<Measurement>,
-}
-
-impl MeasurementDay {
-    pub fn valid_for(&self, date: &str) -> bool {
-        self.date == date && valid_read_measurements(&self.measurements)
-    }
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HealthQueryKind {
+    Measurements,
+    Workouts,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -136,6 +120,14 @@ pub(super) struct FullHealthDay {
 }
 
 impl FullHealthDay {
+    pub fn matches_kind(&self, kind: Option<HealthQueryKind>) -> bool {
+        match kind {
+            None => true,
+            Some(HealthQueryKind::Measurements) => self.workouts.is_empty(),
+            Some(HealthQueryKind::Workouts) => self.measurements.is_empty(),
+        }
+    }
+
     pub fn valid_for(&self, date: &str) -> bool {
         self.date == date && valid_read_measurements(&self.measurements)
     }
@@ -161,12 +153,6 @@ fn valid_read_measurements(measurements: &[Measurement]) -> bool {
     measurements
         .iter()
         .all(|measurement| measurement.base.is_none())
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct WorkoutDay {
-    pub date: String,
-    pub workouts: Vec<Workout>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
