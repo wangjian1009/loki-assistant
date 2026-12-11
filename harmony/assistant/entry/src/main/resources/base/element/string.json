@@ -14,15 +14,15 @@
     },
     {
       "name": "health_title",
-      "value": "个人健康"
+      "value": "健康"
     },
     {
       "name": "coffee_title",
-      "value": "咖啡管理"
+      "value": "咖啡"
     },
     {
       "name": "agent_viewer_title",
-      "value": "AI 远程对话"
+      "value": "AI"
     },
     {
       "name": "password_title",

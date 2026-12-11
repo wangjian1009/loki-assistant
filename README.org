@@ -146,9 +146,9 @@ make emacs-test
 - [[file:apps/center/README.org][Mac 菜单栏入口]]
 - [[file:harmony/assistant/README.org][HarmonyOS 手机执行中心]]
 - HarmonyOS 应用
-  - [[file:harmony/health/README.org][个人健康]]
-  - [[file:harmony/coffee/README.org][咖啡管理]]
-  - [[file:harmony/agent-viewer/README.org][AI 远程对话]]
+  - [[file:harmony/health/README.org][健康]]
+  - [[file:harmony/coffee/README.org][咖啡]]
+  - [[file:harmony/agent-viewer/README.org][AI]]
 - [[file:chrome-plugin/README.org][Chrome 全文捕获插件]]
 - [[file:docs/icon-design.org][应用图标设计与导出资源]]
 - [[file:services/README.org][控制中心服务层]]
