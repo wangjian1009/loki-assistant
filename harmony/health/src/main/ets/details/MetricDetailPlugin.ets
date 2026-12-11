@@ -15,22 +15,40 @@ import { HealthRangeFilter } from '../HealthRangeFilter'
 import { DETAIL } from './HealthDetailStyle'
 import { HEALTH_BORDER, HEALTH_MUTED,
   HEALTH_TEXT, PointChart, healthStatusColor, healthStatusFill } from '../HealthTrend'
-import { MetricMeta, MetricStatus, metricMeta, metricStatus, metricUnit, metricValue,
+import { MetricMeta, MetricStatus, MetricThresholds, metricMeta, metricStatus, metricUnit, metricValue,
   metricValueText, recordTime, sourceName, statusLabel } from './MetricMeta'
+import { MetricDistributionCard } from './MetricDistributionCard'
 import { ChartColumn, MonthGroup, PeriodStats, chartColumns, columnScale, monthGroups, periodStats }
   from './MetricPeriod'
+
+interface MetricStatItem {
+  label: string
+  value: string
+  showUnit: boolean
+}
 
 @Component
 export struct MetricDetailPlugin {
   @Prop @Watch('resetPeriod') metric: Metric = Metric.UricAcid
-  @Prop records: MetricRecord[] = []
+  @Prop @Watch('refreshStats') records: MetricRecord[] = []
   @State private kind: PeriodKind = PeriodKind.Week
   @State private date: string = todayString()
   @State private selected: number = -1
+  @State private stats: PeriodStats = periodStats(this.metric, this.records, this.range(), todayString())
+
+  aboutToAppear(): void {
+    this.refreshStats()
+  }
+
+  private refreshStats(): void {
+    this.stats = periodStats(this.metric, this.records, this.range(), todayString())
+  }
 
   private resetPeriod(): void {
-    this.selectRange(PeriodKind.Week, todayString())
+    this.kind = PeriodKind.Week
+    this.date = todayString()
     this.selected = -1
+    this.refreshStats()
   }
 
   private selectRange(kind: PeriodKind, date: string): void {
@@ -38,6 +56,7 @@ export struct MetricDetailPlugin {
     this.kind = kind
     this.date = date
     this.selected = -1
+    this.refreshStats()
   }
 
   private range(): DateRange {
@@ -56,10 +75,6 @@ export struct MetricDetailPlugin {
 
   private columns(): ChartColumn[] {
     return chartColumns(this.metric, this.records, this.range(), this.kind)
-  }
-
-  private stats(): PeriodStats {
-    return periodStats(this.metric, this.records, this.range(), todayString())
   }
 
   private inRange(): MetricRecord[] {
@@ -86,7 +101,7 @@ export struct MetricDetailPlugin {
   }
 
   private averageText(): string {
-    const average = this.stats().average
+    const average = this.stats.average
     return average === null ? '–' : metricValueText(this.metric, average)
   }
 
@@ -94,14 +109,21 @@ export struct MetricDetailPlugin {
     return value === null ? '–' : metricValueText(this.metric, value)
   }
 
-  private rateText(): string {
-    const rate = this.stats().normalRate
+  private rateText(rate: number | null): string {
     return rate === null ? '–' : Math.round(rate * 100).toString() + '%'
   }
 
-  private daysText(): string {
-    const stats = this.stats()
-    return stats.recordedDays.toString() + '/' + stats.elapsedDays.toString()
+  private statItems(): MetricStatItem[] {
+    const items: MetricStatItem[] = [
+      { label: '最高值', value: this.statValue(this.stats.max), showUnit: true },
+      { label: '最低值', value: this.statValue(this.stats.min), showUnit: true }
+    ]
+    if (this.stats.distribution !== null) {
+      items.push({ label: '达标率', value: this.rateText(this.stats.normalRate), showUnit: false })
+    }
+    items.push({ label: '测量天数',
+      value: this.stats.recordedDays.toString() + '/' + this.stats.elapsedDays.toString(), showUnit: false })
+    return items
   }
 
   /** 选中列文案，类比步数页 dayValue 行 */
@@ -151,28 +173,20 @@ export struct MetricDetailPlugin {
     }.width('100%')
   }
 
-  @Builder
-  private statCard(label: string, value: string, unit: string) {
-    Column({ space: 2 }) {
-      Text(label).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
-      Text(value).fontSize(DETAIL.value).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-      if (unit.length > 0) {
-        Text(unit).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED)
-      }
-    }.layoutWeight(1).alignItems(HorizontalAlign.Start).padding(DETAIL.controlGap)
-      .borderRadius(DETAIL.cardRadius).backgroundColor(Color.White)
-  }
-
   /** 统计行：最高值/最低值/达标率/测量天数；无阈值时不显示达标率块 */
   @Builder
   private statRow() {
     Row({ space: DETAIL.controlGap }) {
-      this.statCard('最高值', this.statValue(this.stats().max), metricUnit(this.metric))
-      this.statCard('最低值', this.statValue(this.stats().min), metricUnit(this.metric))
-      if (this.hasThresholds()) {
-        this.statCard('达标率', this.rateText(), '')
-      }
-      this.statCard('测量天数', this.daysText(), '')
+      ForEach(this.statItems(), (item: MetricStatItem) => {
+        Column({ space: 2 }) {
+          Text(item.label).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED).maxLines(1)
+          Text(item.value).fontSize(DETAIL.value).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+            .maxLines(1).minFontSize(DETAIL.body).maxFontSize(DETAIL.value)
+          Text(metricUnit(this.metric)).fontSize(DETAIL.metadata).fontColor(HEALTH_MUTED).maxLines(1)
+            .visibility(item.showUnit ? Visibility.Visible : Visibility.Hidden)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.Start)
+          .padding(DETAIL.controlGap).borderRadius(DETAIL.cardRadius).backgroundColor(Color.White)
+      }, (item: MetricStatItem) => item.label + '|' + item.value)
     }.width('100%').alignItems(VerticalAlign.Top)
   }
 
@@ -230,6 +244,10 @@ export struct MetricDetailPlugin {
         onChange: (kind: PeriodKind, date: string) => { this.selectRange(kind, date) }
       })
       this.statRow()
+      if (this.hasThresholds() && this.stats.distribution !== null) {
+        MetricDistributionCard({ metric: this.metric, thresholds: this.meta().thresholds as MetricThresholds,
+          distribution: this.stats.distribution })
+      }
       Text('记录').fontSize(DETAIL.section).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
         .width('100%')
       this.recordList()

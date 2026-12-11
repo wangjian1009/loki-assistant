@@ -113,10 +113,12 @@ export struct DailyBars {
   }
 }
 
-/**
- * 状态散点图：y 轴从 0 起，刻度由调用方用 columnScale 取整；
- * 点色按列状态着色，无阈值时用次文字色；选中列以浅底高亮并回调。
- */
+const POINT_AXIS_WIDTH: number = 40
+const POINT_AXIS_LABEL_HEIGHT: number = 16
+const POINT_GRID_INSET: number = POINT_AXIS_LABEL_HEIGHT / 2
+const POINT_GRID_TICKS: number[] = [4, 3, 2, 1, 0]
+
+/** 状态散点图的水平网格线和散点共用从 0 到 maximum 的纵轴。 */
 @Component
 export struct PointChart {
   @Prop columns: ChartColumn[] = []
@@ -130,9 +132,10 @@ export struct PointChart {
     return this.columns.length > 16 ? 5 : 7
   }
 
-  /** 点中心离底线的高度，按值占刻度的比例定位 */
+  /** 底部边距扣除半个点径，使点中心与同值网格线对齐。 */
   private pointBottom(value: number): number {
-    return 2 + value / this.maximum * (this.graphHeight - 12)
+    return POINT_GRID_INSET + value / this.maximum * (this.graphHeight - 2 * POINT_GRID_INSET)
+      - this.pointSize() / 2
   }
 
   private label(column: ChartColumn): string {
@@ -140,16 +143,31 @@ export struct PointChart {
     return column.label + '，' + value
   }
 
+  @Builder
+  private grid() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      ForEach(POINT_GRID_TICKS, (tick: number, index: number) => {
+        Row({ space: 6 }) {
+          Text(Number((this.maximum * tick / 4).toPrecision(6)).toString())
+            .fontSize(11).fontColor(HEALTH_MUTED).textAlign(TextAlign.End)
+            .width(POINT_AXIS_WIDTH - 6).maxLines(1)
+          Divider().color(tick === 0 ? HEALTH_BORDER : HEALTH_SHADE).strokeWidth(1).layoutWeight(1)
+        }.width('100%').height(POINT_AXIS_LABEL_HEIGHT)
+          .position({ x: 0, y: (this.graphHeight - 2 * POINT_GRID_INSET) * index / 4 })
+      }, (tick: number) => tick.toString())
+    }.width('100%').height('100%').hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      Divider().color(HEALTH_BORDER).strokeWidth(1).width('100%')
+      this.grid()
       Row({ space: 2 }) {
         ForEach(this.columns, (column: ChartColumn, index: number) => {
           Button({ type: ButtonType.Normal }) {
             Stack({ alignContent: Alignment.Bottom }) {
               if (this.selected === index) {
                 Column().width('100%').height('100%').borderRadius(4)
-                  .backgroundColor(HEALTH_SHADE).accessibilityLevel('no')
+                  .backgroundColor(HEALTH_SHADE).opacity(0.55).accessibilityLevel('no')
               }
               if (column.value !== null) {
                 Circle().width(this.pointSize()).height(this.pointSize())
@@ -162,7 +180,7 @@ export struct PointChart {
             .accessibilityText(this.label(column))
             .onClick(() => { this.onSelect?.(index) })
         }, (column: ChartColumn) => column.key + '|' + column.value)
-      }.width('100%').height('100%')
+      }.width('100%').height('100%').padding({ left: POINT_AXIS_WIDTH })
     }.width('100%').height(this.graphHeight)
   }
 }

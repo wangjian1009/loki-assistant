@@ -1234,15 +1234,23 @@ test('列聚合：周 7 日列取列内平均并按平均值判定状态', () =>
 });
 
 test('区间统计：平均、极值、达标率与测量天数按真机样本核对', () => {
-  const { PeriodKind, periodRange, periodStats } = healthPeriod;
+  const { PeriodKind, periodRange } = healthFixture.load(path.resolve(__dirname, '../../health/src/main/ets/HealthDateRange.ets'));
+  const { periodStats } = healthPeriod;
   const week = periodRange(PeriodKind.Week, '2026-12-04');
   const stats = periodStats(4, uricRecords, week, '2026-12-04');
   assert.equal(stats.average, 310);
   assert.equal(stats.max, 352);
   assert.equal(stats.min, 278);
   assert.equal(Math.round(stats.normalRate * 100), 67, '300 与 278 正常、352 偏高 → 2/3');
+  assert.deepEqual(stats.distribution, { normal: 2, high: 1, low: 0 });
   assert.equal(stats.recordedDays, 3);
   assert.equal(stats.elapsedDays, 5, '11-30 至今天 12-04 共 5 天');
+  const day = periodRange(PeriodKind.Day, '2026-12-04');
+  const dayStats = periodStats(4, uricRecords, day, '2026-12-04');
+  assert.equal(dayStats.max, 300);
+  assert.equal(dayStats.min, 300);
+  assert.equal(dayStats.normalRate, 1);
+  assert.deepEqual(dayStats.distribution, { normal: 1, high: 0, low: 0 });
   // 无阈值指标不产出达标率
   const glucose = periodStats(3, [{ ...uricRecord('2026-12-04', 7.0), metric: 3 }], week, '2026-12-04');
   assert.equal(glucose.normalRate, null);
@@ -1250,6 +1258,7 @@ test('区间统计：平均、极值、达标率与测量天数按真机样本�
   // 空区间与未来区间
   const empty = periodStats(4, uricRecords, { from: '2026-11-02', to: '2026-11-08' }, '2026-12-04');
   assert.equal(empty.average, null);
+  assert.deepEqual(empty.distribution, { normal: 0, high: 0, low: 0 });
   assert.equal(empty.elapsedDays, 7, '区间整体在过去，已过天数取满');
   const future = periodStats(4, uricRecords, { from: '2026-12-07', to: '2026-12-13' }, '2026-12-04');
   assert.equal(future.elapsedDays, 0, '区间尚未开始，已过天数为 0');

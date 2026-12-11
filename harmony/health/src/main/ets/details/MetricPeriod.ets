@@ -7,7 +7,7 @@
 import { Metric, MetricRecord } from 'liblokiworkspace.so'
 import { dayLabel } from '../HealthSteps'
 import { DateRange, PeriodKind, DAY_MS, addDays, dateMs, mondayOf, monthFirst, monthLabel } from '../HealthDateRange'
-import { MetricStatus, metricStatus } from './MetricMeta'
+import { MetricStatus, metricMeta, metricStatus } from './MetricMeta'
 
 /** 图表列：同列多条记录取平均，状态按平均值判定 */
 export interface ChartColumn {
@@ -18,6 +18,12 @@ export interface ChartColumn {
   status?: MetricStatus
 }
 
+export interface MetricDistribution {
+  normal: number
+  high: number
+  low: number
+}
+
 /** 区间统计：平均与极值取记录，达标率取正常记录占比，测量天数按日历 */
 export interface PeriodStats {
   average: number | null
@@ -25,6 +31,7 @@ export interface PeriodStats {
   min: number | null
   /** 正常记录数 ÷ 总记录数；Meta 无阈值或无记录时为 null */
   normalRate: number | null
+  distribution: MetricDistribution | null
   /** 有记录的天数 */
   recordedDays: number
   /** 已过天数 = min(区间末, 今天) − 区间首 + 1，不小于 0 */
@@ -88,18 +95,23 @@ export function periodStats(metric: Metric, records: MetricRecord[], range: Date
   let sum = 0
   let max: number | null = null
   let min: number | null = null
-  let normal = 0
-  let judged = 0
+  const distribution: MetricDistribution | null =
+    metricMeta(metric).thresholds === undefined ? null : { normal: 0, high: 0, low: 0 }
   const days = new Set<string>()
   for (const record of inRange) {
     sum += record.value
     max = max === null ? record.value : Math.max(max, record.value)
     min = min === null ? record.value : Math.min(min, record.value)
     days.add(record.date)
-    const status = metricStatus(metric, record.value)
-    if (status !== undefined) {
-      judged += 1
-      if (status === MetricStatus.Normal) { normal += 1 }
+    if (distribution !== null) {
+      const status = metricStatus(metric, record.value)
+      if (status === MetricStatus.Normal) {
+        distribution.normal++
+      } else if (status === MetricStatus.High) {
+        distribution.high++
+      } else if (status === MetricStatus.Low) {
+        distribution.low++
+      }
     }
   }
   const elapsedEnd = range.to < today ? range.to : today
@@ -108,7 +120,8 @@ export function periodStats(metric: Metric, records: MetricRecord[], range: Date
     average: inRange.length === 0 ? null : sum / inRange.length,
     max: max,
     min: min,
-    normalRate: judged === 0 ? null : normal / judged,
+    normalRate: distribution === null || inRange.length === 0 ? null : distribution.normal / inRange.length,
+    distribution,
     recordedDays: days.size,
     elapsedDays: elapsed
   }
