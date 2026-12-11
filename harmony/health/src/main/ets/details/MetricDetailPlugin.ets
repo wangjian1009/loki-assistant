@@ -6,40 +6,42 @@
  * 睡眠暂不提供详情入口）。展示 Meta 与阈值定义在 MetricMeta，周期、列聚合
  * 与统计口径定义在 MetricPeriod。
  *
- * 摘要视图：周期切换与平移、平均值、按阈值状态着色的散点图与四项统计；
- * 记录视图：同一区间内的记录按月分组，一次全量显示，不分页。
+ * 摘要与按月分组的记录在同一页展示，共用所选日期范围。
  */
 import { common } from '@kit.AbilityKit'
 import { Metric, MetricRecord } from 'liblokiworkspace.so'
-import { HealthButton } from '../HealthButton'
-import { DETAIL, DETAIL_CONTROL_REGION } from './HealthDetailStyle'
-import { HEALTH_ACCENT, HEALTH_BACKGROUND, HEALTH_BORDER, HEALTH_FILL, HEALTH_MUTED,
+import { DateRange, PeriodKind, periodRange, todayString } from '../HealthDateRange'
+import { HealthRangeFilter } from '../HealthRangeFilter'
+import { DETAIL } from './HealthDetailStyle'
+import { HEALTH_BORDER, HEALTH_MUTED,
   HEALTH_TEXT, PointChart, healthStatusColor, healthStatusFill } from '../HealthTrend'
 import { MetricMeta, MetricStatus, metricMeta, metricStatus, metricUnit, metricValue,
   metricValueText, recordTime, sourceName, statusLabel } from './MetricMeta'
-import { ChartColumn, DateRange, MonthGroup, PeriodKind, PeriodStats, chartColumns,
-  columnScale, localDate, monthGroups, periodRange, periodStats, rangeLabel, shiftRange,
-  todayString } from './MetricPeriod'
+import { ChartColumn, MonthGroup, PeriodStats, chartColumns, columnScale, monthGroups, periodStats }
+  from './MetricPeriod'
 
 @Component
 export struct MetricDetailPlugin {
   @Prop @Watch('resetPeriod') metric: Metric = Metric.UricAcid
   @Prop records: MetricRecord[] = []
   @State private kind: PeriodKind = PeriodKind.Week
-  @State private range: DateRange = periodRange(PeriodKind.Week, todayString())
-  @State private showRecords: boolean = false
+  @State private date: string = todayString()
   @State private selected: number = -1
-  /** 自定义区间的日期选择层是否显示，及正在修改的是起点还是终点 */
-  @State private picking: boolean = false
-  @State private pickStart: boolean = true
-  @State private picked: Date = new Date()
 
-  /** 切换指标时回到默认周期（本周）与摘要视图 */
   private resetPeriod(): void {
-    this.kind = PeriodKind.Week
-    this.range = periodRange(PeriodKind.Week, todayString())
+    this.selectRange(PeriodKind.Week, todayString())
     this.selected = -1
-    this.showRecords = false
+  }
+
+  private selectRange(kind: PeriodKind, date: string): void {
+    if (this.kind === kind && this.date === date) { return }
+    this.kind = kind
+    this.date = date
+    this.selected = -1
+  }
+
+  private range(): DateRange {
+    return periodRange(this.kind, this.date)
   }
 
   // ── 派生数据 ─────────────────────────────────────────────
@@ -53,15 +55,17 @@ export struct MetricDetailPlugin {
   }
 
   private columns(): ChartColumn[] {
-    return chartColumns(this.metric, this.records, this.range, this.kind)
+    return chartColumns(this.metric, this.records, this.range(), this.kind)
   }
 
   private stats(): PeriodStats {
-    return periodStats(this.metric, this.records, this.range, todayString())
+    return periodStats(this.metric, this.records, this.range(), todayString())
   }
 
   private inRange(): MetricRecord[] {
-    return this.records.filter(record => record.date >= this.range.from && record.date <= this.range.to)
+    const range = this.range()
+    return this.records.filter(record =>
+      record.metric === this.metric && record.date >= range.from && record.date <= range.to)
   }
 
   private groups(): MonthGroup[] {
@@ -76,44 +80,9 @@ export struct MetricDetailPlugin {
     return metricStatus(record.metric, record.value)
   }
 
-  // ── 交互 ─────────────────────────────────────────────────
-
-  private selectKind(kind: PeriodKind): void {
-    if (this.kind === kind) { return }
-    this.kind = kind
-    this.range = periodRange(kind, todayString())
-    this.selected = -1
-  }
-
-  private shift(delta: number): void {
-    this.range = shiftRange(this.kind, this.range, delta)
-    this.selected = -1
-  }
-
-  private openPicker(start: boolean): void {
-    this.pickStart = start
-    this.picked = new Date((start ? this.range.from : this.range.to) + 'T00:00:00')
-    this.picking = true
-  }
-
-  /** 确认所选日期；起点晚于终点或终点早于起点时把另一端收敛到同一天 */
-  private confirmPick(): void {
-    const date = localDate(this.picked)
-    if (this.pickStart) {
-      this.range = { from: date, to: this.range.to < date ? date : this.range.to }
-    } else {
-      this.range = { from: this.range.from > date ? date : this.range.from, to: date }
-    }
-    this.selected = -1
-    this.picking = false
-  }
-
-  // ── 文案 ─────────────────────────────────────────────────
-
-  private kindNoun(): string {
-    if (this.kind === PeriodKind.Month) { return '月' }
-    if (this.kind === PeriodKind.Quarter) { return '季度' }
-    return '周'
+  private recordKey(record: MetricRecord): string {
+    return JSON.stringify([record.metric, record.date, record.source.kind, record.source.id,
+      record.source.deviceType ?? '', record.measuredAtMs ?? record.receivedAtMs, record.value])
   }
 
   private averageText(): string {
@@ -143,56 +112,6 @@ export struct MetricDetailPlugin {
   }
 
   // ── 视图 ─────────────────────────────────────────────────
-
-  @Builder
-  private viewToggle() {
-    Row({ space: DETAIL.controlGap }) {
-      HealthButton({ detail: true, label: '摘要', active: !this.showRecords, action: () => { this.showRecords = false } })
-      HealthButton({ detail: true, label: '记录', active: this.showRecords, action: () => { this.showRecords = true } })
-    }.width('100%')
-  }
-
-  @Builder
-  private kindRow() {
-    Row({ space: DETAIL.controlGap }) {
-      HealthButton({ detail: true, label: '周', active: this.kind === PeriodKind.Week,
-        action: () => { this.selectKind(PeriodKind.Week) } })
-      HealthButton({ detail: true, label: '月', active: this.kind === PeriodKind.Month,
-        action: () => { this.selectKind(PeriodKind.Month) } })
-      HealthButton({ detail: true, label: '季', active: this.kind === PeriodKind.Quarter,
-        action: () => { this.selectKind(PeriodKind.Quarter) } })
-      HealthButton({ detail: true, label: '自定义', active: this.kind === PeriodKind.Custom,
-        action: () => { this.selectKind(PeriodKind.Custom) } })
-    }.width('100%')
-  }
-
-  @Builder
-  private arrowButton(icon: Resource, label: string, action: () => void) {
-    Button({ type: ButtonType.Normal }) {
-      SymbolGlyph(icon).fontSize(DETAIL.glyph).fontColor([HEALTH_ACCENT]).accessibilityLevel('no')
-    }.width(DETAIL.touchHeight).height(DETAIL.controlHeight).padding(0)
-      .borderRadius(DETAIL.controlRadius).backgroundColor(HEALTH_FILL).responseRegion(DETAIL_CONTROL_REGION)
-      .accessibilityText(label).onClick(action)
-  }
-
-  /** 区间导航行：周/月/季显示 ‹ 区间文案 ›，自定义改为起/止两个日期按钮 */
-  @Builder
-  private navRow() {
-    if (this.kind === PeriodKind.Custom) {
-      Row({ space: DETAIL.controlGap }) {
-        HealthButton({ detail: true, label: this.range.from, active: false, action: () => { this.openPicker(true) } })
-        Text('至').fontSize(DETAIL.body).fontColor(HEALTH_MUTED)
-        HealthButton({ detail: true, label: this.range.to, active: false, action: () => { this.openPicker(false) } })
-      }.width('100%')
-    } else {
-      Row({ space: 6 }) {
-        this.arrowButton($r('sys.symbol.chevron_left'), '上一' + this.kindNoun(), () => { this.shift(-1) })
-        Text(rangeLabel(this.kind, this.range)).fontSize(DETAIL.body).fontWeight(FontWeight.Medium)
-          .fontColor(HEALTH_TEXT).textAlign(TextAlign.Center).layoutWeight(1)
-        this.arrowButton($r('sys.symbol.chevron_right'), '下一' + this.kindNoun(), () => { this.shift(1) })
-      }.width('100%')
-    }
-  }
 
   @Builder
   private legendItem(status: MetricStatus, label: string) {
@@ -229,7 +148,7 @@ export struct MetricDetailPlugin {
         Text(this.columnValue(this.columns()[this.selected])).fontSize(DETAIL.body).fontColor(HEALTH_TEXT)
           .width('100%')
       }
-    }.width('100%').padding(DETAIL.cardInset).backgroundColor(Color.White).borderRadius(DETAIL.cardRadius)
+    }.width('100%')
   }
 
   @Builder
@@ -283,7 +202,7 @@ export struct MetricDetailPlugin {
     }.width('100%').borderRadius(DETAIL.cardRadius).backgroundColor(Color.White)
   }
 
-  /** 记录视图：区间内记录按月分组，一次全量显示 */
+  /** 所选区间的记录按月分组。 */
   @Builder
   private recordList() {
     if (this.inRange().length === 0) {
@@ -296,40 +215,24 @@ export struct MetricDetailPlugin {
           }.width('100%').padding({ left: 2, right: 10, top: 3 })
           ForEach(group.records, (record: MetricRecord) => {
             this.recordCard(record)
-          }, (record: MetricRecord) => record.date + '|' + record.source.id + '|' + record.value +
-            '|' + record.receivedAtMs)
+          }, (record: MetricRecord) => this.recordKey(record))
         }.width('100%')
-      }, (group: MonthGroup) => group.month)
+      }, (group: MonthGroup) => group.month + '|' + group.records.map(record => this.recordKey(record)).join(';'))
     }
-  }
-
-  /** 自定义区间的日期选择层 */
-  @Builder
-  private datePicker() {
-    Column({ space: DETAIL.sectionGap }) {
-      Text(this.pickStart ? '选择开始日期' : '选择结束日期').fontSize(DETAIL.section)
-        .fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-      DatePicker({ start: new Date('2000-01-01'), end: new Date(), selected: $$this.picked })
-      Row({ space: DETAIL.controlGap }) {
-        HealthButton({ detail: true, label: '取消', active: false, action: () => { this.picking = false } })
-        HealthButton({ detail: true, label: '确定', primary: true, action: () => { this.confirmPick() } })
-      }
-    }.width('100%').height('100%').padding({ left: DETAIL.pageInset, right: DETAIL.pageInset })
-      .justifyContent(FlexAlign.Center).backgroundColor(HEALTH_BACKGROUND)
   }
 
   build() {
     Column({ space: DETAIL.sectionGap }) {
-      this.viewToggle()
-      this.kindRow()
-      this.navRow()
-      if (this.showRecords) {
-        this.recordList()
-      } else {
-        this.summaryCard()
-        this.statRow()
-      }
+      HealthRangeFilter({
+        kind: this.kind,
+        date: this.date,
+        content: (): void => { this.summaryCard() },
+        onChange: (kind: PeriodKind, date: string) => { this.selectRange(kind, date) }
+      })
+      this.statRow()
+      Text('记录').fontSize(DETAIL.section).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
+        .width('100%')
+      this.recordList()
     }.width('100%')
-      .bindContentCover($$this.picking, this.datePicker(), { modalTransition: ModalTransition.DEFAULT })
   }
 }

@@ -11,7 +11,7 @@ import { HEALTH_ACCENT, HEALTH_BORDER, HEALTH_DANGER, HEALTH_FILL, HEALTH_MUTED,
   HEALTH_TEXT } from './HealthTrend'
 import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './importers/device/DeviceAppearance'
 import { DeviceRunner } from './importers/device/DeviceRunner'
-import { localDate } from './details/MetricPeriod'
+import { localDate } from './HealthDateRange'
 import { OverviewTime, overviewClockLabel, overviewDateLabel } from './OverviewTime'
 
 /** 设备条上的上次同步时间文案 */

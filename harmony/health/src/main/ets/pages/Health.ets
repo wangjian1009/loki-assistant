@@ -5,7 +5,7 @@ import { HealthPage, HealthScreen } from '../HealthScreen'
 import { DIARY_SYNC_PANEL_HEIGHT, DiarySyncPanelState } from '../DiarySyncPanel'
 import { DeviceRunner } from '../importers/device/DeviceRunner'
 import { HuaweiSteps } from '../importers/huawei/HuaweiSteps'
-import { localDate, todayString } from '../details/MetricPeriod'
+import { localDate, todayString } from '../HealthDateRange'
 
 export interface HealthHost {
   openHealth(): Promise<NativeHealth>
