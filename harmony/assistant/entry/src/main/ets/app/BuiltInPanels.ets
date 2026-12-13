@@ -18,6 +18,8 @@ function createAppLaunchers(): AppLauncherRegistry {
     iconResource: 'password_icon', label: $r('app.string.password_title'), icon: $r('app.media.password_icon') })
   apps.register({ id: 'agent-viewer', ability: 'AgentViewerAbility', labelResource: 'agent_viewer_title',
     iconResource: 'agent_viewer_icon', label: $r('app.string.agent_viewer_title'), icon: $r('app.media.agent_viewer_icon') })
+  apps.register({ id: 'archive', ability: 'ArchiveAbility', labelResource: 'archive_title',
+    iconResource: 'app_icon', label: $r('app.string.archive_title'), icon: $r('app.media.app_icon') })
   return apps
 }
 

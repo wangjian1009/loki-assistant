@@ -48,6 +48,10 @@ ArkTS 通过原生 ~Workspace~ 获取 ~Network~ 、 ~Mail~ 和 ~Slack~ 对象。
 
 左滑应用图标，点击方框加号，可通过 HarmonyOS 添加一格大小的桌面快捷方式。系统确认后即可从桌面直达对应应用。编辑模式下，左滑应用图标还会显示划线眼睛图标，用于隐藏该入口。 [[https://developer.huawei.com/consumer/cn/doc/doccenter-references/api/store-productviewmanager][桌面快捷方式接口]]
 
+* 分享归档
+
+在系统分享面板中选择「归档」即可保存文字、链接和文件。电脑离线时，分享内容保存在手机应用私有目录，待连接时自动上传。手机助手的应用启动器提供「归档」入口，可查看连接状态、上传进度、同名冲突和电脑上的归档项目，支持快速预览。 [[file:../../docs/archive.org][归档文档]]
+
 * 构建与运行
 
 工程依赖 DevEco Studio 提供的 Node.js、OHPM、Hvigor 和 HarmonyOS SDK，以及 Rust 工具链和 ~aarch64-unknown-linux-ohos~ target。原生库当前构建 ARM64 版本。默认工具路径为：

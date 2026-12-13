@@ -428,6 +428,30 @@ export interface ExportedKey {
   armor: string
 }
 
+export interface ArchiveLocalSnapshot {
+  items: ArchiveLocalItem[]
+  completed: number
+}
+
+export interface ArchiveLocalItem {
+  id: string
+  name: string
+  phase: 'queued' | 'uploading' | 'conflict'
+  progress: number
+}
+
+export interface ArchiveItem {
+  name: string
+  kind: 'text' | 'image' | 'video' | 'audio' | 'document' | 'other'
+  size: number
+  preview: 'text' | 'image' | null
+}
+
+export interface ArchivePage {
+  items: ArchiveItem[]
+  has_more: boolean
+}
+
 export interface DeviceRecord {
   /** 协议定义的设备稳定身份，档案合并与读数归属都以此为准，框架不解释其内容。 */
 stableId: string
@@ -627,6 +651,7 @@ export class Workspace {
   private constructor()
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
+  archive(): Archive
   xbloom(directory: string): Xbloom
   health(): Health
   mail(): Mail
@@ -732,6 +757,17 @@ export class HealthDeviceSession {
   feed(bytes: Uint8Array): Array<DeviceReading>
   readings(): Array<DeviceReading>
   commit(): Promise<number>
+}
+
+export class Archive {
+  private constructor()
+  enqueueText(name: string, text: string, receivedAt: number): Promise<void>
+  enqueueFile(name: string, fd: number, receivedAt: number): Promise<void>
+  pending(): Promise<number>
+  localSnapshot(): Promise<ArchiveLocalSnapshot>
+  list(endpointId: string, before: string | null, onSuccess: (page: ArchivePage) => void, onError: (error: ResponsError) => void): void
+  preview(endpointId: string, name: string, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void): void
+  resume(): void
 }
 
 export class Network {

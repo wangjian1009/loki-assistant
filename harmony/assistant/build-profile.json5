@@ -62,6 +62,10 @@
       "srcPath": "../coffee"
     },
     {
+      "name": "archive",
+      "srcPath": "../archive"
+    },
+    {
       "name": "password",
       "srcPath": "../password"
     },

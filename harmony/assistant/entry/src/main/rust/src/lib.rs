@@ -1,4 +1,5 @@
 mod actor;
+mod archive;
 pub use loki_service_proxy::{agent_shell, error, mail, network, pairing, service_proxy, slack};
 #[cfg(any(target_env = "ohos", test))]
 mod agent_conversations;

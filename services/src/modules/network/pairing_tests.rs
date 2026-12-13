@@ -429,6 +429,8 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         ),
     );
     let downloads = crate::modules::download::DownloadService::new();
+    let archive_root = fixture.root.join("archive");
+    let archive = crate::modules::archive::Module::new(Some(archive_root.clone()));
     let dy_root = tempfile::tempdir().unwrap();
     let (dy, dy_segment, dy_upstream) =
         crate::modules::dy::DyService::playback_fixture(dy_root.path()).await;
@@ -495,6 +497,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let routes = remote_config
         .router()
         .merge(crate::modules::discover::Module::new().router())
+        .merge(archive.router())
         .merge(downloads.router())
         .merge(dy.router(downloads.clone()))
         .merge(fixture.status.router())
@@ -681,6 +684,15 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         .await
         .unwrap(),
     );
+    let shared_name = "离线分享 #.txt";
+    let shared_text = "x".repeat(4 * 1024 * 1024) + "续传";
+    let shared_at = 1_797_151_525;
+    workspace
+        .archive()
+        .enqueue_text(shared_name.into(), shared_text.clone(), shared_at)
+        .unwrap();
+    assert_eq!(workspace.archive().pending().unwrap(), 1);
+    assert!(!archive_root.exists());
     let invitation = service.create_pairing().await.unwrap();
     use loki_mobile_network::network::{
         BindingState, HeaderField, NetworkReason, QueryParameter, ResponsError, ServiceRequest,
@@ -786,6 +798,52 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     assert_eq!(restored.data["device_type"], "computer");
     assert!(!restored.data["name"].as_str().unwrap().is_empty());
     assert!(!restored.data.to_string().contains(&token));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while workspace.archive().pending().unwrap() != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("手机绑定后应自动上传离线归档");
+    let prefix = chrono::DateTime::from_timestamp(shared_at, 0)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%Y%m%d-%H%M%S");
+    let archived = fs::read(archive_root.join(format!("{prefix}_{shared_name}"))).unwrap();
+    assert!(archived == shared_text.as_bytes(), "归档原件内容不同");
+    let archived_items = channel_request(network.clone(), ServiceRequest::get("/archive/items"))
+        .await
+        .unwrap();
+    assert_eq!(
+        archived_items.data["items"][0]["name"],
+        format!("{prefix}_{shared_name}")
+    );
+
+    workspace.set_local_network_available(false);
+    assert!(matches!(
+        network.sync().await,
+        Err(ResponsError::Network(error)) if error.reason == NetworkReason::ConnectionLost
+    ));
+    let offline_name = "已绑定手机离线分享.txt";
+    let offline_text = "恢复联网后自动上传";
+    let offline_file = archive_root.join(format!("{prefix}_{offline_name}"));
+    workspace
+        .archive()
+        .enqueue_text(offline_name.into(), offline_text.into(), shared_at)
+        .unwrap();
+    assert_eq!(workspace.archive().pending().unwrap(), 1);
+    assert!(!offline_file.exists());
+
+    workspace.set_local_network_available(true);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while workspace.archive().pending().unwrap() != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("已绑定手机恢复联网后应自动上传归档");
+    assert_eq!(fs::read_to_string(offline_file).unwrap(), offline_text);
+
     check_bound_download(
         &downloads,
         &workspace,

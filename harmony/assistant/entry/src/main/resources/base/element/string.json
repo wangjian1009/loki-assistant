@@ -1,5 +1,6 @@
 {
   "string": [
+    { "name": "archive_title", "value": "归档" },
     {
       "name": "module_desc",
       "value": "Loki的助理手机执行中心"

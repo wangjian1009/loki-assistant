@@ -2,6 +2,7 @@
 use crate::agent_conversations::ConversationSubscriptions;
 use crate::{
     actor::Actor,
+    archive::Archive,
     health::Health,
     network::{
         AutoBinding, BindingState, DeviceConnection, InvalidRequestReason, Network, ResponsError,
@@ -96,6 +97,7 @@ pub struct Workspace {
     network: Arc<Network>,
     proxy: Arc<ServiceProxy>,
     mail: Mail,
+    archive: Archive,
     health: Health,
     #[cfg(feature = "assistant_private")]
     dy_library: OnceLock<DyLibrary>,
@@ -237,6 +239,12 @@ impl Workspace {
         )
         .map_err(|_| "无法启动工作空间")?;
         let mail = Mail::new(proxy.clone());
+        let archive = Archive::start(
+            options.directory.join("archive-pending"),
+            network.clone(),
+            proxy.clone(),
+            &executor,
+        );
         let health = Health::new(options.directory.join("health-cache.db")).with_diary_sync(
             network.clone(),
             proxy.clone(),
@@ -248,6 +256,7 @@ impl Workspace {
             network,
             proxy,
             mail,
+            archive,
             health,
             #[cfg(feature = "assistant_private")]
             dy_library: OnceLock::new(),
@@ -262,6 +271,9 @@ impl Workspace {
     }
     pub fn network(&self) -> Arc<Network> {
         self.network.clone()
+    }
+    pub fn archive(&self) -> Archive {
+        self.archive.clone()
     }
     pub fn load_state(&self) -> ApplicationData {
         self.storage.call(|state| ApplicationData {
@@ -300,7 +312,9 @@ impl Workspace {
         if let Some(options) = config.auto_binding {
             service = service.with_auto_binding(options);
         }
-        self.network.set_service(service)
+        self.network.set_service(service)?;
+        self.archive.resume();
+        Ok(())
     }
 
     pub fn clear_service(&self) {
@@ -320,6 +334,9 @@ impl Workspace {
 
     pub fn set_local_network_available(&self, available: bool) {
         self.network.set_local_network_available(available);
+        if available {
+            self.archive.resume();
+        }
     }
 
     pub fn reconnect(&self) {

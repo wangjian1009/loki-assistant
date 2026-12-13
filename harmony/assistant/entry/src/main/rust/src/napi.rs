@@ -161,6 +161,13 @@ impl Workspace {
     }
 
     #[napi]
+    pub fn archive(&self) -> Archive {
+        Archive {
+            inner: self.inner.archive(),
+        }
+    }
+
+    #[napi]
     pub fn xbloom(&self, directory: String) -> Result<Xbloom> {
         self.inner
             .xbloom(directory.into())
@@ -683,6 +690,109 @@ impl HealthDeviceSession {
     #[napi]
     pub async fn commit(&self) -> Result<u32> {
         self.inner.commit().await.map_err(Error::from_reason)
+    }
+}
+
+#[napi]
+pub struct Archive {
+    inner: crate::archive::Archive,
+}
+
+#[napi]
+impl Archive {
+    #[napi]
+    pub async fn enqueue_text(&self, name: String, text: String, received_at: i64) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || {
+            inner
+                .enqueue_text(name, text, received_at)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn enqueue_file(&self, name: String, fd: i32, received_at: i64) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || {
+            inner
+                .enqueue_file(name, fd, received_at)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn pending(&self) -> Result<u32> {
+        let inner = self.inner.clone();
+        blocking(move || inner.pending().map_err(|error| error.to_string())).await
+    }
+
+    #[napi(ts_return_type = "Promise<ArchiveLocalSnapshot>")]
+    pub async fn local_snapshot(&self) -> Result<Value> {
+        let inner = self.inner.clone();
+        let items =
+            blocking(move || inner.local_snapshot().map_err(|error| error.to_string())).await?;
+        js_value(items)
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, before: string | null, onSuccess: (page: ArchivePage) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn list(
+        &self,
+        endpoint_id: String,
+        before: Option<String>,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let archive = self.inner.clone();
+        forward_request(
+            async move { archive.list(&endpoint_id, before).await },
+            on_success,
+            on_error,
+        )
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, name: string, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn preview(
+        &self,
+        endpoint_id: String,
+        name: String,
+        on_success: Function<'_, Uint8Array, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let on_success = on_success
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let on_error = on_error
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let archive = self.inner.clone();
+        spawn(async move {
+            match archive.preview(&endpoint_id, &name).await {
+                Ok(content) => {
+                    on_success.call(Uint8Array::new(content), NonBlocking);
+                }
+                Err(error) => {
+                    if let Ok(error) = js_value(error) {
+                        on_error.call(error, NonBlocking);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    #[napi]
+    pub fn resume(&self) {
+        self.inner.resume();
     }
 }
 

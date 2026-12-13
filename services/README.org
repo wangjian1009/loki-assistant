@@ -199,6 +199,10 @@ Lisp 求值和 buffer 列表查询在 server 不可用时，仍通过 ~emacsclie
 
 完整请求、响应、错误码和 Rust 处理器接入方式见 [[file:../docs/control-center-services.org::*Emacs 模块][Emacs 模块协议]]。
 
+* 归档
+
+已绑定的手机可以通过分享上传文件。服务在原件通过校验后，将文件平铺保存在用户主目录下的 ~.assistant/archive/~ 。文件名以手机分享时的本地时间开头，精确到秒。同名且内容不同时，服务拒绝覆盖。已绑定的手机可浏览归档列表并快速预览文字和图片。 [[file:../docs/control-center-services.org::*归档模块][归档接口]]
+
 * 文档查询、全文保存与稍后阅读
 
 Chrome 通过 ~POST /doc/article~ 发送 Org 全文，services 转交给目标 Emacs 的文档模块自动保存。客户端通过 ~GET /doc/{id}~ 查询已索引的 Org 文档。目标 Emacs server 需能加载 ~loki-assistant-doc~ 和 ~org-roam~ 。从仓库开发时可用 ~make emacs-load~ 加载。 [[file:../docs/control-center-services.org::*文档模块][文档接口]]

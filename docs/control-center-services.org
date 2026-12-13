@@ -18,6 +18,7 @@
 | ~modules/control_center~         | 控制中心配置和菜单栏登录启动                                | 已实现                           |
 | ~modules/emacs~                  | emacsclient gateway、buffer 查询和激活、Emacs 通知转换      | 已实现                           |
 | ~modules/xbloom~                 | 通过 Emacs 查询 Org 配方库与日记，保存日记配方              | 已实现                           |
+| ~modules/archive~                | 接收绑定设备分享的文件，提供查询、预览与本机原件读取        | 已实现                           |
 | ~modules/dy~                     | 直连上游视频搜索、缩略图代理与下载发起                        | 已实现                           |
 | ~modules/download~               | 字节流分块、累计确认与下载缓冲回收                          | 已实现                           |
 | ~modules/doc~                    | 提交网页全文、按 Org ID 查询文档和管理稍后阅读              | 已实现                           |
@@ -57,6 +58,7 @@ services/
     ├── http/               公共 HTTP server
     ├── modules/
     │   ├── alert/          活跃告警、状态发布和通知触发
+    │   ├── archive/        共享文件归档和按类型查询、预览
     │   ├── config/         配置模型、路由、提交处理、存储和订阅
     │   ├── control_center/ 控制中心配置和登录启动处理器
     │   ├── discover/       模块/API 静态描述和发现路由
@@ -116,6 +118,10 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | PATCH | ~/doc/read-later/entries/{id}~ | 请求体 ~{"read":true}~ 按稍后阅读标识标记已读 |
 | DELETE | ~/doc/read-later/entries/{id}~ | 删除整个稍后阅读条目 |
 | GET | ~/xbloom/recipes~ | 本机和已绑定设备可查询 Org 配方库和日记中的配方 |
+| PUT | ~/archive/items/{name}/chunks/{offset}~ | 本机或已绑定设备按字节偏移上传一块归档原件 |
+| GET | ~/archive/items~ | 本机或已绑定设备按文件类型查询归档列表 |
+| GET | ~/archive/items/{name}~ | 本机流式读取归档原件 |
+| GET | ~/archive/items/{name}/preview~ | 本机或已绑定设备读取文字或图片的快速预览 |
 | GET | ~/dy/search~ | 按关键词分页搜索视频 |
 | GET | ~/dy/media/{id}/thumb~ | 按视频 ID 获取封面原始字节 |
 | GET | ~/dy/media/{id}/watch~ | 打开本机 HLS 播放页 |
@@ -384,6 +390,32 @@ SSE 请求通过 ~Accept: text/event-stream~ 请求头声明，本机与远程�
 目录的只读 ~url~ 使用节点最近一次确认目录配置时上报的公网 IP，指向该 IP 的 HTTPS 443 端口。 ~port~ 是节点内部 HTTP 监听端口。 [[file:webdav-server.org::*身份与访问控制][WebDAV 公网入口]]
 
 同步任务在本机目录变化、节点确认目录配置或收到 iroh 目录变更通知时，通过 WebDAV 枚举远端目录。同步文件统一使用独立节点的 WebDAV 入口。每组本机路径与远端目录映射持有独立状态文件，放在 =~/.assistant/webdav-sync/<node_id>/= 。同一台电脑的同步目录不能重叠。单个目录发生冲突或暂时不可用时独立重试，并通过 ~webdav.directory.{name}~ 报告问题。该目录恢复后清除告警。 [[file:webdav-server.org::*远端目录变更通知][目录变更通知]]
+
+* 归档模块
+
+已完成的原件直接保存在用户主目录下的 ~.assistant/archive/~ 。文件名即归档键。服务从目录枚举符合命名约定的普通文件，按扩展名判定类型。上传中的字节保存在同一目录的 ~.incoming/~ 下，完成校验后以原子操作发布，查询只读取已发布的文件。归档目录通过这些文件本身维护。
+
+** 上传文件块
+
+~PUT /archive/items/{name}/chunks/{offset}?size=...&sha256=...~ 可由本机和已绑定设备调用。把 UTF-8 文件名作为单个路径段进行 URL 编码。客户端入队时，以分享发生的本地时间生成 ~YYYYMMDD-HHMMSS_<原名>~ ，例如 ~20261213-143025_照片.jpg~ 。服务校验公历日期及 24 小时制的时、分、秒。完整文件名最多 255 个 UTF-8 字节，原名须非空，整个名称禁止路径分隔符和控制字符。 ~offset~ 是块起始的字节偏移， ~size~ 是原件总字节数， ~sha256~ 是完整文件的 64 位小写十六进制 SHA-256 摘要。
+
+从偏移 0 开始按顺序发送原始字节，单块最多 4 MiB。空文件发送偏移和总大小均为 0 的空块。成功时返回 HTTP 200 和 ~{"api_version":"1","received":123,"complete":false}~ 。 ~received~ 是服务目前累计收到的字节数。重发已收到的块时，服务核对重叠部分并返回累计长度。完整长度及摘要验证成功后，服务发布原件并返回 ~complete: true~ 。同名且完整摘要相同的重传返回已完成状态。
+
+| HTTP | code | 含义 |
+|------+------|------|
+| 400 | ~archive-invalid-request~ | 名称、偏移、长度或摘要格式无效 |
+| 409 | ~archive-upload-conflict~ | 缺少前序块或重叠字节不一致 |
+| 409 | ~archive-name-conflict~ | 同名原件的内容不同，服务拒绝覆盖 |
+| 413 | ~archive-chunk-too-large~ | 单块超出服务请求上限，远程通道也可能返回 ~request-too-large~ |
+| 422 | ~archive-digest-mismatch~ | 完整文件摘要不符，服务丢弃该未发布上传 |
+
+** 列表、预览与原件
+
+~GET /archive/items~ 返回 ~api_version~ 、 ~items~ 和 ~has_more~ 。条目包含 ~name~ 、 ~kind~ 、原件字节数 ~size~ 和 ~preview~ 。 ~kind~ 可为 ~text~ 、 ~image~ 、 ~video~ 、 ~audio~ 、 ~document~ 或 ~other~ 。支持预览时 ~preview~ 为 ~text~ 或 ~image~ ，其余为 ~null~ 。可用可选查询参数 ~kind~ 限定类型， ~limit~ 范围为 1 至 100，默认 100。结果按文件名降序排列， ~has_more~ 为真时把本页末项的 ~name~ 作为 ~before~ 并沿用原类型筛选，服务返回该文件名之后的结果。
+
+~GET /archive/items/{name}/preview~ 对 UTF-8 文字返回至多 16 KiB 的完整字符前缀，类型为 ~text/plain; charset=utf-8~ 。PNG、JPEG、WebP 和 GIF 图片返回长边至多 640 像素的 PNG 缩略图，类型为 ~image/png~ 。文件格式或内容无法预览时返回 415 ~archive-preview-unavailable~ 。本机和已绑定设备可以读取列表与预览，预览正文均以原始字节返回。仅本机可通过 ~GET /archive/items/{name}~ 流式读取原件，类型为 ~application/octet-stream~ ， ~Content-Disposition~ 携带文件名。
+
+[[file:../services/src/modules/archive/routes.rs][归档路由源码]]
 
 * 文档模块
 

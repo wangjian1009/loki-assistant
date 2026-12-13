@@ -46,7 +46,46 @@
         }
       }
     ],
+    "extensionAbilities": [
+      {
+        "name": "ArchiveWorkAbility",
+        "srcEntry": "./ets/entryability/ArchiveWorkAbility.ets",
+        "type": "workScheduler",
+        "exported": false
+      }
+    ],
     "abilities": [
+      {
+        "name": "ArchiveAbility",
+        "srcEntry": "./ets/entryability/ArchiveAbility.ets",
+        "launchType": "singleton",
+        "label": "$string:archive_title",
+        "icon": "$media:app_layered_icon",
+        "startWindowIcon": "$media:app_icon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "removeMissionAfterTerminate": true,
+        "skills": [
+          {
+            "actions": ["ohos.want.action.sendData"],
+            "uris": [
+              { "scheme": "file", "utd": "general.file", "maxFileSupported": 100 },
+              { "scheme": "file", "utd": "general.image", "maxFileSupported": 100 },
+              { "scheme": "file", "utd": "general.video", "maxFileSupported": 100 },
+              { "scheme": "file", "utd": "general.audio", "maxFileSupported": 100 },
+              { "scheme": "file", "utd": "general.text", "maxFileSupported": 100 },
+              { "scheme": "file", "utd": "general.hyperlink", "maxFileSupported": 100 }
+            ]
+          },
+          {
+            "actions": ["ohos.want.action.sendData"],
+            "entities": ["entity.system.default"],
+            "uris": [
+              { "scheme": "file", "type": "*/*" }
+            ]
+          }
+        ]
+      },
       {
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",

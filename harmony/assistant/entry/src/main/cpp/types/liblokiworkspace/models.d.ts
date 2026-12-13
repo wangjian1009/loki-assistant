@@ -426,3 +426,27 @@ export interface ExportedKey {
   fingerprint: string
   armor: string
 }
+
+export interface ArchiveLocalSnapshot {
+  items: ArchiveLocalItem[]
+  completed: number
+}
+
+export interface ArchiveLocalItem {
+  id: string
+  name: string
+  phase: 'queued' | 'uploading' | 'conflict'
+  progress: number
+}
+
+export interface ArchiveItem {
+  name: string
+  kind: 'text' | 'image' | 'video' | 'audio' | 'document' | 'other'
+  size: number
+  preview: 'text' | 'image' | null
+}
+
+export interface ArchivePage {
+  items: ArchiveItem[]
+  has_more: boolean
+}

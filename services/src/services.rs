@@ -4,9 +4,9 @@ use axum::Router;
 
 use crate::{
     modules::{
-        alert::AlertService, config, control_center, discover, doc, download, dy, emacs, health,
-        llm, network, notification::NotificationService, password, service, status::StatusService,
-        xbloom,
+        alert::AlertService, archive, config, control_center, discover, doc, download, dy, emacs,
+        health, llm, network, notification::NotificationService, password, service,
+        status::StatusService, xbloom,
     },
     runtime::RuntimeState,
 };
@@ -50,6 +50,7 @@ pub struct Services {
     pub alert: Arc<AlertService>,
     pub emacs: emacs::Module,
     pub doc: doc::DocService,
+    archive: archive::Module,
     dy: dy::DyService,
     downloads: download::DownloadService,
     pub xbloom: xbloom::XbloomService,
@@ -167,6 +168,11 @@ impl Services {
         );
         let health = health::Module::new(emacs.service());
         let doc = doc::DocService::new(emacs.service());
+        let archive = archive::Module::new(
+            config::service::ConfigService::storage_path()
+                .ok()
+                .map(|path| path.with_file_name("archive")),
+        );
         let dy = dy::DyService::new(Arc::clone(&base_config));
         let xbloom = xbloom::XbloomService::new(emacs.service(), brew_log);
         let llm = Arc::new(llm::LlmService::new(
@@ -209,6 +215,7 @@ impl Services {
             alert,
             emacs,
             doc,
+            archive,
             dy,
             downloads,
             xbloom,
@@ -231,6 +238,7 @@ impl Services {
             .merge(self.network.router())
             .merge(self.emacs.router())
             .merge(self.doc.router())
+            .merge(self.archive.router())
             .merge(self.dy.router(self.downloads.clone()))
             .merge(self.downloads.router())
             .merge(self.xbloom.router())

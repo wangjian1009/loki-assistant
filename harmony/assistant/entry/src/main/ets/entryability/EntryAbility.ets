@@ -4,6 +4,7 @@ import { Application } from '../app/Application'
 import { registerNavigationRoute } from '../app/HttpNavigation'
 import { NavigatorManager, launchPath } from '../app/NavigatorManager'
 import { sharedApplication } from '../app/SharedApplication'
+import { resumeApplicationArchive } from './ArchiveHost'
 import { DEBUG } from 'BuildProfile'
 
 export default class EntryAbility extends UIAbility {
@@ -62,6 +63,7 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     AppStorage.setOrCreate('lokiForeground', true)
+    void resumeApplicationArchive(this.context).catch(() => {})
   }
 
   onBackground(): void {

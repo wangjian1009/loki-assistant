@@ -1,0 +1,10 @@
+{
+  "name": "archive",
+  "version": "1.0.0",
+  "description": "归档分享、自动上传与浏览",
+  "main": "Index.ets",
+  "dependencies": {
+    "app_ui": "file:../app-ui",
+    "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
+  }
+}

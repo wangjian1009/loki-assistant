@@ -738,7 +738,7 @@ impl ServiceProxy {
             .await
     }
 
-    pub(crate) async fn wait_for_connection(&self, generation: u64) -> Result<(), ResponsError> {
+    pub async fn wait_for_connection(&self, generation: u64) -> Result<(), ResponsError> {
         let mut connections = self.network.connection_updates();
         let _observer = self.status_updates();
         loop {
