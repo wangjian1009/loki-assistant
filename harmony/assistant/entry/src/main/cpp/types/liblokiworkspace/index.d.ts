@@ -767,6 +767,7 @@ export class Archive {
   localSnapshot(): Promise<ArchiveLocalSnapshot>
   list(endpointId: string, before: string | null, onSuccess: (page: ArchivePage) => void, onError: (error: ResponsError) => void): void
   preview(endpointId: string, name: string, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void): void
+  delete(endpointId: string, name: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
   resume(): void
 }
 

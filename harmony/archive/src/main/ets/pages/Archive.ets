@@ -40,9 +40,12 @@ struct ArchivePageView {
   @State private previewOpen: boolean = false
   @State private previewItem: ArchiveItem | undefined = undefined
   @State private previewLoading: boolean = false
+  @State private previewReady: boolean = false
   @State private previewError: string = ''
   @State private previewText: string = ''
   @State private previewImage: image.PixelMap | undefined = undefined
+  @State private deleting: boolean = false
+  @State private deleteError: string = ''
   private host?: ArchiveHost
   private archive?: Archive
   private subscription?: ArchiveSubscription
@@ -226,6 +229,7 @@ struct ArchivePageView {
           await source.release()
         }
       }
+      if (request === this.previewRequest) this.previewReady = true
     } catch (error) {
       if (request === this.previewRequest) this.previewError = (error as ResponsError).message || '预览暂不可用'
     } finally {
@@ -237,12 +241,48 @@ struct ArchivePageView {
     this.previewRequest++
     this.previewOpen = false
     this.previewLoading = false
+    this.previewReady = false
     this.previewItem = undefined
     this.previewError = ''
+    this.deleteError = ''
     this.previewText = ''
     if (this.previewImage) {
       void this.previewImage.release()
       this.previewImage = undefined
+    }
+  }
+
+  private async confirmDelete(): Promise<void> {
+    const archive = this.archive
+    const endpoint = this.device?.endpointId
+    const item = this.previewItem
+    if (this.deleting || !this.previewReady || !archive || !endpoint || !item || this.connection !== 'online') return
+    const preview = this.previewRequest
+    this.deleting = true
+    this.deleteError = ''
+    try {
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: '删除归档？',
+        message: '将从电脑永久删除「' + item.name + '」。',
+        buttons: [{ text: '取消', color: ACCENT }, { text: '删除', color: '#B3261E' }]
+      }).catch(() => undefined)
+      if (choice?.index !== 1 || preview !== this.previewRequest || this.connection !== 'online') return
+
+      await new Promise<void>((resolve, reject) => {
+        archive.delete(endpoint, item.name, resolve, (error: ResponsError) => { reject(error) })
+      })
+      if (endpoint !== this.device?.endpointId) return
+      this.request++
+      this.remoteLoading = false
+      this.remote = this.remote.filter(entry => entry.name !== item.name)
+      if (preview === this.previewRequest) this.closePreview()
+      void this.loadRemote()
+    } catch (error) {
+      if (preview === this.previewRequest) {
+        this.deleteError = (error as ResponsError).message || '删除归档失败'
+      }
+    } finally {
+      this.deleting = false
     }
   }
 
@@ -301,29 +341,52 @@ struct ArchivePageView {
 
   @Builder
   private previewContents() {
-    Scroll() {
-      Column({ space: 14 }) {
-        if (this.previewItem) {
-          Text(this.previewItem.name).fontSize(SECTION_SIZE).fontColor(PRIMARY_TEXT).width('100%')
-          Text(archiveKind(this.previewItem.kind) + ' · ' + fileSize(this.previewItem.size))
-            .fontSize(META_SIZE).fontColor(SECONDARY_TEXT).width('100%')
-          if (this.previewLoading) {
-            LoadingProgress().height(30).width(30).color(ACCENT)
-          } else if (this.previewImage) {
-            Image(this.previewImage).width('100%').objectFit(ImageFit.Contain)
-          } else if (this.previewError) {
-            Text(this.previewError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
-          } else if (this.previewItem.preview === null) {
-            Text('此文件没有快速预览').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-          } else if (this.connection !== 'online' && !this.previewText) {
-            Text('电脑在线后可查看预览').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
-          } else if (this.previewItem.preview === 'text') {
-            Text(this.previewText || '空文件').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).width('100%')
-              .copyOption(CopyOptions.LocalDevice)
+    Column() {
+      Scroll() {
+        Column({ space: 14 }) {
+          if (this.previewItem) {
+            Text(this.previewItem.name).fontSize(SECTION_SIZE).fontColor(PRIMARY_TEXT).width('100%')
+            Text(archiveKind(this.previewItem.kind) + ' · ' + fileSize(this.previewItem.size))
+              .fontSize(META_SIZE).fontColor(SECONDARY_TEXT).width('100%')
+            if (this.previewLoading) {
+              LoadingProgress().height(30).width(30).color(ACCENT)
+            } else if (this.previewImage) {
+              Image(this.previewImage).width('100%').objectFit(ImageFit.Contain)
+            } else if (this.previewError) {
+              Text(this.previewError).fontSize(BODY_SIZE).fontColor(ERROR_TEXT)
+            } else if (this.previewItem.preview === null) {
+              Text('此文件没有快速预览').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+            } else if (this.connection !== 'online' && !this.previewReady) {
+              Text('电脑在线后可查看预览').fontSize(BODY_SIZE).fontColor(SECONDARY_TEXT)
+            } else if (this.previewItem.preview === 'text') {
+              Text(this.previewText || '空文件').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).width('100%')
+                .copyOption(CopyOptions.LocalDevice)
+            }
           }
-        }
-      }.alignItems(HorizontalAlign.Start).width('100%').padding(20)
+        }.alignItems(HorizontalAlign.Start).width('100%').padding(20)
+      }.width('100%').layoutWeight(1).align(Alignment.Top)
+      if (this.previewReady) {
+        this.previewActions()
+      }
     }.width('100%').height('100%').backgroundColor(PAGE_BACKGROUND)
+  }
+
+  @Builder
+  private previewActions() {
+    Column() {
+      Divider().color(BORDER)
+      if (this.deleteError) {
+        Text(this.deleteError).fontSize(META_SIZE).fontColor(ERROR_TEXT).width('100%')
+          .padding({ left: 20, right: 20, top: 12 })
+      }
+      Row({ space: 8 }) {
+        Button('删除', { type: ButtonType.Normal })
+          .height(44).layoutWeight(1).borderRadius(PANEL_RADIUS)
+          .fontSize(BODY_SIZE).fontColor(ERROR_TEXT).backgroundColor(SURFACE)
+          .enabled(this.connection === 'online' && !this.deleting)
+          .onClick(() => { void this.confirmDelete() })
+      }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 16 })
+    }.width('100%')
   }
 
   @Builder

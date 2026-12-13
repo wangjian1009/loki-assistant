@@ -221,6 +221,10 @@ impl Archive {
         self.client.preview(endpoint, name).await
     }
 
+    pub async fn delete(&self, endpoint: &str, name: &str) -> Result<(), ResponsError> {
+        self.client.delete(endpoint, name).await
+    }
+
     fn entries(&self, prefix: &str) -> io::Result<Vec<PathBuf>> {
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,

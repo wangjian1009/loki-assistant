@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -67,22 +68,41 @@ impl ArchiveClient {
     }
 
     pub async fn preview(&self, endpoint: &str, name: &str) -> Result<Vec<u8>, ResponsError> {
-        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
-            return Err(InvalidRequestReason::InvalidPath.into());
-        }
+        let path = item_path(name)?;
         let generation = self.proxy.bound_generation(endpoint)?;
         let response = self
             .proxy
-            .request_raw(
-                generation,
-                ServiceRequest::get(format!("/archive/items/{}/preview", encode_path(name))),
-            )
+            .request_raw(generation, ServiceRequest::get(format!("{path}/preview")))
             .await?;
         if response.status.is_success() {
             return Ok(response.data);
         }
-        let error =
-            serde_json::from_slice(&response.data).map_err(|_| NetworkReason::InvalidResponse)?;
-        Err(ResponsError::api(&error, response.status.as_u16()).unwrap_or_else(|error| error))
+        Err(api_error(response.status, &response.data))
     }
+
+    pub async fn delete(&self, endpoint: &str, name: &str) -> Result<(), ResponsError> {
+        let mut request = ServiceRequest::get(item_path(name)?);
+        request.method = Method::DELETE;
+        let generation = self.proxy.bound_generation(endpoint)?;
+        let response = self.proxy.request_raw(generation, request).await?;
+        if response.status == StatusCode::NO_CONTENT {
+            Ok(())
+        } else {
+            Err(api_error(response.status, &response.data))
+        }
+    }
+}
+
+fn item_path(name: &str) -> Result<String, ResponsError> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
+        return Err(InvalidRequestReason::InvalidPath.into());
+    }
+    Ok(format!("/archive/items/{}", encode_path(name)))
+}
+
+fn api_error(status: StatusCode, body: &[u8]) -> ResponsError {
+    let Ok(value) = serde_json::from_slice(body) else {
+        return NetworkReason::InvalidResponse.into();
+    };
+    ResponsError::api(&value, status.as_u16()).unwrap_or_else(|error| error)
 }

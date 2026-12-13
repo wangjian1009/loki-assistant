@@ -140,6 +140,27 @@ async fn get_item(
 #[loki_api(
     module = "archive",
     mount = "ArchiveService",
+    id = "delete-item",
+    method = "DELETE",
+    path = "/archive/items/{name}",
+    access = "paired",
+    summary = "删除归档文件",
+    description = "删除已提交的归档文件。删除成功或条目已不存在时返回 204。"
+)]
+async fn delete_item(
+    State(service): State<ArchiveService>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<StatusCode, Response> {
+    service
+        .delete(item_name(path)?)
+        .await
+        .map_err(error_response)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[loki_api(
+    module = "archive",
+    mount = "ArchiveService",
     id = "get-item-preview",
     method = "GET",
     path = "/archive/items/{name}/preview",

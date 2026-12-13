@@ -294,7 +294,7 @@ async fn conflicting_names_are_refused_without_replacing_the_original() {
 }
 
 #[tokio::test]
-async fn paired_dispatch_accepts_upload_list_and_preview() {
+async fn paired_dispatch_accepts_upload_list_preview_and_delete() {
     let temp = tempfile::tempdir().unwrap();
     let router = Module::new(Some(temp.path().join("archive"))).router();
     let dispatcher = HttpDispatcher::new(move || Some(router.clone()));
@@ -357,4 +357,15 @@ async fn paired_dispatch_accepts_upload_list_and_preview() {
 
     let original = dispatch(Method::GET, item, vec![], vec![]).await;
     assert_eq!(original.status(), StatusCode::FORBIDDEN);
+
+    for _ in 0..2 {
+        let deleted = dispatch(Method::DELETE, item, vec![], vec![]).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert!(to_bytes(deleted.into_body(), 1).await.unwrap().is_empty());
+    }
+    let preview = dispatch(Method::GET, &format!("{item}/preview"), vec![], vec![]).await;
+    assert_eq!(preview.status(), StatusCode::NOT_FOUND);
+    let list = dispatch(Method::GET, "/archive/items", vec![], vec![]).await;
+    let body = to_bytes(list.into_body(), 4 * 1024 * 1024).await.unwrap();
+    assert_eq!(json_body(&body)["items"], json!([]));
 }

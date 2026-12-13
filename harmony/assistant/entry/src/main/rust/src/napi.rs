@@ -790,6 +790,24 @@ impl Archive {
         Ok(())
     }
 
+    #[napi(
+        ts_args_type = "endpointId: string, name: string, onSuccess: () => void, onError: (error: ResponsError) => void"
+    )]
+    pub fn delete(
+        &self,
+        endpoint_id: String,
+        name: String,
+        on_success: Function<'_, Value, ()>,
+        on_error: Function<'_, Value, ()>,
+    ) -> Result<()> {
+        let archive = self.inner.clone();
+        forward_request(
+            async move { archive.delete(&endpoint_id, &name).await },
+            on_success,
+            on_error,
+        )
+    }
+
     #[napi]
     pub fn resume(&self) {
         self.inner.resume();

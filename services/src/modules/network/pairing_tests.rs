@@ -842,7 +842,16 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     })
     .await
     .expect("已绑定手机恢复联网后应自动上传归档");
-    assert_eq!(fs::read_to_string(offline_file).unwrap(), offline_text);
+    assert_eq!(fs::read_to_string(&offline_file).unwrap(), offline_text);
+    workspace
+        .archive()
+        .delete(
+            &invitation.qr_payload.endpoint_id.to_string(),
+            &format!("{prefix}_{offline_name}"),
+        )
+        .await
+        .unwrap();
+    assert!(!offline_file.exists());
 
     check_bound_download(
         &downloads,

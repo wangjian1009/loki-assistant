@@ -105,6 +105,21 @@ impl ArchiveService {
         .await
     }
 
+    pub async fn delete(&self, name: String) -> Result<(), ArchiveError> {
+        let directory = self.directory.clone();
+        self.writer
+            .blocking(move |()| {
+                if let Some(root) = open_root(directory.as_deref(), false)?
+                    && optional(root.symlink_metadata(&name))?.is_some_and(|entry| entry.is_file())
+                {
+                    optional(root.remove_file(&name))?;
+                    sync_dir(&root)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn preview(&self, name: String) -> Result<(Preview, Vec<u8>), ArchiveError> {
         self.read(move |directory| {
             let file = read_item(directory, &name)?;

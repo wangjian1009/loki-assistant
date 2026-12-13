@@ -227,7 +227,7 @@ impl SseEvent for SyncEvent {
 
 ** 归档文件
 
-~archive~ 以客户端生成的 ~YYYYMMDD-HHMMSS_<原名>~ 标识归档资源。 ~PUT /archive/items/{name}/chunks/{offset}~ 声明 ~access = "paired"~ ，按字节偏移上传原始块并返回累计长度。服务验证完整文件 SHA-256 后按文件名发布，同名且内容不同时返回 409。 ~GET /archive/items~ 以文件名推进查询边界，和 ~GET /archive/items/{name}/preview~ 一同声明 ~access = "paired"~ 。原件读取仅供本机调用。 [[file:control-center-services.org::*归档模块][归档模块协议]]
+~archive~ 以客户端生成的 ~YYYYMMDD-HHMMSS_<原名>~ 标识归档资源。 ~PUT /archive/items/{name}/chunks/{offset}~ 声明 ~access = "paired"~ ，按字节偏移上传原始块并返回累计长度。服务验证完整文件 SHA-256 后按文件名发布，同名且内容不同时返回 409。 ~GET /archive/items~ 以文件名推进查询边界，和 ~GET /archive/items/{name}/preview~ 一同声明 ~access = "paired"~ 。~DELETE /archive/items/{name}~ 同样声明 ~access = "paired"~ ，删除成功或条目已不存在时返回 204。原件读取仅供本机调用。 [[file:control-center-services.org::*归档模块][归档模块协议]]
 
 * 配置
 ** 程序接口
