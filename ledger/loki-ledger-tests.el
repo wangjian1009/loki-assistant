@@ -157,27 +157,55 @@
                      '("支出:餐饮" "支出:停车" "支出:维修" "支出:通勤")))
       (should (equal (cadr (loki-ledger--classify-candidates (car positions))) "支出:通勤")))))
 
-(ert-deftest loki-ledger-test-investment-table-recalculate ()
-  "Org 整表重算只查询一批数据，也能在账单模式重载后使用。"
+(ert-deftest loki-ledger-test-investment-roi ()
+  "按 Org 表格公式重算组合，分红计为收益，组合间调拨在合计中抵消。"
+  (skip-unless (executable-find "hledger"))
   (require 'loki-ledger-investment)
-  (with-temp-buffer
-    (delay-mode-hooks (org-mode))
-    (insert "| 项目 | 配置 | 成本 | 市值 | 盈亏 |\n|-\n"
-            "| 基金 | ^资产:权益:基金$ | | | |\n| 股票 | ^资产:权益:股票$ | | | |\n"
-            "#+TBLFM: $3='(loki-ledger-project-profit $2 :cost);%.2f"
-            "::$4='(loki-ledger-project-profit $2 :value);%.2f::$5=$4-$3;%.2f\n")
-    (goto-char (point-min))
-    (org-table-align)
-    (let (batches)
-      (cl-letf (((symbol-function 'loki-ledger--investment-results)
-                 (lambda (projects)
-                   (push projects batches)
-                   (list (list (car projects) :cost 10 :value 12)
-                         (list (cadr projects) :cost 20 :value 17)))))
-        (org-table-recalculate '(4)))
-      (should (equal batches '(("^资产:权益:基金$" "^资产:权益:股票$"))))
-      (should (equal (mapcar (lambda (row) (nth 4 row)) (cddr (org-table-to-lisp)))
-                     '("2.00" "-3.00"))))))
+  (let ((journal (concat
+                  "commodity 1.00 ¥\n"
+                  "account 资产:证券  ; 组合: 长期 (A+)\n"
+                  "account 资产:债券  ; 组合: 稳健\n"
+                  "account 收入:股息  ; 投资损益: 长期 (A+)\n\n"
+                  "= acct:^收入:股息$\n    资产:证券    0 ¥\n\n"
+                  "2026-01-01 开户\n    资产:证券    10 STOCK @ 100 ¥\n"
+                  "    资产:债券    500 ¥\n    净值:开户\n\n"
+                  "2026-03-31 分红\n    资产:银行    50 ¥\n    收入:股息\n\n"
+                  "2026-04-30 调拨\n    资产:证券    -1 STOCK @ 100 ¥\n    资产:债券\n\n"
+                  "P 2026-01-01 STOCK 100 ¥\nP 2026-06-30 STOCK 110 ¥\n")))
+    (let ((loki-ledger-journal-directory (make-temp-file "loki-ledger-roi-" t)))
+      (unwind-protect
+          (progn
+            (with-temp-file (expand-file-name "2026.ledger" loki-ledger-journal-directory)
+              (insert journal))
+            (with-temp-buffer
+              (insert "| 项目 | 期初市值 | 净入金 | 期末市值 | 投资收益 | 年化 IRR | 区间 TWR | 年化 TWR |\n"
+                      "|-\n| 长期 (A+) | | | | | | | |\n| 稳健 | | | | | | | |\n| 合计 | | | | | | | |\n"
+                      "#+TBLFM: $2='(loki-ledger-roi $1 2026 :opening);E"
+                      "::$3='(loki-ledger-roi $1 2026 :cashflow);E"
+                      "::$4='(loki-ledger-roi $1 2026 :ending);E"
+                      "::$5='(loki-ledger-roi $1 2026 :profit);E"
+                      "::$6='(loki-ledger-roi $1 2026 :irr);E"
+                      "::$7='(loki-ledger-roi $1 2026 :twr);E"
+                      "::$8='(loki-ledger-roi $1 2026 :annual-twr);E\n")
+              (delay-mode-hooks (org-mode))
+              (goto-char (point-min))
+              (forward-line 2)
+              (let ((process (symbol-function 'loki-ledger--bill-process))
+                    (calls 0))
+                (cl-letf (((symbol-function 'loki-ledger--bill-process)
+                           (lambda (&rest args)
+                             (cl-incf calls)
+                             (apply process args))))
+                  (org-table-recalculate)
+                  (should (= calls 7))
+                  (should (equal (org-table-get 2 3) "-150.00 ¥"))
+                  (should (equal (org-table-get 3 2) ""))
+                  (org-table-recalculate t)
+                  (should (= calls 28))))
+              (should (equal (org-table-get 3 3) "100.00 ¥"))
+              (should (equal (org-table-get 4 3) "-50.00 ¥"))
+              (should (equal (org-table-get 4 5) "140.00 ¥"))))
+        (delete-directory loki-ledger-journal-directory t)))))
 
 (ert-deftest loki-ledger-test-pricedb-incremental ()
   "当天缺价可重查，净值公布后再执行跳过请求。"

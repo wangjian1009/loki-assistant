@@ -2,8 +2,6 @@
 
 ;;; Code:
 
-(require 'cl-lib)
-
 (autoload 'loki-ledger-import-xueqiu "loki-ledger-xueqiu"
   "下载已确认的雪球基金订单并写入当前年度 Org 账单缓冲区。" t)
 
@@ -15,21 +13,6 @@
 
 (autoload 'loki-ledger-classify-start "loki-ledger-classify"
   "手动分类当前年度账单的支出分录。" t)
-
-(autoload 'loki-ledger-project-profit "loki-ledger-investment")
-(autoload 'loki-ledger--investment-recalculate "loki-ledger-investment")
-
-(defun loki-ledger--recalculate-table (recalculate &rest args)
-  "对项目盈亏表批量取数，其他表格按原方式重算。"
-  (if (and (org-at-table-p)
-           (cl-some (lambda (formula)
-                      (string-search "(loki-ledger-project-profit " (cdr formula)))
-                    (org-table-get-stored-formulas)))
-      (apply #'loki-ledger--investment-recalculate recalculate args)
-    (apply recalculate args)))
-
-(with-eval-after-load 'org-table
-  (advice-add 'org-table-recalculate :around #'loki-ledger--recalculate-table))
 
 (defun loki-ledger-menu (&optional prefix)
   "打开账单快捷菜单，将 PREFIX 传给选中的命令。"

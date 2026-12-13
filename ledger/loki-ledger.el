@@ -59,6 +59,7 @@ ACCOUNT 以 @lots 结尾时汇总匹配账户，MEASURE 为 :cost 时查批次�
       value)))
 
 (autoload 'loki-ledger-investment-cash-flow "loki-ledger-cash-flow")
+(autoload 'loki-ledger-roi "loki-ledger-investment")
 
 (require 'loki-ledger-mode)
 
