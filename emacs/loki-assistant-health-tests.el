@@ -118,6 +118,84 @@
         (should-not (search-forward "7.0 mmol/L" nil t))
         (should (search-forward "说明。\n\n#+NAME: health_other\n| 内容 |\n| 保留 |\n\n** 子标题\n正文。" nil t))))))
 
+(ert-deftest loki-assistant-health-test-medication-daily-retry ()
+  (loki-assistant-health-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (org-roam-dailies-capture-templates
+            '(("d" "日记" entry "* %?"
+               :target (file+head "%<%Y>/%<%m>/%<%F>.org" "#+TITLE: 日记\n"))))
+           (date "2026-11-24")
+           (first '(:scheduled-time "08:30" :taken-time "08:36:11"
+                    :name "维生素|钙" :quantity "1.5" :unit "片"))
+           (second '(:scheduled-time "20:00" :taken-time "20:04:00"
+                     :name "维生素|钙" :quantity "1" :unit "片"))
+           (conflict (plist-put (copy-sequence first) :taken-time "08:37:00")))
+      (loki-assistant-daily-update-block date "health" "锻炼" (lambda (_) "运动备注\n"))
+      (should (= (loki-assistant-health--write-medications date (list first first)) 1))
+      (loki-assistant-daily-update-block
+       date "health" "服药记录" (lambda (body) (concat body "\n** 备注\n保留。\n")))
+      (let ((body (loki-assistant-daily-read-block date "health" "服药记录")))
+        (should (string-search "#+NAME: health_medications" body))
+        (should (string-search "维生素\\vert{}钙" body))
+        (should (= (loki-assistant-health--write-medications date (list first)) 0))
+        (should-error (loki-assistant-health--write-medications date (list second conflict))
+                      :type 'loki-assistant-daily-conflict)
+        (should (equal (loki-assistant-daily-read-block date "health" "服药记录") body)))
+      (should (= (loki-assistant-health--write-medications date (list second)) 1))
+      (should (string-search "** 备注" (loki-assistant-daily-read-block date "health" "服药记录")))
+      (should (string-search "运动备注" (loki-assistant-daily-read-block date "health" "锻炼"))))))
+
+(ert-deftest loki-assistant-health-test-sync-day-preflights-and-replays-daily-blocks ()
+  (loki-assistant-health-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (org-roam-dailies-capture-templates
+            '(("d" "日记" entry "* %?"
+               :target (file+head "%<%Y>/%<%m>/%<%F>.org" "#+TITLE: 日记\n"))))
+           (date "2026-11-24")
+           (file (expand-file-name "request.json" root))
+           (measurement '((metric . "steps") (time . "") (value . "300")
+                          (device_type . "huawei_health") (device_id . "")))
+           (workout '((activity . "自由训练") (start_time . "07:00:00.123") (end_time . "08:00:00")
+                      (duration . "01:00:00") (source . "huawei_health") (source_name . "运动健康")
+                      (distance . :null)))
+           (medication '((time . "08:30") (taken_time . "08:35:00")
+                          (name . "维生素|钙") (quantity . "1.5") (unit . "片"))))
+      (cl-labels ((submit (measurements medications)
+                    (let ((coding-system-for-write 'utf-8-unix))
+                      (with-temp-file file
+                        (insert (json-serialize
+                                 `((operation . "sync_day") (date . ,date)
+                                   (measurements . ,measurements) (workouts . [,workout])
+                                   (medication_records . ,medications))))))
+                    (json-parse-string
+                     (decode-coding-string (base64-decode-string (loki-assistant-health-request file)) 'utf-8)
+                     :object-type 'alist)))
+        (let ((update-block (symbol-function 'loki-assistant-daily-update-block)))
+          (cl-letf (((symbol-function 'loki-assistant-daily-update-block)
+                     (lambda (date tag title update)
+                       (when (equal title "锻炼")
+                         (error "模拟日记写入中断"))
+                       (funcall update-block date tag title update))))
+            (should (equal (submit (vector measurement) (vector medication))
+                           '((error . "health-save-failed"))))))
+        (should (equal (plist-get (car (loki-assistant-health-read date)) :value) "300"))
+        (should-not (loki-assistant-daily-read-block date "health" "服药记录"))
+        (should (equal (submit (vector measurement) (vector medication)) '((result (changed . 2)))))
+        (should (equal (submit (vector measurement) (vector medication)) '((result (changed . 0)))))
+        (let ((edited (copy-tree measurement))
+              (conflict (copy-tree medication)))
+          (setf (alist-get 'value edited) "500"
+                (alist-get 'taken_time conflict) "08:40:00")
+          (should (equal (submit (vector edited) (vector conflict)) '((error . "health-daily-conflict")))))
+        (should (equal (plist-get (car (loki-assistant-health-read date)) :value) "300"))
+        (let ((day (aref (loki-assistant-health-test--stream-days root date date) 0)))
+          (should (= (length (alist-get 'measurements day)) 1))
+          (should (= (length (alist-get 'workouts day)) 1))
+          (should (equal (alist-get 'name (aref (alist-get 'medication_records day) 0)) "维生素|钙")))
+        (let ((day (aref (loki-assistant-health-test--stream-days root date date "medication_records") 0)))
+          (should (equal (alist-get 'measurements day) []))
+          (should (equal (alist-get 'workouts day) [])))))))
+
 (ert-deftest loki-assistant-health-test-today-block-keeps-capture-time ()
   (loki-assistant-health-test--with-library
     (let* ((org-roam-dailies-directory "journal/")
@@ -318,9 +396,11 @@
         (should (equal (alist-get 'value (aref measurements 0)) "3000"))
         (should (equal (alist-get 'energy (aref workouts 0)) "75 kcal"))
         (should (equal (loki-assistant-health-test--stream-days root date date "measurements")
-                       (vector `((date . ,date) (measurements . ,measurements) (workouts . [])))))
+                       (vector `((date . ,date) (measurements . ,measurements) (workouts . [])
+                                 (medication_records . [])))))
         (should (equal (loki-assistant-health-test--stream-days root date date "workouts")
-                       (vector `((date . ,date) (measurements . []) (workouts . ,workouts)))))
+                       (vector `((date . ,date) (measurements . []) (workouts . ,workouts)
+                                 (medication_records . [])))))
         (should (equal (loki-assistant-health-test--stream-days root "2025-12-02" "2025-12-02")
                        [])))
       (loki-assistant-health--with-content (loki-assistant-daily-read-block date "health" "锻炼")

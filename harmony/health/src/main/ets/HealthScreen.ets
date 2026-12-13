@@ -1,5 +1,6 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { DeviceRecord, Metric, MetricRecord, MetricTrend, TrendDirection, WorkoutRecord } from 'liblokiworkspace.so'
+import { ConfigField, DeviceRecord, MedicationConfigRecord, ScheduledMedication, MedicationDay, MedicationPlan, MedicationRecord, Metric, MetricRecord,
+  MetricTrend, TrendDirection, WorkoutRecord } from 'liblokiworkspace.so'
 import { DeviceSection } from './DeviceSection'
 import { DiarySyncPanel, DiarySyncPanelState } from './DiarySyncPanel'
 import { HealthButton } from './HealthButton'
@@ -12,9 +13,11 @@ import { metricName, metricUnit, metricValue,
 import { DeviceRunner } from './importers/device/DeviceRunner'
 import { DeviceSync } from './importers/device/DeviceSync'
 import { WorkoutCard } from './WorkoutCard'
-import { OverviewTime, overviewClockLabel, overviewDateLabel } from './OverviewTime'
+import { OverviewTime, overviewClockLabel, overviewEntryTime } from './OverviewTime'
 import { WorkoutHistory } from './details/WorkoutHistory'
 import { DETAIL } from './details/HealthDetailStyle'
+import { MedicationHistory, MedicationOverview } from './medication/MedicationOverview'
+import { MedicationSettings } from './medication/MedicationSettings'
 
 /** Apple 健康的标志性粉红 systemPink：心脏空态与血糖图标共用 */
 const HEALTH_PINK: string = '#FF2D55'
@@ -26,7 +29,9 @@ export enum HealthPage {
   Compare,
   Devices,
   Huawei,
-  Workouts
+  Workouts,
+  Medications,
+  MedicationPlan
 }
 
 @Component
@@ -38,6 +43,13 @@ export struct HealthScreen {
   /** 全量步数记录 */
   @Prop stepRecords: MetricRecord[] = []
   @Prop workouts: WorkoutRecord[] = []
+  @Prop schedule: ScheduledMedication[] = []
+  @Prop configRecords: MedicationConfigRecord[] = []
+  @Prop emptyConfigRecord: MedicationConfigRecord | null = null
+  @Prop medicationDay: MedicationDay | null = null
+  @Prop medicationPlans: MedicationPlan[] = []
+  @Prop medicationRecords: MedicationRecord[] = []
+  @Prop medicationError: string = ''
   @Prop today: string = ''
   /** 已绑定测量设备 */
   @Prop devices: DeviceRecord[] = []
@@ -60,9 +72,14 @@ export struct HealthScreen {
   onImport: () => void = () => {}
   onSyncDiary: (full: boolean) => void = () => {}
   onRetry: () => void = () => {}
+  onRegisterPillbox: (serial: string) => Promise<void> = async () => {}
+  onSaveMedicationPlan: (plan: MedicationPlan) => Promise<void> = async () => {}
+  onClearMedicationPlan: (device: string, compartment: number) => Promise<void> = async () => {}
+  onSaveConfiguration: (original: string, fields: ConfigField[]) => Promise<void> = async () => {}
+  onDeleteConfiguration: (name: string) => Promise<void> = async () => {}
+  onConfirmMedication: (date: string, plan: MedicationPlan) => Promise<void> = async () => {}
   /** 打开指标详情默认插件，由 pages/Health.ets 切页并取全量记录 */
   onOpenMetric: (metric: Metric) => void = () => {}
-  @State private search: string = ''
   @State private range: number = 30
   @State private showRecords: boolean = false
   @State private selectedDay: number = -1
@@ -117,11 +134,9 @@ export struct HealthScreen {
   }
 
   /** 首页行排序：可判定趋势的行按时间倒序在前，记录不足的行在后 */
-  private visibleRows(): MetricRecord[] {
-    const keyword = this.search.trim()
-    const rows = this.records.filter(record => metricName(record.metric).includes(keyword))
-    const trended = rows.filter(record => this.trendOf(record.metric) !== undefined)
-    const lacking = rows.filter(record => this.trendOf(record.metric) === undefined)
+  private sortedMetrics(): MetricRecord[] {
+    const trended = this.records.filter(record => this.trendOf(record.metric) !== undefined)
+    const lacking = this.records.filter(record => this.trendOf(record.metric) === undefined)
     trended.sort((a, b) => this.rowTime(b) - this.rowTime(a))
     return trended.concat(lacking)
   }
@@ -140,10 +155,9 @@ export struct HealthScreen {
   private rowAccessibility(record: MetricRecord): string {
     const trend = this.trendOf(record.metric)
     const trendText = trend === undefined ? '记录不足' : this.trendLabel(trend)
-    const clock = this.metricClock(record)
     return metricName(record.metric) + '，' + metricValue(record) + ' ' +
       metricUnit(record.metric) + '，' + this.sourceName(record) + '，' +
-      overviewDateLabel(record.date, this.today) + (clock.length > 0 ? ' ' + clock : '') +
+      overviewEntryTime(record.date, this.today, this.metricClock(record)) +
       '，' + trendText + this.rowDetailText(record.metric)
   }
 
@@ -201,25 +215,6 @@ export struct HealthScreen {
         .accessibilityText('更多')
         .bindMenu(this.headerMenu(), { placement: Placement.BottomRight })
     }.width('100%').height(52)
-  }
-
-  @Builder
-  private searchField() {
-    Row({ space: 8 }) {
-      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(17).fontColor([HEALTH_MUTED])
-        .accessibilityLevel('no')
-      TextInput({ placeholder: '搜索指标', text: this.search })
-        .fontSize(15).fontColor(HEALTH_TEXT).placeholderColor(HEALTH_MUTED).padding(0)
-        .backgroundColor(Color.Transparent).height(38).layoutWeight(1)
-        .accessibilityText('搜索指标').onChange((value: string) => { this.search = value })
-      if (this.search.length > 0) {
-        Button({ type: ButtonType.Normal }) {
-          SymbolGlyph($r('sys.symbol.xmark')).fontSize(15).fontColor([HEALTH_MUTED])
-        }.width(36).height(36).padding(0).backgroundColor(Color.Transparent)
-          .accessibilityText('清除搜索').onClick(() => { this.search = '' })
-      }
-    }.width('100%').height(40).padding({ left: 12, right: 4 }).borderRadius(10)
-      .backgroundColor(HEALTH_SHADE)
   }
 
   @Builder
@@ -282,22 +277,17 @@ export struct HealthScreen {
         this.overviewHeader()
         DiarySyncPanel({ state: this.diaryPanel, panelHeight: this.diaryPanelHeight })
       }.width('100%')
-      if (this.records.length > 0 && (this.records.length >= 6 || this.search.length > 0)) {
-        this.searchField()
-      }
-      if (this.records.length === 0 || this.search.trim().length === 0) {
-        this.sectionHead('测量设备')
-        DeviceSection({ devices: this.devices, today: this.today, runner: this.runner,
-          onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
-        if (this.workouts.length > 0 || (!this.loading && this.historyError.length === 0)) {
-          this.workoutSection()
-        }
-      }
+      this.workoutSection()
+      MedicationOverview({ day: this.medicationDay, hasPlans: this.schedule.length > 0, error: this.medicationError,
+        onConfirm: this.onConfirmMedication,
+        onPlan: () => { this.onNavigate(HealthPage.MedicationPlan) },
+        onHistory: () => { this.onNavigate(HealthPage.Medications) } })
+      this.sectionHead('健康指标')
       if (this.loading && this.records.length === 0) {
         Column({ space: 10 }) {
           LoadingProgress().width(28).height(28).color(HEALTH_ACCENT).accessibilityLevel('no')
           Text('正在读取健康记录').fontSize(14).fontColor(HEALTH_MUTED)
-        }.width('100%').margin({ top: 84 })
+        }.width('100%').padding(14)
       } else if (this.historyError.length > 0 && this.records.length === 0) {
         Column({ space: 14 }) {
           this.emptyState(this.historyError, $r('sys.symbol.exclamationmark_circle'), '', HEALTH_DANGER)
@@ -306,19 +296,15 @@ export struct HealthScreen {
           }
         }.width('100%')
       } else if (this.records.length === 0) {
-        if (this.workouts.length > 0) {
-          Text('下拉同步健康记录').width('100%').textAlign(TextAlign.Center)
-            .fontSize(14).fontColor(HEALTH_MUTED).margin({ top: 16 })
-        }
-      } else if (this.visibleRows().length === 0) {
-        this.emptyState('未找到匹配的指标', $r('sys.symbol.magnifyingglass'), '', HEALTH_MUTED)
-      } else if (this.search.trim().length > 0) {
-        this.sectionHead('搜索结果')
-        this.metricCards()
+        Text('暂无健康指标').fontSize(14).fontColor(HEALTH_MUTED)
+          .width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
       } else {
-        this.sectionHead('健康指标')
         this.metricCards()
       }
+      this.sectionHead('测量设备')
+      DeviceSection({ devices: this.devices, plans: this.medicationPlans, today: this.today, runner: this.runner,
+        onSavePlan: this.onSaveMedicationPlan, onClearPlan: this.onClearMedicationPlan,
+        onAddDevice: () => { this.onNavigate(HealthPage.Devices) } })
     }.width('100%')
   }
 
@@ -332,7 +318,7 @@ export struct HealthScreen {
         .accessibilityDescription('查看全部运动记录')
         .onClick(() => { this.onNavigate(HealthPage.Workouts) })
     } else {
-      Text(this.records.length > 0 ? '暂无运动记录' : '下拉同步健康记录')
+      Text(this.loading ? '正在读取运动记录' : '暂无运动记录')
         .width('100%').padding(14).borderRadius(10).backgroundColor(Color.White)
         .fontSize(14).fontColor(HEALTH_MUTED)
     }
@@ -357,7 +343,7 @@ export struct HealthScreen {
   @Builder
   private metricCards() {
     Column() {
-      ForEach(this.visibleRows(), (record: MetricRecord, index: number) => {
+      ForEach(this.sortedMetrics(), (record: MetricRecord, index: number) => {
         // iOS 分组列表式分隔线：左端内缩到正文，右端到卡片边
         if (index > 0) { Divider().color(HEALTH_BORDER).margin({ left: 56 }) }
         this.metricRow(record)
@@ -526,7 +512,9 @@ export struct HealthScreen {
   private devicePage() {
     Column({ space: 14 }) {
       this.backHeader('测量设备')
-      DeviceSync({ runner: this.runner })
+      DeviceSync({ runner: this.runner, bound: this.devices, today: this.today, plans: this.medicationPlans,
+        onRegisterPillbox: this.onRegisterPillbox, onSavePlan: this.onSaveMedicationPlan,
+        onClearPlan: this.onClearMedicationPlan })
     }.width('100%')
   }
 
@@ -560,6 +548,15 @@ export struct HealthScreen {
             this.devicePage()
           } else if (this.page === HealthPage.Workouts) {
             this.workoutHistory()
+          } else if (this.page === HealthPage.MedicationPlan) {
+            MedicationSettings({ schedule: this.schedule, records: this.configRecords,
+              emptyRecord: this.emptyConfigRecord, loadError: this.medicationError,
+              onBack: this.onBack, onSave: this.onSaveConfiguration, onDelete: this.onDeleteConfiguration })
+          } else if (this.page === HealthPage.Medications) {
+            Column({ space: DETAIL.sectionGap }) {
+              this.backHeader('服药记录', true)
+              MedicationHistory({ records: this.medicationRecords, error: this.medicationError, today: this.today })
+            }.width('100%')
           } else {
             this.compare(stepDays(this.stepRecords, 7), stepDays(this.stepRecords, 7, 7))
           }

@@ -7,6 +7,8 @@
 
 import { common } from '@kit.AbilityKit'
 
+export const PILLBOX_DEVICE_TYPE: string = 'hipee_pb1'
+
 /** 设备类型图标，未登记类型无图标。 */
 export function deviceTypeIcon(deviceType: string): Resource | null {
   if (deviceType === 'sinocare_sn') { return $r('app.media.device_sinocare_sn') }

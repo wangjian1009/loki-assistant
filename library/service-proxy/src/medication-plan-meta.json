@@ -1,0 +1,52 @@
+{
+  "structure": {
+    "type_name": "MedicationPlan",
+    "id_field": "name",
+    "label_field": "name",
+    "fields": [
+      {
+        "key": "name",
+        "label": "药品名称",
+        "data_type": "string",
+        "required": true
+      },
+      {
+        "key": "time",
+        "label": "服药时间",
+        "data_type": "string",
+        "required": true,
+        "checker": {
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+          "emacs_pattern": "\\`\\([01][0-9]\\|2[0-3]\\):[0-5][0-9]\\'",
+          "description": "输入 24 小时制时间（HH:mm）"
+        }
+      },
+      {
+        "key": "weekdays",
+        "label": "服药日",
+        "data_type": "list",
+        "required": false,
+        "list": {
+          "item_type": { "ref": "health.weekday" },
+          "max_items": 7
+        }
+      },
+      {
+        "key": "quantity",
+        "label": "每次数量",
+        "data_type": "number",
+        "required": true
+      },
+      {
+        "key": "unit",
+        "label": "单位",
+        "data_type": "string",
+        "required": true
+      }
+    ]
+  },
+  "weekday": {
+    "data_type": "string",
+    "enum": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+  }
+}

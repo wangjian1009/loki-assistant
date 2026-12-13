@@ -2,7 +2,7 @@
  * 测量设备同步控制器 —— 持有同步状态与 BLE 主循环，不依赖任何页面。
  *
  * runner 由页面级持有（pages/Health.ets），首页设备区与设备页共用同一个实例：
- * 同步任务不随页面切换中断。界面组件通过 `onChange` 回调把状态镜像到自身
+ * 同步任务不随页面切换中断。界面组件通过观察回调把状态镜像到自身
  * @State，组件不直接持有 BLE 连接。协议帧格式、校验、时序与解码全部由 Rust
  * 的设备类型实现，本层只负责蓝牙权限、开关监听、字节收发与协议时序驱动；
  * 服务 UUID、特征值 UUID 和 MTU 也来自 Rust，本层不持有任何协议常量。
@@ -56,8 +56,7 @@ export class DeviceRunner {
   syncStableId: string | null = null
   /** 是否正在请求蓝牙权限，调用方据此避免重复触发 */
   requestingBluetooth: boolean = false
-  /** 状态变化通知，由当前挂载的组件登记镜像回调 */
-  onChange: (() => void) | null = null
+  private listeners: Set<() => void> = new Set()
   /** 页面注入的能力入口，DeviceSync 读取绑定档案时复用 */
   readonly host: DeviceRunnerHost
 
@@ -97,18 +96,27 @@ export class DeviceRunner {
     this.disconnect()
   }
 
+  observe(listener: () => void): void {
+    this.listeners.add(listener)
+  }
+
+  unobserve(listener: () => void): void {
+    this.listeners.delete(listener)
+  }
+
   private emit(): void {
-    const listener = this.onChange
-    if (listener !== null) { listener() }
+    this.listeners.forEach(listener => { listener() })
   }
 
   /** 扫描等组件侧操作的错误上报，与同步错误共用展示通道。 */
   reportError(message: string): void {
+    if (!this.busy) { this.syncStableId = null }
     this.error = message
     this.emit()
   }
 
   clearError(): void {
+    if (!this.busy) { this.syncStableId = null }
     this.error = ''
     this.emit()
   }
@@ -236,7 +244,6 @@ export class DeviceRunner {
     } finally {
       this.disconnect()
       this.busy = false
-      this.syncStableId = null
       this.emit()
     }
   }

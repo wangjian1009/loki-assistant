@@ -28,11 +28,13 @@ use crate::{
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
-        BleAdvertisement as RustBleAdvertisement, DeviceRecord, DeviceRegistration,
+        BleAdvertisement as RustBleAdvertisement, ConfigField, DeviceRecord, DeviceRegistration,
         DeviceScan as RustDeviceScan, DeviceTransport, DiarySyncProgress, DiarySyncSummary,
-        Health as RustHealth, HealthStepTotal, Metric, MetricRecord, MetricTrend,
-        Reading as RustReading, RecordQuery as RustRecordQuery, SessionAction as RustSessionAction,
-        WorkoutRecord, detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
+        Health as RustHealth, HealthStepTotal, MedicationConfigRecord, MedicationDay,
+        MedicationPlan, MedicationRecord, Metric, MetricRecord, MetricTrend,
+        Reading as RustReading, RecordQuery as RustRecordQuery, ScheduledMedication,
+        SessionAction as RustSessionAction, WorkoutRecord,
+        detect_device_type as rust_detect_device_type, device::DeviceSessionHandle,
         device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
@@ -386,6 +388,81 @@ impl Health {
     pub async fn workouts(&self) -> Result<Vec<WorkoutRecord>> {
         let inner = self.inner.clone();
         blocking(move || inner.workouts()).await
+    }
+
+    #[napi]
+    pub async fn register_pillbox(&self, serial: String) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || inner.register_pillbox(&serial)).await
+    }
+
+    #[napi]
+    pub async fn medication_plans(&self) -> Result<Vec<MedicationPlan>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.medication_plans()).await
+    }
+
+    #[napi]
+    pub async fn save_medication_plan(&self, plan: MedicationPlan) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || inner.save_medication_plan(plan)).await
+    }
+
+    #[napi]
+    pub async fn clear_medication_plan(&self, device: String, compartment: u32) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || inner.clear_medication_plan(&device, compartment)).await
+    }
+
+    #[napi]
+    pub async fn scheduled_medications(&self) -> Result<Vec<ScheduledMedication>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.scheduled_medications()).await
+    }
+
+    #[napi]
+    pub async fn medication_configuration(&self) -> Result<Vec<MedicationConfigRecord>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.medication_configuration()).await
+    }
+
+    #[napi]
+    pub fn new_medication_configuration(&self) -> MedicationConfigRecord {
+        self.inner.new_medication_configuration()
+    }
+
+    #[napi]
+    pub async fn save_medication_configuration(
+        &self,
+        original: String,
+        fields: Vec<ConfigField>,
+    ) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || inner.save_medication_configuration(&original, fields)).await
+    }
+
+    #[napi]
+    pub async fn delete_medication_configuration(&self, name: String) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || inner.delete_medication_configuration(&name)).await
+    }
+
+    #[napi]
+    pub async fn medication_day(&self) -> Result<MedicationDay> {
+        let inner = self.inner.clone();
+        blocking(move || inner.medication_day()).await
+    }
+
+    #[napi]
+    pub async fn confirm_medication(&self, date: String, plans: Vec<MedicationPlan>) -> Result<()> {
+        let inner = self.inner.clone();
+        blocking(move || inner.confirm_medication(&date, &plans)).await
+    }
+
+    #[napi]
+    pub async fn medication_records(&self) -> Result<Vec<MedicationRecord>> {
+        let inner = self.inner.clone();
+        blocking(move || inner.medication_records()).await
     }
 
     #[napi]

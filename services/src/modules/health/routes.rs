@@ -15,8 +15,8 @@ use loki_services_macros::loki_api;
 
 use super::{
     protocol::{
-        DayRange, Failure, HealthDaysEvent, HealthResponse, MeasurementPatch, SavedMeasurements,
-        SyncMeasurements, valid_date,
+        DayPatch, DayRange, Failure, HealthDaysEvent, HealthResponse, MeasurementPatch,
+        MedicationRecord, SavedRecords, SyncDay, SyncMeasurements, valid_date,
     },
     service::{HealthService, SyncError},
 };
@@ -72,7 +72,7 @@ impl HealthService {
     access = "paired",
     sse_event = HealthDaysEvent,
     summary = "按日期范围查询健康记录",
-    description = "通过 SSE 按日期返回测量和锻炼摘要。可选 from 和 through 限定闭区间，kind 可限定为 measurements 或 workouts。"
+    description = "通过 SSE 按日期返回测量、锻炼和服药记录。可选 from 和 through 限定闭区间，kind 可限定为 measurements、workouts 或 medication_records。"
 )]
 async fn read_health_days(
     State(service): State<HealthService>,
@@ -133,6 +133,38 @@ fn stream_health_days(service: HealthService, range: DayRange) -> Response {
     module = "health",
     mount_group = "health-days",
     mount = "HealthService",
+    id = "update-health-day",
+    method = "PATCH",
+    path = "/health/days/{date}",
+    access = "paired",
+    summary = "更新指定日期的健康记录",
+    description = "将测量、锻炼和服药记录一次性合并到当天日记，返回实际新增或更新的行数。"
+)]
+async fn update_health_day(
+    State(service): State<HealthService>,
+    date: Result<Path<String>, PathRejection>,
+    request: Result<Json<DayPatch>, JsonRejection>,
+) -> Result<Json<SavedRecords>, Response> {
+    let date = day_date(date)?;
+    let Json(patch) = request.map_err(request_error)?;
+    if patch.len() == 0 || !patch.medication_records.iter().all(MedicationRecord::valid) {
+        return Err(invalid_request());
+    }
+    service
+        .sync_day(SyncDay {
+            operation: "sync_day",
+            date,
+            patch,
+        })
+        .await
+        .map(Json)
+        .map_err(error_response)
+}
+
+#[loki_api(
+    module = "health",
+    mount_group = "health-days",
+    mount = "HealthService",
     id = "update-measurement-day",
     method = "PATCH",
     path = "/health/days/{date}/measurements",
@@ -144,7 +176,7 @@ async fn update_measurement_day(
     State(service): State<HealthService>,
     date: Result<Path<String>, PathRejection>,
     request: Result<Json<MeasurementPatch>, JsonRejection>,
-) -> Result<Json<SavedMeasurements>, Response> {
+) -> Result<Json<SavedRecords>, Response> {
     let date = day_date(date)?;
     let Json(request) = request.map_err(request_error)?;
     if request.measurements.is_empty() {
@@ -178,7 +210,7 @@ fn request_error(error: JsonRejection) -> Response {
             StatusCode::PAYLOAD_TOO_LARGE,
             ErrorSource::Services,
             "request-too-large",
-            "健康测量请求超过大小限制。",
+            "健康日记请求超过大小限制。",
         );
     }
     invalid_request()

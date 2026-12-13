@@ -471,6 +471,59 @@ export interface DiarySyncSummary {
   requests: number
 }
 
+export interface MedicationPlan {
+  device: string
+  compartment: number
+  name: string
+  quantity: number
+  unit: string
+  time: string
+}
+
+export interface MedicationItem {
+  plan: MedicationPlan
+  taken: boolean
+}
+
+export interface MedicationGroup {
+  time: string
+  items: Array<MedicationItem>
+  pending: number
+}
+
+export interface MedicationDay {
+  date: string
+  groups: Array<MedicationGroup>
+}
+
+export interface MedicationRecord {
+  plan: MedicationPlan
+  date: string
+  takenTime: string
+}
+
+export interface ScheduledMedication {
+  name: string
+  time: string
+  weekdays: Array<string>
+  quantity: number
+  unit: string
+}
+
+export interface ConfigField {
+  key: string
+  label: string
+  kind: string
+  choices: Array<string>
+  value: string
+  selected: Array<string>
+}
+
+export interface MedicationConfigRecord {
+  name: string
+  fields: Array<ConfigField>
+}
+
 export interface DeviceTransport {
   /** GATT 服务 UUID 的 16 位短标识，大写十六进制，如 `FFB0`。 */
 serviceUuid: string
@@ -605,6 +658,18 @@ export class Health {
   query(query: RecordQuery): Promise<Array<MetricRecord>>
   trends(): Promise<Array<MetricTrend>>
   workouts(): Promise<Array<WorkoutRecord>>
+  registerPillbox(serial: string): Promise<void>
+  medicationPlans(): Promise<Array<MedicationPlan>>
+  saveMedicationPlan(plan: MedicationPlan): Promise<void>
+  clearMedicationPlan(device: string, compartment: number): Promise<void>
+  scheduledMedications(): Promise<Array<ScheduledMedication>>
+  medicationConfiguration(): Promise<Array<MedicationConfigRecord>>
+  newMedicationConfiguration(): MedicationConfigRecord
+  saveMedicationConfiguration(original: string, fields: Array<ConfigField>): Promise<void>
+  deleteMedicationConfiguration(name: string): Promise<void>
+  medicationDay(): Promise<MedicationDay>
+  confirmMedication(date: string, plans: Array<MedicationPlan>): Promise<void>
+  medicationRecords(): Promise<Array<MedicationRecord>>
   pendingCount(): Promise<number>
   syncDiary(full: boolean, progress: (update: DiarySyncProgress) => void): Promise<DiarySyncSummary>
   bindDevice(registration: DeviceRegistration): Promise<DeviceRecord>

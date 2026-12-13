@@ -199,9 +199,13 @@ impl SseEvent for SyncEvent {
 
 ** 健康日记同步
 
-健康日记通过 ~GET /health/days~ 统一查询。携带 ~Accept: text/event-stream~ 逐日接收 ~health-days~ 事件。~from~ 和 ~through~ 限定闭区间，两者相同时查询单日。~kind~ 可指定 ~measurements~ 或 ~workouts~ ，省略时查询两类。Services 通过同一个 Emacs Health ~stream_days~ 请求读取符合条件的日记块。
+健康日记通过 ~GET /health/days~ 统一查询。携带 ~Accept: text/event-stream~ 逐日接收 ~health-days~ 事件。~from~ 和 ~through~ 限定闭区间，两者相同时查询单日。~kind~ 可指定 ~measurements~ 、 ~workouts~ 或 ~medication_records~ ，省略时查询三类。Services 通过同一个 Emacs Health ~stream_days~ 请求读取符合条件的日记块。
 
-~PATCH /health/days/{date}/measurements~ 提交单日新增或变更的测量。Emacs Health 在原子写入时核对可选读取基线，并返回实际新增或更新的条数。查询和写入接口均声明 ~access = "paired"~ 。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
+~PATCH /health/days/{date}~ 提交单日新增或变更的测量、锻炼和服药记录，返回实际新增或更新的总行数。~PATCH /health/days/{date}/measurements~ 也可提交单日测量。Emacs Health 在写入时核对测量的可选读取基线。查询和写入接口均声明 ~access = "paired"~ 。 [[file:control-center-services.org::*健康日记同步][健康日记同步协议]]
+
+** 服药计划同步
+
+~GET /health/medication-plans~ 和 ~PUT /health/medication-plans~ 声明 ~access = "paired"~ 。读取返回完整生效计划和强 ~ETag~ ，替换在配置中心的提交事务内核对 ~If-Match~ 。 [[file:control-center-services.org::*服药计划同步][服药计划同步协议]]
 
 ** xBloom 配方查询与同步
 

@@ -1,3 +1,4 @@
+mod medication;
 mod protocol;
 mod routes;
 mod service;
@@ -16,7 +17,7 @@ use crate::runtime::RuntimeState;
 static HEALTH_MODULE: ModuleRegistration = ModuleRegistration {
     id: "health",
     name: "服务健康",
-    description: "提供服务健康状态及按日期查询和同步健康日记。",
+    description: "提供服务健康状态、健康日记及服药计划同步。",
     version: env!("CARGO_PKG_VERSION"),
 };
 

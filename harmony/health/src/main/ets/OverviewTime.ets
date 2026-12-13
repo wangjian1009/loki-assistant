@@ -4,13 +4,22 @@ import { HEALTH_FILL, HEALTH_MUTED } from './HealthTrend'
 const DAY_MS: number = 86400000
 const TODAY_TEXT: string = '#005BB8'
 
-export function overviewDateLabel(date: string, today: string): string {
-  const days = (Date.parse(today + 'T00:00:00Z') - Date.parse(date + 'T00:00:00Z')) / DAY_MS
+function daysSince(date: string, today: string): number {
+  return (Date.parse(today + 'T00:00:00Z') - Date.parse(date + 'T00:00:00Z')) / DAY_MS
+}
+
+export function overviewDateLabel(date: string, today: string, relative: boolean = false): string {
+  const days = daysSince(date, today)
   if (days === 0) { return '今天' }
   if (days === 1) { return '昨天' }
-  if (days >= 2 && days <= 6) { return days.toString() + ' 天前' }
+  if (days >= 2 && (relative || days <= 6)) { return days.toString() + ' 天前' }
   const year = date.slice(0, 4)
   return (year === today.slice(0, 4) ? '' : year + '年') + dayLabel(date)
+}
+
+export function overviewEntryTime(date: string, today: string, time: string): string {
+  const label = overviewDateLabel(date, today, true)
+  return time && (label === '今天' || label === '昨天') ? label + ' ' + time : label
 }
 
 export function overviewClockLabel(date: Date): string {
@@ -34,7 +43,7 @@ export struct OverviewTime {
           Text(this.time).fontSize(this.textSize).fontColor(HEALTH_MUTED).maxLines(1)
         }
       } else {
-        Text(overviewDateLabel(this.date, this.today) + (this.time.length > 0 ? ' ' + this.time : ''))
+        Text(overviewEntryTime(this.date, this.today, this.time))
           .fontSize(this.textSize).fontColor(HEALTH_MUTED).maxLines(1)
       }
     }.flexShrink(0)

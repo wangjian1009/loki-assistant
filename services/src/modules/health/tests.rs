@@ -80,9 +80,22 @@ impl CommandRunner for SavedBatchRunner {
                             }
                             let mut event = day_event(date);
                             match kind.as_deref() {
-                                Some("measurements") => event["day"]["workouts"] = json!([]),
-                                Some("workouts") => event["day"]["measurements"] = json!([]),
+                                Some(kind) => {
+                                    for field in ["measurements", "workouts", "medication_records"]
+                                    {
+                                        if field != kind {
+                                            event["day"][field] = json!([]);
+                                        }
+                                    }
+                                }
                                 _ => {}
+                            }
+                            // 兼容仍省略空服药数组的旧 Emacs。
+                            if event["day"]["medication_records"] == json!([]) {
+                                event["day"]
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("medication_records");
                             }
                             write_stream_event(&mut socket, event).await;
                         }
@@ -91,6 +104,16 @@ impl CommandRunner for SavedBatchRunner {
                         }
                     });
                     json!({"result": true})
+                }
+                Some("sync_day") => {
+                    let date = request["date"].as_str().unwrap();
+                    assert_eq!(request, sync_day_request(date));
+                    match date {
+                        "2025-12-04" => json!({"result": {"changed": 3}}),
+                        "2025-12-05" => json!({"result": {"changed": 0}}),
+                        "2025-12-06" => json!({"error": "health-daily-conflict"}),
+                        date => panic!("不应将该日期交给 Emacs：{date}"),
+                    }
                 }
                 None => {
                     let date = request["date"].as_str().unwrap();
@@ -197,7 +220,8 @@ fn full_day(date: &str) -> Value {
     json!({
         "date": date,
         "measurements": measurement_day(date)["measurements"],
-        "workouts": workout_day(date)["workouts"]
+        "workouts": workout_day(date)["workouts"],
+        "medication_records": medication_records()
     })
 }
 
@@ -219,6 +243,31 @@ fn sync_measurements(date: &str) -> Value {
         measurements[1]["base"] = json!({"value": null});
     }
     measurements
+}
+
+fn medication_records() -> Value {
+    json!([{
+        "name": "药品样例",
+        "time": "08:30",
+        "taken_time": "08:33:15",
+        "quantity": "0.5",
+        "unit": "片"
+    }])
+}
+
+fn sync_day_body(date: &str) -> Value {
+    json!({
+        "measurements": sync_measurements(date),
+        "workouts": workout_day(date)["workouts"],
+        "medication_records": medication_records()
+    })
+}
+
+fn sync_day_request(date: &str) -> Value {
+    let mut request = sync_day_body(date);
+    request["operation"] = json!("sync_day");
+    request["date"] = json!(date);
+    request
 }
 
 fn router() -> axum::Router {
@@ -340,6 +389,67 @@ async fn measurement_sync_forwards_daily_batches_and_returns_only_saved_results(
 }
 
 #[tokio::test]
+async fn daily_sync_forwards_all_health_records_as_one_request() {
+    let app = router();
+    let mut invalid_dose = sync_day_body("2025-12-04");
+    invalid_dose["medication_records"][0]["quantity"] = json!("0");
+    let empty = json!({"measurements": [], "workouts": [], "medication_records": []});
+    for (date, body, expected_status, expected_body) in [
+        (
+            "2025-12-04",
+            sync_day_body("2025-12-04"),
+            StatusCode::OK,
+            json!({"changed": 3}),
+        ),
+        (
+            "2025-12-05",
+            sync_day_body("2025-12-05"),
+            StatusCode::OK,
+            json!({"changed": 0}),
+        ),
+        (
+            "2025-12-06",
+            sync_day_body("2025-12-06"),
+            StatusCode::CONFLICT,
+            json!("health-daily-conflict"),
+        ),
+        (
+            "2025-12-04",
+            empty,
+            StatusCode::BAD_REQUEST,
+            json!("invalid-request"),
+        ),
+        (
+            "2025-12-04",
+            invalid_dose,
+            StatusCode::BAD_REQUEST,
+            json!("invalid-request"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::patch(format!("/health/days/{date}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        if expected_status == StatusCode::OK {
+            assert_eq!(body, expected_body);
+        } else {
+            assert_eq!(body["error"]["code"], expected_body);
+        }
+    }
+}
+
+#[tokio::test]
 async fn health_uses_one_stream_for_all_date_and_kind_queries() {
     let app = router();
     for (uri, mut events) in [
@@ -375,7 +485,7 @@ async fn health_uses_one_stream_for_all_date_and_kind_queries() {
         }
         assert!(frames.next().await.is_none());
     }
-    for (kind, unused) in [("measurements", "workouts"), ("workouts", "measurements")] {
+    for kind in ["measurements", "workouts", "medication_records"] {
         let response = app
             .clone()
             .oneshot(
@@ -392,7 +502,11 @@ async fn health_uses_one_stream_for_all_date_and_kind_queries() {
         let mut frames = response.into_body().into_data_stream();
         let mut buffer = String::new();
         let mut expected = day_event("2025-12-04");
-        expected["day"][unused] = json!([]);
+        for field in ["measurements", "workouts", "medication_records"] {
+            if field != kind {
+                expected["day"][field] = json!([]);
+            }
+        }
         assert_eq!(next_sse_event(&mut frames, &mut buffer).await.1, expected);
         assert_eq!(
             next_sse_event(&mut frames, &mut buffer).await.1,
@@ -433,7 +547,7 @@ async fn health_rejects_old_query_routes_invalid_dates_and_non_stream_requests()
         (
             "/health/days/2025-12-04",
             "text/event-stream",
-            StatusCode::NOT_FOUND,
+            StatusCode::METHOD_NOT_ALLOWED,
             None,
         ),
         (

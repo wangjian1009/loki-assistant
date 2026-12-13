@@ -1,12 +1,12 @@
 use super::{Health, HealthResult, STORAGE_ERROR};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 日记中一次运动的摘要，使用日记表格中的时间精度和显示单位。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[cfg_attr(target_env = "ohos", napi_derive_ohos::napi(object))]
 pub struct WorkoutRecord {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub date: String,
     pub activity: String,
     pub start_time: String,
@@ -62,16 +62,29 @@ impl Health {
     /// 按记录日期和开始时间倒序读取本机运动记录。
     pub fn workouts(&self) -> HealthResult<Vec<WorkoutRecord>> {
         let connection = self.open()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT date, activity, start_time, end_time, duration,
-                        distance, energy, average_heart_rate, max_heart_rate, source, source_name
-                 FROM health_workout ORDER BY date DESC, start_time DESC, source",
-            )
-            .map_err(|_| STORAGE_ERROR)?;
-        statement
-            .query_map([], |row| {
-                Ok(WorkoutRecord {
+        read_workouts(&connection, None).map(|rows| rows.into_iter().map(|(row, _)| row).collect())
+    }
+}
+
+pub(super) fn read_workouts(
+    connection: &Connection,
+    range: Option<&(String, String)>,
+) -> HealthResult<Vec<(WorkoutRecord, String)>> {
+    let (from, through) = range.map_or((None, None), |(from, through)| (Some(from), Some(through)));
+    let mut statement = connection
+        .prepare(
+            "SELECT date, activity, start_time, end_time, duration,
+                        distance, energy, average_heart_rate, max_heart_rate, source, source_name,
+                        synced_endpoint
+                 FROM health_workout
+                 WHERE (?1 IS NULL OR date >= ?1) AND (?2 IS NULL OR date <= ?2)
+                 ORDER BY date DESC, start_time DESC, source",
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    statement
+        .query_map(params![from, through], |row| {
+            Ok((
+                WorkoutRecord {
                     date: row.get(0)?,
                     activity: row.get(1)?,
                     start_time: row.get(2)?,
@@ -83,10 +96,11 @@ impl Health {
                     max_heart_rate: row.get(8)?,
                     source: row.get(9)?,
                     source_name: row.get(10)?,
-                })
-            })
-            .map_err(|_| STORAGE_ERROR)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| STORAGE_ERROR.to_owned())
-    }
+                },
+                row.get(11)?,
+            ))
+        })
+        .map_err(|_| STORAGE_ERROR)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| STORAGE_ERROR.to_owned())
 }

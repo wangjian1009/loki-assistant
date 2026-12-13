@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use super::protocol::{
-    DayRange, Failure, HealthDaysEvent, Reply, SavedMeasurements, SyncMeasurements, valid_date,
+    DayRange, Failure, HealthDaysEvent, Reply, SavedRecords, SyncDay, SyncMeasurements, valid_date,
 };
 use crate::{
     http::sse,
@@ -78,7 +78,7 @@ impl HealthDaysStream {
                         .is_some_and(|last| last >= &day.date)
                     || !day.matches_kind(self.range.kind)
                     || day.is_empty()
-                    || !day.valid_for(&day.date)
+                    || !day.valid()
                 {
                     return Err(SyncError::InvalidReply);
                 }
@@ -100,9 +100,22 @@ impl HealthService {
         Self { emacs }
     }
 
-    pub async fn sync(&self, request: SyncMeasurements) -> Result<SavedMeasurements, SyncError> {
+    pub async fn sync(&self, request: SyncMeasurements) -> Result<SavedRecords, SyncError> {
         let submitted = request.measurements.len();
-        let saved: SavedMeasurements = self.call(request).await?;
+        self.save(request, submitted).await
+    }
+
+    pub async fn sync_day(&self, request: SyncDay) -> Result<SavedRecords, SyncError> {
+        let submitted = request.patch.len();
+        self.save(request, submitted).await
+    }
+
+    async fn save(
+        &self,
+        request: impl Serialize + Send + 'static,
+        submitted: usize,
+    ) -> Result<SavedRecords, SyncError> {
+        let saved: SavedRecords = self.call(request).await?;
         if saved.changed > submitted {
             return Err(SyncError::InvalidReply);
         }

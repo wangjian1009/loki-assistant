@@ -37,6 +37,28 @@ pub(super) struct MeasurementPatch {
     pub measurements: Vec<Measurement>,
 }
 
+#[derive(Serialize)]
+pub(super) struct SyncDay {
+    pub operation: &'static str,
+    pub date: String,
+    #[serde(flatten)]
+    pub patch: DayPatch,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DayPatch {
+    pub measurements: Vec<Measurement>,
+    pub workouts: Vec<Workout>,
+    pub medication_records: Vec<MedicationRecord>,
+}
+
+impl DayPatch {
+    pub fn len(&self) -> usize {
+        self.measurements.len() + self.workouts.len() + self.medication_records.len()
+    }
+}
+
 pub(super) fn valid_date(value: &str) -> bool {
     value.len() == 10
         && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
@@ -110,6 +132,7 @@ fn deserialize_base<'de, D: Deserializer<'de>>(
 pub(super) enum HealthQueryKind {
     Measurements,
     Workouts,
+    MedicationRecords,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -117,23 +140,35 @@ pub(super) struct FullHealthDay {
     pub date: String,
     pub measurements: Vec<Measurement>,
     pub workouts: Vec<Workout>,
+    #[serde(default)]
+    pub medication_records: Vec<MedicationRecord>,
 }
 
 impl FullHealthDay {
     pub fn matches_kind(&self, kind: Option<HealthQueryKind>) -> bool {
         match kind {
             None => true,
-            Some(HealthQueryKind::Measurements) => self.workouts.is_empty(),
-            Some(HealthQueryKind::Workouts) => self.measurements.is_empty(),
+            Some(HealthQueryKind::Measurements) => {
+                self.workouts.is_empty() && self.medication_records.is_empty()
+            }
+            Some(HealthQueryKind::Workouts) => {
+                self.measurements.is_empty() && self.medication_records.is_empty()
+            }
+            Some(HealthQueryKind::MedicationRecords) => {
+                self.measurements.is_empty() && self.workouts.is_empty()
+            }
         }
     }
 
-    pub fn valid_for(&self, date: &str) -> bool {
-        self.date == date && valid_read_measurements(&self.measurements)
+    pub fn valid(&self) -> bool {
+        valid_read_measurements(&self.measurements)
+            && self.medication_records.iter().all(MedicationRecord::valid)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.measurements.is_empty() && self.workouts.is_empty()
+        self.measurements.is_empty()
+            && self.workouts.is_empty()
+            && self.medication_records.is_empty()
     }
 }
 
@@ -170,6 +205,45 @@ pub(super) struct Workout {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MedicationRecord {
+    pub name: String,
+    pub time: String,
+    pub taken_time: String,
+    pub quantity: String,
+    pub unit: String,
+}
+
+impl MedicationRecord {
+    pub fn valid(&self) -> bool {
+        valid_time(&self.time, "%H:%M")
+            && valid_time(&self.taken_time, "%H:%M:%S")
+            && !self.name.trim().is_empty()
+            && !self.unit.trim().is_empty()
+            && !self.name.chars().any(char::is_control)
+            && !self.unit.chars().any(char::is_control)
+            && positive_decimal(&self.quantity)
+    }
+}
+
+fn valid_time(value: &str, format: &str) -> bool {
+    chrono::NaiveTime::parse_from_str(value, format)
+        .is_ok_and(|time| time.format(format).to_string() == value)
+}
+
+fn positive_decimal(value: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let valid = match value.split_once('.') {
+        Some((integer, fraction)) => digits(integer) && digits(fraction),
+        None => digits(value),
+    };
+    valid
+        && value
+            .parse::<f64>()
+            .is_ok_and(|amount| amount.is_finite() && amount > 0.0)
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Metric {
     BloodGlucose,
@@ -179,8 +253,8 @@ pub(super) enum Metric {
     ActiveEnergy,
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct SavedMeasurements {
+#[derive(Deserialize, Serialize, JsonSchema)]
+pub(super) struct SavedRecords {
     pub changed: usize,
 }
 

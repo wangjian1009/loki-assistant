@@ -3,7 +3,7 @@
  *
  * 同步主循环与 BLE 传输在页面级 DeviceRunner 中执行（首页设备区与本页共用，
  * 切页不中断同步），本组件只负责附近设备扫描、绑定列表加载与结果展示，
- * 通过 runner 的 onChange 回调把状态镜像到自身。协议帧格式、校验、时序与
+ * 通过 runner 的观察回调把状态镜像到自身。协议帧格式、校验、时序与
  * 解码全部由 Rust 的设备类型实现，界面不持有任何协议常量。新增设备类型
  * 无需改动本文件，图标与显示名在 DeviceAppearance.ets 按类型键登记。
  *
@@ -16,7 +16,8 @@ import {
   BleAdvertisement,
   DeviceRecord,
   DeviceScan,
-  DiscoveredDevice
+  DiscoveredDevice,
+  MedicationPlan
 } from 'liblokiworkspace.so'
 import {
   HEALTH_ACCENT,
@@ -27,25 +28,31 @@ import {
   HEALTH_TEXT
 } from '../../HealthTrend'
 import { DeviceRunner } from './DeviceRunner'
-import { deviceTypeIcon, deviceTypeName, deviceTypeNameText } from './DeviceAppearance'
-
-function syncLabel(lastSyncMs: number): string {
-  if (lastSyncMs === 0) { return '尚未同步' }
-  const date = new Date(lastSyncMs)
-  return '上次同步 ' + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日 ' +
-    date.getHours().toString().padStart(2, '0') + ':' + date.getMinutes().toString().padStart(2, '0')
-}
+import { DeviceSection } from '../../DeviceSection'
+import { HealthButton } from '../../HealthButton'
+import { HEALTH_SHADE } from '../../HealthTrend'
+import { deviceTypeIcon, deviceTypeName } from './DeviceAppearance'
 
 @Component
 export struct DeviceSync {
   /** 页面级同步控制器，由 HealthScreen 注入 */
   runner: DeviceRunner | null = null
+  @Prop bound: DeviceRecord[] = []
+  @Prop plans: MedicationPlan[] = []
+  @Prop today: string = ''
+  onSavePlan: (plan: MedicationPlan) => Promise<void> = async () => {}
+  onClearPlan: (device: string, compartment: number) => Promise<void> = async () => {}
+  onRegisterPillbox: (serial: string) => Promise<void> = async () => {}
+  @State private registrationOpen: boolean = false
+  @State private serial: string = ''
+  @State private registerBusy: boolean = false
+  @State private registrationError: string = ''
+  @State private registrationNotice: string = ''
 
   @State private bleEnabled: boolean = false
   @State private scanning: boolean = false
   @State private hasScanned: boolean = false
   @State private scanned: DiscoveredDevice[] = []
-  @State private bound: DeviceRecord[] = []
   @State private busy: boolean = false
   @State private status: string = ''
   @State private error: string = ''
@@ -63,19 +70,18 @@ export struct DeviceSync {
     if (runner !== null) {
       const listener = (): void => { this.mirror() }
       this.changeListener = listener
-      runner.onChange = listener
+      runner.observe(listener)
       this.mirror()
       runner.checkBluetooth()
     }
-    this.loadBound()
   }
 
   aboutToDisappear(): void {
     this.visible = false
     this.stopScan()
     const runner = this.runner
-    if (runner !== null && this.changeListener !== null && runner.onChange === this.changeListener) {
-      runner.onChange = null
+    if (runner !== null && this.changeListener !== null) {
+      runner.unobserve(this.changeListener)
     }
     this.changeListener = null
   }
@@ -85,23 +91,27 @@ export struct DeviceSync {
     const runner = this.runner
     if (runner === null) { return }
     this.busy = runner.busy
-    this.status = runner.status
-    this.error = runner.error
-    this.summary = runner.summary
+    this.status = runner.syncStableId === null ? runner.status : ''
+    this.error = runner.syncStableId === null ? runner.error : ''
+    this.summary = runner.syncStableId === null ? runner.summary : ''
     this.bleEnabled = runner.bleEnabled
     if (!runner.bleEnabled) { this.stopScan() }
   }
 
   // ── 设备档案 ──────────────────────────────────────────────
 
-  private async loadBound(): Promise<void> {
-    const runner = this.runner
-    if (runner === null) { return }
+  private async registerPillbox(): Promise<void> {
+    if (this.registerBusy) { return }
+    this.registerBusy = true
+    this.registrationError = ''
     try {
-      const health = await runner.host.openHealth()
-      this.bound = await health.devices()
+      await this.onRegisterPillbox(this.serial)
+      this.registrationOpen = false
+      this.registrationNotice = '果实智能药盒 PB1 已登记到本机'
     } catch (error) {
-      runner.reportError((error as Error).message || '无法读取已绑定设备')
+      this.registrationError = (error as Error).message || '无法登记药盒'
+    } finally {
+      this.registerBusy = false
     }
   }
 
@@ -183,7 +193,6 @@ export struct DeviceSync {
     if (runner === null || runner.busy) { return }
     this.stopScan()
     await runner.sync(deviceId, name, deviceType, stableId)
-    await this.loadBound()
   }
 
   // ── UI ───────────────────────────────────────────────────
@@ -233,14 +242,6 @@ export struct DeviceSync {
   }
 
   @Builder
-  private deviceLabel(name: ResourceStr, detail: string) {
-    Column({ space: 3 }) {
-      Text(name).fontSize(14).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
-      Text(detail).fontSize(12).fontColor(HEALTH_MUTED).width('100%')
-    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-  }
-
-  @Builder
   private deviceDivider() {
     // iOS 分组列表式分隔线：左端内缩到正文，右端到卡片边
     Divider().color(HEALTH_BORDER).margin({ left: 58 })
@@ -263,28 +264,24 @@ export struct DeviceSync {
   }
 
   @Builder
-  private boundDevices() {
-    Column({ space: 6 }) {
-      this.sectionLabel('已绑定设备')
-      Column() {
-        ForEach(this.bound, (device: DeviceRecord, index: number) => {
-          if (index > 0) { this.deviceDivider() }
-          Row({ space: 12 }) {
-            this.deviceIcon(device.deviceType)
-            this.deviceLabel(deviceTypeName(device.deviceType) ?? device.name,
-              device.name + ' · ' + syncLabel(device.lastSyncMs))
-            if (this.busy) {
-              LoadingProgress().width(16).height(16).color(HEALTH_ACCENT).accessibilityLevel('no')
-            }
-          }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
-            .accessibilityText((deviceTypeNameText(this.getUIContext().getHostContext(),
-              device.deviceType) ?? device.name) + '，点按同步')
-            .onClick(() => {
-              this.syncDevice(device.deviceId, device.name, device.deviceType, device.stableId)
-            })
-        }, (device: DeviceRecord) => device.stableId)
-      }.width('100%').borderRadius(10).backgroundColor(Color.White)
-    }.width('100%')
+  private registrationEditor() {
+    Column({ space: 12 }) {
+      Text('登记果实智能药盒 PB1').fontSize(21).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT).width('100%')
+      TextInput({ text: this.serial, placeholder: '盒底 SN' }).type(InputType.Number).maxLength(32)
+        .fontSize(15).height(44).borderRadius(9).backgroundColor(HEALTH_SHADE)
+        .accessibilityText('药盒底部的 SN').enabled(!this.registerBusy)
+        .onChange((value: string) => { this.serial = value })
+      if (this.registrationError.length > 0) {
+        Text(this.registrationError).fontSize(13).fontColor(HEALTH_DANGER).width('100%')
+      }
+      Row() {
+        HealthButton({ label: '取消', text: true, disabled: this.registerBusy,
+          action: () => { this.registrationOpen = false } })
+        Blank()
+        HealthButton({ label: '登记', primary: true, disabled: this.registerBusy || this.serial.length === 0,
+          action: () => { this.registerPillbox() } })
+      }.width('100%')
+    }.width('100%').padding(20)
   }
 
   private unboundScanned(): DiscoveredDevice[] {
@@ -352,8 +349,25 @@ export struct DeviceSync {
         }.width('100%')
       }
       if (this.summary.length > 0) { this.syncSummary() }
-      if (this.bound.length > 0) { this.boundDevices() }
+      if (this.bound.length > 0) {
+        this.sectionLabel('已登记设备')
+        DeviceSection({ devices: this.bound, plans: this.plans, today: this.today, showAdd: false,
+          runner: this.runner, onBeforeSync: () => { this.stopScan() },
+          onSavePlan: this.onSavePlan, onClearPlan: this.onClearPlan })
+      }
+      if (this.registrationNotice.length > 0) {
+        Text(this.registrationNotice).fontSize(13).fontColor(HEALTH_ACCENT).width('100%')
+      }
       this.nearbyDevices()
+      this.action('登记果实智能药盒 PB1', false, !this.registerBusy, () => {
+        this.serial = ''
+        this.registrationError = ''
+        this.registrationOpen = true
+      })
     }.width('100%').alignItems(HorizontalAlign.Start)
+      .bindSheet($$this.registrationOpen, this.registrationEditor(), {
+        height: SheetSize.MEDIUM, backgroundColor: Color.White, showClose: false,
+        onDisappear: (): void => { this.registrationOpen = false }
+      })
   }
 }

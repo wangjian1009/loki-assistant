@@ -13,7 +13,13 @@ use tokio::{
     task::spawn_blocking,
 };
 
-use super::{Health, HealthResult, Metric, STORAGE_ERROR, workout::store_workout};
+use super::{
+    Health, HealthResult, Metric, STORAGE_ERROR, WorkoutRecord,
+    medication::{
+        DiaryMedication, confirm_diary_medication, diary_medications, store_diary_medication,
+    },
+    workout::{read_workouts, store_workout},
+};
 use crate::{
     network::{
         BindingState, Network, QueryParameter, ResponsError, ServiceRequest, ServiceState,
@@ -59,9 +65,19 @@ pub struct DiarySyncSummary {
     pub requests: u32,
 }
 
-#[derive(Serialize)]
-struct Batch<'a> {
-    measurements: &'a [Measurement],
+#[derive(Default, Serialize)]
+struct Batch {
+    #[serde(skip)]
+    pending: bool,
+    measurements: Vec<Measurement>,
+    workouts: Vec<WorkoutRecord>,
+    medication_records: Vec<DiaryMedication>,
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.measurements.len() + self.workouts.len() + self.medication_records.len()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,15 +102,17 @@ fn fingerprint(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(value.as_bytes()))
 }
 
-fn measurement_day_path(date: &str) -> String {
-    format!("{HEALTH_DAYS}/{date}/measurements")
+fn diary_day_path(date: &str) -> String {
+    format!("{HEALTH_DAYS}/{date}")
 }
 
 #[derive(Deserialize)]
 struct Day {
     date: String,
     measurements: Vec<Measurement>,
-    workouts: Vec<super::WorkoutRecord>,
+    workouts: Vec<WorkoutRecord>,
+    #[serde(default)]
+    medication_records: Vec<DiaryMedication>,
 }
 
 #[derive(Deserialize)]
@@ -186,12 +204,16 @@ fn report_download(progress: &ProgressObserver, day: &Day, count: usize) {
         &day.date,
         &day.measurements,
     );
-    update.records += day.workouts.len() as u32;
+    update.records += (day.workouts.len() + day.medication_records.len()) as u32;
     if day.measurements.is_empty()
         && let Some(workout) = day.workouts.first()
     {
         update.time = Some(workout.start_time.clone());
         update.workout = Some(workout.activity.clone());
+    } else if day.measurements.is_empty()
+        && let Some(record) = day.medication_records.first()
+    {
+        update.time = Some(record.taken_time.clone());
     }
     progress(update);
 }
@@ -281,24 +303,17 @@ impl Health {
         }
         let store = self.clone();
         let endpoint = target.endpoint_id.clone();
-        let initialized = spawn_blocking(move || store.has_synced_diary(&endpoint))
+        let range = spawn_blocking(move || store.diary_range(&endpoint, full))
             .await
             .map_err(|_| STORAGE_ERROR)??;
-        let range = if full || !initialized {
-            None
-        } else {
-            let today = Local::now().date_naive();
-            Some((
-                (today - chrono::Days::new(6)).to_string(),
-                today.to_string(),
-            ))
-        };
         let mut summary = DiarySyncSummary::default();
+        let schedule_result = self.sync_medication_schedule(&target, proxy).await;
         for _ in 0..2 {
             let retry = self
-                .sync_round(&target, proxy, &range, progress, &mut summary)
+                .sync_round(&target, proxy, &range, full, progress, &mut summary)
                 .await?;
             if !retry {
+                summary.requests += schedule_result?;
                 return Ok(summary);
             }
         }
@@ -310,6 +325,7 @@ impl Health {
         target: &ServiceState,
         proxy: &ServiceProxy,
         range: &Option<(String, String)>,
+        full: bool,
         progress: &ProgressObserver,
         summary: &mut DiarySyncSummary,
     ) -> HealthResult<bool> {
@@ -329,31 +345,31 @@ impl Health {
         let store = self.clone();
         let snapshot_endpoint = endpoint.clone();
         let scope = range.clone();
-        let (batches, added) =
-            spawn_blocking(move || store.merge_diary(&snapshot_endpoint, days, scope.as_ref()))
-                .await
-                .map_err(|_| STORAGE_ERROR)??;
+        let (batches, added) = spawn_blocking(move || {
+            store.merge_diary(&snapshot_endpoint, days, scope.as_ref(), full)
+        })
+        .await
+        .map_err(|_| STORAGE_ERROR)??;
         summary.added += added;
         let upload_total = batches.len();
-        for (index, (date, measurements)) in batches.into_iter().enumerate() {
-            progress(DiarySyncProgress::batch(
+        for (index, (date, batch)) in batches.into_iter().enumerate() {
+            let mut update = DiarySyncProgress::batch(
                 DiarySyncPhase::Uploading,
                 index,
                 upload_total,
                 &date,
-                &measurements,
-            ));
-            let body = serde_json::to_value(Batch {
-                measurements: &measurements,
-            })
-            .map_err(|_| "无法编码健康测量")?;
+                &batch.measurements,
+            );
+            update.records = batch.len() as u32;
+            progress(update);
+            let body = serde_json::to_value(&batch).map_err(|_| "无法编码健康记录")?;
             summary.requests += 1;
             let response = proxy
                 .request::<Receipt>(
                     target.generation,
                     ServiceRequest {
                         method: Method::PATCH,
-                        path: measurement_day_path(&date),
+                        path: diary_day_path(&date),
                         query: vec![],
                         headers: vec![],
                         body: Some(body),
@@ -367,13 +383,13 @@ impl Health {
                 }
                 Err(error) => return Err(error.to_string()),
             };
-            if response.data.changed > measurements.len() {
+            if response.data.changed > batch.len() {
                 return Err("电脑返回了无效的健康同步回执".into());
             }
-            let count = measurements.len() as u32;
+            let count = batch.len() as u32;
             let store = self.clone();
             let endpoint = endpoint.clone();
-            spawn_blocking(move || store.confirm_diary(&endpoint, &date, &measurements))
+            spawn_blocking(move || store.confirm_diary(&endpoint, &date, &batch))
                 .await
                 .map_err(|_| STORAGE_ERROR)??;
             summary.uploaded += count;
@@ -381,11 +397,36 @@ impl Health {
         Ok(false)
     }
 
+    fn diary_range(&self, endpoint: &str, full: bool) -> HealthResult<Option<(String, String)>> {
+        if full || !self.has_synced_diary(endpoint)? {
+            return Ok(None);
+        }
+        let today = Local::now().date_naive();
+        let start = (today - chrono::Days::new(6)).to_string();
+        let oldest: Option<String> = self.open()?.query_row(
+            "SELECT min(date) FROM (
+                SELECT date FROM health_measurement
+                 WHERE metric <> 'sleep_duration' AND (sync_pending = 1 OR synced_endpoint IS NOT ?1)
+                UNION ALL SELECT date FROM health_workout WHERE synced_endpoint <> ?1
+                UNION ALL SELECT m.date FROM health_medication m WHERE NOT EXISTS (
+                    SELECT 1 FROM sync_state.medication_receipt r WHERE r.endpoint = ?1
+                      AND r.date = m.date AND r.time = m.time AND r.name = m.name)
+             )",
+            [endpoint],
+            |row| row.get(0),
+        ).map_err(|_| STORAGE_ERROR)?;
+        Ok(Some((
+            oldest.map_or(start.clone(), |date| date.min(start)),
+            today.to_string(),
+        )))
+    }
+
     fn has_synced_diary(&self, endpoint: &str) -> HealthResult<bool> {
         self.open()?
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM health_measurement WHERE synced_endpoint = ?1
-                                UNION ALL SELECT 1 FROM health_workout WHERE synced_endpoint = ?1)",
+                                UNION ALL SELECT 1 FROM health_workout WHERE synced_endpoint = ?1
+                                UNION ALL SELECT 1 FROM sync_state.medication_receipt WHERE endpoint = ?1)",
                 [endpoint],
                 |row| row.get(0),
             )
@@ -397,7 +438,8 @@ impl Health {
         endpoint: &str,
         days: Vec<Day>,
         range: Option<&(String, String)>,
-    ) -> HealthResult<(BTreeMap<String, Vec<Measurement>>, u32)> {
+        full: bool,
+    ) -> HealthResult<(BTreeMap<String, Batch>, u32)> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -415,6 +457,9 @@ impl Health {
             }
             for row in day.workouts {
                 added += store_workout(&transaction, endpoint, &day.date, row)?;
+            }
+            for row in day.medication_records {
+                added += store_diary_medication(&transaction, endpoint, &day.date, &row)?;
             }
         }
 
@@ -450,17 +495,24 @@ impl Health {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|_| STORAGE_ERROR)?
         };
-        let mut batches = BTreeMap::<String, Vec<Measurement>>::new();
+        let mut batches = BTreeMap::<String, Batch>::new();
         for (date, mut row, pending, synced_endpoint) in locals {
             let known = synced_endpoint.as_deref() == Some(endpoint);
             let remote = remote_rows.remove(&measurement_key(&date, &row));
             match remote {
                 Some(remote) if remote.value == row.value => {
                     mark_synced(&transaction, endpoint, &date, &row)?;
+                    row.base = Some(Base {
+                        value: Some(remote.value),
+                    });
                 }
                 Some(remote) if !pending => {
                     store_measurement(&transaction, &date, &remote)?;
                     mark_synced(&transaction, endpoint, &date, &remote)?;
+                    row = remote;
+                    row.base = Some(Base {
+                        value: Some(row.value.clone()),
+                    });
                 }
                 None if known && !pending => {
                     transaction
@@ -470,33 +522,57 @@ impl Health {
                             params![date, row.metric, row.time, row.device_type, row.device_id],
                         )
                         .map_err(|_| STORAGE_ERROR)?;
+                    continue;
                 }
                 remote => {
                     row.base = Some(Base {
                         value: remote.map(|row| row.value),
                     });
-                    batches.entry(date).or_default().push(row);
+                    batches.entry(date.clone()).or_default().pending = true;
                 }
             }
+            batches.entry(date).or_default().measurements.push(row);
         }
-        for ((date, ..), row) in remote_rows {
+        for ((date, ..), mut row) in remote_rows {
             added += store_measurement(&transaction, &date, &row)?;
             mark_synced(&transaction, endpoint, &date, &row)?;
+            row.base = Some(Base {
+                value: Some(row.value.clone()),
+            });
+            batches.entry(date).or_default().measurements.push(row);
         }
+        for (row, synced_endpoint) in read_workouts(&transaction, range)? {
+            let batch = batches.entry(row.date.clone()).or_default();
+            batch.pending |= synced_endpoint != endpoint;
+            batch.workouts.push(row);
+        }
+        for (date, row, synced) in diary_medications(&transaction, endpoint, range)? {
+            let batch = batches.entry(date).or_default();
+            batch.pending |= !synced;
+            batch.medication_records.push(row);
+        }
+        batches.retain(|_, batch| full || batch.pending);
         transaction.commit().map_err(|_| STORAGE_ERROR)?;
         Ok((batches, added))
     }
 
-    fn confirm_diary(
-        &self,
-        endpoint: &str,
-        date: &str,
-        measurements: &[Measurement],
-    ) -> HealthResult<()> {
+    fn confirm_diary(&self, endpoint: &str, date: &str, batch: &Batch) -> HealthResult<()> {
         let mut connection = self.open()?;
         let transaction = connection.transaction().map_err(|_| STORAGE_ERROR)?;
-        for measurement in measurements {
+        for measurement in &batch.measurements {
             mark_synced(&transaction, endpoint, date, measurement)?;
+        }
+        for workout in &batch.workouts {
+            transaction
+                .execute(
+                    "UPDATE health_workout SET synced_endpoint = ?4
+                  WHERE date = ?1 AND start_time = ?2 AND source = ?3",
+                    params![date, workout.start_time, workout.source, endpoint],
+                )
+                .map_err(|_| STORAGE_ERROR)?;
+        }
+        for medication in &batch.medication_records {
+            confirm_diary_medication(&transaction, endpoint, date, medication)?;
         }
         transaction.commit().map_err(|_| STORAGE_ERROR.to_owned())
     }
@@ -600,6 +676,10 @@ impl Health {
                  device_type TEXT NOT NULL, device_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
                  PRIMARY KEY (date, metric, time, device_type, device_id)
              );
+             CREATE TABLE IF NOT EXISTS sync_state.medication_receipt (
+                 endpoint TEXT NOT NULL, date TEXT NOT NULL, time TEXT NOT NULL, name TEXT NOT NULL,
+                 PRIMARY KEY (endpoint, date, time, name)
+             );
              CREATE TEMP VIEW health_readings AS
              SELECT CASE WHEN device_id = '' THEN device_type ELSE device_id END AS source_id,
                     CASE device_type WHEN 'huawei_health' THEN 'huawei_health'
@@ -688,6 +768,7 @@ mod tests {
             date: date.into(),
             measurements: vec![],
             workouts: vec![],
+            medication_records: vec![],
         };
         let range = ("2024-12-28".into(), "2025-01-03".into());
         let first = day("2024-12-28");
@@ -729,6 +810,7 @@ mod tests {
                     workout_day(date, "00:10:00"),
                 ],
                 Some(&range),
+                false,
             )
             .unwrap();
         assert!(uploads.is_empty());
@@ -737,7 +819,7 @@ mod tests {
         assert!(!health.has_synced_diary("other-pc").unwrap());
         for duration in ["00:11:00", "00:11:00"] {
             let (_, added) = health
-                .merge_diary("pc", vec![workout_day(date, duration)], Some(&range))
+                .merge_diary("pc", vec![workout_day(date, duration)], Some(&range), false)
                 .unwrap();
             assert_eq!(added, 0);
         }
@@ -768,7 +850,9 @@ mod tests {
         };
         health.write("account", days()).unwrap();
         let range = ("2026-12-01".to_owned(), "2026-12-07".to_owned());
-        let (recent, _) = health.merge_diary("pc", vec![], Some(&range)).unwrap();
+        let (recent, _) = health
+            .merge_diary("pc", vec![], Some(&range), false)
+            .unwrap();
         assert_eq!(
             recent.keys().map(String::as_str).collect::<Vec<_>>(),
             ["2026-12-01", "2026-12-07"]
@@ -783,6 +867,7 @@ mod tests {
             .map(|day| Day {
                 date: day.date,
                 workouts: vec![],
+                medication_records: vec![],
                 measurements: vec![Measurement {
                     metric: "steps".into(),
                     time: String::new(),
@@ -794,11 +879,57 @@ mod tests {
                 }],
             })
             .collect();
-        let (full, _) = health.merge_diary("pc", remote, None).unwrap();
+        let (full, _) = health.merge_diary("pc", remote, None, false).unwrap();
         assert_eq!(
             full.keys().map(String::as_str).collect::<Vec<_>>(),
             ["2026-11-30", "2026-12-08"]
         );
+    }
+
+    #[test]
+    fn medication_change_uploads_all_three_categories_for_the_day() {
+        let (health, _cleanup) = test_health();
+        let date = "2026-11-24";
+        let remote = || {
+            serde_json::from_value::<Day>(serde_json::json!({
+                "date": date,
+                "measurements": [{
+                    "metric": "steps", "time": "", "value": "300", "device_type": "huawei_health",
+                    "device_id": ""
+                }],
+                "workouts": [{
+                    "activity": "自由训练", "start_time": "07:00:00", "end_time": "08:00:00",
+                    "duration": "01:00:00", "source": "huawei_health", "source_name": "运动健康"
+                }]
+            }))
+            .unwrap()
+        };
+        health.open().unwrap().execute(
+            "INSERT INTO health_medication (device, compartment, date, time, name, quantity, unit, taken_time)
+             VALUES ('', 0, ?1, '08:30', '维生素', 1.5, '片', '08:35:00')",
+            [date],
+        ).unwrap();
+        let (batches, added) = health
+            .merge_diary("pc", vec![remote()], None, false)
+            .unwrap();
+        let batch = &batches[date];
+        assert_eq!(added, 2);
+        assert_eq!(batch.len(), 3);
+        let body = serde_json::to_value(batch).unwrap();
+        assert_eq!(body["measurements"][0]["base"]["value"], "300");
+        assert_eq!(body["workouts"][0]["activity"], "自由训练");
+        assert!(body["workouts"][0].get("date").is_none());
+        assert_eq!(body["medication_records"][0]["quantity"], "1.5");
+        assert!(health.diary_range("pc", false).unwrap().unwrap().0 <= date.to_owned());
+        health.confirm_diary("pc", date, batch).unwrap();
+        let (incremental, _) = health
+            .merge_diary("pc", vec![remote()], None, false)
+            .unwrap();
+        assert!(incremental.is_empty());
+        let (full, _) = health
+            .merge_diary("pc", vec![remote()], None, true)
+            .unwrap();
+        assert_eq!(full[date].len(), 3);
     }
 
     #[test]
@@ -814,6 +945,7 @@ mod tests {
                 Day {
                     date: format!("2026-12-{day:02}"),
                     workouts: vec![],
+                    medication_records: vec![],
                     measurements: [("steps", steps), ("active_energy", energy)]
                         .into_iter()
                         .map(|(metric, value)| Measurement {
@@ -829,7 +961,7 @@ mod tests {
                 }
             })
             .collect();
-        health.merge_diary("pc", days, None).unwrap();
+        health.merge_diary("pc", days, None, false).unwrap();
 
         let trends = health.trends().unwrap();
         for metric in [Metric::Steps, Metric::ActiveEnergy] {
@@ -855,6 +987,7 @@ mod tests {
             date: date.into(),
             measurements,
             workouts: vec![],
+            medication_records: vec![],
         };
         let record = row("09:10:00", "7.0");
         health
@@ -872,12 +1005,17 @@ mod tests {
             base: None,
         };
         let (push, imported) = health
-            .merge_diary("pc", vec![day(vec![remote.clone(), weight.clone()])], None)
+            .merge_diary(
+                "pc",
+                vec![day(vec![remote.clone(), weight.clone()])],
+                None,
+                false,
+            )
             .unwrap();
         assert_eq!(imported, 2);
-        assert_eq!(push[date].len(), 1);
-        assert_eq!(push[date][0].base, Some(Base { value: None }));
-        assert_eq!(push[date][0].value, "7.0");
+        assert_eq!(push[date].len(), 3);
+        assert_eq!(push[date].measurements[0].base, Some(Base { value: None }));
+        assert_eq!(push[date].measurements[0].value, "7.0");
         health.confirm_diary("pc", date, &push[date]).unwrap();
         let weights = health
             .query(RecordQuery {
@@ -902,10 +1040,16 @@ mod tests {
                 "pc",
                 vec![day(vec![record, remote.clone(), weight.clone()])],
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(
-            delta[date][0].base,
+            delta[date]
+                .measurements
+                .iter()
+                .find(|row| row.time == "09:10:00")
+                .unwrap()
+                .base,
             Some(Base {
                 value: Some("7.0".into())
             })
@@ -917,6 +1061,7 @@ mod tests {
                 "pc",
                 vec![day(vec![remote, remote_edit.clone(), weight])],
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(imported, 0);

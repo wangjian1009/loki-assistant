@@ -18,18 +18,21 @@ use super::{Health, HealthResult, STORAGE_ERROR};
 pub enum DeviceType {
     /// 三诺 SN 协议（帧头 `53 4E`），EA-19 血糖尿酸仪等型号共用。
     SinocareSn,
+    HipeePb1,
 }
 
 impl DeviceType {
     pub fn as_str(&self) -> &'static str {
         match self {
             DeviceType::SinocareSn => "sinocare_sn",
+            DeviceType::HipeePb1 => "hipee_pb1",
         }
     }
 
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "sinocare_sn" => Some(DeviceType::SinocareSn),
+            "hipee_pb1" => Some(DeviceType::HipeePb1),
             _ => None,
         }
     }
@@ -223,6 +226,26 @@ impl DeviceSessionHandle {
 }
 
 impl Health {
+    /// 按盒底序列号建立本机药盒档案。
+    pub fn register_pillbox(&self, serial: &str) -> HealthResult<()> {
+        let serial = serial.trim();
+        if !(8..=32).contains(&serial.len()) || !serial.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("请输入盒底 SN 的数字".into());
+        }
+        let device_type = DeviceType::HipeePb1.as_str();
+        let stable_id = format!("{device_type}:{serial}");
+        let connection = self.open()?;
+        connection
+            .execute(
+                "INSERT INTO health_device (stable_id, device_id, device_type, name, bound_at_ms)
+                 VALUES (?1, ?2, ?3, '果实智能药盒 PB1', ?4)
+                 ON CONFLICT (stable_id) DO NOTHING",
+                params![stable_id, serial, device_type, now_ms()],
+            )
+            .map_err(|_| STORAGE_ERROR)?;
+        Ok(())
+    }
+
     /// 为已登记设备建立一次同步会话。设备未登记或类型无对应协议时报错。
     ///
     /// 调用前须先登记（`bind_device`）当次连接使用的蓝牙地址。

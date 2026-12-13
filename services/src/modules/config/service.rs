@@ -528,6 +528,76 @@ impl ConfigService {
             .await
     }
 
+    /// 在提交队列内读取生效值，满足调用方的条件时返回替换结果。
+    pub(crate) async fn reconcile_value(
+        &self,
+        module_id: &str,
+        key: &str,
+        decide: impl FnOnce(&Value) -> Result<Option<Value>, ConfigServiceError> + Send + 'static,
+    ) -> Result<Option<Value>, ConfigServiceError> {
+        let metadata = self.module_metadata(module_id).await?;
+        let module_id = module_id.to_owned();
+        let key = key.to_owned();
+        let service = self.clone();
+        self.commits
+            .run(async move {
+                let item = metadata
+                    .item(&key)
+                    .ok_or_else(|| ConfigServiceError::ItemNotFound {
+                        module_id: module_id.clone(),
+                        key: key.clone(),
+                    })?;
+                let options = item_options(&module_id, &key);
+                if options.read_only
+                    || options.requires_local_auth
+                    || options.monitor.is_some()
+                    || item.data_type.is_password()
+                    || options.structure.as_ref().is_some_and(|structure| {
+                        structure.fields.iter().any(|field| {
+                            field.data_type.is_password()
+                                || field.read_only
+                                || field.monitor.is_some()
+                        })
+                    })
+                {
+                    return Err(ConfigServiceError::InvalidValue(
+                        "配置项需要专用写入流程。".into(),
+                    ));
+                }
+                let values = service.stored_values().await;
+                let current = service
+                    .resolve_value(
+                        item,
+                        values.get(&module_id).and_then(|entries| entries.get(&key)),
+                    )
+                    .await?
+                    .ok_or_else(|| ConfigServiceError::ValueNotSet {
+                        module_id: module_id.clone(),
+                        key: key.clone(),
+                    })?
+                    .value;
+                let Some(value) = decide(&current)? else {
+                    return Ok(None);
+                };
+                let value = service.normalize_value(&module_id, item, &value).await?;
+                if current == value {
+                    return Ok(Some(current));
+                }
+                service
+                    .commit(
+                        values,
+                        item,
+                        &module_id,
+                        &key,
+                        value,
+                        ConfigChangeOperation::Replace,
+                    )
+                    .await
+                    .map(Some)
+            })
+            .await
+    }
+
     pub(super) async fn module_values_for(
         &self,
         module_id: &str,

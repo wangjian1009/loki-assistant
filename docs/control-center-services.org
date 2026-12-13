@@ -89,8 +89,11 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | 方法 | 路径 | 返回内容 |
 |------+------|----------|
 | GET | ~/healthz~ | services 健康状态 |
-| GET | ~/health/days~ | 通过 SSE 按日期和类型读取测量与锻炼 |
+| GET | ~/health/days~ | 通过 SSE 按日期和类型读取测量、锻炼和服药记录 |
+| PATCH | ~/health/days/{date}~ | 合并当日测量、锻炼和服药记录并返回写入条数 |
 | PATCH | ~/health/days/{date}/measurements~ | 更新单日测量并返回写入条数 |
+| GET | ~/health/medication-plans~ | 读取完整的服药计划及其 ETag |
+| PUT | ~/health/medication-plans~ | 按 If-Match 条件替换完整的服药计划 |
 | POST | ~/network/pairings~ | 创建绑定邀请并返回二维码 PNG 的 Base64 与数据 |
 | GET | ~/network/pairings/{id}~ | 查询绑定进度，不返回令牌 |
 | DELETE | ~/network/pairings/{id}~ | 取消尚未完成的绑定邀请 |
@@ -613,19 +616,25 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 |----------+------|
 | ~from~ | 可选起始日期，含当天，格式为 ~YYYY-MM-DD~ |
 | ~through~ | 可选结束日期，含当天，格式为 ~YYYY-MM-DD~ |
-| ~kind~ | 可选记录类型。~measurements~ 为健康测量，~workouts~ 为锻炼。省略时查询两类 |
+| ~kind~ | 可选记录类型。~measurements~ 为健康测量，~workouts~ 为锻炼，~medication_records~ 为服药记录。省略时查询三类 |
 
 省略日期边界时对应方向不限。查询单日时把 ~from~ 和 ~through~ 设为同一个日期。
 
-Services 通过同一个 Emacs Health ~stream_days~ 请求传入筛选条件。Daily 调用 ~org-daily~ 按日期升序读取直属标签为 ~health~ 的「健康测量」和「锻炼」块，Health 解析符合条件的记录。事件名为 ~health-days~ ，每个事件的 ~data~ 为一个 JSON 对象。
+Services 通过同一个 Emacs Health ~stream_days~ 请求传入筛选条件。Daily 调用 ~org-daily~ 按日期升序读取直属标签为 ~health~ 的「健康测量」「锻炼」和「服药记录」块，Health 解析符合条件的记录。事件名为 ~health-days~ ，每个事件的 ~data~ 为一个 JSON 对象。
 
 | ~type~ | 字段 | 含义 |
 |--------+------+------|
-| ~day~ | ~day~ | 包含 ~date~ 、 ~measurements~ 和 ~workouts~ 的单日对象。未请求的类型返回空数组 |
+| ~day~ | ~day~ | 包含 ~date~ 、 ~measurements~ 、 ~workouts~ 和 ~medication_records~ 的单日对象。未请求的类型返回空数组 |
 | ~complete~ | 无 | 指定日期范围已查询完毕，空范围也发送该事件 |
 | ~error~ | ~code~ 、 ~message~ | 查询失败并结束流 |
 
 流只发送含匹配记录的日期。客户端接收 ~complete~ 后可确认查询完整。提前断开连接时将结果视为未完成。流空闲时服务每 15 秒发送 SSE 注释心跳。单个 SSE 事件（包括帧头）最大 1 MiB，超限时发送 ~error~ ，错误码为 ~health-range-too-large~ 。
+
+** 单日记录写入
+
+本机和已绑定设备通过 ~PATCH /health/days/{date}~ 提交同一天的健康记录。请求体须包含 ~measurements~ 、 ~workouts~ 和 ~medication_records~ 三个数组，至少一个数组有记录。数组元素使用下文各记录类型的字段。只有测量元素可附带 ~base~ 写入前提。
+
+Services 以同一次 Emacs Health ~sync_day~ 请求转交日期和三个数组，由 Health 交给 Daily 保存当天日记。成功返回 HTTP 200 和 ~{"changed": N}~ ，其中 ~changed~ 是三类记录实际新增或更新的总行数。相同记录重试可以得到 ~0~ 。
 
 ** 健康测量
 
@@ -658,13 +667,25 @@ Services 通过同一个 Emacs Health ~stream_days~ 请求传入筛选条件。D
 | ~average_heart_rate~ 、 ~max_heart_rate~ | 平均和最高心率的带单位文本，缺失为 ~null~ |
 | ~source~ 、 ~source_name~ | 来源链接目标中的标识和链接文字 |
 
+** 服药记录
+
+服药记录从「服药记录」块的 ~health_medications~ 表读取。记录按当天的计划时间和药品名称识别。
+
+| 字段 | 格式 |
+|------+------|
+| ~name~ | 药品名称 |
+| ~time~ | 计划服药时刻，格式为 ~HH:mm~ |
+| ~taken_time~ | 实际服药时刻，格式为 ~HH:mm:ss~ |
+| ~quantity~ | 大于零的十进制字符串，例如 ~0.5~ |
+| ~unit~ | 数量单位，例如片 |
+
 ** 错误响应
 
 流建立前按下表返回 HTTP 错误。流建立后通过 ~error~ 事件报告读取失败。
 
 | HTTP 状态 | 错误码 | 原因 |
 |-----------+--------+------|
-| 400 | ~invalid-request~ | 日期、日期范围、查询类型或测量请求无效 |
+| 400 | ~invalid-request~ | 日期、日期范围、查询类型或写入请求无效 |
 | 406 | ~health-sse-required~ | 查询请求未接受 ~text/event-stream~ |
 | 409 | ~health-daily-conflict~ | 日记存在未保存的修改、并发修改或记录冲突 |
 | 502 | ~health-save-failed~ | Emacs 无法读写健康日记 |
@@ -672,6 +693,16 @@ Services 通过同一个 Emacs Health ~stream_days~ 请求传入筛选条件。D
 | 504 | ~emacs-timeout~ | Emacs 未在时限内完成操作 |
 
 [[file:health.org::*本机保存与日记同步][健康日记同步]]
+
+* 服药计划同步
+
+~health/medication_plans~ 由配置中心保存。Emacs 从 ~GET /meta/health~ 获取表单元数据。计划为结构数组，~name~ 同时是主键和显示名称。每条包含 ~name~ 、 ~time~ （24 小时制 ~HH:mm~ ）、可选 ~weekdays~ （~周一~ 至 ~周日~ ，省略或空数组表示每天）、大于零的 ~quantity~ 和 ~unit~ 。
+
+本机和已绑定设备通过 ~GET /health/medication-plans~ 读取生效计划，成功返回 HTTP 200、 ~{"plans": [...]}~ 和带双引号的强 ~ETag~ 。响应中的计划按药品名称排序，服药日按星期排序。~ETag~ 根据该 JSON 表示计算。响应头包含 ~Cache-Control: no-store~ 。
+
+~PUT /health/medication-plans~ 接受 ~{"plans": [...]}~ 以替换全部计划，空数组表示清空。请求须在 ~If-Match~ 头提供一个读取所得的强标签。检查版本和保存计划在同一配置事务内完成，成功返回 HTTP 200 和规范化后的计划。后续写入所需的 ~ETag~ 通过 ~GET~ 获取。未提供条件头返回 HTTP 428 ~medication-plans-precondition-required~ 。条件头、请求或计划无效返回 HTTP 400 ~invalid-medication-plans~ 。条件与当前版本不符时返回 HTTP 412 ~medication-plans-conflict~ ，客户端可重新读取计划。
+
+本机可通过通用配置接口维护计划。手机保存修改后更新本地提醒，手动全量或增量健康同步时读取服务计划。有本地修改且服务计划仍与上次同步时一致的情况下，手机提交本地计划。首次同步在服务计划为空时可提交本地计划。
 
 * xBloom 模块
 

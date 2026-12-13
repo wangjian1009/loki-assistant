@@ -4,6 +4,8 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 pub mod device;
 mod diary;
+mod medication;
+mod medication_schedule;
 pub mod protocol;
 pub mod scan;
 mod workout;
@@ -12,6 +14,10 @@ pub use device::{
     DeviceRecord, DeviceRegistration, DeviceSession, detect_device_type, device_transport,
 };
 pub use diary::{DiarySyncProgress, DiarySyncSummary};
+pub use medication::{
+    MedicationDay, MedicationGroup, MedicationItem, MedicationPlan, MedicationRecord,
+};
+pub use medication_schedule::{ConfigField, MedicationConfigRecord, ScheduledMedication};
 pub use protocol::{DeviceTransport, Reading, SessionAction};
 pub use scan::{BleAdvertisement, DeviceScan, DiscoveredDevice};
 pub use workout::WorkoutRecord;
@@ -268,7 +274,9 @@ impl Health {
             .busy_timeout(Duration::from_secs(5))
             .map_err(|_| STORAGE_ERROR)?;
         device::ensure_table(&connection)?;
+        medication::ensure_tables(&connection)?;
         self.open_diary_tables(&connection)?;
+        medication_schedule::ensure_tables(&connection)?;
         Ok(connection)
     }
 
