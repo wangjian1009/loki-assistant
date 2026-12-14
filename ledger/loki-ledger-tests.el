@@ -198,13 +198,14 @@
                              (apply process args))))
                   (org-table-recalculate)
                   (should (= calls 7))
-                  (should (equal (org-table-get 2 3) "-150.00 ¥"))
+                  (should (equal (org-table-get 2 3) "-150.00"))
                   (should (equal (org-table-get 3 2) ""))
                   (org-table-recalculate t)
                   (should (= calls 28))))
-              (should (equal (org-table-get 3 3) "100.00 ¥"))
-              (should (equal (org-table-get 4 3) "-50.00 ¥"))
-              (should (equal (org-table-get 4 5) "140.00 ¥"))))
+              (should (equal (org-table-get 3 3) "100.00"))
+              (should (equal (org-table-get 4 3) "-50.00"))
+              (should (equal (org-table-get 4 5) "140.00"))
+              (should (string-suffix-p "%" (org-table-get 4 7)))))
         (delete-directory loki-ledger-journal-directory t)))))
 
 (ert-deftest loki-ledger-test-pricedb-incremental ()
@@ -473,32 +474,25 @@
           (should (equal (loki-ledger-calc "资产:投资:./cost" 2026 nil :journal-dir dir) "22.00")))
       (delete-directory dir t))))
 
-(ert-deftest loki-ledger-test-investment-cash-flow ()
-  "逐笔处理购置款、退款和净赎回，并跳过现金划转及内部调仓。"
+(ert-deftest loki-ledger-test-calc-tag-cost ()
+  "按标签汇总当年组外投入，组内划转和同名标签不计入。"
   (skip-unless (executable-find "hledger"))
-  (let ((dir (make-temp-file "loki-ledger-cash-flow-test-" t)))
+  (let ((dir (make-temp-file "loki-ledger-tag-cost-" t)))
     (unwind-protect
         (progn
-          (write-region
-           (concat "account 收入:被动:资本利得  ; type: G\ncommodity FUND  ; lots:\n"
-                   "\n2026-01-01 开户\n    资产:现金:银行卡  500 ¥\n    净值:期初\n"
-                   "\n2026-01-02 买入\n    资产:权益:基金账户  10 FUND {10 ¥}\n    资产:现金:银行卡\n    (跟踪:投资:新增:基金账户)  900 ¥\n"
-                   "\n2026-01-03 账户划转\n    资产:资金:券商  40 ¥\n    资产:现金:银行卡\n"
-                   "\n2026-01-04 调仓并赎回\n    资产:权益:基金账户  -5 FUND {} @ 20 ¥\n    资产:债券:基金账户  2 NEXT @ 30 ¥\n    支出:维持性:服务费  5 ¥\n    资产:现金:银行卡  35 ¥\n"
-                   "\n2026-01-05 内部调仓\n    资产:权益:基金账户  -1 FUND {} @ 20 ¥\n    资产:债券:基金账户  1 OTHER @ 20 ¥\n"
-                   "\n2026-01-06 购置费用\n    资产:现金:银行卡  -102 ¥\n    支出:不动:房产:产证  80 ¥\n    支出:运费  22 ¥\n"
-                   "\n2026-01-07 购置退款\n    资产:现金:银行卡  20 ¥\n    不动:房产\n"
-                   "\n2026-01-08 银行利息\n    资产:现金:银行卡  2 ¥\n    收入:被动:利息\n"
-                   "\n2026-01-09 贷款购置\n    资产:现金:银行卡  -10 ¥\n    资产:不动:房产  40 ¥\n    债务:贷款\n")
-           nil (expand-file-name "2026.ledger" dir))
-          (should
-           (equal (loki-ledger-investment-cash-flow 2026 :journal-dir dir)
-                  '(("分类" "项目" "金额" "来源") hline
-                    ("新增投资" "基金账户" "100.00" "账本分录")
-                    ("新增投资" "房产" "70.00" "账本分录")
-                    ("投资赎回" "基金账户" "18.42" "账本分录")
-                    ("资本利得" "基金账户" "16.58" "账本分录")
-                    ("投资收益" "利息" "2.00" "账本分录")))))
+          (with-temp-file (expand-file-name "2026.ledger" dir)
+            (insert "account 资产:现金:甲  ; 组合: 甲\n"
+                    "account 资产:权益:甲  ; 组合: 甲\n"
+                    "account 资产:权益:乙  ; 组合: 乙\n"
+                    "account 资产:权益:另组  ; 父组合: 另组\n\n"
+                    "2026-01-01 开户\n    资产:现金:甲  200.00 ¥\n    净值:期初\n\n"
+                    "2026-01-02 转入\n    资产:现金:甲  50.00 ¥\n    资产:现金\n\n"
+                    "2026-01-03 组内买入\n    资产:权益:甲  2 FUND @ 15.00 ¥\n    资产:现金:甲\n\n"
+                    "2026-01-04 直接买入\n    资产:权益:乙  2 STOCK @ 20.00 ¥\n    资产:现金\n\n"
+                    "2026-01-05 其他买入\n    资产:权益:另组  10.00 ¥\n    资产:现金\n"))
+          (should (equal (loki-ledger-calc "tag:组合" 2026 :cost :journal-dir dir) "90.00"))
+          (should (equal (loki-ledger-calc "tag:组合=^乙$" 2026 :cost :journal-dir dir)
+                         "40.00")))
       (delete-directory dir t))))
 
 (provide 'loki-ledger-tests)

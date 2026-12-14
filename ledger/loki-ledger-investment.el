@@ -6,7 +6,7 @@
 (defun loki-ledger-roi (portfolio year measure)
   "读取 YEAR 年已导出的账本，返回 PORTFOLIO 的一项 ROI 指标 MEASURE。
 PORTFOLIO 是组合标签值，“合计”选中所有组合。估值截至当天，
-最晚为 YEAR 年末。"
+最晚为 YEAR 年末。金额省略货币符号。"
   (if (string-blank-p portfolio) ""
     (let* ((journal (expand-file-name (format "%s.ledger" year)
                                       loki-ledger-journal-directory))
@@ -37,7 +37,7 @@ PORTFOLIO 是组合标签值，“合计”选中所有组合。估值截至当�
              (columns (and line (split-string line "|" t "[ \t]+"))))
         (unless (= (length columns) 10)
           (user-error "hledger roi 未返回 %s 的收益率数据" portfolio))
-        (nth column columns)))))
+        (replace-regexp-in-string "[ \t]*¥[ \t]*" "" (nth column columns))))))
 
 (provide 'loki-ledger-investment)
 
