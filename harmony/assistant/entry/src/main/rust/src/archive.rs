@@ -1,8 +1,14 @@
+mod cache;
+
+use crate::actor::Actor;
 use crate::network::{BindingState, Network, ResponsError};
+pub use cache::ArchiveSnapshot;
+use cache::{Catalog, PreviewKey, PreviewRequest, PreviewTransfer};
 use chrono::{Local, TimeZone};
 use http::Method;
+use loki_service_proxy::error::{CancelledReason, NetworkReason, NotConfiguredReason};
 use loki_service_proxy::{
-    archive::{ArchiveClient, ArchivePage},
+    archive::{ArchiveClient, ArchiveItem},
     network::{HeaderField, QueryParameter, ServiceRequest},
     service_proxy::ServiceProxy,
 };
@@ -34,25 +40,37 @@ pub struct Archive {
     network: Arc<Network>,
     wake: Arc<Notify>,
     active: watch::Sender<Option<PathBuf>>,
-    completed: watch::Sender<u64>,
     client: ArchiveClient,
+    catalog: Arc<Actor<Catalog>>,
+    snapshots: watch::Receiver<ArchiveSnapshot>,
+    refresh_requests: watch::Sender<u64>,
+    preview_wake: Arc<Notify>,
+    executor: Handle,
 }
 
-#[derive(Serialize)]
-pub struct ArchiveLocalSnapshot {
-    items: Vec<ArchiveLocalItem>,
-    completed: u64,
+pub struct ArchiveWatch(tokio::task::JoinHandle<()>);
+
+impl ArchiveWatch {
+    pub fn cancel(&self) {
+        self.0.abort();
+    }
 }
 
-#[derive(Serialize)]
-struct ArchiveLocalItem {
+impl Drop for ArchiveWatch {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveLocalItem {
     id: String,
     name: String,
     phase: UploadPhase,
     progress: u8,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum UploadPhase {
     Queued,
@@ -84,22 +102,68 @@ impl Archive {
         network: Arc<Network>,
         proxy: Arc<ServiceProxy>,
         executor: &Handle,
-    ) -> Self {
+    ) -> io::Result<Self> {
+        let (snapshots_out, snapshots) = watch::channel(ArchiveSnapshot::default());
+        let (refresh_requests, refreshes) = watch::channel(network.generation());
+        let catalog = Actor::start(
+            "loki-archive-catalog",
+            Catalog::new(directory.join("archive-cache"), snapshots_out),
+        )?;
         let archive = Self {
-            directory,
+            directory: directory.join("archive-pending"),
             network,
             wake: Arc::new(Notify::new()),
             active: watch::Sender::new(None),
-            completed: watch::Sender::new(0),
             client: ArchiveClient::new(proxy.clone()),
+            catalog: Arc::new(catalog),
+            snapshots,
+            refresh_requests,
+            preview_wake: Arc::new(Notify::new()),
+            executor: executor.clone(),
         };
         let worker = archive.clone();
         executor.spawn(async move { worker.run(proxy).await });
-        archive
+        let worker = archive.clone();
+        executor.spawn(async move { worker.sync_on_request(refreshes).await });
+        let worker = archive.clone();
+        executor.spawn(async move { worker.prefetch().await });
+        archive.publish_local();
+        Ok(archive)
     }
 
     pub fn resume(&self) {
+        self.publish_local();
         self.wake.notify_one();
+    }
+
+    pub fn refresh(&self) {
+        self.request_refresh(self.network.generation());
+    }
+
+    fn request_refresh(&self, generation: u64) {
+        self.refresh_requests.send_if_modified(|requested| {
+            if generation < *requested {
+                return false;
+            }
+            *requested = generation;
+            true
+        });
+    }
+
+    pub fn watch(
+        &self,
+        mut changed: impl FnMut(ArchiveSnapshot) -> bool + Send + 'static,
+    ) -> ArchiveWatch {
+        self.publish_local();
+        let mut snapshots = self.snapshots.clone();
+        ArchiveWatch(self.executor.spawn(async move {
+            loop {
+                let snapshot = snapshots.borrow_and_update().clone();
+                if !changed(snapshot) || snapshots.changed().await.is_err() {
+                    break;
+                }
+            }
+        }))
     }
 
     pub fn enqueue_text(&self, name: String, text: String, received_at: i64) -> io::Result<()> {
@@ -190,8 +254,7 @@ impl Archive {
         Ok(self.entries("item-")?.len().try_into().unwrap_or(u32::MAX))
     }
 
-    pub fn local_snapshot(&self) -> io::Result<ArchiveLocalSnapshot> {
-        let completed = *self.completed.borrow();
+    fn local_items(&self) -> io::Result<Vec<ArchiveLocalItem>> {
         let active = self.active.borrow().clone();
         let mut items = Vec::new();
         for (prefix, conflict) in [("item-", false), ("conflict-", true)] {
@@ -206,23 +269,214 @@ impl Archive {
         }
         items.sort_by(|left, right| right.name.cmp(&left.name).then(left.id.cmp(&right.id)));
         items.dedup_by(|left, right| left.id == right.id);
-        Ok(ArchiveLocalSnapshot { items, completed })
+        Ok(items)
     }
 
-    pub async fn list(
+    pub async fn preview(
         &self,
         endpoint: &str,
-        before: Option<String>,
-    ) -> Result<ArchivePage, ResponsError> {
-        self.client.list(endpoint, before).await
+        name: &str,
+        mut progress: impl FnMut(u64, Option<u64>) + Send,
+    ) -> Result<Vec<u8>, ResponsError> {
+        let selected = self
+            .network
+            .service()
+            .filter(|service| {
+                service.endpoint_id == endpoint
+                    && matches!(service.binding, BindingState::Bound { .. })
+            })
+            .ok_or(NotConfiguredReason::ServiceNotSet)?;
+        let lookup_endpoint = endpoint.to_owned();
+        let lookup_name = name.to_owned();
+        let generation = selected.generation;
+        let archive = self.clone();
+        let request = self
+            .catalog
+            .request_async(move |catalog| {
+                match catalog.preview(generation, lookup_endpoint, lookup_name) {
+                    PreviewRequest::Cached(bytes) => Ok(bytes),
+                    PreviewRequest::Transfer { receiver, download } => {
+                        if let Some((key, item, sender)) = download {
+                            let executor = archive.executor.clone();
+                            executor.spawn(async move {
+                                archive.download_preview(key, item, sender).await;
+                            });
+                        }
+                        Err(receiver)
+                    }
+                }
+            })
+            .await
+            .ok_or(CancelledReason::NetworkClosed)?;
+        let mut receiver = match request {
+            Ok(bytes) => {
+                if generation != self.network.generation() {
+                    return Err(CancelledReason::ServiceChanged.into());
+                }
+                progress(bytes.len() as u64, Some(bytes.len() as u64));
+                return Ok(bytes);
+            }
+            Err(receiver) => receiver,
+        };
+        loop {
+            if generation != self.network.generation() {
+                return Err(CancelledReason::ServiceChanged.into());
+            }
+            let state = receiver.borrow_and_update().clone();
+            match state {
+                PreviewTransfer::Reading(received, total) => progress(received, total),
+                PreviewTransfer::Finished(result) => {
+                    if let Ok(bytes) = &result {
+                        progress(bytes.len() as u64, Some(bytes.len() as u64));
+                    }
+                    return result;
+                }
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| CancelledReason::NetworkClosed)?;
+        }
     }
 
-    pub async fn preview(&self, endpoint: &str, name: &str) -> Result<Vec<u8>, ResponsError> {
-        self.client.preview(endpoint, name).await
+    async fn download_preview(
+        &self,
+        key: PreviewKey,
+        item: Option<ArchiveItem>,
+        sender: watch::Sender<PreviewTransfer>,
+    ) {
+        let (generation, endpoint, name, _) = &key;
+        let result = if *generation == self.network.generation() {
+            let progress = sender.clone();
+            self.client
+                .preview(endpoint, name, move |received, total| {
+                    progress.send_replace(PreviewTransfer::Reading(received, total));
+                })
+                .await
+        } else {
+            Err(CancelledReason::ServiceChanged.into())
+        };
+        let network = self.network.clone();
+        self.catalog.post(move |catalog| {
+            if let (Some(item), Ok(bytes)) = (item, &result)
+                && key.0 == network.generation()
+            {
+                catalog.save_preview(&key.1, &item, bytes);
+            }
+            sender.send_replace(PreviewTransfer::Finished(result));
+            catalog.finish_preview(&key);
+        });
+    }
+
+    async fn prefetch(self) {
+        loop {
+            self.preview_wake.notified().await;
+            let Some((endpoint, names)) = self
+                .catalog
+                .request_async(|catalog| catalog.missing_previews())
+                .await
+                .flatten()
+            else {
+                continue;
+            };
+            let generation = self.network.generation();
+            for name in names {
+                if generation != self.network.generation() {
+                    break;
+                }
+                let _ = self.preview(&endpoint, &name, |_, _| {}).await;
+            }
+        }
     }
 
     pub async fn delete(&self, endpoint: &str, name: &str) -> Result<(), ResponsError> {
-        self.client.delete(endpoint, name).await
+        self.client.delete(endpoint, name).await?;
+        let endpoint = endpoint.to_owned();
+        let name = name.to_owned();
+        self.catalog
+            .request_async(move |catalog| catalog.remove(&endpoint, &name))
+            .await;
+        Ok(())
+    }
+
+    async fn sync_on_request(self, mut refreshes: watch::Receiver<u64>) {
+        while refreshes.changed().await.is_ok() {
+            let generation = *refreshes.borrow_and_update();
+            self.sync_catalog(generation).await;
+        }
+    }
+
+    async fn sync_catalog(&self, generation: u64) {
+        let network = self.network.clone();
+        let Some((endpoint, revision)) = self
+            .catalog
+            .request_async(move |catalog| {
+                let service = network
+                    .service()
+                    .filter(|service| matches!(service.binding, BindingState::Bound { .. }));
+                catalog.select(service.as_ref().map(|service| service.endpoint_id.clone()));
+                service
+                    .filter(|service| service.generation == generation)
+                    .map(|service| {
+                        let revision = catalog.begin(&service.endpoint_id);
+                        (service.endpoint_id, revision)
+                    })
+            })
+            .await
+            .flatten()
+        else {
+            return;
+        };
+        let result = self.fetch_catalog(&endpoint).await;
+        let preview_wake = self.preview_wake.clone();
+        let network = self.network.clone();
+        self.catalog.post(move |catalog| {
+            if generation != network.generation() {
+                catalog.failed(&endpoint, revision, None);
+                return;
+            }
+            match result {
+                Ok(items) => {
+                    catalog.replace(&endpoint, revision, items);
+                    preview_wake.notify_one();
+                }
+                Err(ResponsError::Cancelled(_)) => catalog.failed(&endpoint, revision, None),
+                Err(error) => catalog.failed(&endpoint, revision, Some(error.to_string())),
+            }
+        });
+    }
+
+    fn publish_local(&self) {
+        let archive = self.clone();
+        self.catalog.post(move |catalog| {
+            let endpoint = archive.network.service().and_then(|service| {
+                matches!(service.binding, BindingState::Bound { .. }).then_some(service.endpoint_id)
+            });
+            catalog.select(endpoint);
+            if let Ok(items) = archive.local_items() {
+                catalog.set_local(items);
+            }
+        });
+    }
+
+    async fn fetch_catalog(&self, endpoint: &str) -> Result<Vec<ArchiveItem>, ResponsError> {
+        let mut items = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let mut page = self.client.list(endpoint, before.clone()).await?;
+            items.append(&mut page.items);
+            if !page.has_more {
+                return Ok(items);
+            }
+            let last = items.last().ok_or(NetworkReason::InvalidResponse)?;
+            if before
+                .as_ref()
+                .is_some_and(|previous| &last.name >= previous)
+            {
+                return Err(NetworkReason::InvalidResponse.into());
+            }
+            before = Some(last.name.clone());
+        }
     }
 
     fn entries(&self, prefix: &str) -> io::Result<Vec<PathBuf>> {
@@ -271,7 +525,7 @@ impl Archive {
                             // 原子地从待上传队列移除，再清理内容。
                             let sent = path.with_file_name(format!(".sent-{}", temporary_name()));
                             if fs::rename(&path, &sent).is_ok() {
-                                self.completed.send_modify(|count| *count += 1);
+                                self.request_refresh(generation);
                                 let _ = fs::remove_dir_all(sent);
                             }
                         }
@@ -285,6 +539,7 @@ impl Archive {
                         }
                         Ok(UploadOutcome::OtherComputer) | Err(()) => {}
                     }
+                    self.publish_local();
                 }
             }
             tokio::select! {
@@ -315,6 +570,7 @@ impl Archive {
             .await
             .map_err(|_| ())?;
         self.active.send_replace(Some(path.to_owned()));
+        self.publish_local();
         let resource = format!("/archive/items/{}", encode_name(&entry.name));
         let mut offset = 0;
         loop {
@@ -373,6 +629,7 @@ impl Archive {
                 return Err(());
             }
             let _ = record_progress(path, receipt.received);
+            self.publish_local();
             offset = receipt.received;
         }
     }

@@ -180,7 +180,14 @@ async fn get_preview(
         Preview::Text => "text/plain; charset=utf-8",
         Preview::Image => "image/png",
     };
-    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_owned()),
+            (header::CONTENT_LENGTH, bytes.len().to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 fn item_name(path: Result<Path<String>, PathRejection>) -> Result<String, Response> {

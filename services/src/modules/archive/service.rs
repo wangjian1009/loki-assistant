@@ -6,7 +6,9 @@ use std::{
 };
 
 use axum::body::Bytes;
-use cap_std::fs::{Dir, DirBuilder, DirBuilderExt as _, File, OpenOptions, OpenOptionsExt as _};
+use cap_std::fs::{
+    Dir, DirBuilder, DirBuilderExt as _, File, MetadataExt, OpenOptions, OpenOptionsExt as _,
+};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use sha2::{Digest, Sha256};
 
@@ -354,6 +356,20 @@ fn list(
                 name,
                 kind,
                 size: metadata.len(),
+                modified_at: metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_millis() as u64),
+                revision: format!(
+                    "{}:{}:{}:{}:{}:{}",
+                    metadata.ino(),
+                    metadata.len(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec()
+                ),
                 preview,
             });
             if items.len() > limit {

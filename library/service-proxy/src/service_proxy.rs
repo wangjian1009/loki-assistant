@@ -821,6 +821,29 @@ impl ServiceProxy {
             .map_err(|_| ResponsError::from(NetworkReason::ReceiveFailed))?
     }
 
+    pub(crate) async fn request_raw_with_progress(
+        &self,
+        generation: u64,
+        request: ServiceRequest<Value>,
+        progress: impl FnMut(u64, Option<u64>) + Send + 'static,
+    ) -> Result<ServiceResponse<Vec<u8>>, ResponsError> {
+        let (sender, receiver) = oneshot::channel();
+        let handle = self.network.request_raw_progress_for(
+            Some(generation),
+            request,
+            RequestOptions::default(),
+            RequestConnection::Dial,
+            progress,
+            move |result| {
+                let _ = sender.send(result);
+            },
+        );
+        let _request = CancelOnDrop(handle);
+        receiver
+            .await
+            .map_err(|_| ResponsError::from(NetworkReason::ReceiveFailed))?
+    }
+
     pub fn request_sse<T: SseEventType + Send + 'static>(
         &self,
         generation: u64,

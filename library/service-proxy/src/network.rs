@@ -474,20 +474,40 @@ async fn exchange_http(
 async fn read_body(
     response: Response<Incoming>,
 ) -> Result<(StatusCode, Vec<HeaderField>, Vec<u8>), ResponsError> {
+    read_body_with_progress(response, |_, _| {}).await
+}
+
+async fn read_body_with_progress(
+    response: Response<Incoming>,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<(StatusCode, Vec<HeaderField>, Vec<u8>), ResponsError> {
     let (parts, body) = response.into_parts();
+    let total = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
     let headers = header_fields(&parts.headers);
-    let bytes = Limited::new(body, RESPONSE_BODY_LIMIT)
-        .collect()
-        .await
-        .map_err(|error| {
+    let mut body = Limited::new(body, RESPONSE_BODY_LIMIT);
+    let mut bytes = Vec::new();
+    if parts.status.is_success() {
+        progress(0, total);
+    }
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|error| {
             if error.is::<http_body_util::LengthLimitError>() {
                 ResponsError::from(NetworkReason::ResponseTooLarge)
             } else {
                 ResponsError::from(NetworkReason::ReceiveFailed)
             }
-        })?
-        .to_bytes()
-        .to_vec();
+        })?;
+        if let Ok(data) = frame.into_data() {
+            bytes.extend_from_slice(&data);
+            if parts.status.is_success() {
+                progress(bytes.len() as u64, total);
+            }
+        }
+    }
     Ok((parts.status, headers, bytes))
 }
 
@@ -1586,6 +1606,25 @@ impl Network {
         connection_policy: RequestConnection,
         on_end: impl FnOnce(Result<ServiceResponse<Vec<u8>>, ResponsError>) + Send + 'static,
     ) -> RequestHandle {
+        self.request_raw_progress_for(
+            expected,
+            request,
+            options,
+            connection_policy,
+            |_, _| {},
+            on_end,
+        )
+    }
+
+    pub(crate) fn request_raw_progress_for(
+        &self,
+        expected: Option<u64>,
+        request: ServiceRequest<impl Into<RequestBody> + Clone + Send + Sync + 'static>,
+        options: RequestOptions,
+        connection_policy: RequestConnection,
+        progress: impl FnMut(u64, Option<u64>) + Send + 'static,
+        on_end: impl FnOnce(Result<ServiceResponse<Vec<u8>>, ResponsError>) + Send + 'static,
+    ) -> RequestHandle {
         self.execute(
             expected,
             connection_policy,
@@ -1593,7 +1632,7 @@ impl Network {
                 validate_timeout(options.timeout)?;
                 let deadline = exchange.deadline(options.timeout);
                 let (status, headers, data) =
-                    tokio::time::timeout_at(deadline, exchange.send_raw(request))
+                    tokio::time::timeout_at(deadline, exchange.send_raw(request, progress))
                         .await
                         .map_err(|_| NetworkReason::RequestTimeout)??;
                 Ok(RawOutcome {
@@ -1910,12 +1949,13 @@ impl Exchange {
     async fn send_raw<B>(
         self,
         request: ServiceRequest<B>,
+        progress: impl FnMut(u64, Option<u64>),
     ) -> Result<(StatusCode, Vec<HeaderField>, Vec<u8>), ResponsError>
     where
         B: Into<RequestBody>,
     {
         let response = self.open(request, false).await?;
-        read_body(response).await
+        read_body_with_progress(response, progress).await
     }
 }
 

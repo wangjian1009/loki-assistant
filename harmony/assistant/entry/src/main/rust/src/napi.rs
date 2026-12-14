@@ -693,6 +693,19 @@ pub struct Archive {
 }
 
 #[napi]
+pub struct ArchiveWatch {
+    inner: crate::archive::ArchiveWatch,
+}
+
+#[napi]
+impl ArchiveWatch {
+    #[napi]
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+#[napi]
 impl Archive {
     #[napi]
     pub async fn enqueue_text(&self, name: String, text: String, received_at: i64) -> Result<()> {
@@ -722,42 +735,36 @@ impl Archive {
         blocking(move || inner.pending().map_err(|error| error.to_string())).await
     }
 
-    #[napi(ts_return_type = "Promise<ArchiveLocalSnapshot>")]
-    pub async fn local_snapshot(&self) -> Result<Value> {
-        let inner = self.inner.clone();
-        let items =
-            blocking(move || inner.local_snapshot().map_err(|error| error.to_string())).await?;
-        js_value(items)
+    #[napi(ts_args_type = "changed: (snapshot: ArchiveSnapshot) => void")]
+    pub fn watch(&self, changed: Function<'_, Value, ()>) -> Result<ArchiveWatch> {
+        let changed = changed
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        Ok(ArchiveWatch {
+            inner: self.inner.watch(move |snapshot| {
+                js_value(snapshot).is_ok_and(|value| changed.call(value, NonBlocking) == Status::Ok)
+            }),
+        })
     }
 
     #[napi(
-        ts_args_type = "endpointId: string, before: string | null, onSuccess: (page: ArchivePage) => void, onError: (error: ResponsError) => void"
-    )]
-    pub fn list(
-        &self,
-        endpoint_id: String,
-        before: Option<String>,
-        on_success: Function<'_, Value, ()>,
-        on_error: Function<'_, Value, ()>,
-    ) -> Result<()> {
-        let archive = self.inner.clone();
-        forward_request(
-            async move { archive.list(&endpoint_id, before).await },
-            on_success,
-            on_error,
-        )
-    }
-
-    #[napi(
-        ts_args_type = "endpointId: string, name: string, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void"
+        ts_args_type = "endpointId: string, name: string, onProgress: (received: number, total: number | null) => void, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void"
     )]
     pub fn preview(
         &self,
         endpoint_id: String,
         name: String,
+        on_progress: Function<'_, FnArgs<(u32, Option<u32>)>, ()>,
         on_success: Function<'_, Uint8Array, ()>,
         on_error: Function<'_, Value, ()>,
     ) -> Result<()> {
+        let on_progress = on_progress
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
         let on_success = on_success
             .build_threadsafe_function()
             .callee_handled::<false>()
@@ -770,7 +777,20 @@ impl Archive {
             .build()?;
         let archive = self.inner.clone();
         spawn(async move {
-            match archive.preview(&endpoint_id, &name).await {
+            match archive
+                .preview(&endpoint_id, &name, move |received, total| {
+                    // HTTP 响应体由传输层限制在 4 MiB 内。
+                    on_progress.call(
+                        (
+                            received as u32,
+                            total.and_then(|value| u32::try_from(value).ok()),
+                        )
+                            .into(),
+                        NonBlocking,
+                    );
+                })
+                .await
+            {
                 Ok(content) => {
                     on_success.call(Uint8Array::new(content), NonBlocking);
                 }
@@ -805,6 +825,11 @@ impl Archive {
     #[napi]
     pub fn resume(&self) {
         self.inner.resume();
+    }
+
+    #[napi]
+    pub fn refresh(&self) {
+        self.inner.refresh();
     }
 }
 

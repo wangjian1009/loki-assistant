@@ -15,15 +15,19 @@ pub struct ArchivePage {
     pub has_more: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ArchiveItem {
     pub name: String,
     pub kind: ArchiveKind,
     pub size: u64,
     pub preview: Option<ArchivePreviewKind>,
+    #[serde(default)]
+    pub modified_at: u64,
+    #[serde(default)]
+    pub revision: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArchiveKind {
     Text,
@@ -34,7 +38,7 @@ pub enum ArchiveKind {
     Other,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArchivePreviewKind {
     Text,
@@ -67,12 +71,21 @@ impl ArchiveClient {
         Ok(self.proxy.request(generation, request).await?.data)
     }
 
-    pub async fn preview(&self, endpoint: &str, name: &str) -> Result<Vec<u8>, ResponsError> {
+    pub async fn preview(
+        &self,
+        endpoint: &str,
+        name: &str,
+        progress: impl FnMut(u64, Option<u64>) + Send + 'static,
+    ) -> Result<Vec<u8>, ResponsError> {
         let path = item_path(name)?;
         let generation = self.proxy.bound_generation(endpoint)?;
         let response = self
             .proxy
-            .request_raw(generation, ServiceRequest::get(format!("{path}/preview")))
+            .request_raw_with_progress(
+                generation,
+                ServiceRequest::get(format!("{path}/preview")),
+                progress,
+            )
             .await?;
         if response.status.is_success() {
             return Ok(response.data);

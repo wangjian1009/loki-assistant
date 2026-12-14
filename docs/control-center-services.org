@@ -414,7 +414,9 @@ SSE 请求通过 ~Accept: text/event-stream~ 请求头声明，本机与远程�
 
 ~GET /archive/items~ 返回 ~api_version~ 、 ~items~ 和 ~has_more~ 。条目包含 ~name~ 、 ~kind~ 、原件字节数 ~size~ 和 ~preview~ 。 ~kind~ 可为 ~text~ 、 ~image~ 、 ~video~ 、 ~audio~ 、 ~document~ 或 ~other~ 。支持预览时 ~preview~ 为 ~text~ 或 ~image~ ，其余为 ~null~ 。可用可选查询参数 ~kind~ 限定类型， ~limit~ 范围为 1 至 100，默认 100。结果按文件名降序排列， ~has_more~ 为真时把本页末项的 ~name~ 作为 ~before~ 并沿用原类型筛选，服务返回该文件名之后的结果。
 
-~GET /archive/items/{name}/preview~ 对 UTF-8 文字返回至多 16 KiB 的完整字符前缀，类型为 ~text/plain; charset=utf-8~ 。PNG、JPEG、WebP 和 GIF 图片返回长边至多 640 像素的 PNG 缩略图，类型为 ~image/png~ 。文件格式或内容无法预览时返回 415 ~archive-preview-unavailable~ 。本机和已绑定设备可以读取列表与预览，预览正文均以原始字节返回。仅本机可通过 ~GET /archive/items/{name}~ 流式读取原件，类型为 ~application/octet-stream~ ， ~Content-Disposition~ 携带文件名。
+条目还包含 ~modified_at~ 和 ~revision~ 。 ~modified_at~ 是文件系统记录的最后修改时间，单位为 Unix 毫秒，无法读取或早于 Unix 纪元时为 0。 ~revision~ 是由文件元数据生成的版本字符串，客户端可比较该值判断同名条目是否更新。
+
+~GET /archive/items/{name}/preview~ 对 UTF-8 文字返回至多 16 KiB 的完整字符前缀，类型为 ~text/plain; charset=utf-8~ 。PNG、JPEG、WebP 和 GIF 图片返回长边至多 640 像素的 PNG 缩略图，类型为 ~image/png~ 。文件格式或内容无法预览时返回 415 ~archive-preview-unavailable~ 。本机和已绑定设备可以读取列表与预览，预览正文均以原始字节返回， ~Content-Length~ 给出其字节数。仅本机可通过 ~GET /archive/items/{name}~ 流式读取原件，类型为 ~application/octet-stream~ ， ~Content-Disposition~ 携带文件名。
 
 ** 删除原件
 

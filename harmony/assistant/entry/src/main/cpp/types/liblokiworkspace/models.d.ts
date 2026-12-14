@@ -427,9 +427,25 @@ export interface ExportedKey {
   armor: string
 }
 
-export interface ArchiveLocalSnapshot {
-  items: ArchiveLocalItem[]
-  completed: number
+export interface ArchiveSnapshot {
+  endpoint_id: string | null
+  items: ArchiveRecord[]
+  changes: ArchiveChange[]
+  syncing: boolean
+  loaded: boolean
+  error: string | null
+}
+
+export type ArchiveRecord =
+  | { state: 'pending', key: string, item: ArchiveLocalItem }
+  | { state: 'archived', key: string, item: ArchiveItem }
+
+export interface ArchiveChange {
+  sequence: number
+  name: string
+  kind: 'added' | 'updated' | 'deleted'
+  source: 'pending' | 'archived'
+  timestamp_ms: number
 }
 
 export interface ArchiveLocalItem {
@@ -443,10 +459,7 @@ export interface ArchiveItem {
   name: string
   kind: 'text' | 'image' | 'video' | 'audio' | 'document' | 'other'
   size: number
+  modified_at: number
+  revision: string
   preview: 'text' | 'image' | null
-}
-
-export interface ArchivePage {
-  items: ArchiveItem[]
-  has_more: boolean
 }

@@ -240,11 +240,12 @@ impl Workspace {
         .map_err(|_| "无法启动工作空间")?;
         let mail = Mail::new(proxy.clone());
         let archive = Archive::start(
-            options.directory.join("archive-pending"),
+            options.directory.clone(),
             network.clone(),
             proxy.clone(),
             &executor,
-        );
+        )
+        .map_err(|_| "无法启动归档缓存")?;
         let health = Health::new(options.directory.join("health-cache.db")).with_diary_sync(
             network.clone(),
             proxy.clone(),
@@ -319,6 +320,7 @@ impl Workspace {
 
     pub fn clear_service(&self) {
         self.network.clear_service();
+        self.archive.resume();
     }
 
     pub fn service(&self) -> Option<crate::network::ServiceState> {

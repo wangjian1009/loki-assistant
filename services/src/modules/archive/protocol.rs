@@ -42,6 +42,8 @@ pub(super) struct Item {
     pub name: String,
     pub kind: Kind,
     pub size: u64,
+    pub modified_at: u64,
+    pub revision: String,
     pub preview: Option<Preview>,
 }
 

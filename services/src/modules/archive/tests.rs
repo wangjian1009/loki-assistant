@@ -138,13 +138,15 @@ async fn rest_upload_is_restart_safe_and_publishes_only_complete_bytes() {
     assert!(!archive.join("20261213-143025_digest.txt").exists());
     assert_eq!(fs::read_dir(archive.join(".incoming")).unwrap().count(), 0);
     let (_, _, body) = request(&router, Method::GET, "/archive/items?kind=text", "").await;
-    assert_eq!(
-        json_body(&body)["items"],
-        json!([{
-            "name": "20261213-143025_备忘 #.txt",
-            "kind": "text", "size": 10, "preview": "text"
-        }])
-    );
+    let list = json_body(&body);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let item = &list["items"][0];
+    assert_eq!(item["name"], "20261213-143025_备忘 #.txt");
+    assert_eq!(item["kind"], "text");
+    assert_eq!(item["size"], 10);
+    assert_eq!(item["preview"], "text");
+    assert!(item["modified_at"].as_u64().unwrap() > 0);
+    assert!(!item["revision"].as_str().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -205,6 +207,7 @@ async fn list_cursor_preview_and_symlink_boundaries_follow_archive_layout() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["content-length"], body.len().to_string());
     let thumbnail = image::load_from_memory(&body).unwrap();
     assert_eq!((thumbnail.width(), thumbnail.height()), (640, 320));
     assert_eq!(

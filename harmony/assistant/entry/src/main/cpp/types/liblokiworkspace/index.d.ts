@@ -428,9 +428,25 @@ export interface ExportedKey {
   armor: string
 }
 
-export interface ArchiveLocalSnapshot {
-  items: ArchiveLocalItem[]
-  completed: number
+export interface ArchiveSnapshot {
+  endpoint_id: string | null
+  items: ArchiveRecord[]
+  changes: ArchiveChange[]
+  syncing: boolean
+  loaded: boolean
+  error: string | null
+}
+
+export type ArchiveRecord =
+  | { state: 'pending', key: string, item: ArchiveLocalItem }
+  | { state: 'archived', key: string, item: ArchiveItem }
+
+export interface ArchiveChange {
+  sequence: number
+  name: string
+  kind: 'added' | 'updated' | 'deleted'
+  source: 'pending' | 'archived'
+  timestamp_ms: number
 }
 
 export interface ArchiveLocalItem {
@@ -444,12 +460,9 @@ export interface ArchiveItem {
   name: string
   kind: 'text' | 'image' | 'video' | 'audio' | 'document' | 'other'
   size: number
+  modified_at: number
+  revision: string
   preview: 'text' | 'image' | null
-}
-
-export interface ArchivePage {
-  items: ArchiveItem[]
-  has_more: boolean
 }
 
 export interface DeviceRecord {
@@ -763,11 +776,16 @@ export class Archive {
   enqueueText(name: string, text: string, receivedAt: number): Promise<void>
   enqueueFile(name: string, fd: number, receivedAt: number): Promise<void>
   pending(): Promise<number>
-  localSnapshot(): Promise<ArchiveLocalSnapshot>
-  list(endpointId: string, before: string | null, onSuccess: (page: ArchivePage) => void, onError: (error: ResponsError) => void): void
-  preview(endpointId: string, name: string, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void): void
+  watch(changed: (snapshot: ArchiveSnapshot) => void): ArchiveWatch
+  preview(endpointId: string, name: string, onProgress: (received: number, total: number | null) => void, onSuccess: (content: Uint8Array) => void, onError: (error: ResponsError) => void): void
   delete(endpointId: string, name: string, onSuccess: () => void, onError: (error: ResponsError) => void): void
   resume(): void
+  refresh(): void
+}
+
+export class ArchiveWatch {
+  private constructor()
+  cancel(): void
 }
 
 export class Network {

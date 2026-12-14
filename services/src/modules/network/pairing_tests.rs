@@ -843,14 +843,15 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     .await
     .expect("已绑定手机恢复联网后应自动上传归档");
     assert_eq!(fs::read_to_string(&offline_file).unwrap(), offline_text);
-    workspace
-        .archive()
-        .delete(
-            &invitation.qr_payload.endpoint_id.to_string(),
-            &format!("{prefix}_{offline_name}"),
-        )
-        .await
-        .unwrap();
+    let archive_endpoint = invitation.qr_payload.endpoint_id.to_string();
+    check_background_archive(
+        &workspace,
+        &mobile_path,
+        &archive_endpoint,
+        &offline_file,
+        offline_text,
+    )
+    .await;
     assert!(!offline_file.exists());
 
     check_bound_download(
@@ -1175,6 +1176,117 @@ async fn check_bound_dy_playback(
         &expected[start..=end]
     );
     playback.close();
+}
+
+async fn check_background_archive(
+    workspace: &loki_mobile_network::Workspace,
+    mobile_path: &std::path::Path,
+    endpoint: &str,
+    original: &std::path::Path,
+    contents: &str,
+) {
+    let cache = mobile_path.join("archive-cache");
+    let name = original.file_name().unwrap().to_str().unwrap();
+    let wait_for_change = |kind, preview: Option<String>| {
+        let cache = cache.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    if let Some(snapshot) = fs::read(cache.join("list.json"))
+                        .ok()
+                        .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+                    {
+                        let change_present =
+                            snapshot["changes"].as_array().unwrap().iter().any(|event| {
+                                event["kind"] == kind
+                                    && event["name"] == name
+                                    && event["source"] == "archived"
+                                    && event["timestamp_ms"].as_u64().is_some_and(|time| time > 0)
+                            });
+                        let preview_present = preview.as_ref().is_none_or(|preview| {
+                            fs::read_dir(cache.join("previews")).is_ok_and(|entries| {
+                                entries.flatten().any(|entry| {
+                                    fs::read(entry.path())
+                                        .is_ok_and(|data| data == preview.as_bytes())
+                                })
+                            })
+                        });
+                        if change_present && preview_present {
+                            return snapshot;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("归档后台未记录事件或缓存预览：{kind}"))
+        }
+    };
+    // 分享上传成功后，应在没有界面订阅时同步列表和预览。
+    let first = wait_for_change("added", Some(contents.to_owned())).await;
+    let revision = |snapshot: Value| {
+        snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .map(|item| item["revision"].clone())
+            .unwrap()
+    };
+    let updated = contents.chars().rev().collect::<String>();
+    assert_eq!(updated.len(), contents.len());
+    fs::write(original, &updated).unwrap();
+    let archive = workspace.archive();
+    workspace.set_local_network_available(false);
+    workspace.set_local_network_available(true);
+    workspace.network().sync().await.unwrap();
+    archive.resume();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_change("updated", Some(updated.clone())),
+        )
+        .await
+        .is_err(),
+        "重连和恢复上传任务不应触发列表同步"
+    );
+    archive.refresh();
+    let second = wait_for_change("updated", Some(updated.clone())).await;
+    assert_ne!(revision(first), revision(second));
+
+    workspace.set_local_network_available(false);
+    let mut progress = None;
+    let bytes = archive
+        .preview(endpoint, name, |received, total| {
+            progress = Some((received, total));
+        })
+        .await
+        .unwrap();
+    assert_eq!(bytes, updated.as_bytes());
+    assert_eq!(
+        progress,
+        Some((updated.len() as u64, Some(updated.len() as u64)))
+    );
+    workspace.set_local_network_available(true);
+
+    fs::remove_file(original).unwrap();
+    archive.refresh();
+    let deleted = wait_for_change("deleted", None).await;
+    assert!(
+        deleted["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] != name)
+    );
+    assert!(
+        !fs::read_dir(cache.join("previews"))
+            .unwrap()
+            .flatten()
+            .any(|entry| { fs::read(entry.path()).is_ok_and(|data| data == updated.as_bytes()) })
+    );
+    // 读取与删除使用同一归档入口，已不存在的条目仍可重试删除。
+    archive.delete(endpoint, name).await.unwrap();
 }
 
 async fn check_bound_download(
