@@ -27,6 +27,14 @@ export struct MedicationOverview {
     return this.day?.groups.filter(group => group.time !== active?.time) ?? []
   }
 
+  private activeStatus(): string {
+    const group = this.activeGroup()
+    if (group === undefined) { return '' }
+    const total = group.items.length
+    return group.pending === total ? '待服 ' + group.pending.toString() + ' 项' :
+      '已服 ' + (total - group.pending).toString() + '/' + total.toString() + ' 项'
+  }
+
   private total(): number {
     return this.day?.groups.reduce((sum, group) => sum + group.items.length, 0) ?? 0
   }
@@ -61,18 +69,16 @@ export struct MedicationOverview {
   }
 
   @Builder
-  private groupContent(group: MedicationGroup) {
+  private groupContent() {
     Column() {
       Row({ space: 8 }) {
-        Text(group.time).fontSize(20).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-        Text(group.pending === group.items.length ? '待服 ' + group.pending.toString() + ' 项' :
-          '已服 ' + (group.items.length - group.pending).toString() + '/' + group.items.length.toString() + ' 项')
-          .fontSize(12).fontColor(HEALTH_MUTED)
+        Text(this.activeGroup()?.time ?? '').fontSize(20).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+        Text(this.activeStatus()).fontSize(12).fontColor(HEALTH_MUTED)
       }.width('100%').height(44)
-      ForEach(group.items, (item: MedicationItem) => {
+      ForEach(this.activeGroup()?.items ?? [], (item: MedicationItem) => {
         Divider().color(HEALTH_BORDER).opacity(0.55)
         this.planRow(item)
-      }, (item: MedicationItem) => group.time + '|' + item.plan.name + '|' + item.taken.toString() + '|' + dose(item.plan))
+      }, (item: MedicationItem) => JSON.stringify([item.plan.time, item.plan.name, item.taken, dose(item.plan)]))
       if (this.otherGroups().length > 0) {
         Divider().color(HEALTH_BORDER).opacity(0.55)
         ForEach(this.otherGroups(), (other: MedicationGroup) => {
@@ -111,7 +117,7 @@ export struct MedicationOverview {
         if (this.error.length > 0) {
           Text(this.error).fontSize(13).fontColor(HEALTH_DANGER).width('100%').padding(14)
         } else if (this.activeGroup() !== undefined) {
-          this.groupContent(this.activeGroup()!)
+          this.groupContent()
         } else if (this.total() > 0) {
           Row({ space: 9 }) {
             SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(20).fontColor([COMPLETE_COLOR])

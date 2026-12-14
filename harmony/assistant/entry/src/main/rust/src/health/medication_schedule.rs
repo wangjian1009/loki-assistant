@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::NaiveTime;
 use http::{Method, header};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -48,8 +50,11 @@ impl ScheduledMedication {
         let time = NaiveTime::parse_from_str(self.time.trim(), "%H:%M")
             .map_err(|_| "请输入有效的服药时间（HH:mm）")?;
         self.time = time.format("%H:%M").to_string();
-        if self.name.is_empty() || self.name.chars().count() > 80 {
-            return Err("请输入药品名称（最多 80 字）".into());
+        if self.name.is_empty()
+            || self.name.chars().count() > 80
+            || self.name.chars().any(char::is_control)
+        {
+            return Err("请输入药品名称（最多 80 字，不含控制字符）".into());
         }
         if !self.quantity.is_finite()
             || self.quantity <= 0.0
@@ -81,13 +86,23 @@ pub(super) fn scheduled_on(plan: &ScheduledMedication, day: chrono::Weekday) -> 
 }
 
 fn canonical(plans: &mut [ScheduledMedication]) -> HealthResult<()> {
+    let mut doses = BTreeSet::new();
     for plan in &mut *plans {
         plan.validate()?;
+        for day in WEEKDAYS {
+            if (plan.weekdays.is_empty() || plan.weekdays.iter().any(|value| value == day))
+                && !doses.insert((plan.name.as_str(), plan.time.as_str(), day))
+            {
+                return Err(format!("{}在{} {}已有服药安排", plan.name, day, plan.time));
+            }
+        }
     }
-    plans.sort_by(|a, b| a.name.cmp(&b.name));
-    if plans.windows(2).any(|pair| pair[0].name == pair[1].name) {
-        return Err("药品名称不能重复".into());
-    }
+    plans.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(a.time.cmp(&b.time))
+            .then(a.weekdays.cmp(&b.weekdays))
+    });
     Ok(())
 }
 
@@ -185,7 +200,6 @@ struct EditorMetadata {
 
 #[derive(Deserialize)]
 struct EditorStructure {
-    id_field: String,
     fields: Vec<EditorField>,
 }
 
@@ -226,11 +240,11 @@ fn editor_metadata() -> &'static EditorMetadata {
 
 fn config_record(plan: Option<ScheduledMedication>) -> MedicationConfigRecord {
     let meta = editor_metadata();
+    let name = plan
+        .as_ref()
+        .map(|plan| plan.name.clone())
+        .unwrap_or_default();
     let value = serde_json::to_value(plan).expect("服药计划可编码");
-    let name = value[&meta.structure.id_field]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
     let fields = meta
         .structure
         .fields
@@ -268,6 +282,27 @@ fn config_record(plan: Option<ScheduledMedication>) -> MedicationConfigRecord {
         })
         .collect();
     MedicationConfigRecord { name, fields }
+}
+
+fn configuration_plan(record: &MedicationConfigRecord) -> HealthResult<ScheduledMedication> {
+    let lookup = |key| {
+        record
+            .fields
+            .iter()
+            .find(|field| field.key == key)
+            .ok_or("服药计划字段不完整")
+    };
+    Ok(ScheduledMedication {
+        name: record.name.clone(),
+        time: lookup("time")?.value.clone(),
+        weekdays: lookup("weekdays")?.selected.clone(),
+        quantity: lookup("quantity")?
+            .value
+            .trim()
+            .parse()
+            .map_err(|_| "请输入有效的每次数量")?,
+        unit: lookup("unit")?.value.clone(),
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -324,49 +359,25 @@ impl Health {
 
     pub fn save_medication_configuration(
         &self,
-        original: &str,
-        fields: Vec<ConfigField>,
+        original: &[MedicationConfigRecord],
+        records: &[MedicationConfigRecord],
     ) -> HealthResult<()> {
-        let lookup = |key| {
-            fields
-                .iter()
-                .find(|field| field.key == key)
-                .ok_or("服药计划字段不完整")
-        };
-        let mut plan = ScheduledMedication {
-            name: lookup("name")?.value.clone(),
-            time: lookup("time")?.value.clone(),
-            weekdays: lookup("weekdays")?.selected.clone(),
-            quantity: lookup("quantity")?
-                .value
-                .trim()
-                .parse()
-                .map_err(|_| "请输入有效的每次数量")?,
-            unit: lookup("unit")?.value.clone(),
-        };
-        plan.validate()?;
+        let previous = original
+            .iter()
+            .map(configuration_plan)
+            .collect::<HealthResult<Vec<_>>>()?;
+        let mut plans = records
+            .iter()
+            .map(configuration_plan)
+            .collect::<HealthResult<Vec<_>>>()?;
+        canonical(&mut plans)?;
         let mut connection = self.open()?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
-        let mut plans = read_schedule(&tx)?;
-        if !original.is_empty() && !plans.iter().any(|p| p.name == original) {
+        if read_schedule(&tx)? != previous {
             return Err("计划已变化，请重新打开后编辑".into());
         }
-        plans.retain(|p| p.name != original);
-        plans.push(plan);
-        canonical(&mut plans)?;
-        write_schedule(&tx, &plans)?;
-        tx.commit().map_err(|_| STORAGE_ERROR.into())
-    }
-
-    pub fn delete_medication_configuration(&self, name: &str) -> HealthResult<()> {
-        let mut connection = self.open()?;
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| STORAGE_ERROR)?;
-        let mut plans = read_schedule(&tx)?;
-        plans.retain(|p| p.name != name);
         write_schedule(&tx, &plans)?;
         tx.commit().map_err(|_| STORAGE_ERROR.into())
     }
@@ -496,9 +507,14 @@ mod tests {
         }
     }
 
-    fn save(health: &Health, original: &str, plan: ScheduledMedication) {
+    fn save(health: &Health, plans: Vec<ScheduledMedication>) {
+        let original = health.medication_configuration().unwrap();
+        let edited: Vec<_> = plans
+            .into_iter()
+            .map(|plan| config_record(Some(plan)))
+            .collect();
         health
-            .save_medication_configuration(original, config_record(Some(plan)).fields)
+            .save_medication_configuration(&original, &edited)
             .unwrap();
     }
 
@@ -507,15 +523,61 @@ mod tests {
         let fixture = Fixture::new();
         let health = fixture.health();
         let schedule = plan("08:30");
-        save(&health, "", schedule.clone());
+        save(&health, vec![schedule.clone()]);
         assert!(health.devices().unwrap().is_empty());
         assert_eq!(
             fixture.health().scheduled_medications().unwrap(),
             [schedule]
         );
         assert_eq!(health.medication_day().unwrap().groups[0].time, "08:30");
-        health.delete_medication_configuration("维生素").unwrap();
+        save(&health, vec![]);
         assert!(fixture.health().scheduled_medications().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saves_same_name_times_in_the_existing_list_and_confirms_them_independently() {
+        let fixture = Fixture::new();
+        let health = fixture.health();
+        let morning = plan("08:30");
+        let mut evening = plan("20:00");
+        evening.quantity = 2.0;
+        save(&health, vec![morning.clone()]);
+        let stale = health.medication_configuration().unwrap();
+        save(&health, vec![evening.clone(), morning.clone()]);
+
+        let reopened = fixture.health();
+        assert_eq!(
+            read_schedule(&reopened.open().unwrap()).unwrap(),
+            [morning.clone(), evening.clone()]
+        );
+        assert!(reopened.save_medication_configuration(&stale, &[]).is_err());
+        let original = reopened.medication_configuration().unwrap();
+        let overlap = vec![
+            config_record(Some(morning.clone())),
+            config_record(Some(morning)),
+        ];
+        assert!(
+            reopened
+                .save_medication_configuration(&original, &overlap)
+                .is_err()
+        );
+
+        let day = reopened.medication_day().unwrap();
+        assert_eq!(day.groups[0].time, "08:30");
+        assert_eq!(day.groups[1].time, "20:00");
+        assert_eq!(day.groups[1].items[0].plan.quantity, 2.0);
+        reopened
+            .confirm_medication(&day.date, &[day.groups[1].items[0].plan.clone()])
+            .unwrap();
+        let day = reopened.medication_day().unwrap();
+        assert!(!day.groups[0].items[0].taken);
+        assert!(day.groups[1].items[0].taken);
+
+        let mut monday = evening.clone();
+        monday.weekdays = vec!["周一".into()];
+        evening.weekdays = vec!["周二".into()];
+        save(&reopened, vec![monday.clone(), evening.clone()]);
+        assert_eq!(reopened.scheduled_medications().unwrap(), [monday, evening]);
     }
 
     #[test]
@@ -526,12 +588,12 @@ mod tests {
         let original = plan("09:00");
         let newer = plan("09:30");
         let remote = plan("10:00");
-        save(&health, "", base.clone());
+        save(&health, vec![base.clone()]);
         health
             .apply_medication_sync("pc", &[base.clone()], &[base.clone()])
             .unwrap();
-        save(&health, "维生素", original.clone());
-        save(&health, "维生素", newer.clone());
+        save(&health, vec![original.clone()]);
+        save(&health, vec![newer.clone()]);
         health
             .apply_medication_sync("pc", &[original], &[remote.clone()])
             .unwrap();

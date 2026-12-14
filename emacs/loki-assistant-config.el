@@ -1982,7 +1982,8 @@ AUTOMATIC 表示定时提交，连接中断后先读取快照再恢复。"
       (user-error "没有修改的字段"))
     (let* ((id (and (not single) (or existing (cdr (assoc id-field fields)))))
            (generate-id (and (not existing) (alist-get 'generate_id meta)))
-           (append-item (and (not single) (not id)))
+           (append-to-list (and (not existing) (not generate-id)
+                                (loki-assistant-config--unkeyed-list-p section)))
            (path (loki-assistant-config--record-data-path section (alist-get 'key record) id))
            (headers (append
                      (when existing '(("Content-Type" . "application/merge-patch+json")))
@@ -1994,10 +1995,14 @@ AUTOMATIC 表示定时提交，连接中断后先读取快照再恢复。"
             (loki-assistant-config--record-section-notice section) nil)
       (loki-assistant-config--record-render section)
       (loki-assistant-request
-       (cond (existing "PATCH") (append-item "POST") (t "PUT")) path
+       (cond (existing "PATCH") (generate-id "POST") (t "PUT")) path
        :headers headers
        :timeout (loki-assistant-config--record-timeout section)
-       :body (if (and append-item (not generate-id)) (vector body) body)
+       :body (if append-to-list
+                 (vconcat (mapcar (lambda (entry) (or (cdr entry) (make-hash-table :test #'equal)))
+                                  (loki-assistant-config--record-section-records section))
+                          (vector body))
+               body)
        :callback
        (lambda (response)
          (when (loki-assistant-config--record-alive-p section)

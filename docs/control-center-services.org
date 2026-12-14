@@ -733,13 +733,13 @@ Services 以同一次 Emacs Health ~sync_day~ 请求转交日期和三个数组�
 
 * 服药计划同步
 
-~health/medication_plans~ 由配置中心保存。Emacs 从 ~GET /meta/health~ 获取表单元数据。计划为结构数组，~name~ 同时是主键和显示名称。每条包含 ~name~ 、 ~time~ （24 小时制 ~HH:mm~ ）、可选 ~weekdays~ （~周一~ 至 ~周日~ ，省略或空数组表示每天）、大于零的 ~quantity~ 和 ~unit~ 。
+~health/medication_plans~ 由配置中心保存。Emacs 从 ~GET /meta/health~ 获取表单元数据。计划为无主键的结构数组，~name~ 用于显示。同一种药品可配置多条计划。每条包含 ~name~ 、 ~time~ （24 小时制 ~HH:mm~ ）、可选 ~weekdays~ （~周一~ 至 ~周日~ ，省略或空数组表示每天）、大于零的 ~quantity~ 和 ~unit~ 。同一种药品在同一天的服药时间须唯一。
 
-本机和已绑定设备通过 ~GET /health/medication-plans~ 读取生效计划，成功返回 HTTP 200、 ~{"plans": [...]}~ 和带双引号的强 ~ETag~ 。响应中的计划按药品名称排序，服药日按星期排序。~ETag~ 根据该 JSON 表示计算。响应头包含 ~Cache-Control: no-store~ 。
+本机和已绑定设备通过 ~GET /health/medication-plans~ 读取生效计划，成功返回 HTTP 200、 ~{"plans": [...]}~ 和带双引号的强 ~ETag~ 。响应中的计划依次按药品名称、服药时间和服药日列表排序。每条计划的服药日按星期排序。~ETag~ 根据该 JSON 表示计算。响应头包含 ~Cache-Control: no-store~ 。
 
 ~PUT /health/medication-plans~ 接受 ~{"plans": [...]}~ 以替换全部计划，空数组表示清空。请求须在 ~If-Match~ 头提供一个读取所得的强标签。检查版本和保存计划在同一配置事务内完成，成功返回 HTTP 200 和规范化后的计划。后续写入所需的 ~ETag~ 通过 ~GET~ 获取。未提供条件头返回 HTTP 428 ~medication-plans-precondition-required~ 。条件头、请求或计划无效返回 HTTP 400 ~invalid-medication-plans~ 。条件与当前版本不符时返回 HTTP 412 ~medication-plans-conflict~ ，客户端可重新读取计划。
 
-本机可通过通用配置接口维护计划。手机保存修改后更新本地提醒，手动全量或增量健康同步时读取服务计划。有本地修改且服务计划仍与上次同步时一致的情况下，手机提交本地计划。首次同步在服务计划为空时可提交本地计划。
+本机可通过通用配置接口维护计划列表。手机保存修改后更新本地提醒，手动全量或增量健康同步时读取服务计划。有本地修改且服务计划仍与上次同步时一致的情况下，手机提交本地计划。首次同步在服务计划为空时可提交本地计划。
 
 * xBloom 模块
 

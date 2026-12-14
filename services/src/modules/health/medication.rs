@@ -62,7 +62,7 @@ fn health_config_metadata() -> ConfigModuleMetadata {
         items: vec![ConfigItemMetadata {
             key: KEY.into(),
             name: "服药计划".into(),
-            description: "设置药品的服药时间、服药日、每次数量和单位。".into(),
+            description: "每行设置一种药品的一个服药时间。同一种药品可配置多个时间。".into(),
             data_type: ConfigDataType::List,
             remote_access: ConfigRemoteAccess::Read,
             required: false,
@@ -100,7 +100,6 @@ static MEDICATION_PLANS_CONFIG: ConfigItemRegistration = ConfigItemRegistration 
     key: KEY,
     options: || ConfigItemOptions {
         validate_value: Some(validate_plans),
-        mutable_key: true,
         structure: Some(medication_metadata().structure.clone()),
         ..ConfigItemOptions::default()
     },
@@ -120,9 +119,14 @@ struct MedicationPlan {
 fn validate_plans(value: &Value) -> Result<(), String> {
     let plans: Vec<MedicationPlan> =
         serde_json::from_value(value.clone()).map_err(|_| "服药计划的字段无效。".to_owned())?;
+    let mut occurrences = BTreeSet::new();
     for plan in &plans {
-        if plan.name.is_empty() || plan.name != plan.name.trim() || plan.name.chars().count() > 80 {
-            return Err("药品名称最多 80 字，且首尾须去除空白。".into());
+        if plan.name.is_empty()
+            || plan.name != plan.name.trim()
+            || plan.name.chars().count() > 80
+            || plan.name.chars().any(char::is_control)
+        {
+            return Err("药品名称最多 80 字，且不可包含控制字符或首尾空白。".into());
         }
         if !plan.quantity.is_finite() || plan.quantity <= 0.0 {
             return Err("每次数量必须大于 0。".into());
@@ -133,6 +137,16 @@ fn validate_plans(value: &Value) -> Result<(), String> {
         let days: BTreeSet<_> = plan.weekdays.iter().collect();
         if days.len() != plan.weekdays.len() {
             return Err("服药日不可重复。".into());
+        }
+        let days = if plan.weekdays.is_empty() {
+            &medication_metadata().weekday.values
+        } else {
+            &plan.weekdays
+        };
+        for day in days {
+            if !occurrences.insert((&plan.name, &plan.time, day)) {
+                return Err("同一种药品在同一天的服药时间不可重复。".into());
+            }
         }
     }
     Ok(())
@@ -149,7 +163,12 @@ fn ordered_plans(mut plans: Vec<MedicationPlan>) -> Vec<MedicationPlan> {
         plan.weekdays
             .sort_by_key(|day| weekdays.iter().position(|value| value == day));
     }
-    plans.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    plans.sort_unstable_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(a.time.cmp(&b.time))
+            .then(a.weekdays.cmp(&b.weekdays))
+    });
     plans
 }
 
@@ -403,12 +422,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn medication_list_allows_multiple_times_and_rejects_overlapping_days() {
+        let app = crate::http::router(Arc::new(RuntimeState::default()));
+        let (empty_etag, _) = get(&app).await;
+        let morning = json!({
+            "name":"维生素", "time":"08:30", "weekdays":[], "quantity":1.0, "unit":"片"
+        });
+        let evening = json!({
+            "name":"维生素", "time":"18:30", "weekdays":["周一"], "quantity":2.0, "unit":"片"
+        });
+        let mut weekend = evening.clone();
+        weekend["weekdays"] = json!(["周日", "周六"]);
+        let submitted = json!([weekend.clone(), evening.clone(), morning.clone()]);
+        weekend["weekdays"] = json!(["周六", "周日"]);
+        let expected = json!([morning.clone(), evening.clone(), weekend.clone()]);
+
+        let editing = Request::put("/editing/health/medication_plans")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(submitted.to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(editing).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let (etag, stored) = get(&app).await;
+        assert_ne!(etag, empty_etag);
+        assert_eq!(stored, expected);
+
+        let (status, headers, body) = put(&app, submitted, Some(&etag)).await;
+        assert_eq!(updated_plans(status, headers, body), expected);
+        assert_eq!(get(&app).await.0, etag);
+
+        let mut overlap = evening.clone();
+        overlap["time"] = morning["time"].clone();
+        let (status, _, body) = put(
+            &app,
+            json!([morning, evening, weekend, overlap]),
+            Some(&etag),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "invalid-medication-plans");
+        assert_eq!(get(&app).await, (etag, expected));
+    }
+
+    #[tokio::test]
+    async fn medication_list_reads_existing_config_snapshot_without_a_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yml");
+        let plans = json!([{
+            "name":"维生素", "time":"08:30", "quantity":1.0, "unit":"片"
+        }]);
+        let snapshot = json!({
+            "format_version": 2,
+            "modules": { "health": { "medication_plans": plans } }
+        });
+        std::fs::write(&path, serde_yaml_ng::to_string(&snapshot).unwrap()).unwrap();
+        let config = ConfigService::load(&path).unwrap();
+        assert_eq!(config.value(MODULE, KEY).await.unwrap().value, plans);
+        let reloaded = ConfigService::load(&path).unwrap();
+        assert_eq!(reloaded.value(MODULE, KEY).await.unwrap().value, plans);
+    }
+
+    #[tokio::test]
     async fn remote_medication_replacement_checks_etag_in_the_config_write_queue() {
         let app = crate::http::router(Arc::new(RuntimeState::default()));
         let (status, _, meta) = request(&app, Method::GET, "/meta/health", None, None).await;
         assert_eq!(status, StatusCode::OK);
         let meta: Value = serde_json::from_slice(&meta).unwrap();
-        assert_eq!(meta["items"][0]["structure"]["id_field"], "name");
+        assert_eq!(meta["items"][0]["structure"]["id_field"], Value::Null);
         assert_eq!(meta["items"][0]["structure"]["label_field"], "name");
         assert_eq!(
             meta["types"]["weekday"]["enum"],

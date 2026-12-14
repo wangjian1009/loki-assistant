@@ -1,7 +1,6 @@
 {
   "structure": {
     "type_name": "MedicationPlan",
-    "id_field": "name",
     "label_field": "name",
     "fields": [
       {

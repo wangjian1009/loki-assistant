@@ -690,8 +690,7 @@ export class Health {
   scheduledMedications(): Promise<Array<ScheduledMedication>>
   medicationConfiguration(): Promise<Array<MedicationConfigRecord>>
   newMedicationConfiguration(): MedicationConfigRecord
-  saveMedicationConfiguration(original: string, fields: Array<ConfigField>): Promise<void>
-  deleteMedicationConfiguration(name: string): Promise<void>
+  saveMedicationConfiguration(original: Array<MedicationConfigRecord>, records: Array<MedicationConfigRecord>): Promise<void>
   medicationDay(): Promise<MedicationDay>
   confirmMedication(date: string, plans: Array<MedicationPlan>): Promise<void>
   medicationRecords(): Promise<Array<MedicationRecord>>

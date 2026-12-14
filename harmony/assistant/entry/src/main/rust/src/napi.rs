@@ -28,7 +28,7 @@ use crate::{
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
-        BleAdvertisement as RustBleAdvertisement, ConfigField, DeviceRecord, DeviceRegistration,
+        BleAdvertisement as RustBleAdvertisement, DeviceRecord, DeviceRegistration,
         DeviceScan as RustDeviceScan, DeviceTransport, DiarySyncProgress, DiarySyncSummary,
         Health as RustHealth, HealthStepTotal, MedicationConfigRecord, MedicationDay,
         MedicationPlan, MedicationRecord, Metric, MetricRecord, MetricTrend,
@@ -441,17 +441,11 @@ impl Health {
     #[napi]
     pub async fn save_medication_configuration(
         &self,
-        original: String,
-        fields: Vec<ConfigField>,
+        original: Vec<MedicationConfigRecord>,
+        records: Vec<MedicationConfigRecord>,
     ) -> Result<()> {
         let inner = self.inner.clone();
-        blocking(move || inner.save_medication_configuration(&original, fields)).await
-    }
-
-    #[napi]
-    pub async fn delete_medication_configuration(&self, name: String) -> Result<()> {
-        let inner = self.inner.clone();
-        blocking(move || inner.delete_medication_configuration(&name)).await
+        blocking(move || inner.save_medication_configuration(&original, &records)).await
     }
 
     #[napi]

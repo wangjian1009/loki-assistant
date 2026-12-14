@@ -1,5 +1,5 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI'
-import { ConfigField, DeviceRecord, MedicationConfigRecord, ScheduledMedication, MedicationDay, MedicationPlan, MedicationRecord, Metric, MetricRecord,
+import { DeviceRecord, MedicationConfigRecord, ScheduledMedication, MedicationDay, MedicationPlan, MedicationRecord, Metric, MetricRecord,
   MetricTrend, TrendDirection, WorkoutRecord } from 'liblokiworkspace.so'
 import { DeviceSection } from './DeviceSection'
 import { DiarySyncPanel, DiarySyncPanelState } from './DiarySyncPanel'
@@ -75,8 +75,8 @@ export struct HealthScreen {
   onRegisterPillbox: (serial: string) => Promise<void> = async () => {}
   onSaveMedicationPlan: (plan: MedicationPlan) => Promise<void> = async () => {}
   onClearMedicationPlan: (device: string, compartment: number) => Promise<void> = async () => {}
-  onSaveConfiguration: (original: string, fields: ConfigField[]) => Promise<void> = async () => {}
-  onDeleteConfiguration: (name: string) => Promise<void> = async () => {}
+  onSaveConfiguration: (original: MedicationConfigRecord[],
+    records: MedicationConfigRecord[]) => Promise<void> = async () => {}
   onConfirmMedication: (date: string, plan: MedicationPlan) => Promise<void> = async () => {}
   /** 打开指标详情默认插件，由 pages/Health.ets 切页并取全量记录 */
   onOpenMetric: (metric: Metric) => void = () => {}
@@ -549,9 +549,9 @@ export struct HealthScreen {
           } else if (this.page === HealthPage.Workouts) {
             this.workoutHistory()
           } else if (this.page === HealthPage.MedicationPlan) {
-            MedicationSettings({ schedule: this.schedule, records: this.configRecords,
+            MedicationSettings({ records: this.configRecords,
               emptyRecord: this.emptyConfigRecord, loadError: this.medicationError,
-              onBack: this.onBack, onSave: this.onSaveConfiguration, onDelete: this.onDeleteConfiguration })
+              onBack: this.onBack, onSave: this.onSaveConfiguration })
           } else if (this.page === HealthPage.Medications) {
             Column({ space: DETAIL.sectionGap }) {
               this.backHeader('服药记录', true)

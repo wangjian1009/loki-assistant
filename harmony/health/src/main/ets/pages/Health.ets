@@ -214,20 +214,18 @@ struct Health {
     await this.refreshMedication()
   }
 
-  private async saveConfiguration(original: string, fields: ConfigField[]): Promise<void> {
+  private async saveConfiguration(original: MedicationConfigRecord[],
+    records: MedicationConfigRecord[]): Promise<void> {
     const health = await this.module()
     // 原生绑定需要普通数组，表单状态中的数组由 ArkUI 代理。
-    const payload = Array.from(fields, (field: ConfigField): ConfigField => ({
-      key: field.key, label: field.label, kind: field.kind, value: field.value,
-      choices: Array.from(field.choices), selected: Array.from(field.selected)
-    }))
-    await health.saveMedicationConfiguration(original, payload)
-    await this.refreshMedication()
-  }
-
-  private async deleteConfiguration(name: string): Promise<void> {
-    const health = await this.module()
-    await health.deleteMedicationConfiguration(name)
+    const payload = (entries: MedicationConfigRecord[]): MedicationConfigRecord[] =>
+      Array.from(entries, (entry: MedicationConfigRecord): MedicationConfigRecord => ({
+        name: entry.name, fields: Array.from(entry.fields, (field: ConfigField): ConfigField => ({
+          key: field.key, label: field.label, kind: field.kind, value: field.value,
+          choices: Array.from(field.choices), selected: Array.from(field.selected)
+        }))
+      }))
+    await health.saveMedicationConfiguration(payload(original), payload(records))
     await this.refreshMedication()
   }
 
@@ -354,8 +352,8 @@ struct Health {
         onRegisterPillbox: (serial: string) => this.registerPillbox(serial),
         onSaveMedicationPlan: (plan: MedicationPlan) => this.saveMedicationPlan(plan),
         onClearMedicationPlan: (device: string, compartment: number) => this.clearMedicationPlan(device, compartment),
-        onSaveConfiguration: (original: string, fields: ConfigField[]) => this.saveConfiguration(original, fields),
-        onDeleteConfiguration: (name: string) => this.deleteConfiguration(name),
+        onSaveConfiguration: (original: MedicationConfigRecord[], records: MedicationConfigRecord[]) =>
+          this.saveConfiguration(original, records),
         onConfirmMedication: (date: string, plan: MedicationPlan) => this.confirmMedication(date, plan),
         onOpenMetric: (metric: Metric) => { this.openMetric(metric) }
       })

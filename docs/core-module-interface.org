@@ -205,7 +205,7 @@ impl SseEvent for SyncEvent {
 
 ** 服药计划同步
 
-~GET /health/medication-plans~ 和 ~PUT /health/medication-plans~ 声明 ~access = "paired"~ 。读取返回完整生效计划和强 ~ETag~ ，替换在配置中心的提交事务内核对 ~If-Match~ 。 [[file:control-center-services.org::*服药计划同步][服药计划同步协议]]
+~GET /health/medication-plans~ 和 ~PUT /health/medication-plans~ 声明 ~access = "paired"~ 。读取返回完整生效计划和强 ~ETag~ ，替换在配置中心的提交事务内核对 ~If-Match~ 。计划按无主键结构列表维护，每条记录对应一种药品的一个服药时间。 [[file:control-center-services.org::*服药计划同步][服药计划同步协议]]
 
 ** xBloom 配方查询与同步
 
