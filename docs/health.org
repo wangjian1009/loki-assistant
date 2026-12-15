@@ -115,7 +115,7 @@ Health 用于采集和查看个人健康记录。HarmonyOS 健康概览已接入
 3. ~Health::write~ 将 ~OpenID~ 的 SHA-256 摘要编码到 ~source_id~ ，按 ~(source_id, date)~ 在同一个 SQLite 表中定位记录。原始 ~OpenID~ 仅用于本次导入。相同步数重复导入时复用记录，步数变化时更新并标记待同步。整批在同一个事务中写入。
 4. 页面展示本机已有的步数及待同步条数。授权和真实步数读取待 HarmonyOS 真机验证。
 
-真机授权要求在 HarmonyOS 开发者中心为当前应用开通「日常活动数据（读）」的测试或正式权限，添加当前 HAP 签名证书的公钥指纹，并将应用的 Client ID 写入 ~entry/src/main/module.json5~ 的模块级 ~metadata~ ，字段名为 ~client_id~ 。用户授权和开发者中心获批的权限共同决定应用可读取的数据。 [[https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/health-apply][申请运动健康服务]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-configuration-client-id][配置 Client ID]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-add-permissions][管理用户授权]]
+真机授权要求在 HarmonyOS 开发者中心为当前应用开通相应数据权限，添加当前 HAP 签名证书的公钥指纹，并将应用的 Client ID 写入 ~entry/src/main/module.json5~ 的模块级 ~metadata~ ，字段名为 ~client_id~ 。用户授权和开发者中心获批的权限共同决定应用可读取的数据。2026-12-15 已在开发者中心提交测试权限申请，状态待审核（人工审核约 10 个工作日），申请范围为日常活动数据（读）、锻炼记录概要（读）与读取历史数据（一月），对应 scope ~dailyactivitysummary.read~ 、 ~activityrecord.read~ 、 ~historydata.open.month~ ；申请材料为五子表清单附真机界面截图，隐私政策与用户协议发布于 GitHub Pages（[[https://wangjian1009.github.io/loki-assistant/privacy-policy.html][隐私政策]] · [[https://wangjian1009.github.io/loki-assistant/user-agreement.html][用户协议]]）。获批后为限 100 名用户的测试权限，需在一年内提交验证申请解除限制；审核结果以短信和邮件通知，获批前真机读取仍不可用。 [[https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/health-apply][申请运动健康服务]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-configuration-client-id][配置 Client ID]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-add-permissions][管理用户授权]]
 
 ** 测量设备接入
 

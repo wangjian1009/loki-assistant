@@ -1,8 +1,8 @@
 {
-  "certificate": "signing/OrgTasksDebug.cer",
-  "profile": "signing/LokiAssistantDebug.p7b",
-  "storeFile": "signing/org-tasks.p12",
-  "keyAlias": "orgTasksKey",
-  "keychainService": "org-tasks-signing",
+  "certificate": "signing/loki-assistant.cer",
+  "profile": "signing/loki-assistant.p7b",
+  "storeFile": "signing/loki-assistant.p12",
+  "keyAlias": "lokiAssistantKey",
+  "keychainService": "loki-assistant-signing",
   "keychainAccount": "development"
 }

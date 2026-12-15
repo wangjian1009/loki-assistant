@@ -128,11 +128,11 @@ GET 返回从根到当前页的完整 ~pages~ 。PUT 接收相同结构并设置
 
 * 调试签名
 
-HarmonyOS 包名为 ~cc.github.wangjian1009.assistant~ 。项目复用 ~OrgTasksDebug~ 调试证书，配套的调试 Profile 绑定该包名及后台登记的手机，有效期至 2027-10-11。
+HarmonyOS 包名为 ~cc.github.wangjian1009.assistant~ 。项目使用独立的 ~LokiAssistantDebug~ 调试证书（与 org-tasks 的签名材料分离），配套的调试 Profile 绑定该包名及后台登记的手机，有效期至 2027-12-15。
 
-- ~signing/OrgTasksDebug.cer~ ：公共证书链，纳入版本管理。
-- ~signing/LokiAssistantDebug.p7b~ ：Loki 专用调试 Profile，纳入版本管理；增加调试设备时需在华为后台更新并重新下载。
+- ~signing/loki-assistant.cer~ ：公共证书链，纳入版本管理。
+- ~signing/loki-assistant.p7b~ ：Loki 专用调试 Profile，纳入版本管理；增加调试设备时需在华为后台更新并重新下载。
 - ~signing/config.json~ ：证书、Profile、私钥路径、keyAlias 和 Keychain 条目名称，纳入版本管理。
-- ~signing/org-tasks.p12~ ：与调试证书配套的密码保护 PKCS#12 密钥库，纳入版本管理。
+- ~signing/loki-assistant.p12~ ：与调试证书配套的密码保护 PKCS#12 密钥库，纳入版本管理。
 
-签名脚本从 macOS Keychain 的 ~org-tasks-signing~ / ~development~ 条目读取密码，通过 stdin 交给 JVM 内的签名工具；密码不写入工程配置或命令行。签名前校验签名材料的有效期、Profile 包名以及证书与私钥是否配套。
+签名脚本从 macOS Keychain 的 ~loki-assistant-signing~ / ~development~ 条目读取密码，通过 stdin 交给 JVM 内的签名工具；密码不写入工程配置或命令行。签名前校验签名材料的有效期、Profile 包名以及证书与私钥是否配套。
