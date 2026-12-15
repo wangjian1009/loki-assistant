@@ -73,6 +73,7 @@ help:
 	  'make harmony-deploy  同 make deploy，检查真机后构建、安装并启动' \
 	  'make harmony-devices 查看 HarmonyOS hdc 设备' \
 	  'make harmony-clean   清理 HarmonyOS 构建产物' \
+	  'make pages           从 docs 下的 Org 源生成 GitHub Pages 使用的 HTML' \
 	  'make clean           清理构建产物' \
 	  '' \
 	  '可覆盖变量：CONFIG BUILD_DIR RELEASE_BUILD_DIR TEST_BUILD_DIR CMAKE CTEST CARGO BREW OPEN EMACSCLIENT LOCAL_BIN XBLOOM_APP_DIR XBLOOM_LIBRARY_DIR DEVECO_HOME HDC_TARGET'
@@ -328,6 +329,10 @@ harmony-clean:
 	  "$(CMAKE)" --build "$(TEST_BUILD_DIR)" --config "$(CONFIG)" --target clean; \
 	fi
 	$(MAKE) -C "$(HARMONY_ASSISTANT_DIR)" clean
+
+pages:
+	pandoc -f org -t html -s --metadata lang=zh-CN -o docs/privacy-policy.html docs/privacy-policy.org
+	pandoc -f org -t html -s --metadata lang=zh-CN -o docs/user-agreement.html docs/user-agreement.org
 
 clean:
 	@if [ -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
