@@ -77,7 +77,7 @@ export struct HealthScreen {
   onClearMedicationPlan: (device: string, compartment: number) => Promise<void> = async () => {}
   onSaveConfiguration: (original: MedicationConfigRecord[],
     records: MedicationConfigRecord[]) => Promise<void> = async () => {}
-  onConfirmMedication: (date: string, plan: MedicationPlan) => Promise<void> = async () => {}
+  onConfirmMedication: (date: string, time: string) => Promise<void> = async () => {}
   /** 打开指标详情默认插件，由 pages/Health.ets 切页并取全量记录 */
   onOpenMetric: (metric: Metric) => void = () => {}
   @State private range: number = 30
@@ -278,7 +278,8 @@ export struct HealthScreen {
         DiarySyncPanel({ state: this.diaryPanel, panelHeight: this.diaryPanelHeight })
       }.width('100%')
       this.workoutSection()
-      MedicationOverview({ day: this.medicationDay, hasPlans: this.schedule.length > 0, error: this.medicationError,
+      MedicationOverview({ day: this.medicationDay, records: this.medicationRecords,
+        hasPlans: this.schedule.length > 0, error: this.medicationError,
         onConfirm: this.onConfirmMedication,
         onPlan: () => { this.onNavigate(HealthPage.MedicationPlan) },
         onHistory: () => { this.onNavigate(HealthPage.Medications) } })

@@ -1,101 +1,138 @@
-import { MedicationDay, MedicationGroup, MedicationItem, MedicationPlan, MedicationRecord } from 'liblokiworkspace.so'
+import { MedicationDay, MedicationPlan, MedicationRecord } from 'liblokiworkspace.so'
 import { overviewDateLabel } from '../OverviewTime'
 import { HEALTH_BORDER, HEALTH_DANGER, HEALTH_DISABLED, HEALTH_MUTED, HEALTH_TEXT } from '../HealthTrend'
 
 const COMPLETE_COLOR: string = '#16785D'
 
+interface MedicationReminderTime {
+  time: string
+  pending: string
+  recorded: string[]
+  active: boolean
+}
+
 export function dose(plan: MedicationPlan): string {
   return plan.quantity.toString() + ' ' + plan.unit
+}
+
+function medicationText(plan: MedicationPlan): string {
+  return plan.name + ' ' + dose(plan)
 }
 
 @Component
 export struct MedicationOverview {
   @Prop day: MedicationDay | null = null
+  @Prop records: MedicationRecord[] = []
   @Prop hasPlans: boolean = false
   @Prop error: string = ''
   onHistory: () => void = () => {}
   onPlan: () => void = () => {}
-  onConfirm: (date: string, plan: MedicationPlan) => Promise<void> = async () => {}
+  onConfirm: (date: string, time: string) => Promise<void> = async () => {}
+  @State private confirming: boolean = false
   @State private saveError: string = ''
 
-  private activeGroup(): MedicationGroup | undefined {
-    return this.day?.groups.find(group => group.pending > 0)
+  private activeTime(): string | undefined {
+    return this.day?.groups.find(group => group.pending > 0)?.time
   }
 
-  private otherGroups(): MedicationGroup[] {
-    const active = this.activeGroup()
-    return this.day?.groups.filter(group => group.time !== active?.time) ?? []
+  private hasTimes(): boolean {
+    return this.day !== null &&
+      (this.day.groups.length > 0 || this.records.some(record => record.date === this.day?.date))
   }
 
-  private activeStatus(): string {
-    const group = this.activeGroup()
-    if (group === undefined) { return '' }
-    const total = group.items.length
-    return group.pending === total ? '待服 ' + group.pending.toString() + ' 项' :
-      '已服 ' + (total - group.pending).toString() + '/' + total.toString() + ' 项'
+  private reminderTimes(): MedicationReminderTime[] {
+    const day = this.day
+    if (day === null) { return [] }
+    const times = new Map<string, MedicationReminderTime>()
+    const activeTime = this.activeTime()
+    for (const group of day.groups) {
+      times.set(group.time, {
+        time: group.time,
+        pending: group.items.filter(item => !item.taken).map(item => medicationText(item.plan)).join('、'),
+        recorded: [],
+        active: group.time === activeTime
+      })
+    }
+    for (const record of this.records) {
+      if (record.date !== day.date) { continue }
+      const time = record.plan.time
+      const entry = times.get(time)
+      if (entry) {
+        entry.recorded.push(medicationText(record.plan))
+      } else {
+        times.set(time, { time, pending: '', recorded: [medicationText(record.plan)], active: false })
+      }
+    }
+    return Array.from(times.values()).sort((a, b) => a.time.localeCompare(b.time))
   }
 
-  private total(): number {
-    return this.day?.groups.reduce((sum, group) => sum + group.items.length, 0) ?? 0
+  private compactSummary(entry: MedicationReminderTime): string {
+    if (entry.recorded.length === 0) { return entry.pending }
+    const recorded = '已服 ' + entry.recorded.join('、')
+    return entry.pending.length > 0 ? recorded + ' · 待服 ' + entry.pending : recorded
   }
 
-  private async confirm(item: MedicationItem): Promise<void> {
-    if (item.taken || this.day === null) { return }
+  private async confirm(time: string): Promise<void> {
+    if (this.confirming || this.day === null || time !== this.activeTime()) { return }
+    this.confirming = true
     this.saveError = ''
     try {
-      await this.onConfirm(this.day.date, item.plan)
+      await this.onConfirm(this.day.date, time)
     } catch (error) {
       this.saveError = (error as Error).message || '无法保存服药记录'
+    } finally {
+      this.confirming = false
     }
   }
 
   @Builder
-  private planRow(item: MedicationItem) {
-    Row({ space: 8 }) {
-      Text(item.plan.name).fontSize(14).fontColor(HEALTH_TEXT).layoutWeight(1)
-      Text(dose(item.plan)).fontSize(13).fontColor(HEALTH_TEXT).constraintSize({ maxWidth: '35%' })
-      Button({ type: ButtonType.Normal }) {
-        Checkbox()
-          .select(item.taken).shape(CheckBoxShape.ROUNDED_SQUARE)
-          .width(20).height(20)
-          .selectedColor(COMPLETE_COLOR).unselectedColor(HEALTH_MUTED)
-          .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
-      }.width(44).height(44).padding(0).margin({ right: -12 }).backgroundColor(Color.Transparent)
-        .stateEffect(!item.taken)
-        .accessibilityRole(AccessibilityRoleType.CHECKBOX).accessibilityChecked(item.taken)
-        .accessibilityText(item.plan.name + ' ' + dose(item.plan))
-        .onClick(() => { this.confirm(item) })
-    }.width('100%').constraintSize({ minHeight: 44 })
+  private nextReminder(entry: MedicationReminderTime) {
+    Column({ space: 4 }) {
+      Row({ space: 8 }) {
+        Text(entry.time).fontSize(20).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+        Blank()
+        Button({ type: ButtonType.Normal }) {
+          Checkbox()
+            .select(false).shape(CheckBoxShape.ROUNDED_SQUARE)
+            .width(20).height(20).unselectedColor(HEALTH_MUTED)
+            .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+        }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
+          .enabled(!this.confirming)
+          .accessibilityRole(AccessibilityRoleType.CHECKBOX).accessibilityChecked(false)
+          .accessibilityText('确认 ' + entry.time + ' 时段服药')
+          .onClick(() => { this.confirm(entry.time) })
+      }.width('100%')
+      Text(entry.pending).fontSize(14).fontColor(HEALTH_TEXT).width('100%')
+      if (entry.recorded.length > 0) {
+        Text('已服 ' + entry.recorded.join('、')).fontSize(12).fontColor(COMPLETE_COLOR).width('100%')
+      }
+    }.width('100%').padding({ bottom: 12 })
   }
 
   @Builder
-  private groupContent() {
+  private reminderTimeline() {
     Column() {
-      Row({ space: 8 }) {
-        Text(this.activeGroup()?.time ?? '').fontSize(20).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
-        Text(this.activeStatus()).fontSize(12).fontColor(HEALTH_MUTED)
-      }.width('100%').height(44)
-      ForEach(this.activeGroup()?.items ?? [], (item: MedicationItem) => {
-        Divider().color(HEALTH_BORDER).opacity(0.55)
-        this.planRow(item)
-      }, (item: MedicationItem) => JSON.stringify([item.plan.time, item.plan.name, item.taken, dose(item.plan)]))
-      if (this.otherGroups().length > 0) {
-        Divider().color(HEALTH_BORDER).opacity(0.55)
-        ForEach(this.otherGroups(), (other: MedicationGroup) => {
-          Row({ space: 9 }) {
-            Text(other.time).fontSize(12).fontColor(HEALTH_MUTED)
-            if (other.pending === 0) {
-              Text(other.items.length.toString() + ' 项已记录').fontSize(12).fontColor(COMPLETE_COLOR)
-            } else {
-              Text(other.items.map(item => item.plan.name).join('、')).fontSize(12).fontColor(HEALTH_MUTED)
-                .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-          }.width('100%').padding({ top: 4, bottom: 4 })
-        }, (other: MedicationGroup) => other.time + '|' + other.pending.toString() + '|' +
-          other.items.map(item => item.plan.name).join('、'))
+      if (this.activeTime() === undefined) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(18).fontColor([COMPLETE_COLOR])
+            .accessibilityLevel('no')
+          Text('今日用药已完成').fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
+        }.width('100%').padding({ top: 12, bottom: 8 })
       }
+      ForEach(this.reminderTimes(), (entry: MedicationReminderTime, index: number) => {
+        if (index > 0) { Divider().color(HEALTH_BORDER).opacity(0.55) }
+        if (entry.active) {
+          this.nextReminder(entry)
+        } else {
+          Row({ space: 9 }) {
+            Text(entry.time).fontSize(12).fontColor(HEALTH_MUTED).width(39)
+            Text(this.compactSummary(entry))
+              .fontSize(12).fontColor(entry.pending.length === 0 ? COMPLETE_COLOR : HEALTH_MUTED)
+              .layoutWeight(1)
+          }.width('100%').alignItems(VerticalAlign.Top).padding({ top: 8, bottom: 8 })
+        }
+      }, (entry: MedicationReminderTime, index: number) => JSON.stringify([index, entry]))
     }.width('100%').padding({ left: 14, right: 14 })
-      .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -116,18 +153,8 @@ export struct MedicationOverview {
       Column() {
         if (this.error.length > 0) {
           Text(this.error).fontSize(13).fontColor(HEALTH_DANGER).width('100%').padding(14)
-        } else if (this.activeGroup() !== undefined) {
-          this.groupContent()
-        } else if (this.total() > 0) {
-          Row({ space: 9 }) {
-            SymbolGlyph($r('sys.symbol.checkmark_circle')).fontSize(20).fontColor([COMPLETE_COLOR])
-              .accessibilityLevel('no')
-            Column({ space: 3 }) {
-              Text('今日用药已完成').fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT)
-              Text((this.day?.groups.length ?? 0).toString() + ' 个时段 · ' + this.total().toString() + ' 项已记录')
-                .fontSize(12).fontColor(HEALTH_MUTED)
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          }.width('100%').padding(14)
+        } else if (this.hasTimes()) {
+          this.reminderTimeline()
         } else {
           Text(this.day === null ? '正在读取用药提醒' : (this.hasPlans ? '今日无用药安排' : '暂无服药计划'))
             .fontSize(14).fontColor(HEALTH_MUTED).width('100%').padding(14)

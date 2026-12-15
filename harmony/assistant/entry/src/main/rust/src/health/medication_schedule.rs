@@ -566,9 +566,7 @@ mod tests {
         assert_eq!(day.groups[0].time, "08:30");
         assert_eq!(day.groups[1].time, "20:00");
         assert_eq!(day.groups[1].items[0].plan.quantity, 2.0);
-        reopened
-            .confirm_medication(&day.date, &[day.groups[1].items[0].plan.clone()])
-            .unwrap();
+        reopened.confirm_medication(&day.date, "20:00").unwrap();
         let day = reopened.medication_day().unwrap();
         assert!(!day.groups[0].items[0].taken);
         assert!(day.groups[1].items[0].taken);

@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit'
-import { ConfigField, DeviceRecord, DiarySyncProgress, Health as NativeHealth, MedicationConfigRecord, MedicationDay, MedicationGroup, MedicationItem, MedicationPlan, MedicationRecord, Metric, ScheduledMedication, MetricRecord,
+import { ConfigField, DeviceRecord, DiarySyncProgress, Health as NativeHealth, MedicationConfigRecord, MedicationDay, MedicationPlan, MedicationRecord, Metric, ScheduledMedication, MetricRecord,
   MetricTrend, WorkoutRecord } from 'liblokiworkspace.so'
 import { HealthPage, HealthScreen } from '../HealthScreen'
 import { DIARY_SYNC_PANEL_HEIGHT, DiarySyncPanelState } from '../DiarySyncPanel'
@@ -9,26 +9,6 @@ import { localDate, todayString } from '../HealthDateRange'
 
 export interface HealthHost {
   openHealth(): Promise<NativeHealth>
-}
-
-interface PendingMedication {
-  date: string
-  plan: MedicationPlan
-}
-
-function sameMedication(first: MedicationPlan, second: MedicationPlan): boolean {
-  return first.time === second.time && first.name === second.name
-}
-
-function markMedicationTaken(day: MedicationDay, plans: MedicationPlan[]): MedicationDay {
-  const groups = day.groups.map((group: MedicationGroup): MedicationGroup => {
-    const items = group.items.map((item: MedicationItem): MedicationItem => {
-      return !item.taken && plans.some(plan => sameMedication(plan, item.plan)) ?
-        { plan: item.plan, taken: true } : item
-    })
-    return { time: group.time, items, pending: items.filter(item => !item.taken).length }
-  })
-  return { date: day.date, groups }
 }
 
 @Entry({ routeName: 'Health' })
@@ -45,7 +25,6 @@ struct Health {
   @State private configRecords: MedicationConfigRecord[] = []
   @State private emptyConfigRecord: MedicationConfigRecord | null = null
   @State private medicationDay: MedicationDay | null = null
-  @State private pendingMedications: PendingMedication[] = []
   @State private medicationPlans: MedicationPlan[] = []
   @State private medicationRecords: MedicationRecord[] = []
   @State private medicationError: string = ''
@@ -66,8 +45,6 @@ struct Health {
   @State private today: string = todayString()
   private historyRequest: number = 0
   private medicationRequest: number = 0
-  private medicationSaveVersion: number = 0
-  private medicationRecordsRequest: number = 0
   private midnightTimer: number = -1
   private diaryPanelTimer: number = -1
   private diarySyncRun: number = 0
@@ -103,7 +80,6 @@ struct Health {
     clearTimeout(this.midnightTimer)
     this.runner.dispose()
     this.medicationRequest++
-    this.medicationRecordsRequest++
     this.diarySyncRun++
     clearTimeout(this.diaryPanelTimer)
     this.diaryPanelTimer = -1
@@ -158,10 +134,8 @@ struct Health {
 
   private async refreshMedication(): Promise<void> {
     const request = ++this.medicationRequest
-    const recordsRequest = ++this.medicationRecordsRequest
     try {
       const health = await this.module()
-      const saveVersion = this.medicationSaveVersion
       const day = await health.medicationDay()
       const plans = await health.medicationPlans()
       const records = await health.medicationRecords()
@@ -171,29 +145,14 @@ struct Health {
         this.schedule = schedule
         this.configRecords = configRecords
         this.emptyConfigRecord = health.newMedicationConfiguration()
-        if (saveVersion !== this.medicationSaveVersion && this.medicationDay?.date === day.date) {
-          // 此次查询可能早于勾选保存，只把同日已确认的药品并入结果。
-          const taken = this.medicationDay.groups.flatMap(group => group.items)
-            .filter(item => item.taken).map(item => item.plan)
-          this.medicationDay = markMedicationTaken(day, taken)
-        } else {
-          this.medicationDay = day
-        }
+        this.medicationDay = day
         this.medicationPlans = plans
-        if (recordsRequest === this.medicationRecordsRequest) { this.medicationRecords = records }
+        this.medicationRecords = records
         this.medicationError = ''
       }
     } catch (_) {
       if (request === this.medicationRequest) { this.medicationError = '无法读取本机用药数据' }
     }
-  }
-
-  private async refreshMedicationRecords(health: NativeHealth): Promise<void> {
-    const request = ++this.medicationRecordsRequest
-    try {
-      const records = await health.medicationRecords()
-      if (request === this.medicationRecordsRequest) { this.medicationRecords = records }
-    } catch (_) {}
   }
 
   private async registerPillbox(serial: string): Promise<void> {
@@ -229,28 +188,10 @@ struct Health {
     await this.refreshMedication()
   }
 
-  private displayedMedicationDay(): MedicationDay | null {
-    const day = this.medicationDay
-    if (day === null || this.pendingMedications.length === 0) { return day }
-    const plans = this.pendingMedications.filter(entry => entry.date === day.date).map(entry => entry.plan)
-    return markMedicationTaken(day, plans)
-  }
-
-  private async confirmMedication(date: string, plan: MedicationPlan): Promise<void> {
-    const matches = (entry: PendingMedication): boolean => entry.date === date && sameMedication(entry.plan, plan)
-    if (this.pendingMedications.some(matches)) { return }
-    this.pendingMedications = this.pendingMedications.concat({ date, plan })
-    try {
-      const health = await this.module()
-      await health.confirmMedication(date, [plan])
-      this.medicationSaveVersion++
-      if (this.medicationDay?.date === date) {
-        this.medicationDay = markMedicationTaken(this.medicationDay, [plan])
-      }
-      this.refreshMedicationRecords(health)
-    } finally {
-      this.pendingMedications = this.pendingMedications.filter(entry => !matches(entry))
-    }
+  private async confirmMedication(date: string, time: string): Promise<void> {
+    const health = await this.module()
+    await health.confirmMedication(date, time)
+    await this.refreshMedication()
   }
 
   /** 打开指标详情默认插件：切页后由 refresh 取该指标全量记录 */
@@ -321,7 +262,7 @@ struct Health {
         trends: this.trends,
         stepRecords: this.stepRecords,
         workouts: this.workouts,
-        medicationDay: this.displayedMedicationDay(),
+        medicationDay: this.medicationDay,
         schedule: this.schedule,
         configRecords: this.configRecords,
         emptyConfigRecord: this.emptyConfigRecord,
@@ -354,7 +295,7 @@ struct Health {
         onClearMedicationPlan: (device: string, compartment: number) => this.clearMedicationPlan(device, compartment),
         onSaveConfiguration: (original: MedicationConfigRecord[], records: MedicationConfigRecord[]) =>
           this.saveConfiguration(original, records),
-        onConfirmMedication: (date: string, plan: MedicationPlan) => this.confirmMedication(date, plan),
+        onConfirmMedication: (date: string, time: string) => this.confirmMedication(date, time),
         onOpenMetric: (metric: Metric) => { this.openMetric(metric) }
       })
     }.width('100%').height('100%')

@@ -1,10 +1,10 @@
 import { ConfigField, MedicationConfigRecord } from 'liblokiworkspace.so'
 import { HealthButton } from '../HealthButton'
-import { HEALTH_ACCENT, HEALTH_DANGER, HEALTH_DISABLED, HEALTH_MUTED, HEALTH_SHADE,
+import { HEALTH_ACCENT, HEALTH_BORDER, HEALTH_DANGER, HEALTH_DISABLED, HEALTH_MUTED, HEALTH_SHADE,
   HEALTH_TEXT } from '../HealthTrend'
 
-interface MedicationGroup {
-  name: string
+interface MedicationTimeGroup {
+  time: string
   records: MedicationConfigRecord[]
 }
 
@@ -36,24 +36,26 @@ export struct MedicationSettings {
   @State private error: string = ''
   private nextDraft: number = 0
 
-  private medicationGroups(): MedicationGroup[] {
-    const groups = new Map<string, MedicationGroup>()
+  private timeGroups(): MedicationTimeGroup[] {
+    const groups = new Map<string, MedicationTimeGroup>()
     for (const record of this.records) {
-      const group = groups.get(record.name)
+      const time = fieldValue(record, 'time')
+      const group = groups.get(time)
       if (group) {
         group.records.push(record)
       } else {
-        groups.set(record.name, { name: record.name, records: [record] })
+        groups.set(time, { time, records: [record] })
       }
     }
-    return Array.from(groups.values())
+    return Array.from(groups.values()).sort((a, b) => a.time.localeCompare(b.time))
   }
 
-  private openEditor(records: MedicationConfigRecord[] = []): void {
+  private openEditor(name: string = ''): void {
     if (this.emptyRecord === null) { return }
     this.original = this.records.slice()
-    this.originalName = records[0]?.name ?? ''
-    this.name = this.originalName
+    const records = this.original.filter(record => record.name === name)
+    this.originalName = name
+    this.name = name
     this.drafts = records.map((record: MedicationConfigRecord): TimeDraft => ({ id: this.nextDraft++, record }))
     this.activeDraft = -1
     this.choosingMedication = records.length === 0
@@ -63,9 +65,8 @@ export struct MedicationSettings {
 
   private chooseMedication(): void {
     this.name = this.name.trim()
-    const existing = this.records.filter(record => record.name === this.name)
-    if (existing.length > 0) {
-      this.openEditor(existing)
+    if (this.records.some(record => record.name === this.name)) {
+      this.openEditor(this.name)
       return
     }
     this.choosingMedication = false
@@ -122,13 +123,16 @@ export struct MedicationSettings {
     })
   }
 
-  private timeSummary(record: MedicationConfigRecord): string {
-    const time = fieldValue(record, 'time')
-    if (time.length === 0) { return '设置时间' }
+  private scheduleDetails(record: MedicationConfigRecord): string {
     const days = record.fields.find(field => field.key === 'weekdays')?.selected ?? []
     const dose = fieldValue(record, 'quantity') + ' ' + fieldValue(record, 'unit')
-    return [time, days.length === 0 || days.length === 7 ? '每天' : days.join('、'), dose.trim()]
+    return [days.length === 0 || days.length === 7 ? '每天' : days.join('、'), dose.trim()]
       .filter(value => value.length > 0).join(' · ')
+  }
+
+  private timeSummary(record: MedicationConfigRecord): string {
+    const time = fieldValue(record, 'time')
+    return time.length === 0 ? '设置时间' : time + ' · ' + this.scheduleDetails(record)
   }
 
   @Builder
@@ -250,21 +254,31 @@ export struct MedicationSettings {
   }
 
   @Builder
-  private planRow(group: MedicationGroup) {
+  private planRow(record: MedicationConfigRecord) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 8 }) {
         Column({ space: 3 }) {
-          Text(group.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).maxLines(2)
-          ForEach(group.records, (record: MedicationConfigRecord) => {
-            Text(this.timeSummary(record)).fontSize(13).fontColor(HEALTH_MUTED)
-          }, (record: MedicationConfigRecord) => JSON.stringify(record))
+          Text(record.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).maxLines(2)
+          Text(this.scheduleDetails(record)).fontSize(13).fontColor(HEALTH_MUTED)
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([HEALTH_DISABLED])
           .accessibilityLevel('no')
       }.width('100%')
-    }.width('100%').constraintSize({ minHeight: 60 }).backgroundColor(Color.White).borderRadius(10)
-      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-      .onClick(() => { this.openEditor(group.records) })
+    }.width('100%').constraintSize({ minHeight: 56 }).backgroundColor(Color.Transparent)
+      .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+      .onClick(() => { this.openEditor(record.name) })
+  }
+
+  @Builder
+  private timeGroup(group: MedicationTimeGroup) {
+    Column() {
+      Text(group.time).fontSize(20).fontWeight(FontWeight.Bold).fontColor(HEALTH_TEXT)
+        .width('100%').padding({ left: 14, right: 14, top: 10, bottom: 8 })
+      ForEach(group.records, (record: MedicationConfigRecord) => {
+        Divider().color(HEALTH_BORDER).opacity(0.55).margin({ left: 14, right: 14 })
+        this.planRow(record)
+      }, (record: MedicationConfigRecord) => JSON.stringify(record))
+    }.width('100%').borderRadius(10).backgroundColor(Color.White)
   }
 
   build() {
@@ -289,9 +303,9 @@ export struct MedicationSettings {
             .constraintSize({ minHeight: 50 }).backgroundColor(Color.White).borderRadius(10)
         }
       } else {
-        ForEach(this.medicationGroups(), (group: MedicationGroup) => {
-          this.planRow(group)
-        }, (group: MedicationGroup) => JSON.stringify(group))
+        ForEach(this.timeGroups(), (group: MedicationTimeGroup) => {
+          this.timeGroup(group)
+        }, (group: MedicationTimeGroup) => JSON.stringify(group))
       }
     }.width('100%').bindSheet($$this.sheet, this.editor(), {
       height: SheetSize.LARGE, backgroundColor: Color.White, showClose: false,

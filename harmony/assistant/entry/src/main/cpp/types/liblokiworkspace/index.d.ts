@@ -705,7 +705,7 @@ export class Health {
   newMedicationConfiguration(): MedicationConfigRecord
   saveMedicationConfiguration(original: Array<MedicationConfigRecord>, records: Array<MedicationConfigRecord>): Promise<void>
   medicationDay(): Promise<MedicationDay>
-  confirmMedication(date: string, plans: Array<MedicationPlan>): Promise<void>
+  confirmMedication(date: string, time: string): Promise<void>
   medicationRecords(): Promise<Array<MedicationRecord>>
   pendingCount(): Promise<number>
   syncDiary(full: boolean, progress: (update: DiarySyncProgress) => void): Promise<DiarySyncSummary>

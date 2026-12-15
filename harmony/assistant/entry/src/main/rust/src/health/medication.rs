@@ -100,6 +100,26 @@ pub(super) fn confirm_diary_medication(
     Ok(())
 }
 
+pub(super) fn remove_diary_medication(
+    connection: &Connection,
+    date: &str,
+    row: &DiaryMedication,
+) -> HealthResult<()> {
+    connection
+        .execute(
+            "DELETE FROM health_medication WHERE date = ?1 AND time = ?2 AND name = ?3",
+            params![date, row.time, row.name],
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    connection
+        .execute(
+            "DELETE FROM sync_state.medication_receipt WHERE date = ?1 AND time = ?2 AND name = ?3",
+            params![date, row.time, row.name],
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+    Ok(())
+}
+
 pub(super) fn diary_medications(
     connection: &Connection,
     endpoint: &str,
@@ -295,16 +315,10 @@ impl Health {
         Ok(MedicationDay { date, groups })
     }
 
-    pub fn confirm_medication(&self, date: &str, plans: &[MedicationPlan]) -> HealthResult<()> {
+    pub fn confirm_medication(&self, date: &str, time: &str) -> HealthResult<()> {
         let now = Local::now();
         if now.format("%F").to_string() != date {
             return Err("日期已变化，请重新选择今天的提醒".into());
-        }
-        let Some(first) = plans.first() else {
-            return Err("请勾选实际已服的药品".into());
-        };
-        if plans.iter().any(|plan| plan.time != first.time) {
-            return Err("请按同一服药时间确认药品".into());
         }
 
         let taken_time = now.format("%T").to_string();
@@ -313,31 +327,25 @@ impl Health {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| STORAGE_ERROR)?;
         let schedule = read_schedule(&transaction)?;
-        for plan in plans {
-            let already_taken = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM health_medication WHERE date = ?1 AND time = ?2 AND name = ?3)",
-                params![date, plan.time, plan.name], |row| row.get::<_, bool>(0),
-            ).map_err(|_| STORAGE_ERROR)?;
-            if already_taken {
-                continue;
-            }
-            if !schedule.iter().any(|current| {
-                current.name == plan.name
-                    && current.time == plan.time
-                    && current.quantity == plan.quantity
-                    && current.unit == plan.unit
-                    && scheduled_on(current, now.weekday())
-            }) {
-                return Err("用药计划已变化，请刷新后重新确认".into());
-            }
+        let mut planned = false;
+        for plan in schedule
+            .iter()
+            .filter(|plan| plan.time == time && scheduled_on(plan, now.weekday()))
+        {
+            planned = true;
             transaction.execute(
                 "INSERT INTO health_medication (device, compartment, name, quantity, unit, time, date, taken_time)
-                 VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![LOCAL_PLAN, plan.name, plan.quantity, plan.unit, plan.time, date, taken_time],
+                 SELECT ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM health_medication WHERE date = ?6 AND time = ?5 AND name = ?2
+                 )",
+                params![LOCAL_PLAN, plan.name, plan.quantity, plan.unit, time, date, taken_time],
             ).map_err(|_| STORAGE_ERROR)?;
         }
-        transaction.commit().map_err(|_| STORAGE_ERROR)?;
-        Ok(())
+        if !planned {
+            return Err("用药计划已变化，请刷新后重新确认".into());
+        }
+        transaction.commit().map_err(|_| STORAGE_ERROR.into())
     }
 
     pub fn medication_records(&self) -> HealthResult<Vec<MedicationRecord>> {
@@ -378,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_plans_and_records_partial_confirmation_atomically() {
+    fn confirms_the_entire_time_slot_once_and_keeps_existing_history() {
         let path = std::env::temp_dir().join(format!("loki-medication-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         let health = Health::new(path.join("health.db"));
@@ -396,31 +404,19 @@ mod tests {
         let day = health.medication_day().unwrap();
         assert_eq!(day.groups.len(), 1);
         assert_eq!(day.groups[0].pending, 2);
-        assert!(
-            health
-                .confirm_medication("2000-01-01", &[plan(device, 1, "钙片")])
-                .is_err()
-        );
-        assert!(
-            health
-                .confirm_medication(
-                    &day.date,
-                    &[plan(device, 1, "钙片"), plan(device, 2, "旧药品")]
-                )
-                .is_err()
-        );
+        assert!(health.confirm_medication("2000-01-01", "10:00").is_err());
+        assert!(health.confirm_medication(&day.date, "09:00").is_err());
         assert!(health.medication_records().unwrap().is_empty());
         for _ in 0..2 {
-            health
-                .confirm_medication(&day.date, &[plan(device, 1, "钙片")])
-                .unwrap();
+            health.confirm_medication(&day.date, "10:00").unwrap();
         }
-        assert_eq!(health.medication_day().unwrap().groups[0].pending, 1);
+        assert_eq!(health.medication_day().unwrap().groups[0].pending, 0);
+        let history = health.medication_records().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].taken_time, history[1].taken_time);
         health.clear_medication_plan(device, 1).unwrap();
         assert_eq!(health.medication_plans().unwrap().len(), 1);
-        let history = health.medication_records().unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].plan.name, "钙片");
+        assert_eq!(health.medication_records().unwrap().len(), 2);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

@@ -455,9 +455,9 @@ impl Health {
     }
 
     #[napi]
-    pub async fn confirm_medication(&self, date: String, plans: Vec<MedicationPlan>) -> Result<()> {
+    pub async fn confirm_medication(&self, date: String, time: String) -> Result<()> {
         let inner = self.inner.clone();
-        blocking(move || inner.confirm_medication(&date, &plans)).await
+        blocking(move || inner.confirm_medication(&date, &time)).await
     }
 
     #[napi]

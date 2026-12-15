@@ -1,6 +1,9 @@
 //! 手机按电脑的写入回执筛选变化，电脑按日记行身份幂等写入。
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Local;
@@ -16,7 +19,8 @@ use tokio::{
 use super::{
     Health, HealthResult, Metric, STORAGE_ERROR, WorkoutRecord,
     medication::{
-        DiaryMedication, confirm_diary_medication, diary_medications, store_diary_medication,
+        DiaryMedication, confirm_diary_medication, diary_medications, remove_diary_medication,
+        store_diary_medication,
     },
     workout::{read_workouts, store_workout},
 };
@@ -447,6 +451,7 @@ impl Health {
         let from = range.map(|(from, _)| from.as_str());
         let to = range.map(|(_, to)| to.as_str());
         let mut remote_rows = BTreeMap::new();
+        let mut remote_medications = BTreeSet::new();
         let mut added = 0;
         for day in days {
             if range.is_some_and(|(from, to)| &day.date < from || &day.date > to) {
@@ -460,6 +465,7 @@ impl Health {
             }
             for row in day.medication_records {
                 added += store_diary_medication(&transaction, endpoint, &day.date, &row)?;
+                remote_medications.insert((day.date.clone(), row.time, row.name));
             }
         }
 
@@ -547,6 +553,12 @@ impl Health {
             batch.workouts.push(row);
         }
         for (date, row, synced) in diary_medications(&transaction, endpoint, range)? {
+            if synced
+                && !remote_medications.contains(&(date.clone(), row.time.clone(), row.name.clone()))
+            {
+                remove_diary_medication(&transaction, &date, &row)?;
+                continue;
+            }
             let batch = batches.entry(date).or_default();
             batch.pending |= !synced;
             batch.medication_records.push(row);
@@ -922,14 +934,66 @@ mod tests {
         assert_eq!(body["medication_records"][0]["quantity"], "1.5");
         assert!(health.diary_range("pc", false).unwrap().unwrap().0 <= date.to_owned());
         health.confirm_diary("pc", date, batch).unwrap();
+        let synced_day = || {
+            let mut day = remote();
+            day.medication_records = batch.medication_records.clone();
+            day
+        };
         let (incremental, _) = health
-            .merge_diary("pc", vec![remote()], None, false)
+            .merge_diary("pc", vec![synced_day()], None, false)
             .unwrap();
         assert!(incremental.is_empty());
         let (full, _) = health
-            .merge_diary("pc", vec![remote()], None, true)
+            .merge_diary("pc", vec![synced_day()], None, true)
             .unwrap();
         assert_eq!(full[date].len(), 3);
+    }
+
+    #[test]
+    fn removes_synced_medication_deleted_from_diary_and_reopens_the_time_slot() {
+        let (health, _cleanup) = test_health();
+        let date = Local::now().date_naive().to_string();
+        let connection = health.open().unwrap();
+        connection
+            .execute(
+                "INSERT INTO medication_schedule (singleton, plans) VALUES (1, ?1)",
+                [
+                    r#"[{"name":"维生素","time":"08:30","quantity":1,"unit":"片"},
+                 {"name":"钙片","time":"08:30","quantity":1,"unit":"片"}]"#,
+                ],
+            )
+            .unwrap();
+        let row = DiaryMedication {
+            name: "维生素".into(),
+            time: "08:30".into(),
+            taken_time: "08:35:00".into(),
+            quantity: "1".into(),
+            unit: "片".into(),
+        };
+        store_diary_medication(&connection, "pc", &date, &row).unwrap();
+        health.confirm_medication(&date, "08:30").unwrap();
+        assert_eq!(health.medication_day().unwrap().groups[0].pending, 0);
+
+        let other_day = ("2000-01-01".to_string(), "2000-01-01".to_string());
+        health
+            .merge_diary("pc", vec![], Some(&other_day), false)
+            .unwrap();
+        assert_eq!(health.medication_records().unwrap().len(), 2);
+
+        let today = (date.clone(), date.clone());
+        let (batches, _) = health
+            .merge_diary("pc", vec![], Some(&today), false)
+            .unwrap();
+        assert_eq!(batches[&date].medication_records.len(), 1);
+        assert_eq!(batches[&date].medication_records[0].name, "钙片");
+        assert_eq!(health.medication_day().unwrap().groups[0].pending, 1);
+
+        health.confirm_medication(&date, "08:30").unwrap();
+        let (batches, _) = health
+            .merge_diary("pc", vec![], Some(&today), false)
+            .unwrap();
+        assert_eq!(batches[&date].medication_records.len(), 2);
+        assert_eq!(health.medication_day().unwrap().groups[0].pending, 0);
     }
 
     #[test]
