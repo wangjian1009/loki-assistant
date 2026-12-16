@@ -28,6 +28,8 @@ use crate::{
 
 const API_ROOT: &str = "https://api5.bf73s86z.cc/api.php";
 const PAGE_SIZE: usize = 15;
+// 原 App 的「视频」搜索分类使用 style=0。
+const VIDEO_SEARCH_STYLE: u8 = 0;
 
 // APK 3.2.1 协议常量，仅用于上游请求封装。
 const PACKET_KEY: &[u8; 16] = b"tjJHooEeIYLszIUt";
@@ -300,7 +302,7 @@ impl Upstream {
                 Some(&session.token),
                 [
                     ("kwy".into(), keyword.into()),
-                    ("style".into(), json!(1)),
+                    ("style".into(), json!(VIDEO_SEARCH_STYLE)),
                     ("page".into(), json!(page)),
                     ("limit".into(), json!(PAGE_SIZE)),
                 ]
@@ -955,6 +957,7 @@ pub(super) mod tests {
                 "/api/search/mv" => {
                     assert_eq!(request["token"], "fixture-token");
                     assert_eq!(request["kwy"], "旅行");
+                    assert_eq!(request["style"], 0);
                     assert_eq!(request["page"], 2);
                     json!({"status":1,"isLogin":true,"data":{"list":[{
                         "id":123,

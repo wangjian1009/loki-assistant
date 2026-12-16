@@ -22,6 +22,7 @@ use super::{
 
 const PREFETCH: usize = 5;
 const PREVIEWS: usize = 5;
+const VIDEO_SEARCH_COLLECTION_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -67,6 +68,17 @@ impl StoredCollection {
 
     fn last_opened(&self) -> u64 {
         self.last_opened_at.unwrap_or(self.updated_at)
+    }
+
+    fn needs_search_refresh(&self) -> bool {
+        self.kind == "keyword" && self.version == 1
+    }
+
+    fn request_page(&self) -> u32 {
+        if self.needs_search_refresh() {
+            return 1;
+        }
+        self.next_page.unwrap_or(1)
     }
 }
 
@@ -200,7 +212,8 @@ fn read_groups(directory: &Path) -> (HashMap<Uuid, Group>, Option<String>) {
         }
         let read = || {
             let data: StoredCollection = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-            if data.version != 1
+            if !(data.version == 1
+                || (data.version == VIDEO_SEARCH_COLLECTION_VERSION && data.kind == "keyword"))
                 || path.file_stem()?.to_str()?.parse::<Uuid>().ok()? != data.id
                 || !matches!(data.kind.as_str(), "keyword" | "author")
                 || data
@@ -393,7 +406,11 @@ impl DyLibrary {
                     loading: false,
                     error: None,
                     data: StoredCollection {
-                        version: 1,
+                        version: if kind == "keyword" {
+                            VIDEO_SEARCH_COLLECTION_VERSION
+                        } else {
+                            1
+                        },
                         id,
                         kind: kind.into(),
                         name,
@@ -599,7 +616,7 @@ impl Collection {
                 position: position(&group.data),
                 loading: group.loading,
                 can_retry: error.is_some()
-                    && group.data.next_page != Some(0)
+                    && group.data.request_page() != 0
                     && !matches!(group.data.key(), CollectionKey::LegacyAuthor { .. }),
                 error,
                 storage_error: state.storage_error.clone(),
@@ -724,13 +741,13 @@ impl Collection {
                 return None;
             }
             let group = state.groups.get_mut(&id).unwrap();
-            let page = group.data.next_page.unwrap_or(1);
+            let page = group.data.request_page();
+            let near_end =
+                view.armed && view.last.saturating_add(PREFETCH) >= group.data.items.len();
+            let should_load = group.data.needs_search_refresh() || near_end;
             let page_job = if page != 0
                 && !group.loading
-                && (retry
-                    || (view.armed
-                        && group.error.is_none()
-                        && view.last.saturating_add(PREFETCH) >= group.data.items.len()))
+                && (retry || (group.error.is_none() && should_load))
                 && !matches!(group.data.key(), CollectionKey::LegacyAuthor { .. })
             {
                 group.error = None;
@@ -832,6 +849,11 @@ impl Collection {
             match result {
                 Ok(result) => {
                     let data = &mut group.data;
+                    let refreshing_search = data.needs_search_refresh();
+                    if refreshing_search {
+                        data.version = VIDEO_SEARCH_COLLECTION_VERSION;
+                        data.items.clear();
+                    }
                     let mut positions: HashMap<_, _> = data
                         .items
                         .iter()
@@ -856,6 +878,18 @@ impl Collection {
                     data.downloaded_ids = owner
                         .cache
                         .downloaded_ids(data.items.iter().map(|video| video.id.clone()).collect());
+                    if refreshing_search {
+                        let index = position(data);
+                        data.position = data.items.get(index).map(|video| video.id.clone());
+                        if let Some(active) =
+                            state.active.upgrade().filter(|active| active.id == id)
+                        {
+                            let view = state.views.get_mut(&active.opening).unwrap();
+                            view.first = index;
+                            view.last = index;
+                            view.armed = false;
+                        }
+                    }
                     if let Err(error) = owner.save(group) {
                         state.storage_error = Some(error);
                     }
@@ -947,7 +981,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restores_a_completed_empty_collection_without_an_unknown_count() {
+    async fn restores_a_completed_legacy_search_and_refreshes_from_the_first_page() {
         let root = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
         write_json(
@@ -970,5 +1004,12 @@ mod tests {
             .unwrap();
         assert_eq!(collection.snapshot().summary.total_count, Some(0));
         assert_eq!(library.collections().total_count, 1);
+        assert_eq!(
+            library
+                .0
+                .state
+                .call(move |state| state.groups[&id].data.request_page()),
+            1
+        );
     }
 }
