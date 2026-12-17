@@ -52,6 +52,17 @@
                  '(("accounts" "amount")
                    ("资产:现金" "1.00 ¥")))))
 
+(ert-deftest ob-hledger-test-split-command-line-preserves-regexp-or ()
+  "cmdline 中的正则 OR 保持为同一个 hledger 参数。"
+  (should (equal
+           (ob-hledger--split-command-line
+            "register \\(长债\\|债权\\):王政争:孙总贷款:20220317 -w 130")
+           '("register" "(长债|债权):王政争:孙总贷款:20220317" "-w" "130")))
+  (should (equal
+           (ob-hledger--split-command-line
+            "register '(长债|债权):王政争:孙总贷款:20220317' -w 130")
+           '("register" "(长债|债权):王政争:孙总贷款:20220317" "-w" "130"))))
+
 (ert-deftest ob-hledger-test-table-requires-csv ()
   ":results table 未携带 -O csv 时报 user-error，且不依赖 hledger。"
   (should-error (org-babel-execute:hledger

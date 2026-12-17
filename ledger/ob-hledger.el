@@ -31,6 +31,7 @@
 ;;; Code:
 
 (require 'ob)
+(require 'cl-lib)
 (require 'subr-x)
 
 (defvar org-babel-default-header-args:hledger
@@ -79,13 +80,55 @@
   (mapcar #'ob-hledger--parse-csv-line
           (split-string (string-trim-right output) "\n" t)))
 
+(defun ob-hledger--split-command-line (command-line)
+  "把 COMMAND-LINE 拆成参数，并保留正则中的 OR 字符。
+`split-string-shell-command' 会把未加引号的 `|' 当作 shell 管道，
+这会破坏 hledger 账户查询中的正则 OR 表达式。这里仅处理参数分隔、
+单引号、双引号和反斜杠转义，不解释 shell 运算符。"
+  (let ((length (length command-line))
+        (index 0)
+        (args nil)
+        (field nil)
+        (quote nil)
+        (escaped nil))
+    (cl-labels
+        ((finish-field ()
+           (when field
+             (push (apply #'string (nreverse field)) args)
+             (setq field nil))))
+      (while (< index length)
+        (let ((char (aref command-line index)))
+          (cond
+           (escaped
+            (push char field)
+            (setq escaped nil))
+           ((and quote (eq char quote))
+            (setq quote nil))
+           ((and quote (eq quote ?\") (eq char ?\\))
+            (setq escaped t))
+           (quote
+            (push char field))
+           ((eq char ?\\)
+            (setq escaped t))
+           ((or (eq char ?\') (eq char ?\"))
+            (setq quote char))
+           ((memq char '(?\s ?\t ?\n))
+            (finish-field))
+           (t
+            (push char field))))
+        (setq index (1+ index)))
+      (when escaped
+        (push ?\\ field))
+      (finish-field)
+      (nreverse args))))
+
 (defun org-babel-execute:hledger (body params)
   "按头参数 PARAMS 执行 hledger 源代码块 BODY。
 该函数由 `org-babel-execute-src-block' 调用。"
   (let* ((result-params (or (alist-get :result-params params)
                             (split-string (or (alist-get :results params) ""))))
          (table-p (member "table" result-params))
-         (args (split-string-shell-command (or (alist-get :cmdline params) ""))))
+         (args (ob-hledger--split-command-line (or (alist-get :cmdline params) ""))))
     (when (and table-p
                (not (or (member "--output-format=csv" args)
                         (equal (cadr (member "-O" args)) "csv")
