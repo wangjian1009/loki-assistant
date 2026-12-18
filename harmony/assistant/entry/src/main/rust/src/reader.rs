@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
 
+mod layout;
+
 #[derive(Serialize)]
 pub struct Book {
     pub id: String,
@@ -70,7 +72,8 @@ impl Library {
                     "CREATE TABLE IF NOT EXISTS book (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
                     chapters TEXT NOT NULL, chapter INTEGER NOT NULL DEFAULT 0,
-                    offset INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0
+                    offset INTEGER NOT NULL DEFAULT 0, opened INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL DEFAULT '', layout_version INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS preferences (
                     id INTEGER PRIMARY KEY, font_size REAL NOT NULL, theme INTEGER NOT NULL
@@ -92,9 +95,76 @@ impl Library {
                     )
                     .map_err(db_error)?;
             }
+            if !columns.iter().any(|column| column == "layout_version") {
+                connection
+                    .execute(
+                        "ALTER TABLE book ADD COLUMN layout_version INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )
+                    .map_err(db_error)?;
+            }
             self.connection = Some(connection);
         }
         Ok(self.connection.as_ref().expect("书库已打开"))
+    }
+
+    fn open_book(&mut self, id: &str) -> Result<BookContent, String> {
+        let database = self.database()?;
+        let (title, chapters, chapter, mut offset, layout_version): (
+            String,
+            String,
+            u32,
+            u32,
+            u32,
+        ) = database
+            .query_row(
+                "SELECT title, chapters, chapter, offset, layout_version FROM book WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or("本地书籍不存在")?;
+        if chapters.is_empty() {
+            return Err("书籍尚未下载".into());
+        }
+        let mut chapters: Vec<Chapter> =
+            serde_json::from_str(&chapters).map_err(|_| "本地正文已损坏")?;
+        if chapters.is_empty() {
+            return Err("书籍尚未下载".into());
+        }
+        if layout_version == 0 {
+            for (index, entry) in chapters.iter_mut().enumerate() {
+                let reading = index == chapter as usize;
+                let (formatted, position) =
+                    layout::format_chapter(&entry.text, if reading { offset } else { 0 }, false);
+                entry.text = formatted;
+                if reading {
+                    offset = position;
+                }
+            }
+            let cached = serde_json::to_string(&chapters).map_err(|_| "无法保存正文")?;
+            database
+                .execute(
+                    "UPDATE book SET chapters = ?2, offset = ?3, layout_version = 1 WHERE id = ?1",
+                    params![id, cached, offset],
+                )
+                .map_err(db_error)?;
+        }
+        Ok(BookContent {
+            title,
+            chapters,
+            chapter,
+            offset,
+        })
     }
 }
 
@@ -193,29 +263,7 @@ impl Reader {
 
     pub async fn open(&self, id: String) -> Result<BookContent, String> {
         self.library
-            .request_async(move |library| {
-                let database = library.database()?;
-                let (title, chapters, chapter, offset): (String, String, u32, u32) = database
-                    .query_row(
-                        "SELECT title, chapters, chapter, offset FROM book WHERE id = ?1",
-                        [&id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )
-                    .optional()
-                    .map_err(db_error)?
-                    .ok_or("本地书籍不存在")?;
-                let chapters: Vec<Chapter> =
-                    serde_json::from_str(&chapters).map_err(|_| "本地正文已损坏")?;
-                if chapters.is_empty() {
-                    return Err("书籍尚未下载".into());
-                }
-                Ok(BookContent {
-                    title,
-                    chapters,
-                    chapter,
-                    offset,
-                })
-            })
+            .request_async(move |library| library.open_book(&id))
             .await
             .ok_or("本地图书库已关闭")?
     }
@@ -291,7 +339,8 @@ impl Reader {
                     library
                         .database()?
                         .execute(
-                            "UPDATE book SET author = ?2, chapters = ?3, file_name = ?4 WHERE id = ?1",
+                            "UPDATE book SET author = ?2, chapters = ?3, file_name = ?4,
+                                layout_version = 1 WHERE id = ?1",
                             params![save_id, author, chapters, file_name],
                         )
                         .map_err(db_error)?;
@@ -432,10 +481,25 @@ fn parse_book(source: &str) -> (String, Vec<Chapter>) {
         .find(|item| item.key().eq_ignore_ascii_case("AUTHOR"))
         .map(|item| item.value().trim().to_owned())
         .unwrap_or_default();
+    let preserve_breaks = document
+        .keywords()
+        .filter(|item| item.key().eq_ignore_ascii_case("OPTIONS"))
+        .filter_map(|item| {
+            item.value()
+                .split_whitespace()
+                .filter_map(|option| option.strip_prefix(r"\n:"))
+                .last()
+                .map(|value| value == "t")
+        })
+        .last()
+        .unwrap_or(false);
     let mut chapters = Vec::new();
     append_section(&mut chapters, "正文".into(), document.section());
     for headline in document.headlines() {
         add_headline(&mut chapters, headline);
+    }
+    for chapter in &mut chapters {
+        chapter.text = layout::format_chapter(&chapter.text, 0, preserve_breaks).0;
     }
     (author, chapters)
 }
@@ -470,11 +534,47 @@ fn append_section(chapters: &mut Vec<Chapter>, title: String, section: Option<Se
             text.push_str(&element.to_string());
         }
     }
-    let text = text.trim();
-    if !text.is_empty() {
+    let text = text.trim_matches(['\r', '\n']);
+    if !text.trim().is_empty() {
         chapters.push(Chapter {
             title,
             text: text.to_owned(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 文档换行选项适用于各章() {
+        let (_, chapters) = parse_book("#+OPTIONS: \\n:t\n甲\n乙\n\n* 下一章\n丙\n丁");
+        assert_eq!(chapters[0].text, "甲\n乙");
+        assert_eq!(chapters[1].text, "丙\n丁");
+    }
+
+    #[test]
+    fn 打开已有缓存时同时更新正文和进度() {
+        let mut library = Library {
+            path: ":memory:".into(),
+            connection: None,
+            syncing: false,
+            downloads: HashMap::new(),
+        };
+        let chapters = r#"[{"title":"第一章","text":"📖中文\n  接续。"}]"#;
+        library
+            .database()
+            .unwrap()
+            .execute(
+                "INSERT INTO book (id, title, author, chapters, offset) VALUES ('book', '书', '', ?1, 7)",
+                [chapters],
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let book = library.open_book("book").unwrap();
+            assert_eq!(book.chapters[0].text, "📖中文接续。");
+            assert_eq!(book.offset, 4);
+        }
     }
 }

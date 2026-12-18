@@ -164,32 +164,37 @@ struct ReaderPage {
     }
     this.chapterTitle = current.title
     const units = Math.max(8, (this.readerWidth - 2 * READER_MARGIN) / this.fontSize)
-    const lines = Math.max(3, Math.floor((this.readerHeight - READER_TEXT_TOP - READER_FOOTER_HEIGHT) /
+    const lines = Math.max(1, Math.floor((this.readerHeight - READER_TEXT_TOP - READER_FOOTER_HEIGHT) /
       this.lineHeight()))
     const pages: string[] = []
     const offsets: number[] = []
     let start: number = 0
     let row: number = 1
     let columns: number = 0
-    for (let index = 0; index < current.text.length; index++) {
-      const char = current.text.charAt(index)
-      const width = current.text.charCodeAt(index) < 128 ? 0.55 : 1
-      if (columns + width > units || char === '\n') {
+    for (let index = 0; index < current.text.length;) {
+      const code = current.text.codePointAt(index) ?? 0
+      const lineBreak = code === 10 || code === 13
+      const length = code > 0xFFFF || (code === 13 && current.text.charCodeAt(index + 1) === 10) ? 2 : 1
+      const width = code < 128 ? 0.55 : 1
+      if (lineBreak || columns + width > units) {
         row++
         columns = 0
       }
       if (row > lines) {
-        pages.push(current.text.slice(start, index).trim())
+        pages.push(current.text.slice(start, index))
         offsets.push(start)
-        start = index
+        start = lineBreak ? index + length : index
         row = 1
       }
-      if (char !== '\n') {
+      if (!lineBreak) {
         columns += width
       }
+      index += length
     }
-    pages.push(current.text.slice(start).trim())
-    offsets.push(start)
+    if (start < current.text.length || pages.length === 0) {
+      pages.push(current.text.slice(start))
+      offsets.push(start)
+    }
     this.pages = pages
     this.pageOffsets = offsets
     this.page = Math.max(0, offsets.findIndex((position: number, index: number) =>
