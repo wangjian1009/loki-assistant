@@ -16,8 +16,22 @@ const READER_MARGIN = 22
 const READER_TEXT_TOP = 58
 const READER_FOOTER_HEIGHT = 41
 const READER_FONT = 'sans-serif'
+const BACK_GESTURE_MARGIN = 24
 
 enum ReaderScreen { Shelf, Reader }
+
+interface ChapterPages {
+  title: string
+  pages: string[]
+  offsets: number[]
+}
+
+interface PageTurn {
+  direction: number
+  chapter: number
+  page: number
+  layout: ChapterPages
+}
 
 @Entry({ routeName: 'Reader' })
 @Component
@@ -34,16 +48,22 @@ struct ReaderPage {
   @State private panel: string = ''
   @State private chapter: number = 0
   @State private page: number = 0
-  @State private pages: string[] = ['']
+  @State private chapterPages: ChapterPages = { title: '', pages: [''], offsets: [0] }
   @State private bookTitle: string = ''
-  @State private chapterTitle: string = ''
+  @State private incomingPage: PageTurn | undefined = undefined
+  @State private pageTranslation: number = 0
+  @State private backGestureLeft: number = BACK_GESTURE_MARGIN
+  @State private backGestureRight: number = BACK_GESTURE_MARGIN
   private library?: NativeReader
   private reading?: ReaderBook
   private content?: ReaderContent
   private queryVersion: number = 0
   private readerWidth: number = 360
   private readerHeight: number = 809
-  private pageOffsets: number[] = [0]
+  private readerWindow?: window.Window
+  private draggingPage: boolean = false
+  private settlingPage: boolean = false
+  private turnVersion: number = 0
 
   aboutToAppear(): void {
     void this.loadLibrary()
@@ -69,6 +89,7 @@ struct ReaderPage {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const main = await window.getLastWindow(context)
+      this.readerWindow = main
       const reading = this.screen === ReaderScreen.Reader
       await main.setWindowLayoutFullScreen(reading)
       await main.setWindowSystemBarEnable(reading ? ['navigation'] : ['status', 'navigation'])
@@ -78,8 +99,21 @@ struct ReaderPage {
         navigationBarColor: reading ? PAPER[this.theme] : '#FFFFFF',
         navigationBarContentColor: reading ? READER_HINT[this.theme] : MUTED
       })
+      if (reading) this.updateBackGestureMargins()
     } catch {
       // 窗口不可用时仍保留阅读内容和设置。
+    }
+  }
+
+  private updateBackGestureMargins(): void {
+    try {
+      const area = this.readerWindow?.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM_GESTURE)
+      const ui = this.getUIContext()
+      this.backGestureLeft = Math.max(BACK_GESTURE_MARGIN, ui.px2vp(area?.leftRect.width ?? 0))
+      this.backGestureRight = Math.max(BACK_GESTURE_MARGIN, ui.px2vp(area?.rightRect.width ?? 0))
+    } catch {
+      this.backGestureLeft = BACK_GESTURE_MARGIN
+      this.backGestureRight = BACK_GESTURE_MARGIN
     }
   }
 
@@ -146,7 +180,7 @@ struct ReaderPage {
       this.reading = entry
       this.bookTitle = this.content.title
       this.chapter = Math.max(0, Math.min(this.content.chapter, this.content.chapters.length - 1))
-      this.paginate(this.content.offset)
+      this.restorePage(this.content.offset)
       this.tools = false
       this.panel = ''
       this.screen = ReaderScreen.Reader
@@ -157,12 +191,7 @@ struct ReaderPage {
     }
   }
 
-  private paginate(offset: number): void {
-    const current = this.content?.chapters[this.chapter]
-    if (!current) {
-      return
-    }
-    this.chapterTitle = current.title
+  private paginate(current: ReaderChapter): ChapterPages {
     const units = Math.max(8, (this.readerWidth - 2 * READER_MARGIN) / this.fontSize)
     const lines = Math.max(1, Math.floor((this.readerHeight - READER_TEXT_TOP - READER_FOOTER_HEIGHT) /
       this.lineHeight()))
@@ -195,8 +224,15 @@ struct ReaderPage {
       pages.push(current.text.slice(start))
       offsets.push(start)
     }
-    this.pages = pages
-    this.pageOffsets = offsets
+    return { title: current.title, pages, offsets }
+  }
+
+  private restorePage(offset: number): void {
+    this.clearTurn()
+    const current = this.content?.chapters[this.chapter]
+    if (!current) return
+    this.chapterPages = this.paginate(current)
+    const offsets = this.chapterPages.offsets
     this.page = Math.max(0, offsets.findIndex((position: number, index: number) =>
       position <= offset && (index === offsets.length - 1 || offsets[index + 1] > offset)))
   }
@@ -204,41 +240,100 @@ struct ReaderPage {
   private savePosition(): void {
     if (this.reading && this.library) {
       try {
-        this.library.position(this.reading.id, this.chapter, this.pageOffsets[this.page])
+        this.library.position(this.reading.id, this.chapter, this.chapterPages.offsets[this.page])
       } catch {
         this.message = '阅读进度保存失败'
       }
     }
   }
 
-  private turn(direction: number): void {
-    if (!this.content) {
+  private adjacentPage(direction: number): PageTurn | undefined {
+    const next = this.page + direction
+    if (next >= 0 && next < this.chapterPages.pages.length) {
+      return { direction, chapter: this.chapter, page: next, layout: this.chapterPages }
+    }
+    const chapter = this.chapter + direction
+    const target = this.content?.chapters[chapter]
+    if (!target) return undefined
+    const layout = this.paginate(target)
+    return { direction, chapter, page: direction > 0 ? 0 : layout.pages.length - 1, layout }
+  }
+
+  private clearTurn(): void {
+    this.turnVersion++
+    this.draggingPage = false
+    this.settlingPage = false
+    this.pageTranslation = 0
+    this.incomingPage = undefined
+  }
+
+  private settleTurn(advance: boolean): void {
+    const target = this.incomingPage
+    if (!target || this.settlingPage) return
+    this.settlingPage = true
+    const version = ++this.turnVersion
+    const destination = advance ? -target.direction * this.readerWidth : 0
+    const finish = () => {
+      if (version !== this.turnVersion) return
+      if (advance) {
+        this.chapter = target.chapter
+        this.chapterPages = target.layout
+        this.page = target.page
+        this.savePosition()
+      }
+      this.clearTurn()
+    }
+    if (this.pageTranslation === destination) {
+      finish()
       return
     }
-    const next = this.page + direction
-    if (next >= 0 && next < this.pages.length) {
-      this.page = next
-    } else if (this.chapter + direction >= 0 && this.chapter + direction < this.content.chapters.length) {
-      this.chapter += direction
-      const offset = direction > 0 ? 0 : this.content.chapters[this.chapter].text.length
-      this.paginate(offset)
+    this.getUIContext().animateTo({
+      duration: advance ? 220 : 160,
+      curve: Curve.EaseOut,
+      onFinish: finish
+    }, () => {
+      this.pageTranslation = destination
+    })
+  }
+
+  private turn(direction: number): void {
+    if (this.draggingPage || this.settlingPage || this.panel === 'contents') return
+    this.incomingPage = this.adjacentPage(direction)
+    this.settleTurn(true)
+  }
+
+  private dragPage(offset: number): void {
+    if (!this.draggingPage) return
+    const direction = offset < 0 ? 1 : -1
+    if (direction !== this.incomingPage?.direction) {
+      this.incomingPage = this.adjacentPage(direction)
     }
-    this.savePosition()
+    this.pageTranslation = this.incomingPage
+      ? Math.max(-this.readerWidth, Math.min(this.readerWidth, offset)) : 0
+  }
+
+  private endDrag(event: GestureEvent): void {
+    if (!this.draggingPage) return
+    this.dragPage(event.offsetX)
+    this.draggingPage = false
+    const distance = Math.abs(this.pageTranslation)
+    const fast = distance >= 16 && Math.abs(event.velocityX) >= 600 && event.velocityX * this.pageTranslation > 0
+    this.settleTurn(distance >= Math.min(88, this.readerWidth * 0.25) || fast)
   }
 
   private pickChapter(index: number): void {
     this.chapter = index
-    this.paginate(0)
+    this.restorePage(0)
     this.panel = ''
     this.tools = false
     this.savePosition()
   }
 
   private style(size: number, theme: number): void {
-    const offset = this.pageOffsets[this.page]
+    const offset = this.chapterPages.offsets[this.page]
     this.fontSize = size
     this.theme = theme
-    this.paginate(offset)
+    this.restorePage(offset)
     this.applyReaderWindow()
     if (this.library) {
       this.library.setPreferences(size, theme)
@@ -254,6 +349,7 @@ struct ReaderPage {
     if (this.screen === ReaderScreen.Reader) {
       this.savePosition()
     }
+    this.clearTurn()
     this.switchScreen(ReaderScreen.Shelf)
     void this.reloadShelf()
     this.applyReaderWindow()
@@ -401,9 +497,10 @@ struct ReaderPage {
       }
       Row() {
         this.readerButton('上一页', () => this.turn(-1))
-        Slider({ value: this.page, min: 0, max: Math.max(1, this.pages.length - 1), step: 1 })
+        Slider({ value: this.page, min: 0, max: Math.max(1, this.chapterPages.pages.length - 1), step: 1 })
           .layoutWeight(1).selectedColor(ACCENT).onChange((value: number) => {
-            this.page = Math.min(Math.round(value), this.pages.length - 1)
+            this.clearTurn()
+            this.page = Math.min(Math.round(value), this.chapterPages.pages.length - 1)
             this.savePosition()
           })
         this.readerButton('下一页', () => this.turn(1))
@@ -418,53 +515,93 @@ struct ReaderPage {
     }.width('100%').height('100%').hitTestBehavior(HitTestMode.Transparent)
   }
 
-  @Builder private reader() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      Column() {
-        Text(this.chapterTitle).fontSize(11.5).fontColor(READER_HINT[this.theme]).maxLines(1)
-          .width('100%').height(20).margin({ top: 36, bottom: 2 })
-        Text(this.pages[this.page]).fontSize(this.fontSize).fontColor(TEXT[this.theme])
-          .lineHeight(this.lineHeight()).width('100%').fontFamily(READER_FONT)
-          .textAlign(TextAlign.JUSTIFY).wordBreak(WordBreak.BREAK_ALL)
-          .constraintSize({ maxHeight: Math.max(0, this.readerHeight - READER_TEXT_TOP - READER_FOOTER_HEIGHT) })
+  @Builder private readerSheet(preview: boolean) {
+    Column() {
+      Text(preview ? this.incomingPage?.layout.title ?? '' : this.chapterPages.title)
+        .fontSize(11.5).fontColor(READER_HINT[this.theme]).maxLines(1)
+        .width('100%').height(20).margin({ top: 36, bottom: 2 })
+      Text(preview ? this.incomingPage?.layout.pages[this.incomingPage.page] ?? '' : this.chapterPages.pages[this.page])
+        .fontSize(this.fontSize).fontColor(TEXT[this.theme])
+        .lineHeight(this.lineHeight()).width('100%').fontFamily(READER_FONT)
+        .textAlign(TextAlign.JUSTIFY).wordBreak(WordBreak.BREAK_ALL)
+        .constraintSize({ maxHeight: Math.max(0, this.readerHeight - READER_TEXT_TOP - READER_FOOTER_HEIGHT) })
+      Blank()
+      Row() {
         Blank()
-        Row() {
-          Blank()
-          if (this.tools) {
-            Text((this.page + 1) + ' / ' + this.pages.length).fontSize(11.5).fontColor(READER_HINT[this.theme])
-          }
-        }.height(READER_FOOTER_HEIGHT).alignItems(VerticalAlign.Top).padding({ top: 10 }).width('100%')
-      }.width('100%').height('100%').padding({ left: READER_MARGIN, right: READER_MARGIN })
+        if (this.tools) {
+          Text(preview && this.incomingPage
+            ? (this.incomingPage.page + 1) + ' / ' + this.incomingPage.layout.pages.length
+            : (this.page + 1) + ' / ' + this.chapterPages.pages.length)
+            .fontSize(11.5).fontColor(READER_HINT[this.theme])
+        }
+      }.height(READER_FOOTER_HEIGHT).alignItems(VerticalAlign.Top).padding({ top: 10 }).width('100%')
+    }.width('100%').height('100%').padding({ left: READER_MARGIN, right: READER_MARGIN })
+      .backgroundColor(PAPER[this.theme])
+      .translate({ x: this.pageTranslation + (preview ? (this.incomingPage?.direction ?? 0) * this.readerWidth : 0) })
+      .accessibilityLevel(preview ? 'no-hide-descendants' : 'auto')
+  }
+
+  @Builder private readerGestures() {
+    Row() {
       Row() {
         Column().height('100%').layoutWeight(1).onClick(() => this.turn(-1))
         Column().height('100%').layoutWeight(2).onClick(() => {
+          if (this.draggingPage || this.settlingPage) return
           this.tools = !this.tools
           this.panel = ''
         })
         Column().height('100%').layoutWeight(1).onClick(() => this.turn(1))
-      }.width('100%').height('100%').gesture(
-        SwipeGesture({ direction: SwipeDirection.Horizontal }).onAction((event: GestureEvent) => {
-          this.turn(Math.abs(event.angle) > 90 ? 1 : -1)
-        })
+      }.layoutWeight(1).height('100%').gesture(
+        PanGesture({ direction: PanDirection.Horizontal, distance: 8 })
+          .onActionStart((event: GestureEvent) => {
+            if (this.settlingPage || this.panel === 'contents') return
+            this.draggingPage = true
+            this.dragPage(event.offsetX)
+          })
+          .onActionUpdate((event: GestureEvent) => this.dragPage(event.offsetX))
+          .onActionEnd((event: GestureEvent) => this.endDrag(event))
+          .onActionCancel(() => {
+            if (!this.draggingPage) return
+            this.draggingPage = false
+            this.settleTurn(false)
+          })
       )
+    }.width('100%').height('100%').padding({ left: this.backGestureLeft, right: this.backGestureRight })
+      .hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder private reader() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Stack({ alignContent: Alignment.TopStart }) {
+        this.readerSheet(false)
+        if (this.incomingPage) {
+          this.readerSheet(true)
+        }
+      }.width('100%').height('100%').clip(true).hitTestBehavior(HitTestMode.None)
+      this.readerGestures()
       if (this.tools) {
         this.readerTools()
       }
       if (this.panel === 'contents') {
-        Column() {
-          Row() {
-            Text('目录').fontSize(21).fontColor(INK).layoutWeight(1)
-            this.action('关闭', () => { this.panel = '' })
-          }.padding({ left: 16, right: 4 }).width('100%')
-          List() {
-            ForEach(this.content?.chapters ?? [], (item: ReaderChapter, index: number) => {
-              ListItem() {
-                Text(item.title).fontSize(16).fontColor(index === this.chapter ? ACCENT : INK)
-                  .width('100%').padding(16).onClick(() => this.pickChapter(index))
-              }
-            })
-          }.divider({ strokeWidth: 1, color: '#EFEDE9' }).layoutWeight(1).width('100%')
-        }.width('78%').height('100%').backgroundColor(Color.White)
+        Row() {
+          Column() {
+            Row() {
+              Text('目录').fontSize(21).fontColor(INK).layoutWeight(1)
+              this.action('关闭', () => { this.panel = '' })
+            }.padding({ left: 16, right: 4 }).width('100%')
+            List() {
+              ForEach(this.content?.chapters ?? [], (item: ReaderChapter, index: number) => {
+                ListItem() {
+                  Text(item.title).fontSize(16).fontColor(index === this.chapter ? ACCENT : INK)
+                    .width('100%').padding(16).onClick(() => this.pickChapter(index))
+                }
+              })
+            }.divider({ strokeWidth: 1, color: '#EFEDE9' }).layoutWeight(1).width('100%')
+          }.width('78%').height('100%').backgroundColor(Color.White)
+          Column().layoutWeight(1).height('100%')
+            .hitTestBehavior(HitTestMode.Block).accessibilityLevel('no')
+            .onClick(() => { this.panel = '' })
+        }.width('100%').height('100%')
       }
     }.width('100%').height('100%').backgroundColor(PAPER[this.theme])
       .onAreaChange((_, area: Area) => {
@@ -473,7 +610,8 @@ struct ReaderPage {
         if (width > 0 && height > 0 && (width !== this.readerWidth || height !== this.readerHeight)) {
           this.readerWidth = width
           this.readerHeight = height
-          this.paginate(this.pageOffsets[this.page])
+          this.updateBackGestureMargins()
+          this.restorePage(this.chapterPages.offsets[this.page])
         }
       })
   }
