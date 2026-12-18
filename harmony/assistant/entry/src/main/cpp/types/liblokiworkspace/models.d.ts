@@ -463,3 +463,36 @@ export interface ArchiveItem {
   revision: string
   preview: 'text' | 'image' | null
 }
+
+export interface ReaderBook {
+  id: string
+  title: string
+  author: string
+  file_name: string
+  downloaded: boolean
+  downloading: boolean
+  downloaded_bytes: number
+  download_total: number
+}
+
+export interface ReaderChapter {
+  title: string
+  text: string
+}
+
+export interface ReaderContent {
+  title: string
+  chapters: ReaderChapter[]
+  chapter: number
+  offset: number
+}
+
+export interface ReaderPreferences {
+  font_size: number
+  theme: number
+}
+
+export interface ReaderSyncResult {
+  updated: number
+  failed: number
+}

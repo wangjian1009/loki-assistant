@@ -494,6 +494,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             notification,
         ),
     );
+    let doc = crate::modules::doc::DocService::new(emacs.service());
     let routes = remote_config
         .router()
         .merge(crate::modules::discover::Module::new().router())
@@ -503,7 +504,9 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
         .merge(fixture.status.router())
         .merge(crate::modules::mail::relay_test_sync_router())
         .merge(crate::modules::password::Module::with_service(password_service).router())
-        .merge(emacs.router());
+        .merge(emacs.router())
+        .merge(doc.router())
+        .merge(crate::modules::reading::router(doc));
     let weak = Arc::downgrade(&service);
     service.set_remote_dispatcher(Arc::new(super::remote::HttpDispatcher::new(move || {
         weak.upgrade().map(|service| {
@@ -863,6 +866,27 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     .await;
     check_bound_dy_playback(&workspace, &restored.data, &dy_segment).await;
     dy_upstream.abort();
+    let reader = workspace.reader();
+    assert!(reader.list(String::new()).await.unwrap().is_empty());
+    assert_eq!(reader.sync().await.unwrap().updated, 1);
+    let books = reader.list(String::new()).await.unwrap();
+    assert_eq!(books.len(), 1);
+    assert_eq!(books[0].id, "reading-fixture");
+    assert!(!books[0].downloaded);
+    let book = reader.download(books[0].id.clone()).await.unwrap();
+    assert_eq!(book.chapters[0].title, "第一章");
+    assert_eq!(book.chapters[0].text, "这是第一段正文。");
+    reader.position(books[0].id.clone(), 0, 3);
+    assert_eq!(reader.sync().await.unwrap().updated, 0);
+    assert_eq!(reader.open(books[0].id.clone()).await.unwrap().offset, 3);
+    let error = channel_request(
+        network.clone(),
+        ServiceRequest::get("/doc/private-fixture/download"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ResponsError::Services(error) if error.code == "document-not-found"));
+
     let debug_address = workspace.start_http_server(0).unwrap();
     let (status, body) = mobile_http(debug_address, "/service/network/session").await;
     assert_eq!(status, 200);
@@ -1561,6 +1585,36 @@ impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
                     stderr: String::new(),
                 }
             };
+            if script.contains("loki-assistant-doc-request") {
+                let pattern =
+                    regex::Regex::new(r"base64-decode-string[^A-Za-z0-9+/=]+([A-Za-z0-9+/=]+)")
+                        .unwrap();
+                let captures = pattern.captures(script).unwrap();
+                let path = String::from_utf8(STANDARD.decode(&captures[1]).unwrap()).unwrap();
+                let request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                let mut book = json!({
+                    "id":"reading-fixture", "title":"同步测试书", "kind":"reading", "domain":"general",
+                    "node_type":"file", "tags":["阅读"], "date":null,
+                });
+                let reply = match request["operation"].as_str() {
+                    Some("list_by_file_tag") => {
+                        assert_eq!(request["tag"], "阅读");
+                        json!({"result":{"documents":[book]}})
+                    }
+                    Some("get") => {
+                        if request["id"] != "reading-fixture" {
+                            book["id"] = request["id"].clone();
+                            book["tags"] = json!([]);
+                        }
+                        book["content"] = json!(
+                            "#+TITLE: 同步测试书\n#+AUTHOR: 测试作者\n\n* 第一章\n这是第一段正文。\n"
+                        );
+                        json!({"result":book})
+                    }
+                    _ => panic!("未识别的阅读请求"),
+                };
+                return Ok(encode(reply));
+            }
             if script.contains("loki-assistant-agent-shell-read-attachment") {
                 // 已上传附件的读取替身：返回一个真实存在的文件引用。
                 let file = std::env::temp_dir().join(format!(
@@ -1948,10 +2002,16 @@ async fn check_remote_metadata_and_permissions(
     );
     let doc = get("/discover/modules/doc").await.unwrap().data;
     let apis = doc["apis"].as_array().unwrap();
-    assert_eq!(apis.len(), 1);
-    assert_eq!(apis[0]["method"], "GET");
-    assert_eq!(apis[0]["path"], "/doc/read-later/entries");
-    assert_eq!(apis[0]["supports_sse"], false);
+    assert_eq!(apis.len(), 2);
+    for path in ["/doc/read-later/entries", "/doc/{id}/download"] {
+        assert!(apis.iter().any(|api| {
+            api["method"] == "GET" && api["path"] == path && api["supports_sse"] == false
+        }));
+    }
+    let reading = get("/discover/modules/reading").await.unwrap().data;
+    let reading_apis = reading["apis"].as_array().unwrap();
+    assert_eq!(reading_apis.len(), 1);
+    assert_eq!(reading_apis[0]["path"], "/reading/books");
     // password 开放 paired 同步/导出后进入远端目录，只读查询仍不下发。
     let password = get("/discover/modules/password").await.unwrap().data;
     let password_apis = password["apis"].as_array().unwrap();
@@ -2147,7 +2207,7 @@ async fn echo_channel(
             json!({"id":id,"query":query.0,"body":String::from_utf8(body.to_vec()).unwrap(),
                 "device":headers.get("x-loki-device").and_then(|value| value.to_str().ok()),
                 "remote_device":headers.get("x-loki-remote-devices").and_then(|value| value.to_str().ok()),
-                "response_body_limit":limit.map(|axum::Extension(limit)| limit.0)}),
+                "response_body_limit":limit.map(|axum::Extension(limit)| limit.bytes())}),
         ),
     )
 }

@@ -99,7 +99,7 @@ handle.cancel()
 
 ~path~ 为以单个 ~/~ 开头的资源路径，不含 scheme、host、query、fragment 或反斜杠。动态路径段由调用方编码；query 的值由网络适配器编码并允许重复键。~body: None~ 表示无请求体， ~RequestBody::Json(Value::Null)~ 表示显式 JSON null；请求体超过 4 MiB 在本机拒绝为 ~request_too_large~ 。~headers~ 只承载业务自定义头：Host、Content-Length、Connection、Accept、Authorization、 ~X-Request-Id~ 等逐跳与通道管理头传入即被忽略，鉴权凭据由 Network 注入；头名或头值非法返回 ~invalid_header~ 。
 
-2xx 触发成功回调，保留 201、202、206 等真实状态与响应头；204 对应 JSON null。非 2xx 返回 Services 错误及 HTTP status/source/code/message；403 ~peer-not-bound~ 和 ~invalid-binding-token~ 映射为未绑定分支。Rust 通过 Serde 解码业务 DTO；响应结构错误归入网络错误原因 ~invalid_response~ 。JSON 响应读取限额 4 MiB，超限为 ~response_too_large~ 。
+2xx 触发成功回调，保留 201、202、206 等真实状态与响应头；204 对应 JSON null。非 2xx 返回 Services 错误及 HTTP status/source/code/message；403 ~peer-not-bound~ 和 ~invalid-binding-token~ 映射为未绑定分支。Rust 通过 Serde 解码业务 DTO；响应结构错误归入网络错误原因 ~invalid_response~ 。手机端 JSON 与原始响应读取限额为 4 MiB，超限为 ~response_too_large~ 。需要读取更大正文时，业务接口应定义 Range 分段请求并由客户端逐段合并。请求体仍受 4 MiB 通道限额约束。
 
 默认超时 10 秒，可设置 1 至 30 秒，覆盖连接、发送和读取。~RequestHandle.cancel()~ 显式取消，丢弃句柄不取消。NAPI 取消只投递信号，不等待异步线程空闲；停止时同样先发出关闭信号，再等待回调完成并释放 runtime。停止幂等，之后的新请求收到 ~cancelled/network_closed~ 。绑定和业务请求共用此生命周期。
 

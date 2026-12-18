@@ -22,6 +22,7 @@ pub(super) struct ReadLaterInfo {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum Request {
     Get { id: String },
+    ListByFileTag { tag: String },
     Capture { target: String, info: CaptureInfo },
     CaptureReadLater { info: ReadLaterInfo },
     ListReadLater,
@@ -66,7 +67,7 @@ pub(super) struct ReadLaterResponse<T> {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct DocumentSummary {
+pub(crate) struct DocumentSummary {
     pub id: String,
     pub title: String,
     pub kind: String,
@@ -74,6 +75,11 @@ pub(super) struct DocumentSummary {
     pub node_type: String,
     pub tags: Vec<String>,
     pub date: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FileNodeList {
+    pub documents: Vec<DocumentSummary>,
 }
 
 #[derive(Deserialize, Serialize)]

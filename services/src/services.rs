@@ -238,6 +238,7 @@ impl Services {
             .merge(self.network.router())
             .merge(self.emacs.router())
             .merge(self.doc.router())
+            .merge(crate::modules::reading::router(self.doc.clone()))
             .merge(self.archive.router())
             .merge(self.dy.router(self.downloads.clone()))
             .merge(self.downloads.router())

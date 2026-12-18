@@ -10,8 +10,17 @@ pub mod sse;
 pub(crate) struct RemoteRequest;
 
 /// 请求所用入口允许的单次响应体字节数。
+/// 该扩展由远端路由和测试读取，部分构建目标不消费其值。
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) struct ResponseBodyLimit(pub(crate) usize);
+
+impl ResponseBodyLimit {
+    #[allow(dead_code)]
+    pub(crate) fn bytes(self) -> usize {
+        self.0
+    }
+}
 
 use axum::{Router, middleware};
 

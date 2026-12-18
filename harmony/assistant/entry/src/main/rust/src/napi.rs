@@ -161,6 +161,13 @@ impl Workspace {
     }
 
     #[napi]
+    pub fn reader(&self) -> Reader {
+        Reader {
+            inner: self.inner.reader(),
+        }
+    }
+
+    #[napi]
     pub fn archive(&self) -> Archive {
         Archive {
             inner: self.inner.archive(),
@@ -1892,4 +1899,47 @@ fn subscribe<T: Serialize + 'static>(
             js_value(update).is_ok_and(|value| changed.call(value, NonBlocking) == Status::Ok)
         })),
     })
+}
+
+#[napi]
+pub struct Reader {
+    inner: crate::reader::Reader,
+}
+
+#[napi]
+impl Reader {
+    #[napi(ts_return_type = "Promise<ReaderBook[]>")]
+    pub async fn list(&self, query: String) -> Result<Value> {
+        js_value(self.inner.list(query).await.map_err(Error::from_reason)?)
+    }
+
+    #[napi(ts_return_type = "Promise<ReaderContent>")]
+    pub async fn open(&self, id: String) -> Result<Value> {
+        js_value(self.inner.open(id).await.map_err(Error::from_reason)?)
+    }
+
+    #[napi(ts_return_type = "Promise<ReaderContent>")]
+    pub async fn download(&self, id: String) -> Result<Value> {
+        js_value(self.inner.download(id).await.map_err(Error::from_reason)?)
+    }
+
+    #[napi]
+    pub fn position(&self, id: String, chapter: u32, offset: u32) {
+        self.inner.position(id, chapter, offset);
+    }
+
+    #[napi(ts_return_type = "Promise<ReaderPreferences>")]
+    pub async fn preferences(&self) -> Result<Value> {
+        js_value(self.inner.preferences().await.map_err(Error::from_reason)?)
+    }
+
+    #[napi]
+    pub fn set_preferences(&self, font_size: f64, theme: u32) {
+        self.inner.set_preferences(font_size, theme);
+    }
+
+    #[napi(ts_return_type = "Promise<ReaderSyncResult>")]
+    pub async fn sync(&self) -> Result<Value> {
+        js_value(self.inner.sync().await.map_err(Error::from_reason)?)
+    }
 }

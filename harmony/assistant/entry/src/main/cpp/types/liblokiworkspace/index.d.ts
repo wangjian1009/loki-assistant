@@ -465,6 +465,39 @@ export interface ArchiveItem {
   preview: 'text' | 'image' | null
 }
 
+export interface ReaderBook {
+  id: string
+  title: string
+  author: string
+  file_name: string
+  downloaded: boolean
+  downloading: boolean
+  downloaded_bytes: number
+  download_total: number
+}
+
+export interface ReaderChapter {
+  title: string
+  text: string
+}
+
+export interface ReaderContent {
+  title: string
+  chapters: ReaderChapter[]
+  chapter: number
+  offset: number
+}
+
+export interface ReaderPreferences {
+  font_size: number
+  theme: number
+}
+
+export interface ReaderSyncResult {
+  updated: number
+  failed: number
+}
+
 export interface DeviceRecord {
   /** 协议定义的设备稳定身份，档案合并与读数归属都以此为准，框架不解释其内容。 */
 stableId: string
@@ -664,6 +697,7 @@ export class Workspace {
   private constructor()
   static open(options: WorkspaceOptions): Promise<Workspace>
   network(): Network
+  reader(): Reader
   archive(): Archive
   xbloom(directory: string): Xbloom
   health(): Health
@@ -950,4 +984,15 @@ export class ConversationSubscription {
 export class StatusSubscription {
   private constructor()
   cancel(): void
+}
+
+export class Reader {
+  private constructor()
+  list(query: string): Promise<ReaderBook[]>
+  open(id: string): Promise<ReaderContent>
+  download(id: string): Promise<ReaderContent>
+  position(id: string, chapter: number, offset: number): void
+  preferences(): Promise<ReaderPreferences>
+  setPreferences(fontSize: number, theme: number): void
+  sync(): Promise<ReaderSyncResult>
 }

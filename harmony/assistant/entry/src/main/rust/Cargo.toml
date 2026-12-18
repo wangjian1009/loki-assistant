@@ -14,6 +14,7 @@ assistant_private = ["loki-service-proxy/assistant_private"]
 [dependencies]
 ammonia = "4.1"
 base64 = "0.22"
+orgize = "=0.10.0-alpha.10"
 mail-parser = { version = "0.11.2", features = ["full_encoding"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }

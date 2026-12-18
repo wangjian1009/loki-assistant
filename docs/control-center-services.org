@@ -113,6 +113,8 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | POST | ~/emacs/apps/open~ | 按 app 查询参数打开 Emacs 应用 |
 | POST | ~/doc/article~ | 保存浏览器生成的 Org 全文并返回文档摘要 |
 | GET | ~/doc/{id}~ | 按 Org ID 读取已保存的文档 |
+| GET | ~/doc/{id}/download~ | 按 Org ID 下载已保存的 Org 文档 |
+| GET | ~/reading/books~ | 列出带 ~阅读~ 文件标签的书目 |
 | POST | ~/doc/read-later/entries~ | 把网页链接保存到当天日记 |
 | GET | ~/doc/read-later/entries~ | 查询未读网页链接 |
 | PATCH | ~/doc/read-later/entries/{id}~ | 请求体 ~{"read":true}~ 按稍后阅读标识标记已读 |
@@ -465,10 +467,17 @@ SSE 请求通过 ~Accept: text/event-stream~ 请求头声明，本机与远程�
 | 资源 | HTTP 路径 | 表示 | 阶段 |
 |------+-----------+------+------|
 | 文档详情 | ~GET /doc/{id}~ | 文档摘要和已保存的 Org 正文 | 已实现 |
+| 文档下载 | ~GET /doc/{id}/download~ | 以附件形式返回已保存的 UTF-8 Org 正文 | 已实现 |
 | 文档集合 | ~GET /doc~ | 分页返回摘要，按 ~kind~ 、 ~domain~ 和 ~tag~ 过滤，按标题及别名搜索 | 后续 |
 | 文档链接 | ~GET /doc/{id}/links~ | ~outgoing~ 和 ~incoming~ 各返回去重后的可访问文档 ID，~references~ 提供 ~ROAM_REFS~ 中的 HTTP(S) 来源 URL | 后续 |
 | 网页文章 | ~POST /doc/article~ | 直接保存网页全文，返回文档摘要 | 已实现 |
 | 稍后阅读 | ~/doc/read-later/entries~ | 捕获网页链接、查询未读记录、标记已读及删除记录 | 已实现 |
+
+下载沿用文档详情的 ID、文档范围和错误语义。文件级 ID 下载完整 Org 文档，标题级 ID 下载该标题子树。响应正文为 ~text/plain; charset=utf-8~ 。~Content-Disposition~ 提供 ~document.org~ 回退文件名及 UTF-8 编码的文档标题。响应支持单个字节范围 ~Range: bytes=start-end~、开放结束范围和后缀范围，成功返回 206、~Accept-Ranges: bytes~、~Content-Range~ 和 ~Content-Length~；无效或越界范围返回 416。未携带 ~Range~ 时仍返回 200 完整正文。本机可按任意有效 Org ID 下载。已绑定设备可下载带 ~阅读~ 文件标签的文件级节点。
+
+** 阅读书目
+
+~GET /reading/books~ 读取 Org-roam 已索引的文件级节点，匹配完整的文件标签 ~阅读~ 。HTTP 200 返回 ~api_version~ 和 ~books~ ，每本书沿用文档摘要的 ~id~ 、 ~title~ 、 ~kind~ 、 ~domain~ 、 ~node_type~ 、 ~tags~ 和 ~date~ 。未匹配任何节点时 ~books~ 为空数组。书目的 ~id~ 可直接用于 ~GET /doc/{id}/download~ 。本机与已绑定设备均可读取书目。
 
 HTTP 方法决定路径段的含义。services 对 ~GET /doc/{id}~ 和 ~POST /doc/{target}~ 在同一路由模板上注册不同方法的处理器。~GET /doc/article~ 查询 ID 为 ~article~ 的文档，~POST /doc/article~ 将目标 ~article~ 交给 Emacs。新增提交目标由 Emacs 注册。
 

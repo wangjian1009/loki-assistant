@@ -153,6 +153,32 @@
       (loki-assistant-doc-locked (loki-assistant-doc--fail "document-locked"))
       (error (loki-assistant-doc--fail "document-read-failed")))))
 
+(defun loki-assistant-doc-list-by-file-tag (tag)
+  "返回带文件标签 TAG 的 org-roam 文件级节点摘要。"
+  (catch 'loki-assistant-doc-error
+    (loki-assistant-doc--require-roam)
+    (unless (and (stringp tag) (not (string-blank-p tag)))
+      (loki-assistant-doc--fail "invalid-request"))
+    (condition-case nil
+        (let* ((rows (org-roam-db-query
+                      [:select [nodes:id] :from tags
+                       :inner-join nodes :on (= tags:node-id nodes:id)
+                       :where (and (= tags:tag $s1) (= nodes:level 0))
+                       :order-by [nodes:title nodes:id]]
+                      tag))
+               (documents
+                (delq nil
+                      (mapcar
+                       (lambda (row)
+                         (when-let* ((node (org-roam-node-from-id (car row)))
+                                     (file (org-roam-node-file node)))
+                           (when (and (file-in-directory-p file org-roam-directory)
+                                      (file-regular-p file))
+                             (loki-assistant-doc--summary node))))
+                       rows))))
+          (list (cons 'result (list (cons 'documents (vconcat documents))))))
+      (error (loki-assistant-doc--fail "document-read-failed")))))
+
 (defun loki-assistant-doc--validate-capture (info)
   "检查网页全文请求 INFO 的字段。"
   (let* ((title (plist-get info :title))
@@ -356,6 +382,8 @@
                (let ((request (json-parse-buffer :object-type 'plist)))
                  (pcase (plist-get request :operation)
                    ("get" (loki-assistant-doc-get (plist-get request :id)))
+                   ("list_by_file_tag"
+                    (loki-assistant-doc-list-by-file-tag (plist-get request :tag)))
                    ("capture"
                     (let ((info (plist-get request :info)))
                       (loki-assistant-doc-capture-full

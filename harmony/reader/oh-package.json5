@@ -1,0 +1,8 @@
+{
+  "name": "reader",
+  "version": "1.0.0",
+  "types": "src/main/ets/pages/Reader.ets",
+  "dependencies": {
+    "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
+  }
+}

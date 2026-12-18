@@ -5,6 +5,7 @@ mod service;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use protocol::DocumentSummary;
 pub use service::DocService;
 
 use crate::modules::discover::registry::ModuleRegistration;

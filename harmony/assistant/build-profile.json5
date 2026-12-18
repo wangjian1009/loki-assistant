@@ -62,6 +62,10 @@
       "srcPath": "../coffee"
     },
     {
+      "name": "reader",
+      "srcPath": "../reader"
+    },
+    {
       "name": "archive",
       "srcPath": "../archive"
     },

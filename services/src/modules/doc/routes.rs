@@ -1,10 +1,10 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, Path, State,
         rejection::{JsonRejection, PathRejection},
     },
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
 };
@@ -13,11 +13,11 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 
 use super::{
-    DocService,
+    DocService, DocumentSummary,
     protocol::{
         CaptureInfo, CaptureResponse, CaptureResult, CaptureStatus, Document, DocumentResponse,
-        Failure, ReadLaterCapture, ReadLaterDelete, ReadLaterInfo, ReadLaterList, ReadLaterRead,
-        ReadLaterResponse, Request,
+        Failure, FileNodeList, ReadLaterCapture, ReadLaterDelete, ReadLaterInfo, ReadLaterList,
+        ReadLaterRead, ReadLaterResponse, Request,
     },
     service::{DocError, invalid_reply},
 };
@@ -32,6 +32,26 @@ impl DocService {
             .layer(DefaultBodyLimit::max(16 * 1024 * 1024 + 4096))
             .layer(middleware::map_response(no_store))
             .with_state(self.clone())
+    }
+
+    pub(crate) async fn list_by_file_tag(
+        &self,
+        tag: &str,
+    ) -> Result<Vec<DocumentSummary>, Response> {
+        let result: FileNodeList = self
+            .call(Request::ListByFileTag {
+                tag: tag.to_owned(),
+            })
+            .await
+            .map_err(error_response)?;
+        if result.documents.iter().any(|entry| {
+            !valid_segment(&entry.id)
+                || entry.node_type != "file"
+                || !entry.tags.iter().any(|value| value == tag)
+        }) {
+            return Err(error_response(invalid_reply()));
+        }
+        Ok(result.documents)
     }
 }
 
@@ -49,7 +69,115 @@ async fn get_document(
     State(service): State<DocService>,
     id: Result<Path<String>, PathRejection>,
 ) -> Result<Json<DocumentResponse>, Response> {
-    let id = path_segment(id)?;
+    let document = read_document(&service, path_segment(id)?).await?;
+    Ok(Json(DocumentResponse {
+        api_version: API_VERSION,
+        document,
+    }))
+}
+
+#[loki_api(
+    module = "doc",
+    mount = "DocService",
+    id = "download-document",
+    method = "GET",
+    path = "/doc/{id}/download",
+    access = "paired",
+    summary = "按 Org ID 下载文档",
+    description = "返回已保存的 UTF-8 Org 文件或标题子树，以附件形式下载。"
+)]
+async fn download_document(
+    State(service): State<DocService>,
+    remote: Option<Extension<crate::http::RemoteRequest>>,
+    headers: HeaderMap,
+    id: Result<Path<String>, PathRejection>,
+) -> Result<Response, Response> {
+    let document = read_document(&service, path_segment(id)?).await?;
+    if remote.is_some()
+        && (document.summary.node_type != "file"
+            || !document.summary.tags.iter().any(|tag| tag == "阅读"))
+    {
+        return Err(error_response(DocError::Business(
+            Failure::DocumentNotFound,
+        )));
+    }
+    let title: String = document
+        .summary
+        .title
+        .chars()
+        .filter(|character| !character.is_control() && !matches!(character, '/' | '\\' | ':' | '"'))
+        .take(120)
+        .collect();
+    let title = if title.trim().is_empty() {
+        "document"
+    } else {
+        title.trim()
+    };
+    let encoded = utf8_percent_encode(title, NON_ALPHANUMERIC);
+    let disposition =
+        format!("attachment; filename=\"document.org\"; filename*=UTF-8''{encoded}.org");
+    let bytes = document.content.into_bytes();
+    let (status, start, end) = match headers.get(header::RANGE) {
+        None => (StatusCode::OK, 0, bytes.len().saturating_sub(1)),
+        Some(value) => {
+            let range = value
+                .to_str()
+                .ok()
+                .and_then(|value| parse_range(value, bytes.len()));
+            let Some((start, end)) = range else {
+                return Ok((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{}", bytes.len()))],
+                    "",
+                )
+                    .into_response());
+            };
+            (StatusCode::PARTIAL_CONTENT, start, end)
+        }
+    };
+    let body = bytes.get(start..=end).unwrap_or_default().to_vec();
+    let mut response = (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
+            (header::CONTENT_LENGTH, body.len().to_string()),
+        ],
+        body,
+    )
+        .into_response();
+    if status == StatusCode::PARTIAL_CONTENT {
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{}", bytes.len()))
+                .expect("字节范围响应头有效"),
+        );
+    }
+    Ok(response)
+}
+
+fn parse_range(value: &str, length: usize) -> Option<(usize, usize)> {
+    let value = value.strip_prefix("bytes=")?;
+    if value.contains(',') {
+        return None;
+    }
+    let (start, end) = value.split_once('-')?;
+    if start.is_empty() {
+        let suffix = end.parse::<usize>().ok()?.max(1);
+        let end = length.checked_sub(1)?;
+        return Some((length.saturating_sub(suffix), end));
+    }
+    let start = start.parse::<usize>().ok()?;
+    let end = if end.is_empty() {
+        length.checked_sub(1)?
+    } else {
+        end.parse::<usize>().ok()?.min(length.checked_sub(1)?)
+    };
+    (start <= end && start < length).then_some((start, end))
+}
+
+async fn read_document(service: &DocService, id: String) -> Result<Document, Response> {
     let document: Document = service
         .call(Request::Get { id: id.clone() })
         .await
@@ -57,10 +185,7 @@ async fn get_document(
     if document.summary.id != id {
         return Err(error_response(invalid_reply()));
     }
-    Ok(Json(DocumentResponse {
-        api_version: API_VERSION,
-        document,
-    }))
+    Ok(document)
 }
 
 #[loki_api(

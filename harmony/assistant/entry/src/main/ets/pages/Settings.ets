@@ -95,6 +95,30 @@ struct Settings {
     finally { this.working = false }
   }
 
+  private async openReader(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+      await context.startAbility({ bundleName: context.abilityInfo.bundleName, abilityName: 'ReaderAbility' })
+    } catch (_) {
+      try { this.getUIContext().getPromptAction().showToast({ message: '无法打开阅读，请重试' }) }
+      catch (_) { console.error('无法显示阅读打开失败提示') }
+    }
+  }
+
+  @Builder
+  private readerEntry() {
+    Column() {
+      Row({ space: CONTENT_GAP }) {
+        SymbolGlyph($r('sys.symbol.book')).fontSize(16).fontColor([SECONDARY_TEXT])
+        Text('阅读').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(META_SIZE).fontColor([SECONDARY_TEXT])
+      }.constraintSize({ minHeight: TOUCH_SIZE }).width('100%')
+        .padding({ left: PAGE_INSET, right: PAGE_INSET, top: 6, bottom: 6 })
+        .onClick(() => { this.openReader() }).accessibilityGroup(true).accessibilityText('打开阅读')
+      Divider().color(BORDER).strokeWidth(0.5)
+    }.width('100%')
+  }
+
   @Builder
   private nameEditor() {
     Column({ space: PAGE_INSET }) {
@@ -158,6 +182,7 @@ struct Settings {
         this.sectionTitle('应用程序')
         Column() {
           VariantSettingsEntry()
+          this.readerEntry()
           Row({ space: CONTENT_GAP }) {
             SymbolGlyph($r('sys.symbol.info_circle')).fontSize(16).fontColor([SECONDARY_TEXT])
             Text('应用版本').fontSize(BODY_SIZE).fontColor(PRIMARY_TEXT).layoutWeight(1)

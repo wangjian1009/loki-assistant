@@ -51,6 +51,12 @@ impl CommandRunner for Runner {
                     document["content"] = json!("中文\n\"引号\" \\ 路径");
                     json!({"result":document})
                 }
+                Some("list_by_file_tag") => {
+                    assert_eq!(request["tag"], "阅读");
+                    let mut book = document;
+                    book["tags"] = json!(["阅读"]);
+                    json!({"result": {"documents": [book]}})
+                }
                 Some("capture") if request["target"] == "article" => {
                     assert_eq!(
                         request["info"]["body"].as_str().unwrap().len(),
@@ -123,6 +129,7 @@ async fn request(
     body: Body,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {
     let response = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method(method)
@@ -152,7 +159,8 @@ fn doc_router() -> Router {
         Arc::new(Runner),
         Duration::from_secs(2),
     ));
-    DocService::new(gateway).router()
+    let doc = DocService::new(gateway);
+    doc.router().merge(crate::modules::reading::router(doc))
 }
 
 #[tokio::test]
@@ -305,10 +313,16 @@ async fn discovery_exposes_only_doc_routes() {
         request(app.clone(), "GET", "/discover/modules/doc", Body::empty()).await;
     assert_eq!(status, StatusCode::OK);
     let apis = body["apis"].as_array().unwrap();
-    assert_eq!(apis.len(), 6);
+    assert_eq!(apis.len(), 7);
+    assert!(apis.iter().any(|api| {
+        api["path"] == "/doc/{id}/download" && api["method"] == "GET" && api["access"] == "paired"
+    }));
     let remote_apis: Vec<_> = apis.iter().filter(|api| api["access"] != "local").collect();
-    assert_eq!(remote_apis.len(), 1);
-    let api = remote_apis[0];
+    assert_eq!(remote_apis.len(), 2);
+    let api = remote_apis
+        .iter()
+        .find(|api| api["id"] != "download-document" && api["path"] != "/doc/{id}/download")
+        .unwrap();
     assert_eq!(api["method"], "GET");
     assert_eq!(api["path"], "/doc/read-later/entries");
     assert_eq!(api["access"], "paired");
@@ -344,4 +358,57 @@ async fn discovery_exposes_only_doc_routes() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
     }
+}
+
+#[tokio::test]
+async fn reading_book_id_uses_the_shared_document_download() {
+    let router = doc_router();
+    let (status, headers, body) =
+        request(router.clone(), "GET", "/reading/books", Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(body["api_version"], "1");
+    assert_eq!(body["books"][0]["tags"], json!(["阅读"]));
+    assert!(body["books"][0].get("content").is_none());
+
+    let id = body["books"][0]["id"].as_str().unwrap();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/doc/{id}/download"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        parts.headers[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        parts.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"document.org\"; filename*=UTF-8''%E4%B8%AD%E6%96%87%E6%A0%87%E9%A2%98.org"
+    );
+    assert_eq!(
+        to_bytes(body, 4096).await.unwrap(),
+        "中文\n\"引号\" \\ 路径".as_bytes()
+    );
+
+    let response = router
+        .oneshot(
+            Request::get(format!("/doc/{id}/download"))
+                .header(header::RANGE, "bytes=0-5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(parts.headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(parts.headers[header::CONTENT_RANGE], "bytes 0-5/24");
+    assert_eq!(to_bytes(body, 4096).await.unwrap(), "中文".as_bytes());
 }

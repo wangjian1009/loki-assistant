@@ -1,5 +1,6 @@
 {
   "string": [
+    { "name": "reader_title", "value": "阅读" },
     { "name": "archive_title", "value": "归档" },
     {
       "name": "module_desc",

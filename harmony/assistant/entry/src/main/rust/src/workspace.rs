@@ -8,6 +8,7 @@ use crate::{
         AutoBinding, BindingState, DeviceConnection, InvalidRequestReason, Network, ResponsError,
         Service,
     },
+    reader::Reader,
     storage,
     xbloom::Xbloom,
 };
@@ -98,6 +99,7 @@ pub struct Workspace {
     proxy: Arc<ServiceProxy>,
     mail: Mail,
     archive: Archive,
+    reader: Reader,
     health: Health,
     #[cfg(feature = "assistant_private")]
     dy_library: OnceLock<DyLibrary>,
@@ -246,6 +248,11 @@ impl Workspace {
             &executor,
         )
         .map_err(|_| "无法启动归档缓存")?;
+        let reader = Reader::start(
+            options.directory.join("reader.db"),
+            network.clone(),
+            proxy.clone(),
+        )?;
         let health = Health::new(options.directory.join("health-cache.db")).with_diary_sync(
             network.clone(),
             proxy.clone(),
@@ -258,6 +265,7 @@ impl Workspace {
             proxy,
             mail,
             archive,
+            reader,
             health,
             #[cfg(feature = "assistant_private")]
             dy_library: OnceLock::new(),
@@ -273,6 +281,10 @@ impl Workspace {
     pub fn network(&self) -> Arc<Network> {
         self.network.clone()
     }
+    pub fn reader(&self) -> Reader {
+        self.reader.clone()
+    }
+
     pub fn archive(&self) -> Archive {
         self.archive.clone()
     }

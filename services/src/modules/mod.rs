@@ -15,6 +15,7 @@ mod mail;
 pub mod network;
 pub mod notification;
 pub mod password;
+pub(crate) mod reading;
 pub mod service;
 pub mod slack;
 pub(crate) mod webdav;
