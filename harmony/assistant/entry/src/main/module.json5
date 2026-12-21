@@ -155,6 +155,22 @@
         "removeMissionAfterTerminate": true
       },
       {
+        "name": "GpgDecryptAbility",
+        "srcEntry": "./ets/entryability/GpgDecryptAbility.ets",
+        "launchType": "multiton",
+        "label": "$string:gpg_decrypt_title",
+        "icon": "$media:password_icon",
+        "startWindowIcon": "$media:password_icon",
+        "startWindowBackground": "$color:logical_app_start_background",
+        "exported": true,
+        "removeMissionAfterTerminate": true,
+        "skills": [
+          {
+            "actions": ["cc.github.wangjian1009.assistant.action.GPG_DECRYPT"]
+          }
+        ]
+      },
+      {
         "name": "AgentViewerAbility",
         "srcEntry": "./ets/entryability/AgentViewerAbility.ets",
         "launchType": "singleton",

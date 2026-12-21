@@ -1,8 +1,8 @@
 //! 手机端密码库：整库密文镜像 + rPGP 本地解密/加密 + 清单式增量同步。
 //!
-//! 安全边界：密文镜像可落盘；GPG 私钥经 HUKS 指纹门禁包裹由 ArkTS 落盘（`key.enc`），
+//! 安全边界：密文镜像可落盘；GPG 私钥经平台 HUKS 指纹门禁包裹后落盘（`key.enc`），
 //! 解锁后的私钥材料仅存于密钥保险库 actor 线程内存中，绝不跨 NAPI 返回 ArkTS；
-//! 明文密码只在 `read_entry` 的返回值中出现，不落盘。
+//! 密码条目和文件解密的明文均只交给内存调用方。
 
 use std::{
     path::PathBuf,
@@ -13,6 +13,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{actor::Actor, error::ResponsError, service_proxy::ServiceProxy};
 
@@ -98,21 +99,13 @@ impl Password {
         result
     }
 
-    /// 请求电脑导出 GPG 私钥（在线操作）。成功后尽力就地解锁：
-    /// 静默路径（无口令）对无保护私钥直接生效；口令路径用用户输入的口令解锁。
-    /// 返回的 armor 一次性交给 ArkTS 做 HUKS 包裹，Rust 侧不留存明文副本。
+    /// 请求电脑导出 GPG 私钥，由调用方选择密钥并执行平台门禁流程。
     pub async fn fetch_key(
         &self,
         endpoint: &str,
         passphrase: Option<&str>,
     ) -> Result<Vec<ExportedKey>, ResponsError> {
-        let keys = client::export_keys(&self.proxy, endpoint, passphrase).await?;
-        for key in &keys {
-            if self.unlock_key(&key.armor, passphrase).is_ok() {
-                break;
-            }
-        }
-        Ok(keys)
+        client::export_keys(&self.proxy, endpoint, passphrase).await
     }
 
     /// 用 armor 私钥与口令解锁内存密钥库；回环验证口令正确性，失败返回中文原因。
@@ -169,6 +162,18 @@ impl Password {
         Ok(fields::parse(file, &content))
     }
 
+    /// 使用本机保险库解密任意 OpenPGP 文件，返回受限的内存缓冲区。
+    pub fn decrypt_document(
+        &self,
+        ciphertext: Vec<u8>,
+        limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.vault.call(move |state| {
+            let key = state.key.as_ref().ok_or("密钥尚未解锁")?;
+            crypto::decrypt_document(key, &ciphertext, limit)
+        })
+    }
+
     /// 创建新条目：rPGP 加密为本地镜像文件并加入待上传队列；下次 sync 推送服务端。
     pub fn create_entry(&self, request: &CreateEntryRequest) -> Result<(), String> {
         let file = request.file.trim();
@@ -212,7 +217,7 @@ impl Password {
     /// 未识别行经 notes 原样带回（parse 时已并入 notes）。
     /// 流程：解密旧密文验证可读 → 新内容重新加密覆盖镜像 → 携带基线 ETag 入待上传队列，
     /// 下次 sync 以 If-Match 条件覆盖上传，两端并发编辑时由服务端 412 暴露冲突。
-    pub fn update_entry(&self, request: &CreateEntryRequest) -> Result<(), String> {
+    pub fn update_entry(&self, request: &CreateEntryRequest) -> Result<PasswordEntry, String> {
         let file = request.file.trim();
         if !file.ends_with(".gpg") {
             return Err("条目路径必须以 .gpg 结尾".into());
@@ -246,7 +251,7 @@ impl Password {
         self.store
             .save_pending(&pending)
             .map_err(|error| format!("保存待上传队列失败：{error}"))?;
-        Ok(())
+        Ok(fields::parse(file, &content))
     }
 
     pub fn pending(&self) -> PendingSummary {
@@ -513,7 +518,7 @@ mod tests {
             .unwrap();
         password.store.save_pending(&[]).unwrap();
 
-        password
+        let updated = password
             .update_entry(&CreateEntryRequest {
                 file: "a.gpg".into(),
                 password: "new".into(),
@@ -525,6 +530,10 @@ mod tests {
             .unwrap();
 
         let entry = password.read_entry("a.gpg").unwrap();
+        assert_eq!(
+            serde_json::to_value(updated).unwrap(),
+            serde_json::to_value(&entry).unwrap()
+        );
         assert_eq!(entry.password, "new");
         assert_eq!(entry.login.as_deref(), Some("loki"));
         assert_eq!(entry.notes, "备注");

@@ -407,6 +407,15 @@ export interface CreateEntryRequest {
   otp?: string | null
   notes?: string | null
 }
+export interface NewPasswordEntry {
+  directory: string
+  name: string
+  password: string
+  login?: string | null
+  url?: string | null
+  otp?: string | null
+  notes?: string | null
+}
 export interface PendingSummary {
   count: number
   /** 本机新建待上传条目数 */
@@ -422,9 +431,36 @@ export interface SyncReport {
   conflicts: string[]
   total_files: number
 }
-export interface ExportedKey {
-  fingerprint: string
+export interface PasswordKeyMaterial {
   armor: string
+  passphrase: string | null
+}
+
+export interface PasswordRow {
+  path: string
+  name: string
+  subtitle: string
+  directory: boolean
+  count: number
+  otp: boolean
+  tinted: boolean
+}
+
+export interface PasswordMatchRow {
+  file: string
+  name: string
+  subtitle: string
+  tag: string
+  tinted: boolean
+}
+
+export interface PasswordCatalog {
+  total: number
+  chips: string[]
+  rows: PasswordRow[]
+  directory_title: string
+  directory_rows: PasswordRow[]
+  directories: string[]
 }
 
 export interface ArchiveSnapshot {
@@ -462,6 +498,11 @@ export interface ArchiveItem {
   modified_at: number
   revision: string
   preview: 'text' | 'image' | null
+}
+
+export interface GpgPipe {
+  read_fd: number
+  write_fd: number
 }
 
 export interface ReaderBook {

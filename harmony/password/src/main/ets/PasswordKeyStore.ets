@@ -3,6 +3,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { fileIo } from '@kit.CoreFileKit'
 import { huks } from '@kit.UniversalKeystoreKit'
 import { util } from '@kit.ArkTS'
+import { PasswordKeyMaterial } from 'liblokiworkspace.so'
 
 /** HUKS 内 AES-256-GCM 密钥别名；密钥材料不可导出，仅用于包裹/解包私钥 blob */
 const KEY_ALIAS = 'loki_assistant_password_vault'
@@ -22,12 +23,6 @@ export class PasswordKeyInvalidated extends Error {
   constructor() {
     super('指纹门禁已失效')
   }
-}
-
-/** 被 HUKS 包裹落盘的内容：GPG 私钥 armor 与其口令（口令可为空） */
-export interface KeyBlob {
-  armor: string
-  passphrase: string | null
 }
 
 function param(tag: huks.HuksTag, value: number | Uint8Array | boolean): huks.HuksParam {
@@ -72,7 +67,7 @@ export class PasswordKeyStore {
   }
 
   /** 生成门禁密钥（首次）并用其加密 blob 落盘；token 来自本次指纹认证 */
-  async wrap(blob: KeyBlob, token: Uint8Array): Promise<void> {
+  async wrap(blob: PasswordKeyMaterial, token: Uint8Array): Promise<void> {
     if (!await keyExists()) {
       try {
         await huks.generateKeyItem(KEY_ALIAS, {
@@ -135,7 +130,7 @@ export class PasswordKeyStore {
   }
 
   /** 用指纹认证 token 解包 key.enc；返回的 blob 仅交给 Rust 解锁，调用方不留存 */
-  async unwrap(token: Uint8Array): Promise<KeyBlob> {
+  async unwrap(token: Uint8Array): Promise<PasswordKeyMaterial> {
     const file = fileIo.openSync(this.filePath, fileIo.OpenMode.READ_ONLY)
     let raw: Uint8Array
     try {
@@ -206,14 +201,14 @@ export class PasswordKeyStore {
     }
   }
 
-  private encode(blob: KeyBlob): Uint8Array {
+  private encode(blob: PasswordKeyMaterial): Uint8Array {
     const encoder = new util.TextEncoder()
     return encoder.encodeInto(JSON.stringify(blob))
   }
 
-  private decode(plain: Uint8Array): KeyBlob {
+  private decode(plain: Uint8Array): PasswordKeyMaterial {
     const decoder = util.TextDecoder.create('utf-8')
-    const parsed = JSON.parse(decoder.decodeWithStream(plain)) as KeyBlob
+    const parsed = JSON.parse(decoder.decodeWithStream(plain)) as PasswordKeyMaterial
     if (typeof parsed.armor !== 'string') {
       throw new Error('key.enc 内容无效')
     }

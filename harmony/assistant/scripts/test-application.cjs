@@ -1118,47 +1118,9 @@ test('指纹钥匙合并 HUKS 分段输出，接受空结束结果，并替换�
 
 const passwordModel = fixture().load(path.resolve(__dirname, '../../password/src/main/ets/PasswordModel.ets'));
 
-test('密码库目录树：目录在前，条目计数递归', () => {
-  const entries = ['微信/微信.gpg', '微信/小程序.gpg', 'github.com/user.gpg', 'top.gpg'];
-  assert.equal(passwordModel.entryTitle('微信/微信.gpg'), '微信');
-  assert.equal(passwordModel.entryTitle('top.gpg'), 'top');
-  assert.equal(passwordModel.directoryOf('微信/微信.gpg'), '微信');
-  assert.equal(passwordModel.directoryOf('top.gpg'), '');
-  assert.equal(passwordModel.isAppName('微信'), true);
-  assert.equal(passwordModel.isAppName('github.com'), false);
-
-  const root = passwordModel.listItems(entries, '');
-  assert.deepEqual(root.map(item => item.directory), [true, true, false]);
-  const weixin = root.find(item => item.name === '微信');
-  assert.equal(weixin.entryCount, 2);
-  assert.equal(weixin.path, '微信');
-  const sub = passwordModel.listItems(entries, '微信');
-  assert.equal(sub.length, 2);
-  assert.deepEqual(sub.map(item => item.path).sort(), ['微信/微信.gpg', '微信/小程序.gpg'].sort());
-  assert.equal(passwordModel.listItems(entries, 'github.com').length, 1);
-});
-
-test('应用匹配：精确命中排前，chips 按命中数降序', () => {
-  const entries = ['微信/微信.gpg', '微信/小程序.gpg', '钉钉/钉钉.gpg', 'github.com/user.gpg'];
-  assert.deepEqual(passwordModel.appChips(entries), ['微信', '钉钉']);
-  const hits = passwordModel.matchEntries(entries, '微信');
-  assert.deepEqual(hits.map(hit => hit.file), ['微信/微信.gpg', '微信/小程序.gpg']);
-  assert.deepEqual(hits.map(hit => hit.kind), ['exact', 'directory']);
-  assert.deepEqual(passwordModel.matchEntries(entries, '不存在'), []);
-  assert.deepEqual(passwordModel.appChips(['github.com/user.gpg']), [], '纯 ASCII 顶层目录不视为应用');
-});
-
-test('搜索、掩码与 TOTP 展示格式', () => {
-  const entries = ['github.com/User.gpg', '微信/微信.gpg'];
-  assert.deepEqual(passwordModel.filterEntries(entries, 'user'), ['github.com/User.gpg']);
-  assert.deepEqual(passwordModel.filterEntries(entries, ''), [], '空查询不走搜索');
+test('密码掩码与 TOTP 展示格式', () => {
   assert.equal(passwordModel.maskPassword(), '••••••••••••');
   assert.equal(passwordModel.formatOtp('592841'), '592 841');
-  const map = passwordModel.digestMap([
-    { file: 'a.gpg', login: 'first', hasOtp: true },
-    { file: 'a.gpg', login: 'second', hasOtp: false }
-  ]);
-  assert.equal(map.get('a.gpg').login, 'first', '同路径保留先解出的摘要');
 });
 
 // 健康指标详情纯逻辑：展示 Meta 的阈值判定与区间、列聚合、统计口径。

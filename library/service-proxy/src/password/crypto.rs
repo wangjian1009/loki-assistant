@@ -1,4 +1,4 @@
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Cursor, Read};
 
 use pgp::{
     composed::{
@@ -7,6 +7,7 @@ use pgp::{
     crypto::sym::SymmetricKeyAlgorithm,
     types::{KeyDetails, Password},
 };
+use zeroize::Zeroizing;
 
 /// 已解锁的 GPG 私钥：私钥包（含公钥部分）与解锁口令共同持有，
 /// 口令可能为空（无口令保护的私钥）。仅在密钥保险库 actor 线程内使用，绝不跨 NAPI 传出。
@@ -48,6 +49,29 @@ pub(crate) fn unlock(armor: &str, passphrase: Option<&str>) -> Result<VaultKey, 
 
 /// 解密 OpenPGP 密文，返回明文内容。
 pub(crate) fn decrypt(vault: &VaultKey, ciphertext: &[u8]) -> Result<String, String> {
+    plaintext_message(vault, ciphertext)?
+        .as_data_string()
+        .map_err(|_| "解密结果不是有效的文本内容".to_owned())
+}
+
+/// 完整读取并校验明文后才交给调用者，预留一个字节识别超限。
+pub(crate) fn decrypt_document(
+    vault: &VaultKey,
+    ciphertext: &[u8],
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut plaintext = Zeroizing::new(Vec::new());
+    plaintext_message(vault, ciphertext)?
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut plaintext)
+        .map_err(|_| "解密失败，密文不完整或未通过完整性校验".to_owned())?;
+    if plaintext.len() > limit {
+        return Err("解密后的文件超出大小限制".to_owned());
+    }
+    Ok(plaintext)
+}
+
+fn plaintext_message<'a>(vault: &VaultKey, ciphertext: &'a [u8]) -> Result<Message<'a>, String> {
     let message = Message::from_reader(BufReader::new(Cursor::new(ciphertext)))
         .map_err(|_| "密文格式无法解析".to_owned())?
         .0;
@@ -65,9 +89,7 @@ pub(crate) fn decrypt(vault: &VaultKey, ciphertext: &[u8]) -> Result<String, Str
             .decompress()
             .map_err(|_| "密文使用了不支持的压缩算法".to_owned())?;
     }
-    message
-        .as_data_string()
-        .map_err(|_| "解密结果不是有效的文本内容".to_owned())
+    Ok(message)
 }
 
 /// 按 manifest 下发的收件人加密，产出标准 OpenPGP 密文（与 gpg/pass 互操作）。

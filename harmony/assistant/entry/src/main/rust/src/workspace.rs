@@ -8,6 +8,7 @@ use crate::{
         AutoBinding, BindingState, DeviceConnection, InvalidRequestReason, Network, ResponsError,
         Service,
     },
+    password::Password,
     reader::Reader,
     storage,
     xbloom::Xbloom,
@@ -20,7 +21,6 @@ use loki_service_proxy::{
     debug_http::{HttpDispatch, HttpRoutes, HttpServer},
     download::Download,
     mail::{Mail, MailActivity, MailStatus},
-    password::Password,
     service_proxy::{ComputerStatus, ServiceProxy, ServiceSnapshot, StatusSubscription},
     slack::SlackStatus,
 };

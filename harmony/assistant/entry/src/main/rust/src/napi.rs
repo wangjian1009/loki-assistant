@@ -8,10 +8,7 @@ use loki_service_proxy::dy::{
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
     download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
-    password::{
-        CreateEntryRequest as RustCreateEntryRequest, OtpParameters as RustOtpParameters,
-        Password as RustPassword,
-    },
+    password::{CreateEntryRequest as RustCreateEntryRequest, OtpParameters as RustOtpParameters},
 };
 use napi_derive_ohos::napi;
 use napi_ohos::{
@@ -43,6 +40,7 @@ use crate::{
         RequestHandle as RustRequestHandle, RequestOptions as RustRequestOptions, ResponsError,
         ServiceRequest as RustServiceRequest,
     },
+    password::{NewPasswordEntry, Password as RustPassword, gpg},
     service_proxy::StatusSubscription as RustStatusSubscription,
     slack::{Slack as RustSlack, SlackStatusChanged},
     workspace::ServiceConfiguration,
@@ -90,6 +88,11 @@ pub async fn preview_mail(source: Uint8Array) -> Result<Value> {
     blocking(move || Ok(crate::mail_preview::preview(&source)))
         .await
         .and_then(js_value)
+}
+
+#[napi(ts_return_type = "GpgPipe")]
+pub fn create_gpg_pipe() -> Result<Value> {
+    js_value(gpg::create_pipe().map_err(Error::from_reason)?)
 }
 
 #[napi]
@@ -1376,27 +1379,32 @@ impl Password {
         )
     }
 
-    /// 请求电脑导出 GPG 私钥；成功回调把 armor 一次性交给 ArkTS 做 HUKS 包裹，Rust 侧已尽力解锁。
+    /// 等待电脑导出私钥并解锁，仅向 HUKS 平台适配层返回待包裹材料。
     #[napi(
-        ts_args_type = "endpointId: string, passphrase: string | null, onSuccess: (keys: ExportedKey[]) => void, onError: (error: ResponsError) => void"
+        ts_args_type = "endpointId: string, passphrase: string | null, pending: () => void",
+        ts_return_type = "Promise<PasswordKeyMaterial>"
     )]
-    pub fn fetch_key(
+    pub fn fetch_key<'env>(
         &self,
+        env: &'env Env,
         endpoint_id: String,
         passphrase: Option<String>,
-        on_success: Function<'_, Value, ()>,
-        on_error: Function<'_, Value, ()>,
-    ) -> Result<()> {
+        pending: Function<'_, (), ()>,
+    ) -> Result<PromiseRaw<'env, Value>> {
+        let pending = pending
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .build()?;
         let password = self.inner.clone();
-        forward_request(
-            async move {
-                password
-                    .fetch_key(&endpoint_id, passphrase.as_deref())
-                    .await
-            },
-            on_success,
-            on_error,
-        )
+        env.spawn_future(async move {
+            let material = password
+                .fetch_key(endpoint_id, passphrase, move || {
+                    pending.call((), NonBlocking);
+                })
+                .await
+                .map_err(Error::from_reason)?;
+            js_value(material)
+        })
     }
 
     /// 用 HUKS 解包出的 armor 私钥与口令解锁内存密钥库。
@@ -1421,10 +1429,27 @@ impl Password {
         self.inner.key_fingerprint()
     }
 
-    /// 本地镜像中全部条目的相对路径（离线可用）。
     #[napi]
     pub fn entries(&self) -> Result<Vec<String>> {
         self.inner.entries().map_err(Error::from_reason)
+    }
+
+    #[napi(ts_return_type = "PasswordCatalog")]
+    pub fn browse(&self, directory: String, query: String) -> Result<Value> {
+        js_value(
+            self.inner
+                .browse(&directory, &query)
+                .map_err(Error::from_reason)?,
+        )
+    }
+
+    #[napi(ts_return_type = "PasswordMatchRow[]")]
+    pub fn matches(&self, application: String) -> Result<Value> {
+        js_value(
+            self.inner
+                .matches(&application)
+                .map_err(Error::from_reason)?,
+        )
     }
 
     /// 读取并解密单个条目（离线可用，须已解锁私钥）；明文只经此返回值出现。
@@ -1435,23 +1460,39 @@ impl Password {
         js_value(entry)
     }
 
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn decrypt_to_pipe<'env>(
+        &self,
+        env: &'env Env,
+        ciphertext_fd: i32,
+        plaintext_fd: i32,
+    ) -> Result<PromiseRaw<'env, ()>> {
+        let request =
+            gpg::DecryptIo::duplicate(ciphertext_fd, plaintext_fd).map_err(Error::from_reason)?;
+        let password = self.inner.clone();
+        env.spawn_future(async move { blocking(move || password.decrypt_to_pipe(request)).await })
+    }
+
     /// 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。
-    #[napi(ts_args_type = "request: CreateEntryRequest")]
+    #[napi(ts_args_type = "request: NewPasswordEntry")]
     pub async fn create_entry(&self, request: Value) -> Result<()> {
-        let request: RustCreateEntryRequest =
+        let request: NewPasswordEntry =
             serde_json::from_value(request).map_err(|_| Error::from_reason("创建请求格式无效"))?;
         let password = self.inner.clone();
-        blocking(move || password.create_entry(&request)).await
+        blocking(move || password.create_entry(request)).await
     }
 
     /// 编辑既有条目：重新加密覆盖本地镜像并携带基线 ETag 入待上传队列，
     /// 下次 sync 以 If-Match 条件覆盖上传。
-    #[napi(ts_args_type = "request: CreateEntryRequest")]
-    pub async fn update_entry(&self, request: Value) -> Result<()> {
+    #[napi(
+        ts_args_type = "request: CreateEntryRequest",
+        ts_return_type = "Promise<PasswordEntry>"
+    )]
+    pub async fn update_entry(&self, request: Value) -> Result<Value> {
         let request: RustCreateEntryRequest =
             serde_json::from_value(request).map_err(|_| Error::from_reason("编辑请求格式无效"))?;
         let password = self.inner.clone();
-        blocking(move || password.update_entry(&request)).await
+        js_value(blocking(move || password.update_entry(&request)).await?)
     }
 
     #[napi(ts_return_type = "PendingSummary")]
@@ -1475,10 +1516,11 @@ impl Password {
     pub fn totp_code(&self, otp: Value, now_ms: f64) -> Result<Value> {
         let otp: RustOtpParameters =
             serde_json::from_value(otp).map_err(|_| Error::from_reason("TOTP 参数格式无效"))?;
-        if !now_ms.is_finite() || now_ms < 0.0 {
-            return Err(Error::from_reason("时间戳须为非负数"));
-        }
-        js_value(self.inner.totp_code(&otp, now_ms as u64))
+        js_value(
+            self.inner
+                .totp_code(&otp, now_ms)
+                .map_err(Error::from_reason)?,
+        )
     }
 }
 

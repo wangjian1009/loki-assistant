@@ -408,6 +408,15 @@ export interface CreateEntryRequest {
   otp?: string | null
   notes?: string | null
 }
+export interface NewPasswordEntry {
+  directory: string
+  name: string
+  password: string
+  login?: string | null
+  url?: string | null
+  otp?: string | null
+  notes?: string | null
+}
 export interface PendingSummary {
   count: number
   /** 本机新建待上传条目数 */
@@ -423,9 +432,36 @@ export interface SyncReport {
   conflicts: string[]
   total_files: number
 }
-export interface ExportedKey {
-  fingerprint: string
+export interface PasswordKeyMaterial {
   armor: string
+  passphrase: string | null
+}
+
+export interface PasswordRow {
+  path: string
+  name: string
+  subtitle: string
+  directory: boolean
+  count: number
+  otp: boolean
+  tinted: boolean
+}
+
+export interface PasswordMatchRow {
+  file: string
+  name: string
+  subtitle: string
+  tag: string
+  tinted: boolean
+}
+
+export interface PasswordCatalog {
+  total: number
+  chips: string[]
+  rows: PasswordRow[]
+  directory_title: string
+  directory_rows: PasswordRow[]
+  directories: string[]
 }
 
 export interface ArchiveSnapshot {
@@ -463,6 +499,11 @@ export interface ArchiveItem {
   modified_at: number
   revision: string
   preview: 'text' | 'image' | null
+}
+
+export interface GpgPipe {
+  read_fd: number
+  write_fd: number
 }
 
 export interface ReaderBook {
@@ -684,6 +725,8 @@ export interface CachedAttachment {
 }
 
 function previewMail(source: Uint8Array): Promise<MailContent | null>
+
+function createGpgPipe(): GpgPipe
 
 function readMailAttachment(source: Uint8Array, index: number): Promise<Uint8Array>
 
@@ -909,24 +952,26 @@ export class Password {
   private constructor()
   /** 执行一次增量同步（在线操作），报告下载/删除/上传统计与冲突列表。 */
  sync(endpointId: string, onSuccess: (report: SyncReport) => void, onError: (error: ResponsError) => void): void
-  /** 请求电脑导出 GPG 私钥；成功回调把 armor 一次性交给 ArkTS 做 HUKS 包裹，Rust 侧已尽力解锁。 */
- fetchKey(endpointId: string, passphrase: string | null, onSuccess: (keys: ExportedKey[]) => void, onError: (error: ResponsError) => void): void
+  /** 等待电脑导出私钥并解锁，仅向 HUKS 平台适配层返回待包裹材料。 */
+ fetchKey(endpointId: string, passphrase: string | null, pending: () => void): Promise<PasswordKeyMaterial>
   /** 用 HUKS 解包出的 armor 私钥与口令解锁内存密钥库。 */
  unlockKey(armor: string, passphrase?: string | undefined | null): Promise<void>
   lock(): void
   keyState(): KeyState
   keyFingerprint(): string | null
-  /** 本地镜像中全部条目的相对路径（离线可用）。 */
- entries(): Array<string>
+  entries(): Array<string>
+  browse(directory: string, query: string): PasswordCatalog
+  matches(application: string): PasswordMatchRow[]
   /** 读取并解密单个条目（离线可用，须已解锁私钥）；明文只经此返回值出现。 */
  readEntry(file: string): Promise<PasswordEntry>
+  decryptToPipe(ciphertextFd: number, plaintextFd: number): Promise<void>
   /** 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。 */
- createEntry(request: CreateEntryRequest): Promise<void>
+ createEntry(request: NewPasswordEntry): Promise<void>
   /**
  * 编辑既有条目：重新加密覆盖本地镜像并携带基线 ETag 入待上传队列，
  * 下次 sync 以 If-Match 条件覆盖上传。
  */
- updateEntry(request: CreateEntryRequest): Promise<void>
+ updateEntry(request: CreateEntryRequest): Promise<PasswordEntry>
   pending(): PendingSummary
   /** 放弃冲突条目：移出待上传队列并删除本地镜像，下次同步拉回服务端版本。 */
  discardPending(file: string): void

@@ -31,6 +31,10 @@
       "value": "密码"
     },
     {
+      "name": "gpg_decrypt_title",
+      "value": "解密文件"
+    },
+    {
       "name": "agent_shell_share_title",
       "value": "Agent Shell"
     },

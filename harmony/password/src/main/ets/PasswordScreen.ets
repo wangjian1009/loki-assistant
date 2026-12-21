@@ -1,4 +1,4 @@
-import { CreateEntryRequest, PasswordEntry } from 'liblokiworkspace.so'
+import { CreateEntryRequest, NewPasswordEntry, PasswordEntry, PasswordMatchRow, PasswordRow } from 'liblokiworkspace.so'
 import { ComputerConnection, ComputerConnectionColorScheme } from 'app_ui'
 import { formatOtp, maskPassword } from './PasswordModel'
 import { PASSWORD_BACKGROUND, PASSWORD_DIVIDER, PASSWORD_FAINT, PASSWORD_FIELD, PASSWORD_ICON_FIELD,
@@ -16,28 +16,6 @@ export enum PasswordView {
 }
 
 export type PasswordCopyField = '用户名' | '密码'
-
-/** 首页/目录列表中的一行：目录或条目 */
-export interface PasswordRow {
-  path: string
-  name: string
-  subtitle: string
-  directory: boolean
-  count: number
-  /** 条目含 TOTP（解密摘要得知），行尾显示验证码标签 */
-  otp: boolean
-  /** 应用名条目/目录，图标块按名称着色 */
-  tinted: boolean
-}
-
-/** 应用匹配面板中的一行 */
-export interface MatchRow {
-  file: string
-  name: string
-  subtitle: string
-  tag: string
-  tinted: boolean
-}
 
 /** 应用图标块颜色：按名称哈希取固定色板，同一应用颜色稳定 */
 const APP_TINTS = ['#3D6EE7', '#C0562F', '#A63C3C', '#2E6B4F', '#7A4FBF', '#B7862A']
@@ -74,7 +52,7 @@ export struct PasswordScreen {
   @Prop otpRemaining: number = 0
   @Prop copiedLabel: string = ''
   @Prop matchApp: string = ''
-  @Prop matchRows: MatchRow[] = []
+  @Prop matchRows: PasswordMatchRow[] = []
   @Prop keyNotice: string = ''
   @Prop fetchingKey: boolean = false
   /** 电脑端后台导出未决，取钥按钮显示等待文案 */
@@ -103,7 +81,7 @@ export struct PasswordScreen {
   onCloseMatch: () => void = () => {}
   onMatchSelect: (file: string) => void = () => {}
   onCreate: () => void = () => {}
-  onSaveCreate: (request: CreateEntryRequest) => void = () => {}
+  onSaveCreate: (request: NewPasswordEntry) => void = () => {}
   onEdit: () => void = () => {}
   onSaveUpdate: (request: CreateEntryRequest) => void = () => {}
   onDiscard: (file: string) => void = () => {}
@@ -719,9 +697,9 @@ export struct PasswordScreen {
           })
           return
         }
-        const file = (this.createDir === '' ? '' : this.createDir + '/') + this.createName.trim() + '.gpg'
         this.onSaveCreate({
-          file,
+          directory: this.createDir,
+          name: this.createName,
           password: this.createPassword,
           login: this.createLogin === '' ? null : this.createLogin,
           url: this.createUrl === '' ? null : this.createUrl,
@@ -900,7 +878,7 @@ export struct PasswordScreen {
         .width('100%')
         .margin({ top: 8 })
       Column() {
-        ForEach(this.matchRows, (row: MatchRow) => {
+        ForEach(this.matchRows, (row: PasswordMatchRow) => {
           Row() {
             this.tintIcon(row.file, row.name.substring(0, 1), 44)
             Column() {
@@ -927,7 +905,7 @@ export struct PasswordScreen {
           .width('100%')
           .padding(14)
           Divider().color(PASSWORD_DIVIDER)
-        }, (row: MatchRow) => row.file)
+        }, (row: PasswordMatchRow) => row.file)
       }
       .width('100%')
       .backgroundColor(PASSWORD_FIELD)

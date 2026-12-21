@@ -1,4 +1,3 @@
-import { BusinessError } from '@kit.BasicServicesKit'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { userAuth } from '@kit.UserAuthenticationKit'
 
@@ -38,13 +37,11 @@ export function unlockByBiometric(title: string): Promise<UnlockOutcome> {
         authTrustLevel: userAuth.AuthTrustLevel.ATL1
       }, { title, navigationButtonText: '取消' })
     } catch (error) {
-      console.error(`[PasswordUnlock] getUserAuthInstance 失败 code=${(error as BusinessError).code} message=${(error as Error).message}`)
       resolve({ ok: false, token: null, message: (error as Error).message || '无法发起生物识别', result: null })
       return
     }
     instance.on('result', {
       onResult: (result: userAuth.UserAuthResult) => {
-        console.error(`[PasswordUnlock] userAuth result=${result.result} tokenLen=${result.token ? result.token.length : -1}`)
         // 成功码为 UserAuthResultCode.SUCCESS（12500000），不是 0
         if (result.result === userAuth.UserAuthResultCode.SUCCESS && result.token) {
           resolve({ ok: true, token: result.token, message: '', result: result.result })
@@ -56,7 +53,6 @@ export function unlockByBiometric(title: string): Promise<UnlockOutcome> {
     try {
       instance.start()
     } catch (error) {
-      console.error(`[PasswordUnlock] start 失败 code=${(error as BusinessError).code} message=${(error as Error).message}`)
       resolve({ ok: false, token: null, message: (error as Error).message || '无法启动生物识别', result: null })
     }
   })
@@ -65,9 +61,11 @@ export function unlockByBiometric(title: string): Promise<UnlockOutcome> {
 /** 反复拉起指纹认证直到成功、用户在弹窗中明确取消或弹窗无法拉起；
  * 每次重新拉起前以 onRetry 通知调用方上次失败原因。 */
 export async function unlockByBiometricWithRetry(title: string,
-  onRetry: (message: string) => void): Promise<UnlockOutcome> {
+  onRetry: (message: string) => void, active: () => boolean): Promise<UnlockOutcome> {
   let outcome = await unlockByBiometric(title)
-  while (!outcome.ok && outcome.result !== null && outcome.result !== userAuth.UserAuthResultCode.CANCELED) {
+  while (active() && !outcome.ok && outcome.result !== null &&
+    outcome.result !== userAuth.UserAuthResultCode.CANCELED &&
+    outcome.result !== userAuth.UserAuthResultCode.CANCELED_FROM_WIDGET) {
     onRetry(outcome.message)
     outcome = await unlockByBiometric(title)
   }
