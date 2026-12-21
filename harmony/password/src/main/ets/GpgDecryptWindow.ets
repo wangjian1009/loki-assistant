@@ -10,10 +10,12 @@ import { GPG_DECRYPT_ACTION } from './GpgDecrypt'
 export class GpgDecryptWindow implements GpgDecryptHost {
   private readonly context: common.UIAbilityContext
   private readonly openPassword: () => Promise<Password>
-  readonly callerBundle: string = ''
+  private readonly callerBundle: string = ''
   private ciphertext: number = -1
   private plaintext: number = -1
   private owned: number[] = []
+  private password?: Password
+  private foreground: boolean = false
   private finishing: boolean = false
 
   constructor(context: common.UIAbilityContext, want: Want, openPassword: () => Promise<Password>) {
@@ -45,13 +47,42 @@ export class GpgDecryptWindow implements GpgDecryptHost {
     }
     const storage = new LocalStorage()
     storage.setOrCreate<GpgDecryptHost>('gpgDecryptHost', this)
-    stage.loadContentByName('GpgDecrypt', storage).catch(() => {
-      void this.finish(4, '无法打开解密确认页面')
-    })
+    void this.prepareWindow(stage, storage)
+  }
+
+  private async prepareWindow(stage: window.WindowStage, storage: LocalStorage): Promise<void> {
+    try {
+      await stage.loadContentByName('GpgDecrypt', storage)
+    } catch (_) {
+      await this.finish(4, '无法打开解密窗口')
+      return
+    }
+    if (this.finishing) return
+    try {
+      const password = await this.openPassword()
+      if (this.finishing) return
+      this.password = password
+      this.startWhenReady()
+    } catch (_) {
+      await this.finish(4, '无法打开密码库')
+    }
+  }
+
+  setForeground(foreground: boolean): void {
+    this.foreground = foreground
+    this.startWhenReady()
+  }
+
+  private startWhenReady(): void {
+    const password = this.password
+    if (this.finishing || !this.foreground || !password) return
+    this.password = undefined
+    void this.authorize(password)
   }
 
   close(): void {
     this.finishing = true
+    this.password = undefined
     this.closeDescriptors()
   }
 
@@ -69,28 +100,25 @@ export class GpgDecryptWindow implements GpgDecryptHost {
     void this.finish(1, '已取消解密')
   }
 
-  async confirm(): Promise<void> {
-    if (this.finishing) return
+  private async authorize(password: Password): Promise<void> {
     try {
-      const password = await this.openPassword()
-      if (this.finishing) return
-      const authorization = await new PasswordAccess(this.context.filesDir).authorizeGpg(password, () => !this.finishing)
+      const authorization = await new PasswordAccess(this.context.filesDir)
+        .authorizeGpg(password, this.callerBundle, () => !this.finishing)
       if (this.finishing) return
       if (authorization.code !== 0) {
         await this.finish(authorization.code, authorization.message)
         return
       }
-      await password.decryptToPipe(this.ciphertext, this.plaintext)
+      await password.decryptToMemory(this.ciphertext, this.plaintext)
       await this.finish(0, '')
     } catch (_) {
-      await this.finish(4, '无法解密文件或写入明文管道')
+      await this.finish(4, '无法解密文件或写入共享内存')
     }
   }
 
   private async finish(resultCode: number, message: string): Promise<void> {
     if (this.finishing) return
-    this.finishing = true
-    this.closeDescriptors()
+    this.close()
     try {
       await this.context.terminateSelfWithResult({ resultCode, want: { parameters: { message } } })
     } catch (_) {

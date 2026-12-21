@@ -397,10 +397,16 @@ async fn services_mounts_network_apis_and_access_without_exposing_credentials() 
 
 #[tokio::test]
 async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding() {
+    use std::{
+        io::{Read, Write},
+        os::fd::BorrowedFd,
+    };
+
     use super::{IrohRelayRegistrar, NetworkService, RelayRegistrar};
     use iroh_relay::server::{
         Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig,
     };
+    use loki_mobile_network::doc::{DocumentFormat, GpgDecryptor};
     #[derive(Debug)]
     struct TokenAccess(String);
     impl AccessControl for TokenAccess {
@@ -458,7 +464,8 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let original_book = fixture.root.join(original_book_name);
     let mut ciphertext = [0x85, 0xf0, 0x00, 0xfe].repeat(768 * 1024);
     ciphertext.extend_from_slice(&[0x80, 0xff, 0x01]);
-    fs::write(&original_book, &ciphertext).unwrap();
+    let ciphertext = Arc::new(ciphertext);
+    fs::write(&original_book, ciphertext.as_slice()).unwrap();
     let emacs = crate::modules::emacs::Module::with_service(Arc::new(
         crate::modules::emacs::service::EmacsService::with_runner(
             crate::modules::emacs::config::EmacsConfig::new(remote_config_service.clone()),
@@ -878,31 +885,100 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     assert_eq!(reader.sync().await.unwrap().updated, 2);
     let books = reader.list(String::new()).await.unwrap();
     assert_eq!(books.len(), 2);
-    assert!(books.iter().all(|book| !book.downloaded));
+    assert!(reader.cached_books().await.unwrap().is_empty());
     let plain_id = "reading-fixture";
     let encrypted_id = "encrypted-reading-fixture";
-    let book = reader.download(plain_id.into()).await.unwrap().unwrap();
+    let decryptor = GpgDecryptor::new({
+        let expected = ciphertext.clone();
+        move |cipher_fd, plain_fd| {
+            let expected = expected.clone();
+            async move {
+                // 解密请求结束前描述符有效；替身复制描述符后再读写。
+                let cipher = unsafe { BorrowedFd::borrow_raw(cipher_fd) }
+                    .try_clone_to_owned()
+                    .unwrap();
+                let plain = unsafe { BorrowedFd::borrow_raw(plain_fd) }
+                    .try_clone_to_owned()
+                    .unwrap();
+                let mut input = Vec::new();
+                fs::File::from(cipher).read_to_end(&mut input).unwrap();
+                assert!(input.as_slice() == expected.as_slice());
+                fs::File::from(plain)
+                    .write_all("* 私密章节\n私密正文只进入内存。\n".as_bytes())
+                    .unwrap();
+                Ok(())
+            }
+        }
+    });
+    let book = reader
+        .open(plain_id.into(), &decryptor, |_| {})
+        .await
+        .unwrap();
     assert_eq!(book.chapters[0].title, "第一章");
     assert_eq!(book.chapters[0].text, "这是第一段正文。");
     reader.position(plain_id.into(), 0, 3);
+
+    let caller_path = mobile_path.join("doc-test/caller-selected.gpg");
+    let gpg_format = DocumentFormat::Gpg {
+        filename: original_book_name.into(),
+    };
+    let total = ciphertext.len() as u64;
+    let mut progress = Vec::new();
+    let downloaded = workspace
+        .doc()
+        .download(
+            &archive_endpoint,
+            encrypted_id,
+            |format| {
+                assert_eq!(format, &gpg_format);
+                caller_path.clone()
+            },
+            |update| progress.push((update.received_bytes, update.total_bytes)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(downloaded.path, caller_path);
+    assert_eq!(downloaded.format, gpg_format);
+    assert!(fs::read(&caller_path).unwrap().as_slice() == ciphertext.as_slice());
     assert!(
+        progress
+            .iter()
+            .any(|&(received, size)| received > 0 && received < total && size == Some(total))
+    );
+    assert_eq!(progress.last(), Some(&(total, Some(total))));
+    fs::remove_file(caller_path).unwrap();
+
+    let book = reader
+        .open(encrypted_id.into(), &decryptor, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(book.chapters[0].title, "私密章节");
+    assert_eq!(book.chapters[0].text, "私密正文只进入内存。");
+    assert_eq!(reader.sync().await.unwrap().updated, 0);
+    assert_eq!(
         reader
-            .download(encrypted_id.into())
+            .open(plain_id.into(), &decryptor, |_| unreachable!(
+                "缓存书籍无须下载"
+            ))
             .await
             .unwrap()
-            .is_none()
+            .offset,
+        3
     );
-    assert_eq!(reader.sync().await.unwrap().updated, 0);
-    assert_eq!(reader.open(plain_id.into()).await.unwrap().offset, 3);
     let encrypted = reader.list("密文测试书".into()).await.unwrap();
     assert_eq!(encrypted.len(), 1);
     assert_eq!(encrypted[0].id, encrypted_id);
-    assert!(encrypted[0].downloaded);
-    assert!(encrypted[0].encrypted);
-    let saved_book = mobile_path
-        .join("reader/books")
-        .join(format!("{encrypted_id}.org.gpg"));
-    assert!(fs::read(&saved_book).unwrap() == ciphertext);
+    assert!(
+        reader
+            .cached_books()
+            .await
+            .unwrap()
+            .contains(&encrypted_id.to_owned())
+    );
+    let cache = mobile_path.join("reader/books");
+    let saved_book = cache.join(format!("{encrypted_id}.org.gpg"));
+    assert!(fs::read(&saved_book).unwrap().as_slice() == ciphertext.as_slice());
+    assert!(!cache.join(format!("{encrypted_id}.org")).exists());
 
     fs::remove_file(original_book).unwrap();
     assert_eq!(reader.sync().await.unwrap().removed, 1);

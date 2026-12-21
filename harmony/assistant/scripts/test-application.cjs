@@ -1118,6 +1118,84 @@ test('指纹钥匙合并 HUKS 分段输出，接受空结束结果，并替换�
 
 const passwordModel = fixture().load(path.resolve(__dirname, '../../password/src/main/ets/PasswordModel.ets'));
 
+test('解密 Ability 使用同一套文件描述符参数并返回结果', async () => {
+  const { load } = fixture();
+  const { requestGpgDecrypt, GPG_DECRYPT_ACTION } =
+    load(path.resolve(__dirname, '../../password/src/main/ets/GpgDecrypt.ets'));
+  const bundleName = 'cc.github.wangjian1009.assistant';
+  for (const caller of [bundleName, 'example.external']) {
+    await requestGpgDecrypt({
+      abilityInfo: { bundleName: caller },
+      async startAbilityForResult(want) {
+        assert.deepEqual(want, {
+          bundleName, action: GPG_DECRYPT_ACTION,
+          parameters: { ciphertext: { type: 'FD', value: 15 }, plaintext: { type: 'FD', value: 16 } }
+        });
+        return { resultCode: 0 };
+      }
+    }, 15, 16);
+  }
+  await assert.rejects(requestGpgDecrypt({
+    async startAbilityForResult() {
+      return { resultCode: 1, want: { parameters: { message: '已取消解密' } } };
+    }
+  }, 15, 16), /已取消解密/);
+});
+
+test('解密窗口进入前台后自动授权，切换前后台时只发起一次', async () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'LocalStorage');
+  Object.defineProperty(globalThis, 'LocalStorage', { configurable: true, value: class {
+    setOrCreate() {}
+  } });
+  try {
+    const closed = [];
+    const results = [];
+    const callers = [];
+    let approve;
+    const { load } = fixture({}, {
+      '@kit.CoreFileKit': { fileIo: { closeSync: fd => closed.push(fd) } },
+      './pages/GpgDecrypt': {},
+      './PasswordAccess': { PasswordAccess: class {
+        authorizeGpg(_, caller) {
+          callers.push(caller);
+          return new Promise(resolve => { approve = resolve; });
+        }
+      } }
+    });
+    const { GpgDecryptWindow } = load(path.resolve(__dirname, '../../password/src/main/ets/GpgDecryptWindow.ets'));
+    const { GPG_DECRYPT_ACTION } = load(path.resolve(__dirname, '../../password/src/main/ets/GpgDecrypt.ets'));
+    const opened = [];
+    const window = new GpgDecryptWindow({ filesDir: '/fixture',
+      async terminateSelfWithResult(result) { results.push(result.resultCode); }
+    }, {
+      action: GPG_DECRYPT_ACTION, fds: { ciphertext: 21, plaintext: 22 },
+      parameters: { 'ohos.aafwk.param.callerBundleName': 'example.reader',
+        'ohos.aafwk.param.callerAppIdentifier': 'example.reader.id', 'ohos.aafwk.param.callerUid': 100 }
+    }, async () => ({ async decryptToMemory() { assert.fail('用户取消时不得解密'); } }));
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    window.setForeground(true);
+    window.open({ loadContentByName(name) {
+      opened.push(name);
+      return settle();
+    } });
+    window.setForeground(false);
+    await settle();
+    assert.deepEqual(opened, ['GpgDecrypt']);
+    assert.deepEqual(callers, []);
+    window.setForeground(true);
+    window.setForeground(false);
+    window.setForeground(true);
+    assert.deepEqual(callers, ['example.reader']);
+    approve({ code: 1, message: '未完成指纹确认' });
+    await settle();
+    assert.deepEqual(results, [1]);
+    assert.deepEqual(closed, [21, 22]);
+  } finally {
+    if (previousStorage) Object.defineProperty(globalThis, 'LocalStorage', previousStorage);
+    else delete globalThis.LocalStorage;
+  }
+});
+
 test('密码掩码与 TOTP 展示格式', () => {
   assert.equal(passwordModel.maskPassword(), '••••••••••••');
   assert.equal(passwordModel.formatOtp('592841'), '592 841');

@@ -1,10 +1,10 @@
 import { common } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { Reader as NativeReader, ReaderBook, ReaderContent, ReaderChapter } from 'liblokiworkspace.so'
+import { DownloadProgress, Reader as NativeReader, ReaderBook, ReaderContent, ReaderChapter } from 'liblokiworkspace.so'
 
 export interface ReaderHost {
   openReader(): Promise<NativeReader>
-  openEncrypted(reader: NativeReader, id: string): Promise<ReaderContent>
+  openBook(reader: NativeReader, id: string, onProgress: (progress: DownloadProgress) => void): Promise<ReaderContent>
 }
 
 const INK = '#242322'
@@ -41,8 +41,10 @@ struct ReaderPage {
   @State private search: string = ''
   @State private grid: boolean = true
   @State private local: ReaderBook[] = []
+  @State private cachedIds: string[] = []
   @State private syncing: boolean = false
   @State private downloadingId: string = ''
+  @State private downloadProgress: DownloadProgress = { received_bytes: 0 }
   @State private fontSize: number = 22.8
   @State private theme: number = 0
   @State private tools: boolean = false
@@ -59,7 +61,6 @@ struct ReaderPage {
   private host?: ReaderHost
   private openingBook: boolean = false
   private openVersion: number = 0
-  private downloadTimer: number = -1
   private reading?: ReaderBook
   private content?: ReaderContent
   private queryVersion: number = 0
@@ -78,7 +79,8 @@ struct ReaderPage {
     this.openVersion++
     this.queryVersion++
     this.openingBook = false
-    this.stopDownloadProgress()
+    this.downloadingId = ''
+    this.library?.close()
     this.clearReading()
     this.switchScreen(ReaderScreen.Shelf)
   }
@@ -147,8 +149,10 @@ struct ReaderPage {
     const version = ++this.queryVersion
     try {
       const books = await this.library.list(this.search)
+      const cached = await this.library.cachedBooks()
       if (version === this.queryVersion) {
         this.local = books
+        this.cachedIds = cached
       }
     } catch {
       if (showError && version === this.queryVersion) {
@@ -191,21 +195,17 @@ struct ReaderPage {
     }
     this.openingBook = true
     const version = ++this.openVersion
-    if (!entry.downloaded) {
+    if (!this.cachedIds.includes(id)) {
+      this.downloadProgress = { received_bytes: 0 }
       this.downloadingId = id
-      this.downloadTimer = setInterval(() => { void this.reloadShelf(false) }, 150)
     }
     try {
-      let content: ReaderContent | null
-      if (entry.downloaded) {
-        content = entry.encrypted ? await host.openEncrypted(library, id) : await library.open(id)
-      } else {
-        content = await library.download(id)
-        if (version !== this.openVersion) return
-        this.stopDownloadProgress()
-        void this.reloadShelf(false)
-        if (content === null) content = await host.openEncrypted(library, id)
-      }
+      const content = await host.openBook(library, id, (progress: DownloadProgress) => {
+        if (version === this.openVersion && this.openingBook) {
+          this.downloadProgress = progress
+          this.downloadingId = id
+        }
+      })
       if (version !== this.openVersion) return
       this.content = content
       this.reading = entry
@@ -224,7 +224,8 @@ struct ReaderPage {
     } finally {
       if (version === this.openVersion) {
         if (this.downloadingId !== '') {
-          this.stopDownloadProgress()
+          this.downloadingId = ''
+          this.downloadProgress = { received_bytes: 0 }
           void this.reloadShelf(false)
         }
         this.openingBook = false
@@ -232,23 +233,13 @@ struct ReaderPage {
     }
   }
 
-  private stopDownloadProgress(): void {
-    if (this.downloadTimer >= 0) {
-      clearInterval(this.downloadTimer)
-      this.downloadTimer = -1
-    }
-    this.downloadingId = ''
-  }
-
-  private downloadPercent(entry: ReaderBook): number {
-    return entry.download_total > 0
-      ? Math.min(100, Math.floor(entry.downloaded_bytes * 100 / entry.download_total))
-      : 0
+  private downloadPercent(): number {
+    const total = this.downloadProgress.total_bytes ?? 0
+    return total > 0 ? Math.min(100, Math.floor(this.downloadProgress.received_bytes * 100 / total)) : 0
   }
 
   private shelfKey(entry: ReaderBook): string {
-    return entry.id + ':' + entry.title + ':' + entry.author + ':' + entry.downloaded + ':' + entry.downloading +
-      ':' + entry.encrypted + ':' + (entry.download_total > 0) + ':' + this.downloadPercent(entry)
+    return entry.id + ':' + entry.title + ':' + entry.author
   }
 
   private paginate(current: ReaderChapter): ChapterPages {
@@ -408,6 +399,7 @@ struct ReaderPage {
     }
     if (this.screen === ReaderScreen.Reader) {
       this.savePosition()
+      this.library?.close()
     }
     this.clearReading()
     this.switchScreen(ReaderScreen.Shelf)
@@ -449,13 +441,13 @@ struct ReaderPage {
         Divider().color('#D9BBA2').width(24).margin({ bottom: 14 })
         Text(entry.title).fontSize(14).fontColor('#725343').textAlign(TextAlign.Center).maxLines(3)
       }.justifyContent(FlexAlign.Center).width('100%').height('100%').padding(8)
-      if (entry.downloading || this.downloadingId === entry.id) {
-        Progress({ value: this.downloadPercent(entry), total: 100, type: ProgressType.Linear })
+      if (this.downloadingId === entry.id) {
+        Progress({ value: this.downloadPercent(), total: 100, type: ProgressType.Linear })
           .style({ strokeWidth: 4, strokeRadius: 0 })
           .color(ACCENT).backgroundColor('#E0C6B0').width('100%')
-          .accessibilityText(entry.download_total > 0 ? '正在下载 ' + this.downloadPercent(entry) + '%' : '正在下载')
+          .accessibilityText((this.downloadProgress.total_bytes ?? 0) > 0 ? '正在下载 ' + this.downloadPercent() + '%' : '正在下载')
           .hitTestBehavior(HitTestMode.None)
-      } else if (!entry.downloaded) {
+      } else if (!this.cachedIds.includes(entry.id)) {
         Row() {
           Blank()
           SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(12).fontColor([MUTED]).accessibilityText('尚未下载')

@@ -281,6 +281,10 @@ impl Workspace {
     pub fn network(&self) -> Arc<Network> {
         self.network.clone()
     }
+    pub fn doc(&self) -> crate::doc::Doc {
+        crate::doc::Doc::new(self.proxy.clone())
+    }
+
     pub fn reader(&self) -> Reader {
         self.reader.clone()
     }

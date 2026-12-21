@@ -1,7 +1,6 @@
 import { common, UIAbility } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
-import { fileIo } from '@kit.CoreFileKit'
-import { createGpgPipe, Reader, ReaderContent } from 'liblokiworkspace.so'
+import { DownloadProgress, GpgDecryptor, Reader, ReaderContent, registerGpgDecryptor } from 'liblokiworkspace.so'
 import { requestGpgDecrypt } from 'password'
 import 'reader/src/main/ets/pages/Reader'
 import { ReaderHost } from 'reader/src/main/ets/pages/Reader'
@@ -10,11 +9,12 @@ import { sharedApplication } from '../app/SharedApplication'
 
 class ApplicationReaderHost implements ReaderHost {
   private readonly application: Application
-  private readonly context: common.UIAbilityContext
+  private readonly decryptor: GpgDecryptor
 
   constructor(application: Application, context: common.UIAbilityContext) {
     this.application = application
-    this.context = context
+    this.decryptor = registerGpgDecryptor((ciphertextFd: number, plaintextFd: number) =>
+      requestGpgDecrypt(context, ciphertextFd, plaintextFd))
   }
 
   async openReader(): Promise<Reader> {
@@ -22,27 +22,8 @@ class ApplicationReaderHost implements ReaderHost {
     return (await this.application.workspace.open()).reader()
   }
 
-  async openEncrypted(reader: Reader, id: string): Promise<ReaderContent> {
-    const ciphertext = await reader.openCiphertext(id)
-    try {
-      const pipe = createGpgPipe()
-      let reading: Promise<ReaderContent>
-      try {
-        try {
-          reading = reader.openDecrypted(id, pipe.read_fd)
-          // 如果授权未完成，关闭写端会解除读取等待，错误保留给实际读取方。
-          void reading.catch(() => {})
-        } finally {
-          fileIo.closeSync(pipe.read_fd)
-        }
-        await requestGpgDecrypt(this.context, ciphertext, pipe.write_fd)
-      } finally {
-        fileIo.closeSync(pipe.write_fd)
-      }
-      return await reading
-    } finally {
-      fileIo.closeSync(ciphertext)
-    }
+  openBook(reader: Reader, id: string, onProgress: (progress: DownloadProgress) => void): Promise<ReaderContent> {
+    return reader.open(id, this.decryptor, onProgress)
   }
 }
 

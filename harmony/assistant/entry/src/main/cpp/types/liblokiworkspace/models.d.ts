@@ -500,20 +500,10 @@ export interface ArchiveItem {
   preview: 'text' | 'image' | null
 }
 
-export interface GpgPipe {
-  read_fd: number
-  write_fd: number
-}
-
 export interface ReaderBook {
   id: string
   title: string
   author: string
-  encrypted: boolean
-  downloaded: boolean
-  downloading: boolean
-  downloaded_bytes: number
-  download_total: number
 }
 
 export interface ReaderChapter {

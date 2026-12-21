@@ -1,8 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use loki_service_proxy::{
-    network::Network,
-    reading::{ReadingClient, ReadingDownload},
+    download::DownloadProgress, network::Network, reading::ReadingClient,
     service_proxy::ServiceProxy,
 };
 use orgize::{
@@ -11,7 +10,10 @@ use orgize::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::actor::Actor;
+use crate::{
+    actor::Actor,
+    doc::{Doc, DocumentFormat, GpgDecryptor},
+};
 
 mod layout;
 mod storage;
@@ -23,20 +25,15 @@ pub struct Book {
     pub id: String,
     pub title: String,
     pub author: String,
-    pub encrypted: bool,
-    pub downloaded: bool,
-    pub downloading: bool,
-    pub downloaded_bytes: u64,
-    pub download_total: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Chapter {
     pub title: String,
     pub text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct BookContent {
     pub title: String,
     pub chapters: Vec<Chapter>,
@@ -57,16 +54,11 @@ pub struct SyncResult {
     pub failed: u32,
 }
 
-#[derive(Clone, Copy)]
-struct DownloadProgress {
-    received: u64,
-    total: Option<u64>,
-}
-
 #[derive(Clone)]
 pub struct Reader {
     library: Arc<Actor<Library>>,
     client: ReadingClient,
+    doc: Doc,
     network: Arc<Network>,
 }
 
@@ -78,17 +70,11 @@ impl Drop for SyncGuard {
     }
 }
 
-struct DownloadGuard {
-    library: Arc<Actor<Library>>,
-    id: String,
-}
+struct StagedBook(PathBuf);
 
-impl Drop for DownloadGuard {
+impl Drop for StagedBook {
     fn drop(&mut self) {
-        let id = self.id.clone();
-        self.library.post(move |library| {
-            library.downloads.remove(&id);
-        });
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -102,7 +88,8 @@ impl Reader {
             Actor::start("loki-reader", Library::new(path)).map_err(|_| "无法启动本地图书库")?;
         Ok(Self {
             library: Arc::new(library),
-            client: ReadingClient::new(proxy),
+            client: ReadingClient::new(proxy.clone()),
+            doc: Doc::new(proxy),
             network,
         })
     }
@@ -117,119 +104,117 @@ impl Reader {
             .ok_or("本地图书库已关闭")?
     }
 
-    pub async fn open(&self, id: String) -> Result<BookContent, String> {
-        let endpoint = self.endpoint()?;
+    pub async fn cached_books(&self) -> Result<Vec<String>, String> {
+        let Some(service) = self.network.service() else {
+            return Ok(Vec::new());
+        };
         self.library
-            .request_async(move |library| {
-                let book = library.catalog_book(&endpoint, &id)?;
-                library.open_book(book)
-            })
+            .request_async(move |library| library.cached_book_ids(&service.endpoint_id))
             .await
             .ok_or("本地图书库已关闭")?
     }
 
-    #[cfg(target_env = "ohos")]
-    pub async fn open_ciphertext(&self, id: String) -> Result<std::fs::File, String> {
-        let endpoint = self.endpoint()?;
-        self.library
-            .request_async(move |library| {
-                library.catalog_book(&endpoint, &id)?;
-                library.open_ciphertext(&id)
-            })
-            .await
-            .ok_or("本地图书库已关闭")?
-    }
-
-    #[cfg(target_env = "ohos")]
-    pub async fn open_decrypted(
+    pub async fn open(
         &self,
         id: String,
-        plaintext_pipe: std::fs::File,
-    ) -> Result<BookContent, String> {
+        decryptor: &GpgDecryptor,
+        on_progress: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<Arc<BookContent>, String> {
         let endpoint = self.endpoint()?;
-        let plaintext = tokio::task::spawn_blocking(move || {
-            crate::password::gpg::read_plaintext(plaintext_pipe)
-        })
-        .await
-        .map_err(|_| "无法读取解密结果")??;
-        self.library
-            .request_async(move |library| {
-                let book = library.catalog_book(&endpoint, &id)?;
-                library.open_decrypted(book, &plaintext)
-            })
-            .await
-            .ok_or("本地图书库已关闭")?
-    }
-
-    pub async fn download(&self, id: String) -> Result<Option<BookContent>, String> {
-        let endpoint = self.endpoint()?;
-        let guard_library = self.library.clone();
-        let _guard = self
+        let (request, cached, staged) = self
             .library
             .request_async({
                 let endpoint = endpoint.clone();
                 let id = id.clone();
-                move |library| {
-                    library.catalog_book(&endpoint, &id)?;
-                    if library.downloads.contains_key(&id) {
-                        return Err("书籍正在下载".into());
-                    }
-                    library.downloads.insert(
-                        id.clone(),
-                        DownloadProgress {
-                            received: 0,
-                            total: None,
-                        },
-                    );
-                    Ok::<_, String>(DownloadGuard {
-                        library: guard_library,
-                        id,
-                    })
-                }
+                move |library| library.begin_open(&endpoint, &id)
             })
             .await
             .ok_or("本地图书库已关闭")??;
-        let library = self.library.clone();
-        let download_id = id.clone();
-        let source = self
-            .client
-            .download_file_with_progress(&endpoint, &id, move |received, total| {
-                let id = download_id.clone();
-                library.post(move |library| {
-                    if let Some(progress) = library.downloads.get_mut(&id) {
-                        *progress = DownloadProgress { received, total };
-                    }
-                });
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+        let (kind, downloaded_content) = match cached {
+            Some(kind) => (kind, None),
+            None => {
+                let staged = StagedBook(staged);
+                let target = staged.0.clone();
+                let download = self
+                    .doc
+                    .download(&endpoint, &id, |_| target, on_progress)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.library
+                    .request_async({
+                        let endpoint = endpoint.clone();
+                        let id = id.clone();
+                        move |library| {
+                            let _staged = staged;
+                            library.check_open(request)?;
+                            let book = library.catalog_book(&endpoint, &id)?;
+                            let (kind, author, content) = match download.format {
+                                DocumentFormat::Gpg { .. } => {
+                                    (CachedKind::Encrypted, String::new(), None)
+                                }
+                                DocumentFormat::Org => {
+                                    let source = fs::read_to_string(&download.path)
+                                        .map_err(|_| "无法读取下载的书籍")?;
+                                    let (author, chapters) = parse_book(&source);
+                                    let content = library.book_content(book, chapters)?;
+                                    (CachedKind::Org, author, Some(content))
+                                }
+                            };
+                            library.publish_book(&id, kind, &download.path)?;
+                            library.set_author(&id, author)?;
+                            Ok::<_, String>((kind, content))
+                        }
+                    })
+                    .await
+                    .ok_or("本地图书库已关闭")??
+            }
+        };
+        let plaintext = match kind {
+            CachedKind::Org => None,
+            CachedKind::Encrypted => {
+                let ciphertext = self
+                    .library
+                    .request_async({
+                        let id = id.clone();
+                        move |library| {
+                            library.check_open(request)?;
+                            library.open_ciphertext(&id)
+                        }
+                    })
+                    .await
+                    .ok_or("本地图书库已关闭")??;
+                Some(decryptor.decrypt(ciphertext).await?)
+            }
+        };
         self.library
             .request_async(move |library| {
+                library.check_open(request)?;
                 let book = library.catalog_book(&endpoint, &id)?;
-                match source {
-                    ReadingDownload::Encrypted { bytes, .. } => {
-                        library.save_book(&id, CachedKind::Encrypted, &bytes)?;
-                        library.set_author(&id, String::new())?;
-                        Ok(None)
-                    }
-                    ReadingDownload::Org(source) => {
-                        let (author, chapters) = parse_book(&source);
-                        if chapters.is_empty() {
-                            return Err("书籍没有正文".into());
-                        }
-                        library.save_book(&id, CachedKind::Org, source.as_bytes())?;
-                        library.set_author(&id, author)?;
-                        library.book_content(book, chapters).map(Some)
-                    }
-                }
+                let content = match (downloaded_content, plaintext) {
+                    (Some(content), _) => Ok(content),
+                    (None, Some(plaintext)) => library.open_decrypted(book, &plaintext),
+                    (None, None) => library.open_book(book),
+                }?;
+                Ok(library.set_current(id, content))
             })
             .await
             .ok_or("本地图书库已关闭")?
     }
 
+    pub async fn current(&self) -> Result<Option<Arc<BookContent>>, String> {
+        self.library
+            .request_async(|library| library.current())
+            .await
+            .ok_or_else(|| "本地图书库已关闭".into())
+    }
+
+    pub fn close(&self) {
+        self.library.post(Library::close);
+    }
+
     pub fn position(&self, id: String, chapter: u32, offset: u32) {
         self.library.post(move |library| {
-            let _ = library.save_position(&id, chapter, offset);
+            let _ = library.record_position(&id, chapter, offset);
         });
     }
 

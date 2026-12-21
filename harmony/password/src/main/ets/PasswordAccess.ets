@@ -91,9 +91,9 @@ export class PasswordAccess {
     }
   }
 
-  async authorizeGpg(password: Password, active: () => boolean): Promise<GpgAuthorization> {
+  async authorizeGpg(password: Password, callerBundle: string, active: () => boolean): Promise<GpgAuthorization> {
     if (password.keyState() === 'absent') return { code: 3, message: '请先在密码管理中设置解密钥匙' }
-    const outcome = await unlockByBiometric('授权解密文件')
+    const outcome = await unlockByBiometric('授权向 ' + callerBundle.slice(0, 256) + ' 交付解密文件')
     const token = outcome.token
     if (!outcome.ok || !token) return { code: 1, message: '未完成指纹确认' }
     try {

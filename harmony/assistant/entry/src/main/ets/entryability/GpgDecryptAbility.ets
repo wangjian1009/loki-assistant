@@ -19,6 +19,14 @@ export default class GpgDecryptAbility extends UIAbility {
     this.decryptWindow?.open(stage)
   }
 
+  onForeground(): void {
+    this.decryptWindow?.setForeground(true)
+  }
+
+  onBackground(): void {
+    this.decryptWindow?.setForeground(false)
+  }
+
   onDestroy(): void {
     this.decryptWindow?.close()
   }

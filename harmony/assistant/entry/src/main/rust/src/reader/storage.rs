@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,13 +13,14 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use loki_service_proxy::reading::ReadingDocument;
 use sha2::{Digest, Sha256};
 
-use super::{Book, BookContent, Chapter, DownloadProgress, Preferences, SyncResult, parse_book};
+use super::{Book, BookContent, Chapter, Preferences, SyncResult, parse_book};
 
 pub(super) struct Library {
     root: PathBuf,
     prepared: bool,
     pub(super) syncing: bool,
-    pub(super) downloads: HashMap<String, DownloadProgress>,
+    open_request: u64,
+    current: Option<(String, Arc<BookContent>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,7 +51,8 @@ impl Library {
             root,
             prepared: false,
             syncing: false,
-            downloads: HashMap::new(),
+            open_request: 0,
+            current: None,
         }
     }
 
@@ -97,21 +100,16 @@ impl Library {
         self.prepare()?;
         let catalog = read_catalog(&self.catalog_path(endpoint))?;
         let state = self.state()?;
-        let cache = self.cached_books()?;
         let query = query.trim().to_lowercase();
         let mut result = Vec::new();
         for book in catalog {
-            let file = cache.get(&path_key(&book.id));
             let position = state.positions.get(&book.id);
-            let author = position
-                .filter(|_| file.is_some())
-                .map_or("", |entry| entry.author.as_str());
+            let author = position.map_or("", |entry| entry.author.as_str());
             if !book.title.to_lowercase().contains(&query)
                 && !author.to_lowercase().contains(&query)
             {
                 continue;
             }
-            let progress = self.downloads.get(&book.id);
             let opened = position.map_or(0, |entry| entry.opened);
             result.push((
                 opened,
@@ -119,11 +117,6 @@ impl Library {
                     id: book.id,
                     title: book.title,
                     author: author.to_owned(),
-                    encrypted: file.is_some_and(|file| file.kind == CachedKind::Encrypted),
-                    downloaded: file.is_some() && progress.is_none(),
-                    downloading: progress.is_some(),
-                    downloaded_bytes: progress.map_or(0, |value| value.received),
-                    download_total: progress.and_then(|value| value.total).unwrap_or(0),
                 },
             ));
         }
@@ -135,6 +128,73 @@ impl Library {
             ))
         });
         Ok(result.into_iter().map(|(_, book)| book).collect())
+    }
+
+    pub(super) fn cached_book_ids(&mut self, endpoint: &str) -> Result<Vec<String>, String> {
+        self.prepare()?;
+        let cache = self.cached_books()?;
+        Ok(read_catalog(&self.catalog_path(endpoint))?
+            .into_iter()
+            .filter(|book| cache.contains_key(&path_key(&book.id)))
+            .map(|book| book.id)
+            .collect())
+    }
+
+    pub(super) fn begin_open(
+        &mut self,
+        endpoint: &str,
+        id: &str,
+    ) -> Result<(u64, Option<CachedKind>, PathBuf), String> {
+        self.catalog_book(endpoint, id)?;
+        let kind = self
+            .cached_books()?
+            .get(&path_key(id))
+            .map(|file| file.kind);
+        self.open_request = self.open_request.wrapping_add(1);
+        Ok((self.open_request, kind, self.staging_path()))
+    }
+
+    pub(super) fn check_open(&self, request: u64) -> Result<(), String> {
+        (self.open_request == request)
+            .then_some(())
+            .ok_or_else(|| "已取消打开书籍".into())
+    }
+
+    pub(super) fn set_current(&mut self, id: String, content: BookContent) -> Arc<BookContent> {
+        let content = Arc::new(content);
+        self.current = Some((id, content.clone()));
+        content
+    }
+
+    pub(super) fn current(&self) -> Option<Arc<BookContent>> {
+        self.current.as_ref().map(|(_, content)| content.clone())
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open_request = self.open_request.wrapping_add(1);
+        self.current = None;
+    }
+
+    pub(super) fn record_position(
+        &mut self,
+        id: &str,
+        chapter: u32,
+        offset: u32,
+    ) -> Result<(), String> {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|(open_id, _)| open_id != id)
+        {
+            return Ok(());
+        }
+        self.save_position(id, chapter, offset)?;
+        if let Some((_, content)) = self.current.as_mut() {
+            let content = Arc::make_mut(content);
+            content.chapter = chapter;
+            content.offset = offset;
+        }
+        Ok(())
     }
 
     pub(super) fn sync_books(
@@ -239,17 +299,23 @@ impl Library {
             .collect())
     }
 
-    pub(super) fn save_book(
+    fn staging_path(&self) -> PathBuf {
+        self.root
+            .join("books")
+            .join(format!(".download-{}.tmp", uuid::Uuid::new_v4()))
+    }
+
+    pub(super) fn publish_book(
         &mut self,
         id: &str,
         kind: CachedKind,
-        bytes: &[u8],
+        staged: &Path,
     ) -> Result<(), String> {
         self.prepare()?;
         let directory = self.root.join("books");
         let key = path_key(id);
         let path = directory.join(format!("{key}{}", kind.suffix()));
-        write_atomic(&path, bytes).map_err(storage_error)?;
+        fs::rename(staged, &path).map_err(storage_error)?;
         let old_kind = match kind {
             CachedKind::Org => CachedKind::Encrypted,
             CachedKind::Encrypted => CachedKind::Org,
@@ -274,7 +340,6 @@ impl Library {
         self.book_content(book, chapters)
     }
 
-    #[cfg(target_env = "ohos")]
     pub(super) fn open_ciphertext(&mut self, id: &str) -> Result<fs::File, String> {
         self.prepare()?;
         let file = self
@@ -285,7 +350,6 @@ impl Library {
         fs::File::open(file.path).map_err(storage_error)
     }
 
-    #[cfg(any(target_env = "ohos", test))]
     pub(super) fn open_decrypted(
         &mut self,
         book: ReadingDocument,
@@ -541,6 +605,12 @@ fn storage_error(_: io::Error) -> String {
 mod tests {
     use super::*;
 
+    fn save_book(library: &mut Library, id: &str, kind: CachedKind, data: &[u8]) {
+        let staged = library.staging_path();
+        fs::write(&staged, data).unwrap();
+        library.publish_book(id, kind, &staged).unwrap();
+    }
+
     #[test]
     fn 书目按电脑隔离且下载和进度使用文本文件() {
         let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -564,18 +634,14 @@ mod tests {
         let books = library.list_books("电脑甲", "").unwrap();
         assert_eq!(books.len(), 1);
         assert_eq!(books[0].title, "书名\t甲\n续");
-        assert!(!books[0].downloaded);
+        assert!(library.cached_book_ids("电脑甲").unwrap().is_empty());
         assert_eq!(library.list_books("电脑乙", "").unwrap()[0].id, "book-b");
 
         let cipher = [0x85, 0xff, 0x00, 0x1f];
-        library
-            .save_book("book-b", CachedKind::Encrypted, &cipher)
-            .unwrap();
+        save_book(&mut library, "book-b", CachedKind::Encrypted, &cipher);
         let cipher_path = root.join("books/book-b.org.gpg");
         assert_eq!(fs::read(&cipher_path).unwrap(), cipher);
-        library
-            .save_book("book-a", CachedKind::Org, "正文".as_bytes())
-            .unwrap();
+        save_book(&mut library, "book-a", CachedKind::Org, "正文".as_bytes());
         library.save_position("book-a", 0, 4).unwrap();
         assert!(root.join("position.txt").is_file());
 
@@ -584,7 +650,7 @@ mod tests {
         let opened = library.open_book(book).unwrap();
         assert_eq!(opened.offset, 4);
         assert_eq!(opened.chapters[0].text, "正文");
-        assert!(library.list_books("电脑乙", "").unwrap()[0].encrypted);
+        assert_eq!(library.cached_book_ids("电脑乙").unwrap(), ["book-b"]);
 
         assert_eq!(library.sync_books("电脑甲", &[]).unwrap().removed, 1);
         assert!(library.list_books("电脑甲", "").unwrap().is_empty());
@@ -604,9 +670,12 @@ mod tests {
         };
         library.sync_books("电脑", &[book]).unwrap();
         let ciphertext = [0x85, 0xff, 0x00, 0x1f];
-        library
-            .save_book("private-book", CachedKind::Encrypted, &ciphertext)
-            .unwrap();
+        save_book(
+            &mut library,
+            "private-book",
+            CachedKind::Encrypted,
+            &ciphertext,
+        );
         let source = "#+AUTHOR: 私密作者\n* 私密章节\n私密正文\n";
         let book = library.catalog_book("电脑", "private-book").unwrap();
         let content = library.open_decrypted(book, source.as_bytes()).unwrap();

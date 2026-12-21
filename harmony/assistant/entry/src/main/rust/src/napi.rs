@@ -1,4 +1,4 @@
-use std::{future::Future, os::fd::IntoRawFd, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 #[cfg(feature = "assistant_private")]
 use loki_service_proxy::dy::{
@@ -7,13 +7,13 @@ use loki_service_proxy::dy::{
 };
 use loki_service_proxy::{
     alert::{Alert as RustAlert, AlertStatusChanged},
-    download::{Download as RustDownload, DownloadHandle as RustDownloadHandle},
+    download::{Download as RustDownload, DownloadHandle as RustDownloadHandle, DownloadProgress},
     password::{CreateEntryRequest as RustCreateEntryRequest, OtpParameters as RustOtpParameters},
 };
 use napi_derive_ohos::napi;
 use napi_ohos::{
     Env, Error, Result, Status,
-    bindgen_prelude::{FnArgs, Function, Object, PromiseRaw, Uint8Array, spawn},
+    bindgen_prelude::{FnArgs, Function, Object, Promise, PromiseRaw, Uint8Array, spawn},
     threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
 };
 use serde::Serialize;
@@ -49,6 +49,21 @@ use crate::{
 
 fn js_value(value: impl Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(|error| Error::from_reason(error.to_string()))
+}
+
+fn forward_download_progress(
+    on_progress: Function<'_, Value, ()>,
+) -> Result<impl FnMut(DownloadProgress) + Send + 'static> {
+    let callback = on_progress
+        .build_threadsafe_function()
+        .callee_handled::<false>()
+        .weak::<true>()
+        .build()?;
+    Ok(move |progress| {
+        if let Ok(value) = js_value(progress) {
+            callback.call(value, NonBlocking);
+        }
+    })
 }
 
 fn forward_request<T: Serialize + Send + 'static>(
@@ -88,11 +103,6 @@ pub async fn preview_mail(source: Uint8Array) -> Result<Value> {
     blocking(move || Ok(crate::mail_preview::preview(&source)))
         .await
         .and_then(js_value)
-}
-
-#[napi(ts_return_type = "GpgPipe")]
-pub fn create_gpg_pipe() -> Result<Value> {
-    js_value(gpg::create_pipe().map_err(Error::from_reason)?)
 }
 
 #[napi]
@@ -1001,11 +1011,7 @@ impl Download {
         on_success: Function<'_, Value, ()>,
         on_error: Function<'_, Value, ()>,
     ) -> Result<DownloadHandle> {
-        let on_progress = on_progress
-            .build_threadsafe_function()
-            .callee_handled::<false>()
-            .weak::<true>()
-            .build()?;
+        let on_progress = forward_download_progress(on_progress)?;
         let on_success = on_success
             .build_threadsafe_function()
             .callee_handled::<false>()
@@ -1019,11 +1025,7 @@ impl Download {
         let handle = self.inner.download_to_file(
             download_id,
             destination.into(),
-            move |progress| {
-                if let Ok(value) = js_value(progress) {
-                    on_progress.call(value, NonBlocking);
-                }
-            },
+            on_progress,
             move |file| {
                 if let Ok(value) = js_value(file) {
                     on_success.call(value, NonBlocking);
@@ -1461,7 +1463,7 @@ impl Password {
     }
 
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn decrypt_to_pipe<'env>(
+    pub fn decrypt_to_memory<'env>(
         &self,
         env: &'env Env,
         ciphertext_fd: i32,
@@ -1470,7 +1472,7 @@ impl Password {
         let request =
             gpg::DecryptIo::duplicate(ciphertext_fd, plaintext_fd).map_err(Error::from_reason)?;
         let password = self.inner.clone();
-        env.spawn_future(async move { blocking(move || password.decrypt_to_pipe(request)).await })
+        env.spawn_future(async move { blocking(move || password.decrypt_to_memory(request)).await })
     }
 
     /// 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。
@@ -1944,6 +1946,36 @@ fn subscribe<T: Serialize + 'static>(
 }
 
 #[napi]
+pub struct GpgDecryptor {
+    inner: crate::doc::GpgDecryptor,
+}
+
+#[napi(ts_args_type = "decrypt: (ciphertextFd: number, plaintextFd: number) => Promise<void>")]
+pub fn register_gpg_decryptor(
+    decrypt: Function<'_, FnArgs<(i32, i32)>, Promise<()>>,
+) -> Result<GpgDecryptor> {
+    let decrypt = Arc::new(
+        decrypt
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?,
+    );
+    Ok(GpgDecryptor {
+        inner: crate::doc::GpgDecryptor::new(move |ciphertext, plaintext| {
+            let decrypt = decrypt.clone();
+            async move {
+                let result = decrypt
+                    .call_async(FnArgs::from((ciphertext, plaintext)))
+                    .await
+                    .map_err(|error| error.reason.clone())?;
+                result.await.map_err(|error| error.reason.clone())
+            }
+        }),
+    })
+}
+
+#[napi]
 pub struct Reader {
     inner: crate::reader::Reader,
 }
@@ -1955,42 +1987,37 @@ impl Reader {
         js_value(self.inner.list(query).await.map_err(Error::from_reason)?)
     }
 
-    #[napi(ts_return_type = "Promise<ReaderContent>")]
-    pub async fn open(&self, id: String) -> Result<Value> {
-        js_value(self.inner.open(id).await.map_err(Error::from_reason)?)
-    }
-
     #[napi]
-    pub async fn open_ciphertext(&self, id: String) -> Result<i32> {
-        self.inner
-            .open_ciphertext(id)
-            .await
-            .map(IntoRawFd::into_raw_fd)
-            .map_err(Error::from_reason)
+    pub async fn cached_books(&self) -> Result<Vec<String>> {
+        self.inner.cached_books().await.map_err(Error::from_reason)
     }
 
-    #[napi(ts_return_type = "Promise<ReaderContent>")]
-    pub fn open_decrypted<'env>(
+    #[napi(
+        ts_args_type = "id: string, decryptor: GpgDecryptor, onProgress: (progress: DownloadProgress) => void",
+        ts_return_type = "Promise<ReaderContent>"
+    )]
+    pub fn open<'env>(
         &self,
         env: &'env Env,
         id: String,
-        plaintext_fd: i32,
+        decryptor: &GpgDecryptor,
+        on_progress: Function<'_, Value, ()>,
     ) -> Result<PromiseRaw<'env, Value>> {
-        let pipe = gpg::plaintext_reader(plaintext_fd).map_err(Error::from_reason)?;
+        let progress = forward_download_progress(on_progress)?;
         let reader = self.inner.clone();
+        let decryptor = decryptor.inner.clone();
         env.spawn_future(async move {
-            js_value(
-                reader
-                    .open_decrypted(id, pipe)
-                    .await
-                    .map_err(Error::from_reason)?,
-            )
+            let content = reader
+                .open(id, &decryptor, progress)
+                .await
+                .map_err(Error::from_reason)?;
+            js_value(content.as_ref())
         })
     }
 
-    #[napi(ts_return_type = "Promise<ReaderContent | null>")]
-    pub async fn download(&self, id: String) -> Result<Value> {
-        js_value(self.inner.download(id).await.map_err(Error::from_reason)?)
+    #[napi]
+    pub fn close(&self) {
+        self.inner.close();
     }
 
     #[napi]

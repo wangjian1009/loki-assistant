@@ -2,7 +2,7 @@ import { common, Want } from '@kit.AbilityKit'
 
 export const GPG_DECRYPT_ACTION = 'cc.github.wangjian1009.assistant.action.GPG_DECRYPT'
 
-/** 调用方在请求期间保留本地描述符，并并行读取明文管道。 */
+/** 调用方在请求期间保留描述符，解密成功后读取共享内存。 */
 export async function requestGpgDecrypt(context: common.UIAbilityContext,
   ciphertextFd: number, plaintextFd: number): Promise<void> {
   const want: Want = {

@@ -501,20 +501,10 @@ export interface ArchiveItem {
   preview: 'text' | 'image' | null
 }
 
-export interface GpgPipe {
-  read_fd: number
-  write_fd: number
-}
-
 export interface ReaderBook {
   id: string
   title: string
   author: string
-  encrypted: boolean
-  downloaded: boolean
-  downloading: boolean
-  downloaded_bytes: number
-  download_total: number
 }
 
 export interface ReaderChapter {
@@ -726,8 +716,6 @@ export interface CachedAttachment {
 }
 
 function previewMail(source: Uint8Array): Promise<MailContent | null>
-
-function createGpgPipe(): GpgPipe
 
 function readMailAttachment(source: Uint8Array, index: number): Promise<Uint8Array>
 
@@ -965,7 +953,7 @@ export class Password {
   matches(application: string): PasswordMatchRow[]
   /** 读取并解密单个条目（离线可用，须已解锁私钥）；明文只经此返回值出现。 */
  readEntry(file: string): Promise<PasswordEntry>
-  decryptToPipe(ciphertextFd: number, plaintextFd: number): Promise<void>
+  decryptToMemory(ciphertextFd: number, plaintextFd: number): Promise<void>
   /** 创建新条目：rPGP 加密写入本地镜像并加入待上传队列，下次 sync 推送服务端。 */
  createEntry(request: NewPasswordEntry): Promise<void>
   /**
@@ -1032,13 +1020,18 @@ export class StatusSubscription {
   cancel(): void
 }
 
+export class GpgDecryptor {
+  private constructor()
+}
+
+function registerGpgDecryptor(decrypt: (ciphertextFd: number, plaintextFd: number) => Promise<void>): GpgDecryptor
+
 export class Reader {
   private constructor()
   list(query: string): Promise<ReaderBook[]>
-  open(id: string): Promise<ReaderContent>
-  openCiphertext(id: string): Promise<number>
-  openDecrypted(id: string, plaintextFd: number): Promise<ReaderContent>
-  download(id: string): Promise<ReaderContent | null>
+  cachedBooks(): Promise<Array<string>>
+  open(id: string, decryptor: GpgDecryptor, onProgress: (progress: DownloadProgress) => void): Promise<ReaderContent>
+  close(): void
   position(id: string, chapter: number, offset: number): void
   preferences(): Promise<ReaderPreferences>
   setPreferences(fontSize: number, theme: number): void

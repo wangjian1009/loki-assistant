@@ -11,7 +11,6 @@ use serde::Deserialize;
 use crate::actor::Actor;
 
 mod catalog;
-#[cfg(target_env = "ohos")]
 pub(crate) mod gpg;
 #[cfg(target_env = "ohos")]
 mod key;
