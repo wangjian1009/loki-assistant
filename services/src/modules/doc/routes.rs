@@ -1,5 +1,6 @@
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, Path, State,
         rejection::{JsonRejection, PathRejection},
@@ -11,13 +12,14 @@ use axum::{
 use loki_services_macros::loki_api;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use super::{
     DocService, DocumentSummary,
     protocol::{
         CaptureInfo, CaptureResponse, CaptureResult, CaptureStatus, Document, DocumentResponse,
-        Failure, FileNodeList, ReadLaterCapture, ReadLaterDelete, ReadLaterInfo, ReadLaterList,
-        ReadLaterRead, ReadLaterResponse, Request,
+        Download, DownloadArtifact, Failure, FileNodeList, ReadLaterCapture, ReadLaterDelete,
+        ReadLaterInfo, ReadLaterList, ReadLaterRead, ReadLaterResponse, Request,
     },
     service::{DocError, invalid_reply},
 };
@@ -84,7 +86,7 @@ async fn get_document(
     path = "/doc/{id}/download",
     access = "paired",
     summary = "按 Org ID 下载文档",
-    description = "返回已保存的 UTF-8 Org 文件或标题子树，以附件形式下载。"
+    description = "以附件下载 UTF-8 Org 正文。Org 文件经 GPG 加密时，返回原始密文和原文件名。"
 )]
 async fn download_document(
     State(service): State<DocService>,
@@ -92,18 +94,70 @@ async fn download_document(
     headers: HeaderMap,
     id: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Response> {
-    let document = read_document(&service, path_segment(id)?).await?;
-    if remote.is_some()
-        && (document.summary.node_type != "file"
-            || !document.summary.tags.iter().any(|tag| tag == "阅读"))
-    {
+    let id = path_segment(id)?;
+    let required_file_tag = remote.is_some().then_some("阅读");
+    let download: Download = service
+        .call(Request::Download {
+            id: id.clone(),
+            required_file_tag,
+        })
+        .await
+        .map_err(error_response)?;
+    if download.summary.id != id {
+        return Err(error_response(invalid_reply()));
+    }
+    if required_file_tag.is_some_and(|tag| {
+        download.summary.node_type != "file"
+            || !download.summary.tags.iter().any(|value| value == tag)
+    }) {
         return Err(error_response(DocError::Business(
             Failure::DocumentNotFound,
         )));
     }
-    let title: String = document
-        .summary
-        .title
+    let (content_type, disposition, bytes) = match download.artifact {
+        DownloadArtifact::Plain { content } => (
+            "text/plain; charset=utf-8",
+            plain_disposition(&download.summary.title),
+            Bytes::from(content),
+        ),
+        DownloadArtifact::Encrypted {
+            ciphertext_path,
+            filename,
+        } => {
+            if download.summary.node_type != "file"
+                || !ciphertext_path.is_absolute()
+                || !ciphertext_path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(b".org.gpg")
+                || !filename.ends_with(".org.gpg")
+                || std::path::Path::new(&filename)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    != Some(filename.as_str())
+            {
+                return Err(error_response(invalid_reply()));
+            }
+            let encoded = utf8_percent_encode(&filename, NON_ALPHANUMERIC);
+            let disposition =
+                format!("attachment; filename=\"document.org.gpg\"; filename*=UTF-8''{encoded}");
+            (
+                "application/octet-stream",
+                disposition,
+                Bytes::from(read_ciphertext(&ciphertext_path).await?),
+            )
+        }
+    };
+    Ok(download_response(
+        &headers,
+        content_type,
+        disposition,
+        bytes,
+    ))
+}
+
+fn plain_disposition(title: &str) -> String {
+    let title: String = title
         .chars()
         .filter(|character| !character.is_control() && !matches!(character, '/' | '\\' | ':' | '"'))
         .take(120)
@@ -114,9 +168,38 @@ async fn download_document(
         title.trim()
     };
     let encoded = utf8_percent_encode(title, NON_ALPHANUMERIC);
-    let disposition =
-        format!("attachment; filename=\"document.org\"; filename*=UTF-8''{encoded}.org");
-    let bytes = document.content.into_bytes();
+    format!("attachment; filename=\"document.org\"; filename*=UTF-8''{encoded}.org")
+}
+
+async fn read_ciphertext(path: &std::path::Path) -> Result<Vec<u8>, Response> {
+    let read_failed = || error_response(DocError::Business(Failure::DocumentReadFailed));
+    let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                error_response(DocError::Business(Failure::DocumentNotFound))
+            }
+            _ => read_failed(),
+        })?;
+    if !file.metadata().await.map_err(|_| read_failed())?.is_file() {
+        return Err(read_failed());
+    }
+    let mut ciphertext = Vec::new();
+    file.read_to_end(&mut ciphertext)
+        .await
+        .map_err(|_| read_failed())?;
+    Ok(ciphertext)
+}
+
+fn download_response(
+    headers: &HeaderMap,
+    content_type: &str,
+    disposition: String,
+    bytes: Bytes,
+) -> Response {
     let (status, start, end) = match headers.get(header::RANGE) {
         None => (StatusCode::OK, 0, bytes.len().saturating_sub(1)),
         Some(value) => {
@@ -125,21 +208,25 @@ async fn download_document(
                 .ok()
                 .and_then(|value| parse_range(value, bytes.len()));
             let Some((start, end)) = range else {
-                return Ok((
+                return (
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     [(header::CONTENT_RANGE, format!("bytes */{}", bytes.len()))],
                     "",
                 )
-                    .into_response());
+                    .into_response();
             };
             (StatusCode::PARTIAL_CONTENT, start, end)
         }
     };
-    let body = bytes.get(start..=end).unwrap_or_default().to_vec();
+    let body = if status == StatusCode::OK {
+        bytes.clone()
+    } else {
+        bytes.slice(start..=end)
+    };
     let mut response = (
         status,
         [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_owned()),
+            (header::CONTENT_TYPE, content_type.to_owned()),
             (header::CONTENT_DISPOSITION, disposition),
             (header::ACCEPT_RANGES, "bytes".to_owned()),
             (header::CONTENT_LENGTH, body.len().to_string()),
@@ -154,7 +241,7 @@ async fn download_document(
                 .expect("字节范围响应头有效"),
         );
     }
-    Ok(response)
+    response
 }
 
 fn parse_range(value: &str, length: usize) -> Option<(usize, usize)> {

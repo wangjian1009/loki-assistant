@@ -1,4 +1,4 @@
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
@@ -454,12 +454,19 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             .with_change_handler("network", remote_network),
     );
     let remote_config_service = remote_config.service();
+    let original_book_name = "20240505211820-加密原名.org.gpg";
+    let original_book = fixture.root.join(original_book_name);
+    let mut ciphertext = [0x85, 0xf0, 0x00, 0xfe].repeat(768 * 1024);
+    ciphertext.extend_from_slice(&[0x80, 0xff, 0x01]);
+    fs::write(&original_book, &ciphertext).unwrap();
     let emacs = crate::modules::emacs::Module::with_service(Arc::new(
         crate::modules::emacs::service::EmacsService::with_runner(
             crate::modules::emacs::config::EmacsConfig::new(remote_config_service.clone()),
             notification.clone(),
             fixture.status.clone(),
-            Arc::new(AttachmentRunner),
+            Arc::new(AttachmentRunner {
+                encrypted_book: original_book.clone(),
+            }),
             Duration::from_secs(30),
         ),
     ));
@@ -868,17 +875,39 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     dy_upstream.abort();
     let reader = workspace.reader();
     assert!(reader.list(String::new()).await.unwrap().is_empty());
-    assert_eq!(reader.sync().await.unwrap().updated, 1);
+    assert_eq!(reader.sync().await.unwrap().updated, 2);
     let books = reader.list(String::new()).await.unwrap();
-    assert_eq!(books.len(), 1);
-    assert_eq!(books[0].id, "reading-fixture");
-    assert!(!books[0].downloaded);
-    let book = reader.download(books[0].id.clone()).await.unwrap();
+    assert_eq!(books.len(), 2);
+    assert!(books.iter().all(|book| !book.downloaded));
+    let plain_id = "reading-fixture";
+    let encrypted_id = "encrypted-reading-fixture";
+    let book = reader.download(plain_id.into()).await.unwrap().unwrap();
     assert_eq!(book.chapters[0].title, "第一章");
     assert_eq!(book.chapters[0].text, "这是第一段正文。");
-    reader.position(books[0].id.clone(), 0, 3);
+    reader.position(plain_id.into(), 0, 3);
+    assert!(
+        reader
+            .download(encrypted_id.into())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(reader.sync().await.unwrap().updated, 0);
-    assert_eq!(reader.open(books[0].id.clone()).await.unwrap().offset, 3);
+    assert_eq!(reader.open(plain_id.into()).await.unwrap().offset, 3);
+    let encrypted = reader.list("密文测试书".into()).await.unwrap();
+    assert_eq!(encrypted.len(), 1);
+    assert_eq!(encrypted[0].id, encrypted_id);
+    assert!(encrypted[0].downloaded);
+    assert!(encrypted[0].encrypted);
+    let saved_book = mobile_path
+        .join("reader/books")
+        .join(format!("{encrypted_id}.org.gpg"));
+    assert!(fs::read(&saved_book).unwrap() == ciphertext);
+
+    fs::remove_file(original_book).unwrap();
+    assert_eq!(reader.sync().await.unwrap().removed, 1);
+    assert!(reader.list("密文测试书".into()).await.unwrap().is_empty());
+    assert!(!saved_book.exists());
     let error = channel_request(
         network.clone(),
         ServiceRequest::get("/doc/private-fixture/download"),
@@ -1559,9 +1588,11 @@ async fn check_service_proxy(
     assert_eq!(sync.messages, ["同步测试邮件。"]);
 }
 
-/// emacsclient gateway 替身：只应答 Agent Shell 附件上传，按 handler 契约回引用。
+/// emacsclient gateway 替身，提供书目和 Agent Shell 附件。
 #[derive(Debug)]
-struct AttachmentRunner;
+struct AttachmentRunner {
+    encrypted_book: PathBuf,
+}
 
 impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
     fn run<'a>(
@@ -1596,20 +1627,37 @@ impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
                     "id":"reading-fixture", "title":"同步测试书", "kind":"reading", "domain":"general",
                     "node_type":"file", "tags":["阅读"], "date":null,
                 });
+                let mut encrypted_book = json!({
+                    "id":"encrypted-reading-fixture", "title":"密文测试书", "kind":"reading", "domain":"general",
+                    "node_type":"file", "tags":["阅读"], "date":null,
+                });
                 let reply = match request["operation"].as_str() {
                     Some("list_by_file_tag") => {
                         assert_eq!(request["tag"], "阅读");
-                        json!({"result":{"documents":[book]}})
-                    }
-                    Some("get") => {
-                        if request["id"] != "reading-fixture" {
-                            book["id"] = request["id"].clone();
-                            book["tags"] = json!([]);
+                        let mut documents = vec![book];
+                        if self.encrypted_book.is_file() {
+                            documents.push(encrypted_book);
                         }
-                        book["content"] = json!(
-                            "#+TITLE: 同步测试书\n#+AUTHOR: 测试作者\n\n* 第一章\n这是第一段正文。\n"
-                        );
-                        json!({"result":book})
+                        json!({"result":{"documents":documents}})
+                    }
+                    Some("download") => {
+                        assert_eq!(request["required_file_tag"], "阅读");
+                        match request["id"].as_str() {
+                            Some("reading-fixture") => {
+                                book["content"] = json!(
+                                    "#+TITLE: 同步测试书\n#+AUTHOR: 测试作者\n\n* 第一章\n这是第一段正文。\n"
+                                );
+                                json!({"result":book})
+                            }
+                            Some("encrypted-reading-fixture") if self.encrypted_book.is_file() => {
+                                encrypted_book["ciphertext_path"] = json!(self.encrypted_book);
+                                encrypted_book["filename"] = json!(
+                                    self.encrypted_book.file_name().unwrap().to_str().unwrap()
+                                );
+                                json!({"result":encrypted_book})
+                            }
+                            _ => json!({"error":"document-not-found"}),
+                        }
                     }
                     _ => panic!("未识别的阅读请求"),
                 };

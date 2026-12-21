@@ -580,7 +580,7 @@ fn service_status_metadata() -> StatusModuleMetadata {
 
 ** 文档下载与阅读书目
 
-~GET /doc/{id}/download~ 与文档详情共用 Org ID，返回已保存的 UTF-8 Org 文件或标题子树，并支持单个字节范围的 206 分段响应；未携带 ~Range~ 时保持 200 完整响应。~GET /reading/books~ 返回 Org-roam 中带 ~阅读~ 文件标签的文档摘要，摘要的 ~id~ 可用于通用下载。两条路由均向已绑定设备开放。远端下载限于带 ~阅读~ 文件标签的文件级节点。 [[file:control-center-services.org::*阅读书目][阅读书目协议]]
+~GET /doc/{id}/download~ 与文档详情共用 Org ID。明文文档返回 UTF-8 Org 文件或标题子树，~.org.gpg~ 文件返回原始密文字节和原文件名。两种响应都支持单个字节范围的 206 分段响应，未携带 ~Range~ 时返回 200 和完整附件。~GET /reading/books~ 返回 Org-roam 中带 ~阅读~ 文件标签的文档摘要，摘要的 ~id~ 可用于通用下载。两条路由均向已绑定设备开放。远端下载限于带 ~阅读~ 文件标签的文件级节点。 [[file:control-center-services.org::*阅读书目][阅读书目协议]]
 
 ** 服务接口
 | 请求                                  | 可用范围 | 接口能力                           |

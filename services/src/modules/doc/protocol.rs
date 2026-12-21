@@ -21,13 +21,30 @@ pub(super) struct ReadLaterInfo {
 #[derive(Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum Request {
-    Get { id: String },
-    ListByFileTag { tag: String },
-    Capture { target: String, info: CaptureInfo },
-    CaptureReadLater { info: ReadLaterInfo },
+    Get {
+        id: String,
+    },
+    Download {
+        id: String,
+        required_file_tag: Option<&'static str>,
+    },
+    ListByFileTag {
+        tag: String,
+    },
+    Capture {
+        target: String,
+        info: CaptureInfo,
+    },
+    CaptureReadLater {
+        info: ReadLaterInfo,
+    },
     ListReadLater,
-    MarkReadLaterRead { id: String },
-    DeleteReadLater { id: String },
+    MarkReadLaterRead {
+        id: String,
+    },
+    DeleteReadLater {
+        id: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -87,6 +104,26 @@ pub(super) struct Document {
     #[serde(flatten)]
     pub summary: DocumentSummary,
     pub content: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Download {
+    #[serde(flatten)]
+    pub summary: DocumentSummary,
+    #[serde(flatten)]
+    pub artifact: DownloadArtifact,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum DownloadArtifact {
+    Encrypted {
+        ciphertext_path: std::path::PathBuf,
+        filename: String,
+    },
+    Plain {
+        content: String,
+    },
 }
 
 #[derive(Serialize)]

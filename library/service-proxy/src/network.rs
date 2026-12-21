@@ -482,11 +482,20 @@ async fn read_body_with_progress(
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(StatusCode, Vec<HeaderField>, Vec<u8>), ResponsError> {
     let (parts, body) = response.into_parts();
-    let total = parts
-        .headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
+    let total = if parts.status == StatusCode::PARTIAL_CONTENT {
+        parts
+            .headers
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit_once('/'))
+            .and_then(|(_, total)| total.parse().ok())
+    } else {
+        parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+    };
     let headers = header_fields(&parts.headers);
     let mut body = Limited::new(body, RESPONSE_BODY_LIMIT);
     let mut bytes = Vec::new();
@@ -1994,6 +2003,56 @@ mod tests {
                 .iter()
                 .any(|field| field.name == "content-type" && field.value == "text/org")
         );
+    }
+
+    #[tokio::test]
+    async fn 分段响应在接收正文时报告全文件大小() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let (first_part, wait_for_progress) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(peer.read_u8().await.unwrap());
+            }
+            peer.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/9\r\nContent-Length: 4\r\n\r\ncd").await.unwrap();
+            wait_for_progress.await.unwrap();
+            peer.write_all(b"ef").await.unwrap();
+        });
+        let (mut sender, connection) =
+            client_http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let response = sender
+            .send_request(
+                Request::builder()
+                    .uri("/book")
+                    .body(Full::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut first_part = Some(first_part);
+        let mut progress = Vec::new();
+        let (_, _, bytes) = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_body_with_progress(response, |received, total| {
+                progress.push((received, total));
+                if received == 2
+                    && let Some(release) = first_part.take()
+                {
+                    release.send(()).unwrap();
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(bytes, b"cdef");
+        assert_eq!(progress, [(0, Some(9)), (2, Some(9)), (4, Some(9))]);
     }
 
     #[test]

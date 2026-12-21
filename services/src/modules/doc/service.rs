@@ -28,7 +28,13 @@ impl DocService {
         &self,
         request: Request,
     ) -> Result<T, DocError> {
-        match json_request::call(self.emacs.clone(), Endpoint::Doc, request).await {
+        let emacs = self.emacs.clone();
+        let reply = if matches!(request, Request::Download { .. }) {
+            json_request::call_with_reply_file(emacs, Endpoint::Doc, request).await
+        } else {
+            json_request::call(emacs, Endpoint::Doc, request).await
+        };
+        match reply {
             Ok(Reply::Success { result }) => Ok(result),
             Ok(Reply::Failure { error }) => Err(DocError::Business(error)),
             Err(RequestError::Gateway(error)) => Err(DocError::Gateway(error)),

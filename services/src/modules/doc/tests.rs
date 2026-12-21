@@ -24,7 +24,11 @@ use crate::{
 };
 
 #[derive(Debug)]
-struct Runner;
+struct Runner {
+    ciphertext: Option<PathBuf>,
+}
+
+const LARGE_DOCUMENT_SIZE: usize = 5 * 1024 * 1024;
 
 impl CommandRunner for Runner {
     fn run<'a>(&'a self, _: &'a str, args: &'a [String]) -> ServiceFuture<'a, CommandOutput> {
@@ -49,6 +53,32 @@ impl CommandRunner for Runner {
                     assert_eq!(request["id"], "article");
                     let mut document = document;
                     document["content"] = json!("中文\n\"引号\" \\ 路径");
+                    json!({"result":document})
+                }
+                Some("download")
+                    if request["id"] == "article" || request["id"] == "large-article" =>
+                {
+                    assert!(request["required_file_tag"].is_null());
+                    let mut document = document;
+                    document["id"] = request["id"].clone();
+                    document["content"] = if request["id"] == "large-article" {
+                        json!("x".repeat(LARGE_DOCUMENT_SIZE))
+                    } else {
+                        json!("中文\n\"引号\" \\ 路径")
+                    };
+                    json!({"result":document})
+                }
+                Some("download") => {
+                    let id = request["id"].as_str().unwrap();
+                    assert_eq!(request["required_file_tag"], "阅读");
+                    let mut document = document;
+                    document["id"] = json!(id);
+                    if id == "encrypted" {
+                        document["tags"] = json!(["阅读"]);
+                    }
+                    let ciphertext = self.ciphertext.as_ref().unwrap();
+                    document["ciphertext_path"] = json!(ciphertext);
+                    document["filename"] = json!(ciphertext.file_name().unwrap().to_str().unwrap());
                     json!({"result":document})
                 }
                 Some("list_by_file_tag") => {
@@ -99,7 +129,31 @@ impl CommandRunner for Runner {
                 Some("delete_read_later") => json!({"error":"read-later-not-found"}),
                 _ => panic!("未识别文档操作"),
             };
-            let result = serde_json::to_string(&STANDARD.encode(reply.to_string())).unwrap();
+            let result = if request["operation"] == "download"
+                && matches!(request["id"].as_str(), Some("article" | "large-article"))
+            {
+                let reply_file = PathBuf::from(request["reply_file"].as_str().unwrap());
+                assert!(reply_file.is_absolute());
+                assert_eq!(
+                    reply_file.metadata().unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    reply_file
+                        .parent()
+                        .unwrap()
+                        .metadata()
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+                fs::write(reply_file, serde_json::to_vec(&reply).unwrap()).unwrap();
+                "t".to_owned()
+            } else {
+                serde_json::to_string(&STANDARD.encode(reply.to_string())).unwrap()
+            };
             let envelope = serde_json::to_string(&json!({"result": result}).to_string()).unwrap();
             Ok(CommandOutput {
                 success: true,
@@ -150,13 +204,17 @@ async fn request(
 }
 
 fn doc_router() -> Router {
+    doc_router_with_ciphertext(None)
+}
+
+fn doc_router_with_ciphertext(ciphertext: Option<PathBuf>) -> Router {
     let mut metadata = EmacsConfig::metadata();
     metadata.items[0].default = Some(json!("/fake/emacsclient"));
     let gateway = Arc::new(EmacsService::with_runner(
         EmacsConfig::new(Arc::new(ConfigService::new(metadata))),
         Arc::new(NotificationService::new()),
         Arc::new(StatusService::new()),
-        Arc::new(Runner),
+        Arc::new(Runner { ciphertext }),
         Duration::from_secs(2),
     ));
     let doc = DocService::new(gateway);
@@ -411,4 +469,80 @@ async fn reading_book_id_uses_the_shared_document_download() {
     assert_eq!(parts.headers[header::ACCEPT_RANGES], "bytes");
     assert_eq!(parts.headers[header::CONTENT_RANGE], "bytes 0-5/24");
     assert_eq!(to_bytes(body, 4096).await.unwrap(), "中文".as_bytes());
+}
+
+#[tokio::test]
+async fn encrypted_download_returns_original_filename_and_ciphertext_bytes() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("20240505211820-原始书名.org.gpg");
+    let ciphertext = [0x85, 0x01, 0xf0, 0x00, 0xfe, 0x80];
+    fs::write(&path, ciphertext).unwrap();
+    let router = doc_router_with_ciphertext(Some(path));
+    let request = || Request::get("/doc/encrypted/download").extension(crate::http::RemoteRequest);
+    let response = router
+        .clone()
+        .oneshot(request().body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(
+        parts.headers[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        parts.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"document.org.gpg\"; filename*=UTF-8''20240505211820%2D%E5%8E%9F%E5%A7%8B%E4%B9%A6%E5%90%8D%2Eorg%2Egpg"
+    );
+    assert_eq!(to_bytes(body, 4096).await.unwrap().as_ref(), ciphertext);
+
+    let response = router
+        .clone()
+        .oneshot(
+            request()
+                .header(header::RANGE, "bytes=2-4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(parts.headers[header::CONTENT_RANGE], "bytes 2-4/6");
+    assert_eq!(
+        to_bytes(body, 4096).await.unwrap().as_ref(),
+        &ciphertext[2..5]
+    );
+
+    let response = router
+        .oneshot(
+            Request::get("/doc/private/download")
+                .extension(crate::http::RemoteRequest)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn large_download_uses_the_gateway_reply_file() {
+    let response = doc_router()
+        .oneshot(
+            Request::get("/doc/large-article/download")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(
+        parts.headers[header::CONTENT_LENGTH],
+        LARGE_DOCUMENT_SIZE.to_string()
+    );
+    let body = to_bytes(body, LARGE_DOCUMENT_SIZE).await.unwrap();
+    assert_eq!(body.len(), LARGE_DOCUMENT_SIZE);
+    assert!(body.iter().all(|byte| *byte == b'x'));
 }

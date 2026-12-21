@@ -153,6 +153,36 @@
       (loki-assistant-doc-locked (loki-assistant-doc--fail "document-locked"))
       (error (loki-assistant-doc--fail "document-read-failed")))))
 
+(defun loki-assistant-doc-download (id required-file-tag)
+  "解析 ID 对应的下载源，按 REQUIRED-FILE-TAG 限制远端文件。"
+  (catch 'loki-assistant-doc-error
+    (loki-assistant-doc--require-roam)
+    (condition-case nil
+        (let* ((node (org-roam-node-from-id id))
+               (file (and node (org-roam-node-file node))))
+          (unless (and file
+                       (file-in-directory-p file org-roam-directory)
+                       (file-regular-p file)
+                       (or (memq required-file-tag '(nil :null))
+                           (and (zerop (org-roam-node-level node))
+                                (member required-file-tag (org-roam-node-tags node)))))
+            (loki-assistant-doc--fail "document-not-found"))
+          (let ((source
+                 (if (string-suffix-p ".org.gpg" file)
+                     (let ((path (file-truename file)))
+                       (unless (and (zerop (org-roam-node-level node))
+                                    (string-suffix-p ".org.gpg" path))
+                         (loki-assistant-doc--fail "document-not-found"))
+                       (list (cons 'ciphertext_path path)
+                             (cons 'filename (file-name-nondirectory file))))
+                   (let ((content (loki-assistant-doc--content node)))
+                     (unless content (loki-assistant-doc--fail "document-not-found"))
+                     (list (cons 'content content))))))
+            (list (cons 'result (append (loki-assistant-doc--summary node) source)))))
+      (file-missing (loki-assistant-doc--fail "document-not-found"))
+      (loki-assistant-doc-locked (loki-assistant-doc--fail "document-locked"))
+      (error (loki-assistant-doc--fail "document-read-failed")))))
+
 (defun loki-assistant-doc-list-by-file-tag (tag)
   "返回带文件标签 TAG 的 org-roam 文件级节点摘要。"
   (catch 'loki-assistant-doc-error
@@ -373,36 +403,51 @@
         (error (loki-assistant-doc--fail "capture-index-failed"))))))
 
 (defun loki-assistant-doc-request (file)
-  "处理 gateway 暂存于 FILE 的 JSON 请求，返回 Base64 编码的 JSON。"
-  (let ((reply
-         (condition-case nil
-             (with-temp-buffer
-               (let ((coding-system-for-read 'utf-8-unix))
-                 (insert-file-contents file))
-               (let ((request (json-parse-buffer :object-type 'plist)))
-                 (pcase (plist-get request :operation)
-                   ("get" (loki-assistant-doc-get (plist-get request :id)))
-                   ("list_by_file_tag"
-                    (loki-assistant-doc-list-by-file-tag (plist-get request :tag)))
-                   ("capture"
-                    (let ((info (plist-get request :info)))
-                      (loki-assistant-doc-capture-full
-                       (plist-get request :target)
-                       (list :title (plist-get info :title)
-                             :url (plist-get info :url)
-                             :captured-at (plist-get info :captured_at)
-                             :body (plist-get info :body)
-                             :open-after-capture (plist-get info :open_after_capture)))))
-                   ("capture_read_later"
-                    (loki-assistant-read-later-capture (plist-get request :info)))
-                   ("list_read_later" (loki-assistant-read-later-list))
-                   ("mark_read_later_read"
-                    (loki-assistant-read-later-mark-read (plist-get request :id)))
-                   ("delete_read_later"
-                    (loki-assistant-read-later-delete (plist-get request :id)))
-                   (_ '((error . "invalid-request"))))))
-           (error '((error . "invalid-request"))))))
-    (base64-encode-string (encode-coding-string (json-serialize reply) 'utf-8) t)))
+  "处理 gateway 暂存于 FILE 的 JSON 请求。
+下载请求可指定已创建的响应文件，写入 UTF-8 JSON 后返回 t。
+其他请求返回 Base64 编码的 JSON。"
+  (let* (reply-file
+         (reply
+          (condition-case nil
+              (with-temp-buffer
+                (let ((coding-system-for-read 'utf-8-unix))
+                  (insert-file-contents file))
+                (let ((request (json-parse-buffer :object-type 'plist)))
+                  (pcase (plist-get request :operation)
+                    ("get" (loki-assistant-doc-get (plist-get request :id)))
+                    ("download"
+                     (let ((output (plist-get request :reply_file)))
+                       (when (and (stringp output) (file-name-absolute-p output)
+                                  (file-regular-p output) (not (file-symlink-p output)))
+                         (setq reply-file output)))
+                     (loki-assistant-doc-download (plist-get request :id)
+                                                  (plist-get request :required_file_tag)))
+                    ("list_by_file_tag"
+                     (loki-assistant-doc-list-by-file-tag (plist-get request :tag)))
+                    ("capture"
+                     (let ((info (plist-get request :info)))
+                       (loki-assistant-doc-capture-full
+                        (plist-get request :target)
+                        (list :title (plist-get info :title)
+                              :url (plist-get info :url)
+                              :captured-at (plist-get info :captured_at)
+                              :body (plist-get info :body)
+                              :open-after-capture (plist-get info :open_after_capture)))))
+                    ("capture_read_later"
+                     (loki-assistant-read-later-capture (plist-get request :info)))
+                    ("list_read_later" (loki-assistant-read-later-list))
+                    ("mark_read_later_read"
+                     (loki-assistant-read-later-mark-read (plist-get request :id)))
+                    ("delete_read_later"
+                     (loki-assistant-read-later-delete (plist-get request :id)))
+                    (_ '((error . "invalid-request"))))))
+            (error '((error . "invalid-request"))))))
+    (let ((json (json-serialize reply)))
+      (if reply-file
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region json nil reply-file nil 'silent)
+            t)
+        (base64-encode-string (encode-coding-string json 'utf-8) t)))))
 
 (provide 'loki-assistant-doc)
 ;;; loki-assistant-doc.el ends here
