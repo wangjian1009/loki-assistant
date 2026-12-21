@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, os::fd::IntoRawFd, sync::Arc, time::Duration};
 
 #[cfg(feature = "assistant_private")]
 use loki_service_proxy::dy::{
@@ -1960,7 +1960,35 @@ impl Reader {
         js_value(self.inner.open(id).await.map_err(Error::from_reason)?)
     }
 
+    #[napi]
+    pub async fn open_ciphertext(&self, id: String) -> Result<i32> {
+        self.inner
+            .open_ciphertext(id)
+            .await
+            .map(IntoRawFd::into_raw_fd)
+            .map_err(Error::from_reason)
+    }
+
     #[napi(ts_return_type = "Promise<ReaderContent>")]
+    pub fn open_decrypted<'env>(
+        &self,
+        env: &'env Env,
+        id: String,
+        plaintext_fd: i32,
+    ) -> Result<PromiseRaw<'env, Value>> {
+        let pipe = gpg::plaintext_reader(plaintext_fd).map_err(Error::from_reason)?;
+        let reader = self.inner.clone();
+        env.spawn_future(async move {
+            js_value(
+                reader
+                    .open_decrypted(id, pipe)
+                    .await
+                    .map_err(Error::from_reason)?,
+            )
+        })
+    }
+
+    #[napi(ts_return_type = "Promise<ReaderContent | null>")]
     pub async fn download(&self, id: String) -> Result<Value> {
         js_value(self.inner.download(id).await.map_err(Error::from_reason)?)
     }

@@ -249,7 +249,7 @@ impl Workspace {
         )
         .map_err(|_| "无法启动归档缓存")?;
         let reader = Reader::start(
-            options.directory.join("reader.db"),
+            options.directory.join("reader"),
             network.clone(),
             proxy.clone(),
         )?;

@@ -510,7 +510,7 @@ export interface ReaderBook {
   id: string
   title: string
   author: string
-  file_name: string
+  encrypted: boolean
   downloaded: boolean
   downloading: boolean
   downloaded_bytes: number
@@ -536,6 +536,7 @@ export interface ReaderPreferences {
 
 export interface ReaderSyncResult {
   updated: number
+  removed: number
   failed: number
 }
 
@@ -1035,7 +1036,9 @@ export class Reader {
   private constructor()
   list(query: string): Promise<ReaderBook[]>
   open(id: string): Promise<ReaderContent>
-  download(id: string): Promise<ReaderContent>
+  openCiphertext(id: string): Promise<number>
+  openDecrypted(id: string, plaintextFd: number): Promise<ReaderContent>
+  download(id: string): Promise<ReaderContent | null>
   position(id: string, chapter: number, offset: number): void
   preferences(): Promise<ReaderPreferences>
   setPreferences(fontSize: number, theme: number): void

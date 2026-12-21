@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     os::unix::fs::{FileExt, FileTypeExt},
     time::{Duration, Instant},
@@ -68,6 +68,22 @@ impl super::Password {
     pub(crate) fn decrypt_to_pipe(&self, request: DecryptIo) -> Result<(), String> {
         request.decrypt(&self.vault)
     }
+}
+
+pub(crate) fn plaintext_reader(fd: RawFd) -> Result<File, String> {
+    pipe_end(fd, libc::O_RDONLY)
+}
+
+pub(crate) fn read_plaintext(reader: File) -> Result<Vec<u8>, String> {
+    let mut plaintext = Vec::new();
+    reader
+        .take((FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut plaintext)
+        .map_err(|_| "无法读取解密结果".to_owned())?;
+    if plaintext.len() > FILE_LIMIT {
+        return Err("解密后的文件超出大小限制".into());
+    }
+    Ok(plaintext)
 }
 
 fn duplicate(fd: RawFd) -> Result<File, String> {

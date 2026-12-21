@@ -4,6 +4,7 @@ import { Reader as NativeReader, ReaderBook, ReaderContent, ReaderChapter } from
 
 export interface ReaderHost {
   openReader(): Promise<NativeReader>
+  openEncrypted(reader: NativeReader, id: string): Promise<ReaderContent>
 }
 
 const INK = '#242322'
@@ -39,9 +40,9 @@ struct ReaderPage {
   @State private screen: ReaderScreen = ReaderScreen.Shelf
   @State private search: string = ''
   @State private grid: boolean = true
-  @State private message: string = ''
   @State private local: ReaderBook[] = []
   @State private syncing: boolean = false
+  @State private downloadingId: string = ''
   @State private fontSize: number = 22.8
   @State private theme: number = 0
   @State private tools: boolean = false
@@ -55,6 +56,10 @@ struct ReaderPage {
   @State private backGestureLeft: number = BACK_GESTURE_MARGIN
   @State private backGestureRight: number = BACK_GESTURE_MARGIN
   private library?: NativeReader
+  private host?: ReaderHost
+  private openingBook: boolean = false
+  private openVersion: number = 0
+  private downloadTimer: number = -1
   private reading?: ReaderBook
   private content?: ReaderContent
   private queryVersion: number = 0
@@ -69,19 +74,29 @@ struct ReaderPage {
     void this.loadLibrary()
   }
 
+  aboutToDisappear(): void {
+    this.openVersion++
+    this.queryVersion++
+    this.openingBook = false
+    this.stopDownloadProgress()
+    this.clearReading()
+    this.switchScreen(ReaderScreen.Shelf)
+  }
+
   private async loadLibrary(): Promise<void> {
     try {
       const host = this.getUIContext().getSharedLocalStorage()?.get<ReaderHost>('readerHost')
       if (!host) {
         throw new Error('书架入口未配置')
       }
+      this.host = host
       this.library = await host.openReader()
       const preferences = await this.library.preferences()
       this.fontSize = preferences.font_size
       this.theme = preferences.theme
       await this.reloadShelf()
     } catch {
-      this.message = '本地书柜无法读取'
+      this.toast('本地书柜无法读取')
     }
   }
 
@@ -121,7 +136,11 @@ struct ReaderPage {
     return this.fontSize * 1.96
   }
 
-  private async reloadShelf(): Promise<void> {
+  private toast(message: string): void {
+    try { this.getUIContext().getPromptAction().showToast({ message }) } catch {}
+  }
+
+  private async reloadShelf(showError: boolean = true): Promise<void> {
     if (!this.library) {
       return
     }
@@ -132,8 +151,8 @@ struct ReaderPage {
         this.local = books
       }
     } catch {
-      if (version === this.queryVersion) {
-        this.message = '本地书柜无法读取'
+      if (showError && version === this.queryVersion) {
+        this.toast('本地书柜无法读取')
       }
     }
   }
@@ -143,15 +162,16 @@ struct ReaderPage {
       return
     }
     this.syncing = true
-    this.message = ''
     try {
       const result = await this.library.sync()
-      this.message = result.failed > 0
-        ? '已同步 ' + result.updated + ' 本，' + result.failed + ' 本失败'
-        : result.updated > 0 ? '已同步 ' + result.updated + ' 本' : '书籍已是最新'
+      const changes: string[] = []
+      if (result.updated > 0) changes.push('已同步 ' + result.updated + ' 本')
+      if (result.removed > 0) changes.push('已移除 ' + result.removed + ' 本')
+      if (result.failed > 0) changes.push('有 ' + result.failed + ' 项缓存未能清理')
       await this.reloadShelf()
+      this.toast(changes.length > 0 ? changes.join('，') : '书籍已是最新')
     } catch (error) {
-      this.message = (error as Error).message || '书籍同步失败'
+      this.toast((error as Error).message || '书籍同步失败')
     } finally {
       this.syncing = false
     }
@@ -159,36 +179,76 @@ struct ReaderPage {
 
   private switchScreen(screen: ReaderScreen): void {
     this.search = ''
-    this.message = ''
     this.screen = screen
   }
 
-  private async open(entry: ReaderBook): Promise<void> {
-    if (!this.library) {
+  private async open(id: string): Promise<void> {
+    const library = this.library
+    const host = this.host
+    const entry = this.local.find((book: ReaderBook) => book.id === id)
+    if (!library || !host || !entry || this.openingBook) {
       return
     }
+    this.openingBook = true
+    const version = ++this.openVersion
+    if (!entry.downloaded) {
+      this.downloadingId = id
+      this.downloadTimer = setInterval(() => { void this.reloadShelf(false) }, 150)
+    }
     try {
-      let refreshTimer: number | undefined
-      if (!entry.downloaded) {
-        refreshTimer = setInterval(() => { void this.reloadShelf() }, 250)
+      let content: ReaderContent | null
+      if (entry.downloaded) {
+        content = entry.encrypted ? await host.openEncrypted(library, id) : await library.open(id)
+      } else {
+        content = await library.download(id)
+        if (version !== this.openVersion) return
+        this.stopDownloadProgress()
+        void this.reloadShelf(false)
+        if (content === null) content = await host.openEncrypted(library, id)
       }
-      try {
-        this.content = entry.downloaded ? await this.library.open(entry.id) : await this.library.download(entry.id)
-      } finally {
-        if (refreshTimer !== undefined) clearInterval(refreshTimer)
-      }
+      if (version !== this.openVersion) return
+      this.content = content
       this.reading = entry
-      this.bookTitle = this.content.title
-      this.chapter = Math.max(0, Math.min(this.content.chapter, this.content.chapters.length - 1))
-      this.restorePage(this.content.offset)
+      this.bookTitle = content.title
+      this.chapter = Math.max(0, Math.min(content.chapter, content.chapters.length - 1))
+      this.restorePage(content.offset)
       this.tools = false
       this.panel = ''
       this.screen = ReaderScreen.Reader
       this.applyReaderWindow()
       this.savePosition()
     } catch (error) {
-      this.message = (error as Error).message || '文档下载失败'
+      if (version === this.openVersion) {
+        this.toast((error as Error).message || '无法打开书籍，点按书目重试')
+      }
+    } finally {
+      if (version === this.openVersion) {
+        if (this.downloadingId !== '') {
+          this.stopDownloadProgress()
+          void this.reloadShelf(false)
+        }
+        this.openingBook = false
+      }
     }
+  }
+
+  private stopDownloadProgress(): void {
+    if (this.downloadTimer >= 0) {
+      clearInterval(this.downloadTimer)
+      this.downloadTimer = -1
+    }
+    this.downloadingId = ''
+  }
+
+  private downloadPercent(entry: ReaderBook): number {
+    return entry.download_total > 0
+      ? Math.min(100, Math.floor(entry.downloaded_bytes * 100 / entry.download_total))
+      : 0
+  }
+
+  private shelfKey(entry: ReaderBook): string {
+    return entry.id + ':' + entry.title + ':' + entry.author + ':' + entry.downloaded + ':' + entry.downloading +
+      ':' + entry.encrypted + ':' + (entry.download_total > 0) + ':' + this.downloadPercent(entry)
   }
 
   private paginate(current: ReaderChapter): ChapterPages {
@@ -242,7 +302,7 @@ struct ReaderPage {
       try {
         this.library.position(this.reading.id, this.chapter, this.chapterPages.offsets[this.page])
       } catch {
-        this.message = '阅读进度保存失败'
+        this.toast('阅读进度保存失败')
       }
     }
   }
@@ -349,10 +409,20 @@ struct ReaderPage {
     if (this.screen === ReaderScreen.Reader) {
       this.savePosition()
     }
-    this.clearTurn()
+    this.clearReading()
     this.switchScreen(ReaderScreen.Shelf)
     void this.reloadShelf()
     this.applyReaderWindow()
+  }
+
+  private clearReading(): void {
+    this.clearTurn()
+    this.reading = undefined
+    this.content = undefined
+    this.bookTitle = ''
+    this.chapter = 0
+    this.page = 0
+    this.chapterPages = { title: '', pages: [''], offsets: [0] }
   }
 
   onBackPress(): boolean {
@@ -374,18 +444,24 @@ struct ReaderPage {
   }
 
   @Builder private cover(entry: ReaderBook, height: number) {
-    Column() {
-      Divider().color('#D9BBA2').width(24).margin({ bottom: 14 })
-      Text(entry.title).fontSize(14).fontColor('#725343').textAlign(TextAlign.Center).maxLines(3)
-      if (entry.downloading) {
-        if (entry.download_total > 0) {
-          Progress({ value: entry.downloaded_bytes, total: entry.download_total }).color(ACCENT).width('100%')
-        } else {
-          LoadingProgress().width(16).height(16).color(ACCENT)
-        }
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column() {
+        Divider().color('#D9BBA2').width(24).margin({ bottom: 14 })
+        Text(entry.title).fontSize(14).fontColor('#725343').textAlign(TextAlign.Center).maxLines(3)
+      }.justifyContent(FlexAlign.Center).width('100%').height('100%').padding(8)
+      if (entry.downloading || this.downloadingId === entry.id) {
+        Progress({ value: this.downloadPercent(entry), total: 100, type: ProgressType.Linear })
+          .style({ strokeWidth: 4, strokeRadius: 0 })
+          .color(ACCENT).backgroundColor('#E0C6B0').width('100%')
+          .accessibilityText(entry.download_total > 0 ? '正在下载 ' + this.downloadPercent(entry) + '%' : '正在下载')
+          .hitTestBehavior(HitTestMode.None)
+      } else if (!entry.downloaded) {
+        Row() {
+          Blank()
+          SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(12).fontColor([MUTED]).accessibilityText('尚未下载')
+        }.width('100%').padding({ right: 5, bottom: 5 }).hitTestBehavior(HitTestMode.None)
       }
-    }.justifyContent(FlexAlign.Center).width('100%').height(height)
-      .backgroundColor('#F4E7D8').borderRadius(3).padding(8)
+    }.width('100%').height(height).backgroundColor('#F4E7D8').borderRadius(3).clip(true)
   }
 
   @Builder private shelfGrid() {
@@ -396,19 +472,10 @@ struct ReaderPage {
             this.cover(entry, 140)
             Text(entry.title).width('100%').maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis }).fontSize(13).fontColor(INK)
-            if (entry.downloading) {
-              Text(entry.download_total > 0
-                ? '正在下载 · ' + Math.floor(entry.downloaded_bytes * 100 / entry.download_total) + '%'
-                : '正在下载').fontSize(11).fontColor(ACCENT).maxLines(1)
-            } else if (entry.downloaded) {
-              Text(entry.file_name).fontSize(11).fontColor(MUTED).maxLines(1)
-            } else {
-              Text('点击下载').fontSize(11).fontColor(ACCENT).maxLines(1)
-            }
           }.alignItems(HorizontalAlign.Start).width('100%')
-            .onClick(() => void this.open(entry))
+            .onClick(() => void this.open(entry.id))
         }
-      }, (entry: ReaderBook) => entry.id)
+      }, (entry: ReaderBook) => this.shelfKey(entry))
     }.columnsTemplate('1fr 1fr 1fr').columnsGap(17).rowsGap(19)
       .padding({ left: 18, right: 18, top: 12, bottom: 16 }).width('100%')
   }
@@ -422,23 +489,12 @@ struct ReaderPage {
             Column({ space: 5 }) {
               Text(entry.title).fontSize(16).fontColor(INK).maxLines(1)
               Text(entry.author).fontSize(13).fontColor(MUTED).maxLines(1)
-              if (entry.downloading) {
-                Text(entry.file_name + ' · ' + (entry.download_total > 0
-                  ? '正在下载 · ' + Math.floor(entry.downloaded_bytes * 100 / entry.download_total) + '%'
-                  : '正在下载')).fontSize(12).fontColor(ACCENT).maxLines(1)
-                if (entry.download_total > 0) {
-                  Progress({ value: entry.downloaded_bytes, total: entry.download_total }).color(ACCENT).width('100%')
-                }
-              } else if (entry.downloaded) {
-                Text(entry.file_name).fontSize(12).fontColor(MUTED).maxLines(1)
-              } else {
-                Text('点击下载').fontSize(12).fontColor(ACCENT).maxLines(1)
-              }
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Text('›').fontSize(18).fontColor(MUTED)
-          }.width('100%').padding({ top: 10, bottom: 10 }).onClick(() => void this.open(entry))
+          }.width('100%').padding({ top: 10, bottom: 10 })
+            .onClick(() => void this.open(entry.id))
         }
-      }, (entry: ReaderBook) => entry.id)
+      }, (entry: ReaderBook) => this.shelfKey(entry))
     }.divider({ strokeWidth: 1, color: '#EFEDE9' }).width('100%').padding({ left: 18, right: 18 })
   }
 
@@ -453,10 +509,6 @@ struct ReaderPage {
       Search({ value: this.search, placeholder: '搜索书名、作者' }).height(35)
         .margin({ left: 18, right: 18, bottom: 9 }).backgroundColor('#F4F3F1')
         .onChange((value: string) => { this.search = value; void this.reloadShelf() })
-      if (this.message) {
-        Text(this.message).fontSize(13).fontColor(MUTED).padding({ top: 5, bottom: 5 }).width('100%')
-          .textAlign(TextAlign.Center)
-      }
       Refresh({ refreshing: this.syncing }) {
         if (!this.local.length) {
           Scroll() {

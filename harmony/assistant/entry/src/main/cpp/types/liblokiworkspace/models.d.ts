@@ -509,7 +509,7 @@ export interface ReaderBook {
   id: string
   title: string
   author: string
-  file_name: string
+  encrypted: boolean
   downloaded: boolean
   downloading: boolean
   downloaded_bytes: number
@@ -535,5 +535,6 @@ export interface ReaderPreferences {
 
 export interface ReaderSyncResult {
   updated: number
+  removed: number
   failed: number
 }
