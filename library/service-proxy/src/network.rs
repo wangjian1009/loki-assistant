@@ -517,7 +517,8 @@ fn header_fields(headers: &HeaderMap) -> Vec<HeaderField> {
         .filter_map(|(name, value)| {
             Some(HeaderField {
                 name: name.as_str().to_owned(),
-                value: value.to_str().ok()?.to_owned(),
+                // X-Loki-Filename 等业务响应头直接携带 UTF-8 字节。
+                value: std::str::from_utf8(value.as_bytes()).ok()?.to_owned(),
             })
         })
         .collect()
@@ -1969,6 +1970,31 @@ fn validate_timeout(timeout: Duration) -> Result<(), ResponsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 附件响应头保留_utf8_文件名() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-loki-filename",
+            HeaderValue::from_bytes("附件 报告.org".as_bytes()).unwrap(),
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/org"),
+        );
+        headers.insert("x-invalid-utf8", HeaderValue::from_bytes(b"\xff").unwrap());
+
+        let fields = header_fields(&headers);
+        assert_eq!(fields.len(), 2);
+        assert!(fields.iter().any(|field| {
+            field.name == "x-loki-filename" && field.value == "附件 报告.org"
+        }));
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.name == "content-type" && field.value == "text/org")
+        );
+    }
 
     #[test]
     fn path_encoding_keeps_structure_and_escapes_specials() {
