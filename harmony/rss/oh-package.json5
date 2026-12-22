@@ -1,0 +1,10 @@
+{
+  "name": "rss",
+  "version": "1.0.0",
+  "description": "RSS 阅读",
+  "main": "Index.ets",
+  "dependencies": {
+    "app_ui": "file:../app-ui",
+    "liblokiworkspace.so": "file:../assistant/entry/src/main/cpp/types/liblokiworkspace"
+  }
+}

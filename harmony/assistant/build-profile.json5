@@ -58,6 +58,10 @@
       "srcPath": "../health"
     },
     {
+      "name": "rss",
+      "srcPath": "../rss"
+    },
+    {
       "name": "coffee",
       "srcPath": "../coffee"
     },

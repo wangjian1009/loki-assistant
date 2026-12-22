@@ -19,6 +19,10 @@
       "value": "健康"
     },
     {
+      "name": "rss_title",
+      "value": "RSS"
+    },
+    {
       "name": "coffee_title",
       "value": "咖啡"
     },

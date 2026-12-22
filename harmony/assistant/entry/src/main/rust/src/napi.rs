@@ -35,6 +35,10 @@ use crate::{
         device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
+    rss::{
+        Rss as RustRss, RssEntryList, RssEntryQuery as RustRssEntryQuery, RssStatusChanged,
+        RssTagRequest as RustRssTagRequest, RssUpdatedResult,
+    },
     network::{
         HeaderField, InvalidRequestReason, Network as RustNetwork, QueryParameter,
         RequestHandle as RustRequestHandle, RequestOptions as RustRequestOptions, ResponsError,
@@ -206,6 +210,13 @@ impl Workspace {
     pub fn mail(&self) -> Mail {
         Mail {
             inner: self.inner.mail(),
+        }
+    }
+
+    #[napi]
+    pub fn rss(&self) -> Rss {
+        Rss {
+            inner: self.inner.rss(),
         }
     }
 
@@ -1353,6 +1364,92 @@ impl Mail {
     #[napi(ts_args_type = "changed: (snapshot: MailStatusChanged) => void")]
     pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
         subscribe::<MailStatusChanged>(changed, |changed| self.inner.watch_status(changed))
+    }
+}
+
+#[napi]
+pub struct Rss {
+    inner: RustRss,
+}
+
+fn rss_result<T: Serialize>(result: std::result::Result<T, ResponsError>) -> Result<Value> {
+    #[derive(Serialize)]
+    struct Success<T> {
+        kind: &'static str,
+        data: T,
+    }
+
+    match result {
+        Ok(data) => js_value(Success {
+            kind: "ok",
+            data,
+        }),
+        Err(error) => js_value(error),
+    }
+}
+
+#[napi]
+impl Rss {
+    #[napi(ts_return_type = "Promise<RssResult<RssFeedList>>")]
+    pub async fn feeds(&self, endpoint: String) -> Result<Value> {
+        rss_result(self.inner.feeds(&endpoint).await)
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, query: RssEntryQuery",
+        ts_return_type = "Promise<RssResult<RssEntryList>>"
+    )]
+    pub async fn entries(&self, endpoint: String, query: Value) -> Result<Value> {
+        let query: RustRssEntryQuery = match serde_json::from_value(query) {
+            Ok(query) => query,
+            Err(_) => {
+                return rss_result(Err::<RssEntryList, _>(ResponsError::from(
+                    InvalidRequestReason::InvalidQuery,
+                )));
+            }
+        };
+        rss_result(self.inner.entries(&endpoint, &query).await)
+    }
+
+    #[napi(ts_return_type = "Promise<RssResult<RssEntry>>")]
+    pub async fn entry(&self, endpoint: String, id: String) -> Result<Value> {
+        rss_result(
+            self.inner
+                .entry(&endpoint, &id)
+                .await
+                .map(|response| response.entry),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<RssResult<RssReadResult>>")]
+    pub async fn set_read(&self, endpoint: String, id: String, read: bool) -> Result<Value> {
+        rss_result(self.inner.set_read(&endpoint, &id, read).await)
+    }
+
+    #[napi(
+        ts_args_type = "endpointId: string, request: RssTagRequest",
+        ts_return_type = "Promise<RssResult<RssUpdatedResult>>"
+    )]
+    pub async fn patch_tags(&self, endpoint: String, request: Value) -> Result<Value> {
+        let request: RustRssTagRequest = match serde_json::from_value(request) {
+            Ok(request) => request,
+            Err(_) => {
+                return rss_result(Err::<RssUpdatedResult, _>(ResponsError::from(
+                    InvalidRequestReason::InvalidBody,
+                )));
+            }
+        };
+        rss_result(self.inner.patch_tags(&endpoint, &request).await)
+    }
+
+    #[napi]
+    pub fn start_update(&self, env: Env, endpoint: String, feed_id: Option<String>) -> Result<()> {
+        typed_result(env, self.inner.start_update(&endpoint, feed_id))
+    }
+
+    #[napi(ts_args_type = "changed: (snapshot: RssStatusChanged) => void")]
+    pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
+        subscribe::<RssStatusChanged>(changed, |changed| self.inner.watch_status(changed))
     }
 }
 

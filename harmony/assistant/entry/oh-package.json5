@@ -8,6 +8,7 @@
   "dependencies": {
     "liblokiworkspace.so": "file:./src/main/cpp/types/liblokiworkspace",
     "health": "file:../../health",
+    "rss": "file:../../rss",
     "coffee": "file:../../coffee",
     "reader": "file:../../reader",
     "archive": "file:../../archive",

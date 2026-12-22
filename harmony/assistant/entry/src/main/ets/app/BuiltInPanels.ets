@@ -12,6 +12,8 @@ function createAppLaunchers(): AppLauncherRegistry {
   const apps = new AppLauncherRegistry()
   apps.register({ id: 'health', ability: 'HealthAbility', labelResource: 'health_title', iconResource: 'health_icon',
     label: $r('app.string.health_title'), icon: $r('app.media.health_icon') })
+  apps.register({ id: 'rss', ability: 'RssAbility', labelResource: 'rss_title', iconResource: 'rss_icon',
+    label: $r('app.string.rss_title'), icon: $r('app.media.rss_icon') })
   apps.register({ id: 'coffee', ability: 'CoffeeAbility', labelResource: 'coffee_title', iconResource: 'coffee_icon',
     label: $r('app.string.coffee_title'), icon: $r('app.media.coffee_icon') })
   apps.register({ id: 'password', ability: 'PasswordAbility', labelResource: 'password_title',

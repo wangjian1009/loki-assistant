@@ -1,0 +1,9 @@
+{
+  "module": {
+    "name": "rss",
+    "type": "har",
+    "deviceTypes": [
+      "phone"
+    ]
+  }
+}

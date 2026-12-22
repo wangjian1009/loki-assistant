@@ -425,6 +425,10 @@ impl Workspace {
         loki_service_proxy::slack::Slack::new(self.proxy.clone())
     }
 
+    pub fn rss(&self) -> loki_service_proxy::rss::Rss {
+        loki_service_proxy::rss::Rss::new(self.proxy.clone())
+    }
+
     pub fn register_http_route(
         &self,
         path: &str,

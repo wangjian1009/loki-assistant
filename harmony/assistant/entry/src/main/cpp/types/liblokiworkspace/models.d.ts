@@ -528,3 +528,123 @@ export interface ReaderSyncResult {
   removed: number
   failed: number
 }
+
+export interface RssFeed {
+  id: string
+  title?: string
+  author?: string
+  tags: string[]
+  unread_count: number
+  entry_count: number
+  last_entry_date?: number
+}
+
+export interface RssFeedList {
+  feeds: RssFeed[]
+}
+
+export type RssEntryInclude = 'summary' | 'thumbnail'
+
+export interface RssEntryQuery {
+  feed_id?: string
+  tag?: string[]
+  unread?: boolean
+  q?: string
+  since?: number
+  until?: number
+  limit?: number
+  cursor?: string
+  include?: RssEntryInclude[]
+}
+
+export interface RssEntryFilter {
+  feed_id?: string
+  tag?: string[]
+  unread?: boolean
+  q?: string
+  since?: number
+  until?: number
+}
+
+export interface RssEntrySummary {
+  id: string
+  title: string
+  link?: string
+  date: number
+  feed_id: string
+  feed_title?: string
+  tags: string[]
+  has_enclosures: boolean
+  summary?: string
+  thumbnail?: string
+}
+
+export interface RssEntryList {
+  entries: RssEntrySummary[]
+  has_more: boolean
+  next_cursor?: string
+}
+
+export interface RssEnclosure {
+  url: string
+  type?: string
+  length?: number
+}
+
+export interface RssEntry extends RssEntrySummary {
+  content_type?: string
+  content?: string
+  enclosures: RssEnclosure[]
+}
+
+export interface RssReadResult {
+  id: string
+  read: boolean
+}
+
+export interface RssTagRequest {
+  ids?: string[]
+  filter?: RssEntryFilter
+  add_tags?: string[]
+  remove_tags?: string[]
+}
+
+export interface RssUpdatedResult {
+  updated: number
+}
+
+export interface RssUpdateResult {
+  updating: boolean
+  pending_feeds: number
+}
+
+export interface RssUpdateProgress {
+  updating: boolean
+  pending_feeds: number
+  last_update: number
+}
+
+export interface RssStatus {
+  unread_count?: number
+  update?: RssUpdateProgress
+}
+
+export interface RssUpdateActivity {
+  update?: RssUpdateResult
+  sending: boolean
+  error?: ResponsError
+}
+
+export interface RssStatusChanged {
+  endpoint_id?: string
+  generation: number
+  status?: RssStatus
+  activity?: RssUpdateActivity
+}
+
+export interface RssSuccess<T> {
+  kind: 'ok'
+  data: T
+}
+
+export type RssResult<T> = RssSuccess<T> | ResponsError

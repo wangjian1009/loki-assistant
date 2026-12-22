@@ -3,7 +3,7 @@
 `harmony/` 按应用划分子目录。
 
 - `assistant/` 是 Loki Assistant 手机助手的 DevEco Studio 工程根目录，包含应用配置、`entry/` 模块、构建脚本和签名材料。应用通过 Stage 模式 ArkTS 提供手机端入口，通过 iroh 与电脑完成扫码绑定和状态查询。业务 HTTP 服务在电脑本机提供。
-- `health/`、`coffee/`、`archive/`、`password/`、`agent-viewer/`、`dy/`、`reader/` 分别维护个人健康、咖啡管理、归档、密码管理、AI 远程对话、Dy 和本地阅读。各应用的入口页位于各自 HAR 的 `src/main/ets/pages/`，由 entry 声明的 `UIAbility` 通过命名路由加载，并接入共用的 Workspace。各 HAR 随手机助手的 entry HAP 构建。
+- `health/`、`coffee/`、`archive/`、`password/`、`agent-viewer/`、`dy/`、`reader/`、`rss/` 分别维护个人健康、咖啡管理、归档、密码管理、AI 远程对话、Dy、本地阅读和 RSS 阅读。rss 消费电脑 services 的 elfeed 接口，业务逻辑在 `library/service-proxy` 的 rss 模块，HAR 三屏只做展示。各应用的入口页位于各自 HAR 的 `src/main/ets/pages/`，由 entry 声明的 `UIAbility` 通过命名路由加载，并接入共用的 Workspace。各 HAR 随手机助手的 entry HAP 构建。
 - Health 使用 Daily 健康测量行作为持久化和备份模型。Health Kit、蓝牙和日记同步均合并到同一张测量表。与日记的同步状态记录在测量行上，设备的采集和连接状态存放于本机设备相关表。修改状态和双向同步规则见 `docs/health.org` 的「手机端健康测量与双向同步设计」。
 - `password/` 持电脑 pass 库的密文镜像与 HUKS 指纹门禁包裹的私钥材料，并提供本机 GPG 文件解密。条目明文经解密返回值进入界面，文件明文经匿名共享内存交给调用方。同步、密钥和文件解密流程见 `docs/password.org`。
 - `app-ui/` 维护手机助手与业务应用共用的标题栏、弹出菜单和设备连接状态样式。
