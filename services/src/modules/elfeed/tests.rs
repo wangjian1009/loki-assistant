@@ -1,4 +1,8 @@
-use std::{fs, sync::Arc, time::Duration};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -21,11 +25,18 @@ use crate::modules::{
     status::StatusService,
 };
 
-#[derive(Debug)]
-struct Runner;
+#[derive(Debug, Default)]
+struct Runner {
+    /// 记录 gateway 收到的请求 JSON，供测试断言转发内容。
+    requests: Arc<Mutex<Vec<Value>>>,
+    /// 设置后替代默认回执，用于构造异常的 Emacs 响应。
+    reply_override: Arc<Mutex<Option<Value>>>,
+}
 
 impl CommandRunner for Runner {
     fn run<'a>(&'a self, _: &'a str, args: &'a [String]) -> ServiceFuture<'a, CommandOutput> {
+        let requests = self.requests.clone();
+        let reply_override = self.reply_override.clone();
         Box::pin(async move {
             let script = &args[3];
             let encoded = Regex::new(r"base64-decode-string[^A-Za-z0-9+/=]+([A-Za-z0-9+/=]+)")
@@ -35,20 +46,10 @@ impl CommandRunner for Runner {
                 .to_owned();
             let path = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
             let request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            let reply = match request["operation"].as_str().unwrap() {
-                "list_feeds" => {
-                    json!({"result":{"feeds":[{"id":"https://example.org/feed","title":"示例","author":null,"tags":["科技"],"unread_count":2,"entry_count":3,"last_entry_date":1734800000}]}})
-                }
-                "list_entries" => {
-                    json!({"result":{"entries":[{"id":"https://example.org/post","title":"文章","link":"https://example.org/post","date":1734800000,"feed_id":"https://example.org/feed","feed_title":"示例","tags":["unread"],"has_enclosures":false}],"has_more":false,"next_cursor":null}})
-                }
-                "get_entry" => {
-                    json!({"result":{"entry":{"id":"https://example.org/post","title":"文章","link":"https://example.org/post","date":1734800000,"feed_id":"https://example.org/feed","feed_title":"示例","tags":["unread"],"has_enclosures":false,"content_type":"text/plain","content":"正文","enclosures":[]}}})
-                }
-                "set_read" => json!({"result":{"id":request["id"],"read":request["read"]}}),
-                "patch_tags" => json!({"result":{"updated":1}}),
-                "update" => json!({"result":{"updating":true,"pending_feeds":1}}),
-                other => panic!("未知操作 {other}"),
+            requests.lock().unwrap().push(request.clone());
+            let reply = match reply_override.lock().unwrap().clone() {
+                Some(reply) => reply,
+                None => default_reply(&request),
             };
             let result = if let Some(reply_file) = request["reply_file"].as_str() {
                 fs::write(reply_file, serde_json::to_vec(&reply).unwrap()).unwrap();
@@ -67,14 +68,48 @@ impl CommandRunner for Runner {
     }
 }
 
+fn default_reply(request: &Value) -> Value {
+    match request["operation"].as_str().unwrap() {
+        "list_feeds" => {
+            json!({"result":{"feeds":[{"id":"https://example.org/feed","title":"示例","author":null,"tags":["科技"],"unread_count":2,"entry_count":3,"last_entry_date":1734800000}]}})
+        }
+        "list_entries" => {
+            // 按请求中的 include 返回附加字段，模拟 Emacs 侧行为。
+            let include: Vec<&str> = request["include"]
+                .as_array()
+                .map(|values| values.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let mut entry = json!({"id":"https://example.org/post","title":"文章","link":"https://example.org/post","date":1734800000,"feed_id":"https://example.org/feed","feed_title":"示例","tags":["unread"],"has_enclosures":false});
+            if include.contains(&"summary") {
+                entry["summary"] = json!("正文纯文本摘要");
+            }
+            if include.contains(&"thumbnail") {
+                entry["thumbnail"] = json!("https://example.org/thumb.png");
+            }
+            json!({"result":{"entries":[entry],"has_more":false,"next_cursor":null}})
+        }
+        "get_entry" => {
+            json!({"result":{"entry":{"id":"https://example.org/post","title":"文章","link":"https://example.org/post","date":1734800000,"feed_id":"https://example.org/feed","feed_title":"示例","tags":["unread"],"has_enclosures":false,"content_type":"text/plain","content":"正文","enclosures":[]}}})
+        }
+        "set_read" => json!({"result":{"id":request["id"],"read":request["read"]}}),
+        "patch_tags" => json!({"result":{"updated":1}}),
+        "update" => json!({"result":{"updating":true,"pending_feeds":1}}),
+        other => panic!("未知操作 {other}"),
+    }
+}
+
 fn router() -> Router {
+    router_with(Arc::new(Runner::default()))
+}
+
+fn router_with(runner: Arc<Runner>) -> Router {
     let mut metadata = EmacsConfig::metadata();
     metadata.items[0].default = Some(json!("/fake/emacsclient"));
     let emacs = Arc::new(EmacsService::with_runner(
         EmacsConfig::new(Arc::new(ConfigService::new(metadata))),
         Arc::new(NotificationService::new()),
         Arc::new(StatusService::new()),
-        Arc::new(Runner),
+        runner,
         Duration::from_secs(2),
     ));
     ElfeedService::new(emacs).router()
@@ -148,4 +183,95 @@ async fn elfeed_routes_validate_batch_requests_and_forward_updates() {
     let (status, body) = request(&router, "POST", "/elfeed/updates", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["pending_feeds"], 1);
+}
+
+#[tokio::test]
+async fn elfeed_list_entries_dedups_include_and_forwards_to_emacs() {
+    let runner = Arc::new(Runner::default());
+    let router = router_with(runner.clone());
+    let (status, body) = request(
+        &router,
+        "GET",
+        "/elfeed/entries?include=summary&include=thumbnail&include=summary",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"][0]["summary"], "正文纯文本摘要");
+    assert_eq!(
+        body["entries"][0]["thumbnail"],
+        "https://example.org/thumb.png"
+    );
+    let forwarded = runner.requests.lock().unwrap();
+    assert_eq!(forwarded[0]["operation"], "list_entries");
+    assert_eq!(forwarded[0]["include"], json!(["summary", "thumbnail"]));
+}
+
+#[tokio::test]
+async fn elfeed_list_entries_omits_include_fields_by_default() {
+    let runner = Arc::new(Runner::default());
+    let router = router_with(runner.clone());
+    let (status, body) = request(&router, "GET", "/elfeed/entries", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["entries"][0].get("summary").is_none());
+    assert!(body["entries"][0].get("thumbnail").is_none());
+    let forwarded = runner.requests.lock().unwrap();
+    assert!(forwarded[0].get("include").is_none());
+}
+
+#[tokio::test]
+async fn elfeed_list_entries_rejects_unknown_include() {
+    let router = router();
+    let (status, body) = request(&router, "GET", "/elfeed/entries?include=body", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["source"], "business");
+    assert_eq!(body["error"]["code"], "invalid-request");
+    let (status, _) = request(
+        &router,
+        "GET",
+        "/elfeed/entries?include=summary&include=cover",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn elfeed_list_entries_rejects_invalid_summary_and_thumbnail_replies() {
+    // Emacs 回执中 summary 超长、含控制字符或 thumbnail 非合法文本时按无效响应处理。
+    let cases = [
+        json!({"summary": "a".repeat(1025)}),
+        json!({"summary": "摘要\u{7}含控制字符"}),
+        json!({"thumbnail": " "}),
+    ];
+    for extra in cases {
+        let runner = Arc::new(Runner::default());
+        let mut entry = json!({
+            "id": "https://example.org/post",
+            "title": "文章",
+            "link": null,
+            "date": 1734800000,
+            "feed_id": "https://example.org/feed",
+            "feed_title": null,
+            "tags": [],
+            "has_enclosures": false
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+        *runner.reply_override.lock().unwrap() = Some(json!({
+            "result": {"entries": [entry], "has_more": false, "next_cursor": null}
+        }));
+        let router = router_with(runner.clone());
+        let (status, body) = request(
+            &router,
+            "GET",
+            "/elfeed/entries?include=summary&include=thumbnail",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["source"], "emacs");
+        assert_eq!(body["error"]["code"], "invalid-emacs-response");
+    }
 }

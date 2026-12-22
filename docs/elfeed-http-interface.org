@@ -6,7 +6,7 @@
 
 请求链路：手机经现有 Network 绑定连接调用电脑 services；services 的 ~modules/elfeed~ 只做 HTTP 参数解析、转发和响应转换；实际查询、打标和更新全部通过既有 Emacs gateway 调度到目标 Emacs，由 ~emacs/loki-assistant-elfeed.el~ 调用 elfeed 的公开 API 完成。services 不直接读写 ~~/.elfeed~ 数据库文件。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]] · [[file:control-center-services.org::*文档模块][Emacs gateway 传输]]
 
-订阅源在电脑端由 elfeed-org 维护，来源为 org-roam 中 ~personal/elfeed.org~ 的 RSS 标题，Org 标签会应用到对应条目。首期接口对订阅只读，不提供手机侧增删订阅。
+订阅源在电脑端由 elfeed-org 维护，来源为 org-roam 中 ~personal/elfeed.org~ 的 RSS 标题，Org 标签会应用到对应条目。订阅增删统一在电脑端经 Org 源文件管理，接口对订阅只读。
 
 全部接口声明 ~access = "paired"~ ，本机和已绑定手机均可调用。成功 JSON 响应不携带 ~api_version~ ，响应携带 ~Cache-Control: no-store~ 。错误沿用 services 统一外壳 ~status~ 和 ~error{source,code,message}~ 。 [[file:control-center-services.org::*错误响应原则][错误响应原则]]
 
@@ -132,6 +132,7 @@ Emacs 未运行或模块未加载时不发布状态项，客户端按状态缺�
 | ~feed_id~ 、 ~tag~ 、 ~unread~ 、 ~q~ 、 ~since~ 、 ~until~ | 通用筛选，全部可选 |
 | ~limit~ | 每页条数，1 至 200，默认 50 |
 | ~cursor~ | 上一页响应返回的 ~next_cursor~ ，原样传递 |
+| ~include~ | 附加返回字段，可重复，取值 ~summary~ 或 ~thumbnail~ ，服务端去重；非法值返回 ~400 invalid-request~ ，省略时响应不含附加字段 |
 
 #+begin_src json
 {
@@ -144,7 +145,9 @@ Emacs 未运行或模块未加载时不发布状态项，客户端按状态缺�
       "feed_id": "https://tonybai.com/feed/",
       "feed_title": "Tony Bai 个人博客",
       "tags": ["unread", "科技"],
-      "has_enclosures": false
+      "has_enclosures": false,
+      "summary": "文章开头的一段纯文本摘要……",
+      "thumbnail": "https://example.com/img/cover.png"
     }
   ],
   "has_more": true,
@@ -162,8 +165,12 @@ Emacs 未运行或模块未加载时不发布状态项，客户端按状态缺�
 | ~feed_title~ | 所属订阅标题，缺失为 ~null~ |
 | ~tags~ | 条目标签，含订阅继承的标签 |
 | ~has_enclosures~ | 是否携带附件 |
+| ~summary~ | 正文纯文本摘要，最多 1024 字符，仅在 ~include=summary~ 时输出 |
+| ~thumbnail~ | 正文首图 URL，仅在 ~include=thumbnail~ 时输出 |
 
-没有匹配时返回 ~200~ 和空 ~entries~ 。列表不解引用正文分片，摘要不含内容片段。
+示例中的 ~summary~ 与 ~thumbnail~ 对应携带 ~include=summary&include=thumbnail~ 的响应；未请求时这两个键不出现。请求了 ~include~ 但 Emacs 未生成（无正文或正文无图片）时，对应键同样缺席，客户端按键缺失处理。
+
+没有匹配时返回 ~200~ 和空 ~entries~ 。默认列表不解引用正文分片，摘要不含内容片段；携带 ~include~ 时 Emacs 仅对当页条目解引用正文生成摘要与首图，成本随页大小增长，客户端应按需请求并配合较小的 ~limit~ 。
 
 * 条目详情与正文
 
@@ -283,8 +290,6 @@ services 的 ~modules/elfeed~ 维护 ~protocol.rs~、~routes.rs~、~service.rs~ 
 
 以下能力本期不定义契约，出现需求时单独设计：
 
-- 订阅管理：手机侧增删订阅须写回 Org 源文件，涉及 elfeed-org 文件的编辑规则，单独立项。
-- 列表内容摘要：按需生成 snippet，涉及正文分片批量解引用成本。
 - 正文图片代理：为手机侧代理 HTML 中的远程图片，节省流量并规避混合内容限制。
 - 附件下载： ~enclosures~ 接入通用下载模块，支撑播客类订阅。
 - 条目删除与数据库 compact：属电脑本机维护操作，不向手机开放。

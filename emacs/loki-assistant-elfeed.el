@@ -231,16 +231,100 @@ FILTER 为 nil 时返回恒真断言。"
          (or (loki-assistant-elfeed--clean-string (elfeed-feed-title feed))
              (loki-assistant-elfeed--clean-string (elfeed-meta feed :title))))))
 
-(defun loki-assistant-elfeed--entry-summary (entry)
-  "把 ENTRY 序列化为列表接口的摘要结构。"
-  `((id . ,(loki-assistant-elfeed--entry-local-id entry))
-    (title . ,(or (loki-assistant-elfeed--clean-string (elfeed-entry-title entry)) ""))
-    (link . ,(or (loki-assistant-elfeed--clean-string (elfeed-entry-link entry)) :null))
-    (date . ,(floor (elfeed-entry-date entry)))
-    (feed_id . ,(loki-assistant-elfeed--clean-string (elfeed-entry-feed-id entry)))
-    (feed_title . ,(or (loki-assistant-elfeed--feed-title (elfeed-entry-feed-id entry)) :null))
-    (tags . ,(vconcat (mapcar #'symbol-name (elfeed-entry-tags entry))))
-    (has_enclosures . ,(if (elfeed-entry-enclosures entry) t :false))))
+(defun loki-assistant-elfeed--entry-summary (entry &optional extra)
+  "把 ENTRY 序列化为列表接口的摘要结构。
+EXTRA 为 include 请求生成的附加字段 alist，无请求时传 nil 使键缺席。"
+  (append
+   `((id . ,(loki-assistant-elfeed--entry-local-id entry))
+     (title . ,(or (loki-assistant-elfeed--clean-string (elfeed-entry-title entry)) ""))
+     (link . ,(or (loki-assistant-elfeed--clean-string (elfeed-entry-link entry)) :null))
+     (date . ,(floor (elfeed-entry-date entry)))
+     (feed_id . ,(loki-assistant-elfeed--clean-string (elfeed-entry-feed-id entry)))
+     (feed_title . ,(or (loki-assistant-elfeed--feed-title (elfeed-entry-feed-id entry)) :null))
+     (tags . ,(vconcat (mapcar #'symbol-name (elfeed-entry-tags entry))))
+     (has_enclosures . ,(if (elfeed-entry-enclosures entry) t :false)))
+   extra))
+
+(defconst loki-assistant-elfeed--summary-limit 200
+  "列表摘要的最大字符数。")
+
+(defun loki-assistant-elfeed--plain-text (content limit)
+  "把正文 CONTENT 折叠为至多 LIMIT 字符的纯文本摘要。"
+  (let ((text
+         (with-temp-buffer
+           (insert content)
+           (goto-char (point-min))
+           (while (re-search-forward
+                   "<\\(script\\|style\\)[^>]*>\\(?:.\\|\n\\)*?</\\1[^>]*>" nil t)
+             (replace-match "" t t))
+           (goto-char (point-min))
+           (while (re-search-forward
+                   "</?\\(p\\|div\\|br\\|li\\|tr\\|h[1-6]\\|blockquote\\)[^>]*>" nil t)
+             (replace-match "\n" t t))
+           (goto-char (point-min))
+           (while (re-search-forward "<[^>]+>" nil t)
+             (replace-match "" t t))
+           (goto-char (point-min))
+           (while (re-search-forward "&\\(amp\\|lt\\|gt\\|quot\\|#39\\|nbsp\\);" nil t)
+             (replace-match
+              (cdr (assoc-string
+                    (match-string 1)
+                    '(("amp" . "&") ("lt" . "<") ("gt" . ">")
+                      ("quot" . "\"") ("#39" . "'") ("nbsp" . " "))))
+              t t))
+           (goto-char (point-min))
+           (while (re-search-forward "[ \t\r\n]+" nil t)
+             (replace-match " " t t))
+           (string-trim (buffer-string)))))
+    (if (> (length text) limit) (substring text 0 limit) text)))
+
+(defun loki-assistant-elfeed--first-image (html)
+  "返回 HTML 中首个 http(s) 图片地址；没有或过长返回 nil。"
+  (let ((case-fold-search t)
+        (pos 0))
+    (catch 'found
+      (while (string-match "<img[^>]*[[:space:]]src=[\"']\\([^\"']+\\)[\"']" html pos)
+        (let ((url (match-string 1 html)))
+          (when (and (string-prefix-p "http" url)
+                     (<= (length (encode-coding-string url 'utf-8)) 2048))
+            (throw 'found url))
+          (setq pos (match-end 0))))
+      nil)))
+
+(defun loki-assistant-elfeed--normalize-includes (value)
+  "校验 include 数组 VALUE，返回去重后的字符串列表；非法时中断。"
+  (cond
+   ((null value) nil)
+   ((not (vectorp value)) (loki-assistant-elfeed--invalid))
+   (t (let ((result nil))
+        (cl-loop for item across value
+                 unless (member item '("summary" "thumbnail"))
+                 do (loki-assistant-elfeed--invalid)
+                 do (cl-pushnew item result :test #'equal))
+        (nreverse result)))))
+
+(defun loki-assistant-elfeed--entry-extras (entry includes)
+  "按 INCLUDES 对单条 ENTRY 解引用正文生成附加字段；失败按 null。"
+  (let ((extra nil)
+        (html (eq (elfeed-entry-content-type entry) 'html))
+        (text (condition-case nil
+                  (let ((content (elfeed-entry-content entry)))
+                    (and content (elfeed-deref content)))
+                (error nil))))
+    (when (member "summary" includes)
+      (push (cons 'summary
+                  (if (stringp text)
+                      (loki-assistant-elfeed--plain-text
+                       text loki-assistant-elfeed--summary-limit)
+                    :null))
+            extra))
+    (when (member "thumbnail" includes)
+      (push (cons 'thumbnail
+                  (if (and html (stringp text))
+                      (or (loki-assistant-elfeed--first-image text) :null)
+                    :null))
+            extra))
+    (nreverse extra)))
 
 (defun loki-assistant-elfeed--enclosure-json (enclosure)
   "把单个 ENCLOSURE 序列化为 JSON 结构；无法识别时返回 nil。"
@@ -299,6 +383,8 @@ FILTER 为 nil 时返回恒真断言。"
   (elfeed-db-ensure)
   (let* ((limit (plist-get request :limit))
          (cursor (plist-get request :cursor))
+         (includes (loki-assistant-elfeed--normalize-includes
+                    (plist-get request :include)))
          (predicate (loki-assistant-elfeed--make-predicate (plist-get request :filter)))
          (bound (and cursor (loki-assistant-elfeed--decode-cursor cursor)))
          (page nil))
@@ -315,8 +401,15 @@ FILTER 为 nil 时返回恒真断言。"
     (let ((has-more (> (length page) limit)))
       (when has-more
         (setq page (butlast page)))
+      ;; include 附加字段只对当页条目解引用正文，不做全库扫描。
       (loki-assistant-elfeed--ok
-       `((entries . ,(vconcat (mapcar #'loki-assistant-elfeed--entry-summary page)))
+       `((entries . ,(vconcat
+                      (mapcar (lambda (entry)
+                                (loki-assistant-elfeed--entry-summary
+                                 entry
+                                 (and includes
+                                      (loki-assistant-elfeed--entry-extras entry includes))))
+                              page)))
          (has_more . ,(if has-more t :false))
          (next_cursor . ,(if has-more
                              (loki-assistant-elfeed--encode-cursor (car (last page)))

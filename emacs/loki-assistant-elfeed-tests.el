@@ -353,6 +353,51 @@
                                   :error)
                        "elfeed-feed-not-found"))))))
 
+(ert-deftest loki-assistant-elfeed-test-include-summary-thumbnail ()
+  (loki-assistant-elfeed-test--with-db
+    (elfeed-db-add
+     (list
+      (loki-assistant-elfeed-test--entry
+       "https://a.example/feed" "https://a.example/rich" "Rich" 100.0 '(unread)
+       (concat "<p>Hello <b>world</b> &amp; friends</p>"
+               "<script>evil()</script>"
+               "<p><img src=\"https://img.example/a.jpg\"></p>")
+       'html)
+      (loki-assistant-elfeed-test--entry
+       "https://a.example/feed" "https://a.example/long" "Long" 90.0 '(unread)
+       (make-string 300 ?a))))
+    ;; 无 include 时附加键缺席。
+    (let* ((reply (loki-assistant-elfeed-test--call
+                   '((operation . "list_entries") (limit . 10))))
+           (entry (aref (plist-get (plist-get reply :result) :entries) 0)))
+      (should-not (plist-member entry :summary))
+      (should-not (plist-member entry :thumbnail)))
+    ;; include summary：剥标签与 script、解实体、折空白。
+    (let* ((reply (loki-assistant-elfeed-test--call
+                   '((operation . "list_entries") (limit . 10)
+                     (include . ["summary"]))))
+           (entries (plist-get (plist-get reply :result) :entries)))
+      (should (equal (plist-get (aref entries 0) :summary)
+                     "Hello world & friends"))
+      (should-not (plist-member (aref entries 0) :thumbnail))
+      ;; 纯文本正文同样折叠并截断到 200 字符。
+      (should (= (length (plist-get (aref entries 1) :summary)) 200)))
+    ;; include thumbnail：取首个 http(s) 图片。
+    (let* ((reply (loki-assistant-elfeed-test--call
+                   '((operation . "list_entries") (limit . 10)
+                     (include . ["thumbnail"]))))
+           (entries (plist-get (plist-get reply :result) :entries)))
+      (should (equal (plist-get (aref entries 0) :thumbnail)
+                     "https://img.example/a.jpg"))
+      (should (eq (plist-get (aref entries 1) :thumbnail) :null))
+      (should-not (plist-member (aref entries 0) :summary)))
+    ;; 非法 include 值。
+    (should (equal (plist-get (loki-assistant-elfeed-test--call
+                               '((operation . "list_entries") (limit . 10)
+                                 (include . ["nope"])))
+                              :error)
+                   "invalid-request"))))
+
 (ert-deftest loki-assistant-elfeed-test-unibyte-strings ()
   ;; 历史解析数据可能把 UTF-8 字节存成 unibyte 字符串，序列化须修复编码。
   (loki-assistant-elfeed-test--with-db

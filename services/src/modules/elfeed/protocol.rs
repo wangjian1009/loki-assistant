@@ -9,6 +9,8 @@ pub(super) enum Request {
         limit: u16,
         #[serde(skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        include: Vec<EntryInclude>,
     },
     GetEntry {
         id: String,
@@ -48,6 +50,14 @@ pub(super) struct EntryFilter {
     pub until: Option<i64>,
 }
 
+/// 条目列表的附加返回字段，Emacs 侧按 `:include` 键读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum EntryInclude {
+    Summary,
+    Thumbnail,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct FeedList {
     pub feeds: Vec<Feed>,
@@ -81,6 +91,12 @@ pub(super) struct EntrySummary {
     pub feed_title: Option<String>,
     pub tags: Vec<String>,
     pub has_enclosures: bool,
+    /// 正文纯文本摘要，仅在请求 include=summary 且 Emacs 生成成功时返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// 正文首图 URL，仅在请求 include=thumbnail 且 Emacs 生成成功时返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

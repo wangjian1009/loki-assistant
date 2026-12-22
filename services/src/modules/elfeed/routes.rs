@@ -14,8 +14,8 @@ use serde::Deserialize;
 use super::{
     ElfeedService,
     protocol::{
-        Entry, EntryFilter, EntryList, EntryResponse, Failure, FeedList, ReadResult, Request,
-        UpdateResult, UpdatedResult,
+        Entry, EntryFilter, EntryInclude, EntryList, EntryResponse, Failure, FeedList, ReadResult,
+        Request, UpdateResult, UpdatedResult,
     },
     service::{ElfeedError, invalid_reply},
 };
@@ -43,10 +43,12 @@ struct EntryQuery {
     until: Option<i64>,
     limit: Option<u16>,
     cursor: Option<String>,
+    #[serde(default)]
+    include: Vec<EntryInclude>,
 }
 
 impl EntryQuery {
-    fn filter(self) -> Result<(EntryFilter, u16, Option<String>), Response> {
+    fn filter(self) -> Result<(EntryFilter, u16, Option<String>, Vec<EntryInclude>), Response> {
         let limit = self.limit.unwrap_or(50);
         if !(1..=200).contains(&limit) {
             return Err(invalid_request("limit 必须在 1 至 200 之间。"));
@@ -71,6 +73,7 @@ impl EntryQuery {
             },
             limit,
             self.cursor,
+            self.include,
         ))
     }
 }
@@ -85,6 +88,7 @@ fn parse_entry_query(raw: Option<String>) -> Result<EntryQuery, Response> {
         until: None,
         limit: None,
         cursor: None,
+        include: Vec::new(),
     };
     let Some(raw) = raw else {
         return Ok(query);
@@ -124,6 +128,16 @@ fn parse_entry_query(raw: Option<String>) -> Result<EntryQuery, Response> {
                 )
             }
             "cursor" => query.cursor = Some(value),
+            "include" => {
+                let include = match value.as_str() {
+                    "summary" => EntryInclude::Summary,
+                    "thumbnail" => EntryInclude::Thumbnail,
+                    _ => return Err(invalid_request("include 仅支持 summary 或 thumbnail。")),
+                };
+                if !query.include.contains(&include) {
+                    query.include.push(include);
+                }
+            }
             _ => return Err(invalid_request("查询参数无效。")),
         }
     }
@@ -170,12 +184,13 @@ async fn list_entries(
     RawQuery(raw_query): RawQuery,
 ) -> Result<Json<EntryList>, Response> {
     let query = parse_entry_query(raw_query)?;
-    let (filter, limit, cursor) = query.filter()?;
+    let (filter, limit, cursor, include) = query.filter()?;
     let result: EntryList = service
         .call(Request::ListEntries {
             filter,
             limit,
             cursor,
+            include,
         })
         .await
         .map_err(error_response)?;
@@ -384,11 +399,16 @@ fn valid_entry(entry: &Entry) -> bool {
     valid_text(&entry.summary.id) && valid_text(&entry.summary.feed_id)
 }
 fn validate_entry_list(list: &EntryList) -> Result<(), Response> {
-    if list
-        .entries
-        .iter()
-        .any(|e| !valid_text(&e.id) || !valid_text(&e.feed_id))
-    {
+    if list.entries.iter().any(|e| {
+        !valid_text(&e.id)
+            || !valid_text(&e.feed_id)
+            || e.summary.as_ref().is_some_and(|summary| {
+                summary.chars().count() > 1024 || summary.chars().any(char::is_control)
+            })
+            || e.thumbnail
+                .as_ref()
+                .is_some_and(|thumbnail| !valid_text(thumbnail))
+    }) {
         return Err(error_response(invalid_reply()));
     }
     Ok(())
