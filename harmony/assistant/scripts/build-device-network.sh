@@ -19,9 +19,9 @@ if [ "$product" = "private" ]; then
   private_features="--features assistant_private"
 fi
 # shellcheck disable=SC2086
-cargo build --locked --manifest-path "$device_rust/Cargo.toml" --target aarch64-unknown-linux-ohos $private_features
+cargo build --release --locked --manifest-path "$device_rust/Cargo.toml" --target aarch64-unknown-linux-ohos $private_features
 mkdir -p "$device_libs"
-cp "$device_rust/target/aarch64-unknown-linux-ohos/debug/libloki_mobile_network.so" "$device_libs/liblokiworkspace.so"
+cp "$device_rust/target/aarch64-unknown-linux-ohos/release/libloki_mobile_network.so" "$device_libs/liblokiworkspace.so"
 "$device_ndk/llvm/bin/llvm-strip" --strip-debug "$device_libs/liblokiworkspace.so"
 device_types="$app_root/entry/src/main/cpp/types/liblokiworkspace"
 # 类型声明由 private 变体维护并提交到仓库；public 构建不重新生成，避免抹掉 Dy 类型污染生成文件。
