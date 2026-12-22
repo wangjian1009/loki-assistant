@@ -8,6 +8,7 @@ pub mod discover;
 pub mod doc;
 pub(crate) mod download;
 pub(crate) mod dy;
+pub mod elfeed;
 pub mod emacs;
 pub mod health;
 pub mod llm;

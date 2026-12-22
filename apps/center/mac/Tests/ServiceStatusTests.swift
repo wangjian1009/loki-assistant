@@ -36,12 +36,13 @@ final class ServiceStatusTests: XCTestCase {
     }
 
     func testDecodesFullStatusSnapshot() throws {
-        let data = Data(#"{"api_version":"1","status":{"service":{"start_at":200},"network":{"my":{"status":"connected"}}},"updated_at":201}"#.utf8)
+        let data = Data(#"{"api_version":"1","status":{"service":{"start_at":200},"network":{"my":{"status":"connected"}},"elfeed":{"unread_count":1769}},"updated_at":201}"#.utf8)
         let snapshot = try JSONDecoder().decode(ServiceStatusSnapshot.self, from: data)
 
         XCTAssertEqual(snapshot.apiVersion, "1")
         XCTAssertEqual(snapshot.status.service?.startedAt, 200)
         XCTAssertEqual(snapshot.status.network?.my?.status, "connected")
+        XCTAssertEqual(snapshot.status.elfeed?.unreadCount, 1769)
         XCTAssertEqual(snapshot.updatedAt, 201)
     }
 

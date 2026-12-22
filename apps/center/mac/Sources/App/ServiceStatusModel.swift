@@ -99,12 +99,21 @@ struct MailStatusModule: Decodable, Equatable, Sendable {
     }
 }
 
+struct ElfeedStatusModule: Decodable, Equatable, Sendable {
+    let unreadCount: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case unreadCount = "unread_count"
+    }
+}
+
 struct ServiceStatusModules: Decodable, Equatable, Sendable {
     let service: SelfServiceStatusModule?
     let network: NetworkStatusModule?
     let alert: AlertStatusModule?
     let slack: SlackStatusModule?
     let mail: MailStatusModule?
+    let elfeed: ElfeedStatusModule?
 }
 
 struct ServiceStatusSnapshot: Decodable, Equatable, Sendable {
@@ -152,6 +161,10 @@ final class ServiceStatusModel {
 
     var unreadMailCount: UInt64? {
         snapshot?.status.mail?.unreadCount
+    }
+
+    var unreadElfeedCount: UInt64? {
+        snapshot?.status.elfeed?.unreadCount
     }
 
     var indicator: ServiceIndicator {

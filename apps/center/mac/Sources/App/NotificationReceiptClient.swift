@@ -156,6 +156,10 @@ struct NotificationReceiptClient: Sendable {
         try await activate(callback: "/emacs/mail/inbox/open")
     }
 
+    func openElfeed() async throws {
+        try await activate(callback: "/emacs/elfeed/open")
+    }
+
     private func activate(callback: String, slackSessionID: UUID? = nil) async throws {
         try Self.validate(callback: callback)
         let endpoint = try await healthyEndpoint()

@@ -310,6 +310,15 @@ impl EmacsService {
         }
     }
 
+    pub(crate) async fn elfeed_action(&self) -> Result<(), EmacsError> {
+        let script = "(when (require 'loki-assistant-elfeed nil t) (loki-assistant-elfeed-open))";
+        match self.eval(script).await?.as_str() {
+            "t" => Ok(()),
+            "nil" => Err(EmacsError::AppNotFound("elfeed".into())),
+            _ => Err(EmacsError::InvalidResponse("打开 elfeed 结果无效。".into())),
+        }
+    }
+
     pub(crate) async fn open_slack_conversation(
         &self,
         target: &Value,

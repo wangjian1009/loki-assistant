@@ -66,7 +66,8 @@ struct LokiAssistantApp: App {
         MenuBarExtra {
             DashboardView(
                 status: status, idleSleep: idleSleep, openAlert: appDelegate.openAlert,
-                openMailInbox: appDelegate.openMailInbox, syncMail: mailSyncWindow.syncFromMenu
+                openMailInbox: appDelegate.openMailInbox, openElfeed: appDelegate.openElfeed,
+                syncMail: mailSyncWindow.syncFromMenu
             )
         } label: {
             Image(nsImage: idleSleep.isEnabled ? Self.menuBarSleepIcon : Self.menuBarIcon)

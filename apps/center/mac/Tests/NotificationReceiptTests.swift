@@ -40,6 +40,16 @@ final class NotificationReceiptTests: XCTestCase {
         XCTAssertNil(requests.last?.httpBody)
     }
 
+    func testOpenElfeedUsesEmacsElfeedEndpoint() async throws {
+        let stub = ReceiptStub(statuses: [200])
+        let client = NotificationReceiptClient(discover: { stub.discover() }, transport: { try stub.respond($0) })
+        try await client.openElfeed()
+        let requests = stub.requests
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/healthz", "/emacs/elfeed/open"])
+        XCTAssertEqual(requests.last?.httpMethod, "POST")
+        XCTAssertNil(requests.last?.httpBody)
+    }
+
     func testStartupSkipsPendingRetryWhenServiceIsUnavailable() async throws {
         let stub = ReceiptStub(statuses: [], healthBody: "{}")
         let client = NotificationReceiptClient(discover: { stub.discover() }, transport: { try stub.respond($0) })

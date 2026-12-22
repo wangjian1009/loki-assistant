@@ -1878,7 +1878,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 28);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 29);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1988,6 +1988,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
             for (id, path) in [
                 ("open-mail", "/emacs/mail/open"),
                 ("open-mail-inbox", "/emacs/mail/inbox/open"),
+                ("open-elfeed", "/emacs/elfeed/open"),
             ] {
                 let api = body["apis"]
                     .as_array()
@@ -2550,6 +2551,27 @@ async fn opens_mail_and_configured_inbox_through_emacs() {
                 .contains(r#"loki-assistant-mail-dispatch \"view\" \"ImErYkBleGFtcGxlLm9yZyI=\""#)
         );
         assert!(pair[1].1[3].contains(r#"loki-assistant-mail-dispatch \"inbox\" \"bnVsbA==\""#));
+    }
+}
+
+#[tokio::test]
+async fn opens_elfeed_through_emacs_and_reports_missing_feature() {
+    let (service, runner, _) = service(vec![
+        Ok(wire(json!({"result":"t"}))),
+        Ok(wire(json!({"result":"nil"}))),
+    ]);
+    let (status, body) = request(service.clone(), "POST", "/emacs/elfeed/open", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"api_version":"1", "opened":true}));
+    let (status, body) = request(service, "POST", "/emacs/elfeed/open", Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "app-not-found");
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (_, args) in calls.iter() {
+        assert!(args[3].contains(
+            "(when (require 'loki-assistant-elfeed nil t) (loki-assistant-elfeed-open))"
+        ));
     }
 }
 

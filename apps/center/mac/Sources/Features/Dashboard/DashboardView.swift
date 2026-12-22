@@ -6,6 +6,7 @@ struct DashboardView: View {
     let idleSleep: IdleSleepController
     let openAlert: @MainActor (String, String) -> Void
     let openMailInbox: @MainActor () -> Void
+    let openElfeed: @MainActor () -> Void
     let syncMail: @MainActor () -> Void
     @State private var openingSettings = false
     @State private var appOpenError: String?
@@ -66,6 +67,13 @@ struct DashboardView: View {
                 }
             }
             if case .healthy = status.status {
+                Button(action: openElfeed) {
+                    if let count = status.unreadElfeedCount {
+                        Label("RSS · \(count) 条未读", systemImage: "newspaper")
+                    } else {
+                        Label("RSS", systemImage: "newspaper")
+                    }
+                }
                 Button(action: openMailInbox) {
                     if let count = status.unreadMailCount {
                         Label("收件箱 · \(count) 封未读", systemImage: "tray")

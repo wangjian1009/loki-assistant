@@ -1,0 +1,290 @@
+#+TITLE: Elfeed RSS HTTP 接口
+
+* 范围
+
+本文定义 ~elfeed~ 模块的 HTTP 契约，把电脑上 Emacs elfeed 的 RSS 阅读能力提供给本机和已绑定手机，支撑后续手机 RSS 阅读器开发。本文定义的接口已由 services 的 ~modules/elfeed~ 实现，Emacs 调度模块为 ~loki-assistant-elfeed~。
+
+请求链路：手机经现有 Network 绑定连接调用电脑 services；services 的 ~modules/elfeed~ 只做 HTTP 参数解析、转发和响应转换；实际查询、打标和更新全部通过既有 Emacs gateway 调度到目标 Emacs，由 ~emacs/loki-assistant-elfeed.el~ 调用 elfeed 的公开 API 完成。services 不直接读写 ~~/.elfeed~ 数据库文件。 [[file:control-center-services.org::*通用 services 请求通道][Network 配对协议]] · [[file:control-center-services.org::*文档模块][Emacs gateway 传输]]
+
+订阅源在电脑端由 elfeed-org 维护，来源为 org-roam 中 ~personal/elfeed.org~ 的 RSS 标题，Org 标签会应用到对应条目。首期接口对订阅只读，不提供手机侧增删订阅。
+
+全部接口声明 ~access = "paired"~ ，本机和已绑定手机均可调用。成功 JSON 响应不携带 ~api_version~ ，响应携带 ~Cache-Control: no-store~ 。错误沿用 services 统一外壳 ~status~ 和 ~error{source,code,message}~ 。 [[file:control-center-services.org::*错误响应原则][错误响应原则]]
+
+* elfeed 能力基础
+
+以下为设计依据的 elfeed 事实（版本 20261216.1829，实机数据库 149 MB、索引 15 MB、258 个内容分片、78 个订阅）：
+
+- feed 字段： ~id~ （即订阅 URL）、 ~url~ 、 ~title~ 、 ~author~ ；entry 字段： ~id~ 、 ~title~ 、 ~link~ 、 ~date~ 、 ~content~ 、 ~content-type~ 、 ~enclosures~ 、 ~tags~ 、 ~feed-id~ 。
+- entry 的 ~id~ 通常就是文章 URL，也可能为 urn 等其他字符串；接口按不透明字符串处理。
+- 正文以分片懒加载存储，读取时经 ~elfeed-deref~ 解出， ~content-type~ 为 ~text/html~ 或 ~text/plain~ 。
+- ~unread~ 和 ~starred~ 是约定标签；订阅上的 Org 标签（含中文）会应用到其条目。标签在接口中为字符串，保留原始拼写与大小写。
+- 更新通过 ~elfeed-update~ （全部）与 ~elfeed-update-feed~ （单个）异步入队， ~elfeed-queue-count-total~ 大于 0 表示更新进行中； ~elfeed-db-last-update~ 提供最后更新时间（Unix 秒）。
+- 打标通过 ~elfeed-tag~ / ~elfeed-untag~ 作用于条目或条目列表；持久化由 elfeed 自身的空闲保存机制完成。
+- 数据库懒加载，首次调用承担加载成本，gateway 超时须覆盖该场景。
+
+* 路由
+
+| 方法与路径 | 访问范围 | 成功响应 |
+|-----------+----------+----------|
+| ~GET /elfeed/feeds~ | 本机、已配对手机 | ~200~ ，订阅列表及未读统计 |
+| ~GET /elfeed/entries~ | 本机、已配对手机 | ~200~ ，一页条目摘要 |
+| ~GET /elfeed/entries/{id}~ | 本机、已配对手机 | ~200~ ，单条详情与正文 |
+| ~PATCH /elfeed/entries/{id}~ | 本机、已配对手机 | ~200~ ，单条阅读状态标记结果 |
+| ~PATCH /elfeed/entries~ | 本机、已配对手机 | ~200~ ，批量标签变更结果 |
+| ~POST /elfeed/updates~ | 本机、已配对手机 | ~202~ ，更新已入队 |
+
+* 通用约定
+
+** 标识编码
+
+entry id 和 feed id 均可能包含 ~:~ 、 ~/~ 等字符。详情接口把 id 按 UTF-8 编码为单个 URL 路径段，服务端解码一次后按原字符串区分大小写精确匹配，与文档模块 ~GET /doc/{id}~ 的处理一致。作为查询参数或 JSON 字段传递时不额外编码。
+
+** 时间
+
+~date~ 、 ~since~ 、 ~until~ 和 ~last_update~ 一律为 Unix 秒整数。entry 的 ~date~ 取自 elfeed 的浮点时间并向下取整。
+
+** 筛选
+
+条目列表与批量打标共用同一结构化筛选，由 Emacs 端基于 elfeed 的遍历和过滤能力实现，客户端不构造 elfeed 原生查询语法：
+
+| 参数或字段 | 类型 | 含义 |
+|------------+------+------|
+| ~feed_id~ | string | 仅匹配该订阅的条目 |
+| ~tag~ | string，可重复 | 条目须同时带有全部给定标签 |
+| ~unread~ | boolean | ~true~ 仅未读， ~false~ 仅已读，省略不限 |
+| ~q~ | string | 标题大小写不敏感子串匹配 |
+| ~since~ | integer | 条目 ~date~ 不早于该 Unix 秒 |
+| ~until~ | integer | 条目 ~date~ 不晚于该 Unix 秒 |
+
+各条件为 AND 关系。 ~q~ 首尾去空白后不得为空字符串。
+
+** 排序与分页
+
+条目按 ~date~ 降序排列， ~date~ 相同时按 id 稳定排序。分页使用不透明游标：响应提供 ~has_more~ 与 ~next_cursor~ ，下一页请求原样携带 ~cursor~ 。游标表示边界值而非快照，数据库新增条目不会使其失效。 ~has_more~ 为 ~false~ 时 ~next_cursor~ 为 ~null~ 。 [[file:core-module-interface.org::*HTTP 查询响应原则][查询响应原则]]
+
+* 状态中心发布
+
+模块不提供轮询式状态查询接口。未读数与更新进度和 ~mail/unread_count~ 同模式，经状态中心统一发布，手机订阅 ~GET /status~ 的 SSE 即可实时接收，或按状态项单点读取，无需轮询业务接口。 [[file:core-module-interface.org::*状态][状态中心协议]]
+
+| 状态项 | 类型 | 含义 |
+|--------+------+------|
+| ~elfeed/unread_count~ | integer | 当前 ~elfeed-search-filter~ 范围内带 ~unread~ 标签的条目数，与 elfeed 界面显示的未读数同口径 |
+| ~elfeed/update~ | object | 更新进度，字段见下 |
+
+~elfeed/update~ 的字段：
+
+#+begin_src json
+{"updating": false, "pending_feeds": 0, "last_update": 1734825600}
+#+end_src
+
+| 字段 | 含义 |
+|------+------|
+| ~updating~ | 更新队列是否非空 |
+| ~pending_feeds~ | 更新队列中剩余订阅数 |
+| ~last_update~ | 最后一次数据库更新时间，从未更新为 ~0~ |
+
+两个状态项 ~remote_access~ 均为 ~true~ ，schema 由 services ~modules/elfeed~ 以 ~#[loki_status]~ 声明。数值由 Emacs 端计算并经本机 ~POST /emacs/receiver/status~ 上报， ~publish_many_validated~ 校验后发布。 ~loki-assistant-elfeed~ 在以下时机上报：
+
+- 模块加载且数据库可用时上报两个状态项的初始值；
+- 触发更新入队后、每个订阅抓取完成（ ~elfeed-update-hook~ ）后和队列清空后上报 ~elfeed/update~ ；
+- 抓取入库或标签变更导致未读数变化后上报 ~elfeed/unread_count~ ，无论变更来自 HTTP 接口还是 Emacs 内的 elfeed 界面操作。
+
+Emacs 未运行或模块未加载时不发布状态项，客户端按状态缺失处理，不视为 0。订阅和条目的规模统计由 ~GET /elfeed/feeds~ 按源提供，不再单独发布总数。
+
+* 订阅列表
+
+~GET /elfeed/feeds~ 无参数，返回 ~200~ 和全部订阅，顺序保持订阅配置（Org 文件）中的原始顺序：
+
+#+begin_src json
+{
+  "feeds": [
+    {
+      "id": "https://tonybai.com/feed/",
+      "title": "Tony Bai 个人博客",
+      "author": null,
+      "tags": ["科技"],
+      "unread_count": 12,
+      "entry_count": 230,
+      "last_entry_date": 1734800000
+    }
+  ]
+}
+#+end_src
+
+| 字段 | 含义 |
+|------+------|
+| ~id~ | feed id，即订阅 URL |
+| ~title~ | 订阅标题，缺失为 ~null~ ，客户端以 ~id~ 兜底显示 |
+| ~author~ | 订阅作者，缺失为 ~null~ |
+| ~tags~ | 订阅标签，来自 Org 源，无标签为 ~[]~ |
+| ~unread_count~ | 该订阅未读条目数 |
+| ~entry_count~ | 该订阅条目总数 |
+| ~last_entry_date~ | 该订阅最新条目时间，无条目为 ~null~ |
+
+统计随单次数据库遍历一并计算。尚无条目的新订阅照常列出，计数为 0。
+
+* 条目列表
+
+~GET /elfeed/entries~ 返回 ~200~ 和一页条目摘要，不含正文：
+
+| 查询参数 | 含义 |
+|----------+------|
+| ~feed_id~ 、 ~tag~ 、 ~unread~ 、 ~q~ 、 ~since~ 、 ~until~ | 通用筛选，全部可选 |
+| ~limit~ | 每页条数，1 至 200，默认 50 |
+| ~cursor~ | 上一页响应返回的 ~next_cursor~ ，原样传递 |
+
+#+begin_src json
+{
+  "entries": [
+    {
+      "id": "https://example.com/post-1",
+      "title": "文章标题",
+      "link": "https://example.com/post-1",
+      "date": 1734800000,
+      "feed_id": "https://tonybai.com/feed/",
+      "feed_title": "Tony Bai 个人博客",
+      "tags": ["unread", "科技"],
+      "has_enclosures": false
+    }
+  ],
+  "has_more": true,
+  "next_cursor": "OjE3MzQ4MDAwMDA6aHR0cHM6Ly9leGFtcGxlLmNvbS9wb3N0LTE"
+}
+#+end_src
+
+| 字段 | 含义 |
+|------+------|
+| ~id~ | entry id，用于详情和打标 |
+| ~title~ | 条目标题，无标题为空字符串 |
+| ~link~ | 原文链接，缺失为 ~null~ |
+| ~date~ | 条目发布时间 |
+| ~feed_id~ | 所属订阅 id |
+| ~feed_title~ | 所属订阅标题，缺失为 ~null~ |
+| ~tags~ | 条目标签，含订阅继承的标签 |
+| ~has_enclosures~ | 是否携带附件 |
+
+没有匹配时返回 ~200~ 和空 ~entries~ 。列表不解引用正文分片，摘要不含内容片段。
+
+* 条目详情与正文
+
+~GET /elfeed/entries/{id}~ 按通用约定编码 id，返回 ~200~ ：
+
+#+begin_src json
+{
+  "entry": {
+    "id": "https://example.com/post-1",
+    "title": "文章标题",
+    "link": "https://example.com/post-1",
+    "date": 1734800000,
+    "feed_id": "https://tonybai.com/feed/",
+    "feed_title": "Tony Bai 个人博客",
+    "tags": ["unread", "科技"],
+    "content_type": "text/html",
+    "content": "<p>正文……</p>",
+    "enclosures": [
+      {"url": "https://example.com/a.mp3", "type": "audio/mpeg", "length": 1048576}
+    ]
+  }
+}
+#+end_src
+
+| 字段 | 含义 |
+|------+------|
+| ~content_type~ | ~text/html~ 或 ~text/plain~ |
+| ~content~ | 经 ~elfeed-deref~ 解出的正文原文，无正文为 ~null~ |
+| ~enclosures~ | 附件数组， ~type~ 与 ~length~ 缺失为 ~null~ ，无附件为 ~[]~ |
+
+正文按原始 HTML 或纯文本返回，不做清洗和重写；手机侧渲染时自行处理外部资源加载。正文超过 gateway 传输上限 16 MiB 时返回 ~502 elfeed-content-too-large~ 。读取详情不改变 ~unread~ 状态，已读由客户端显式打标。
+
+* 阅读状态标记
+
+~PATCH /elfeed/entries/{id}~ 标记单条条目的阅读状态，id 编码同详情接口。请求体：
+
+#+begin_src json
+{"read": true}
+#+end_src
+
+~read~ 为必填布尔值， ~true~ 标记已读， ~false~ 恢复未读；存在未知字段返回 ~400 invalid-request~ 。语义映射到 ~unread~ 标签： ~read: true~ 移除 ~unread~ ， ~read: false~ 添加 ~unread~ 。成功返回 ~200~ ：
+
+#+begin_src json
+{"id": "https://example.com/post-1", "read": true}
+#+end_src
+
+重复标记返回相同结果，接口幂等。id 无匹配返回 ~404 elfeed-entry-not-found~ 。未读数变化时按「状态中心发布」约定上报 ~elfeed/unread_count~ 。手机打开文章详情后调用 ~{"read": true}~ ；批量和按筛选条件的已读操作使用下节的标签接口。
+
+* 批量标签变更
+
+~PATCH /elfeed/entries~ 对一组条目添加或移除标签，请求体：
+
+#+begin_src json
+{
+  "ids": ["https://example.com/post-1", "https://example.com/post-2"],
+  "filter": {"feed_id": "https://tonybai.com/feed/", "unread": true},
+  "add_tags": ["starred"],
+  "remove_tags": ["unread"]
+}
+#+end_src
+
+- ~ids~ 与 ~filter~ 二选一必填，同时提供或都缺失返回 ~400 invalid-request~ 。 ~ids~ 最多 500 个， ~filter~ 使用通用筛选字段。
+- ~add_tags~ 与 ~remove_tags~ 至少一个非空。标签为非空字符串，不含空白和控制字符，UTF-8 最多 64 字节，保留原始拼写；同一标签同时出现在两侧返回 400。
+- ~ids~ 中存在无法匹配的条目时整体返回 ~404 elfeed-entry-not-found~ ，不做部分变更； ~filter~ 匹配 0 条按成功处理。
+
+成功返回 ~200~ ：
+
+#+begin_src json
+{"updated": 2}
+#+end_src
+
+~updated~ 是实际发生标签增减的条目数；重复提交相同变更返回 ~0~ ，接口幂等。变更经 ~elfeed-tag~ / ~elfeed-untag~ 应用，持久化由 elfeed 自身的保存机制完成。
+
+单条阅读状态使用前文的专用接口，本接口用于批量操作：多选标星 ~{"ids":[...],"add_tags":["starred"]}~ ；多选已读 ~{"ids":[...],"remove_tags":["unread"]}~ ；整个订阅全部已读 ~{"filter":{"feed_id":"...","unread":true},"remove_tags":["unread"]}~ ；全部已读 ~{"filter":{"unread":true},"remove_tags":["unread"]}~ 。
+
+* 触发更新
+
+~POST /elfeed/updates~ 请求体为空对象或 ~{"feed_id": "..."}~ ，不接受未知字段。省略 ~feed_id~ 更新全部订阅，提供时只更新该订阅。
+
+更新经 ~elfeed-update~ 或 ~elfeed-update-feed~ 异步入队后立即返回 ~202~ ，不等待抓取完成：
+
+#+begin_src json
+{"updating": true, "pending_feeds": 78}
+#+end_src
+
+更新队列非空时返回 ~409 elfeed-update-in-progress~ ，本次触发不生效。 ~feed_id~ 不在订阅中返回 ~404 elfeed-feed-not-found~ 。更新进度经状态中心的 ~elfeed/update~ 订阅观察；抓取失败、订阅源不可达等结果不通过本接口报告，体现在后续列表数据和 ~last_update~ 中。
+
+* Emacs 侧职责
+
+~emacs/loki-assistant-elfeed.el~ 提供统一调度入口，接收动作和参数，返回结构化 JSON 结果，命名沿用 ~loki-assistant-~ 前缀约定。动作集合对应本文五个接口：订阅列表、条目查询、详情读取、阅读状态标记（含批量标签变更）和触发更新；并按状态中心发布一节约定主动上报状态。该模块只调用 elfeed 公开 API（遍历、过滤、 ~elfeed-deref~ 、 ~elfeed-tag~ 、 ~elfeed-update~ 等），不直接操作数据库文件。
+
+services 的 ~modules/elfeed~ 维护 ~protocol.rs~、~routes.rs~、~service.rs~ 和状态声明，通过既有 Emacs gateway 转发；大数据传输沿用文档模块的临时 JSON 文件与 Base64 回执方式。首次调用触发 elfeed 数据库加载（索引 15 MB），gateway 超时须覆盖该冷启动。实现已在 ~control-center-services.org~ 的模块表与接口表登记。
+
+托盘经本机 ~POST /emacs/elfeed/open~ 打开 Emacs elfeed 界面（local 接口，属 services 的 ~emacs~ 模块，不在本文 paired 路由范围内）。
+
+* 错误响应
+
+| HTTP | source | code | 条件 |
+|------+--------+------+------|
+| 400 | ~business~ | ~invalid-request~ | 参数、筛选、标签或请求体无效 |
+| 404 | ~business~ | ~elfeed-entry-not-found~ | entry id 无匹配，或批量打标含未知 id |
+| 404 | ~business~ | ~elfeed-feed-not-found~ | feed id 不在当前订阅中 |
+| 409 | ~business~ | ~elfeed-update-in-progress~ | 更新队列非空时再次触发 |
+| 403 | ~services~ | ~remote-api-forbidden~ | 网络模块拒绝未授权来源 |
+| 405 | ~services~ | ~method-not-allowed~ | 不支持的 HTTP 方法 |
+| 502 | ~emacs~ | ~elfeed-content-too-large~ | 正文超过 gateway 传输上限 |
+| 502 | ~emacs~ | ~invalid-emacs-response~ | Emacs 返回结果无法解析或与请求不一致 |
+| 503 | ~emacs~ | ~emacs-unavailable~ | 目标 Emacs server 不可用 |
+| 503 | ~emacs~ | ~elfeed-unavailable~ | 目标 Emacs 缺少 elfeed 或 ~loki-assistant-elfeed~ 模块 |
+| 504 | ~emacs~ | ~emacs-timeout~ | Emacs gateway 调用超时 |
+
+#+begin_src json
+{"status":409,"error":{"source":"business","code":"elfeed-update-in-progress","message":"已有更新任务在执行，请稍后再试。"}}
+#+end_src
+
+* 后续规划
+
+以下能力本期不定义契约，出现需求时单独设计：
+
+- 订阅管理：手机侧增删订阅须写回 Org 源文件，涉及 elfeed-org 文件的编辑规则，单独立项。
+- 列表内容摘要：按需生成 snippet，涉及正文分片批量解引用成本。
+- 正文图片代理：为手机侧代理 HTML 中的远程图片，节省流量并规避混合内容限制。
+- 附件下载： ~enclosures~ 接入通用下载模块，支撑播客类订阅。
+- 条目删除与数据库 compact：属电脑本机维护操作，不向手机开放。

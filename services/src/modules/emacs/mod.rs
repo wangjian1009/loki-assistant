@@ -1,5 +1,6 @@
 mod agent_shell;
 pub mod config;
+mod elfeed;
 pub(crate) mod json_request;
 mod mail;
 pub mod protocol;

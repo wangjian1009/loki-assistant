@@ -17,6 +17,7 @@ use super::service::{EmacsError, EmacsService};
 #[derive(Clone, Copy)]
 pub(crate) enum Endpoint {
     Doc,
+    Elfeed,
     Health,
     Xbloom,
 }
@@ -81,6 +82,7 @@ where
         let argument = STANDARD.encode(path);
         let feature = match endpoint {
             Endpoint::Doc => "loki-assistant-doc",
+            Endpoint::Elfeed => "loki-assistant-elfeed",
             Endpoint::Health => "loki-assistant-health",
             Endpoint::Xbloom => "loki-assistant-xbloom-service",
         };

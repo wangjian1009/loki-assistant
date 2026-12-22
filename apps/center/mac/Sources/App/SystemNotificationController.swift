@@ -271,6 +271,19 @@ final class CenterAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
         }
     }
 
+    func openElfeed() {
+        Task {
+            let operation = CenterLog.shared.start("打开 Elfeed")
+            do {
+                try await receiptClient.openElfeed()
+                CenterLog.shared.finish(operation, result: "success")
+            } catch {
+                CenterLog.shared.finish(operation, result: "failure", details: ["error": error.localizedDescription])
+                showError("无法打开 Elfeed", error: error)
+            }
+        }
+    }
+
     private func followNotificationNavigation(_ navigation: URL, notificationID: String) async {
         do {
             try await receiptClient.activate(navigation)

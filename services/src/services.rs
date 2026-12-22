@@ -4,8 +4,8 @@ use axum::Router;
 
 use crate::{
     modules::{
-        alert::AlertService, archive, config, control_center, discover, doc, download, dy, emacs,
-        health, llm, network, notification::NotificationService, password, service,
+        alert::AlertService, archive, config, control_center, discover, doc, download, dy, elfeed,
+        emacs, health, llm, network, notification::NotificationService, password, service,
         status::StatusService, xbloom,
     },
     runtime::RuntimeState,
@@ -49,6 +49,7 @@ pub struct Services {
     pub status: Arc<StatusService>,
     pub alert: Arc<AlertService>,
     pub emacs: emacs::Module,
+    pub elfeed: elfeed::ElfeedService,
     pub doc: doc::DocService,
     archive: archive::Module,
     dy: dy::DyService,
@@ -167,6 +168,7 @@ impl Services {
             Arc::clone(&status),
         );
         let health = health::Module::new(emacs.service());
+        let elfeed = elfeed::ElfeedService::new(emacs.service());
         let doc = doc::DocService::new(emacs.service());
         let archive = archive::Module::new(
             config::service::ConfigService::storage_path()
@@ -214,6 +216,7 @@ impl Services {
             status,
             alert,
             emacs,
+            elfeed,
             doc,
             archive,
             dy,
@@ -238,6 +241,7 @@ impl Services {
             .merge(self.network.router())
             .merge(self.emacs.router())
             .merge(self.doc.router())
+            .merge(self.elfeed.router())
             .merge(crate::modules::reading::router(self.doc.clone()))
             .merge(self.archive.router())
             .merge(self.dy.router(self.downloads.clone()))
