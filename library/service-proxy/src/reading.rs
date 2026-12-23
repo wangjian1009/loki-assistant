@@ -13,6 +13,8 @@ struct Catalog {
 pub struct ReadingDocument {
     pub id: String,
     pub title: String,
+    /// 下载内容的 SHA-256。
+    pub revision: String,
 }
 
 #[derive(Clone)]

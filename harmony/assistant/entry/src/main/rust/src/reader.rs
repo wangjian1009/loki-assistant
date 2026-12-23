@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     actor::Actor,
-    doc::{Doc, DocumentFormat, GpgDecryptor},
+    doc::{Doc, GpgDecryptor},
 };
 
 mod layout;
@@ -118,7 +118,7 @@ impl Reader {
         &self,
         id: String,
         decryptor: &GpgDecryptor,
-        on_progress: impl FnMut(DownloadProgress) + Send,
+        mut on_progress: impl FnMut(DownloadProgress) + Send,
     ) -> Result<Arc<BookContent>, String> {
         let endpoint = self.endpoint()?;
         let (request, cached, staged) = self
@@ -133,40 +133,49 @@ impl Reader {
         let (kind, downloaded_content) = match cached {
             Some(kind) => (kind, None),
             None => {
-                let staged = StagedBook(staged);
-                let target = staged.0.clone();
-                let download = self
-                    .doc
-                    .download(&endpoint, &id, |_| target, on_progress)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                self.library
-                    .request_async({
-                        let endpoint = endpoint.clone();
-                        let id = id.clone();
-                        move |library| {
-                            let _staged = staged;
-                            library.check_open(request)?;
-                            let book = library.catalog_book(&endpoint, &id)?;
-                            let (kind, author, content) = match download.format {
-                                DocumentFormat::Gpg { .. } => {
-                                    (CachedKind::Encrypted, String::new(), None)
-                                }
-                                DocumentFormat::Org => {
-                                    let source = fs::read_to_string(&download.path)
-                                        .map_err(|_| "无法读取下载的书籍")?;
-                                    let (author, chapters) = parse_book(&source);
-                                    let content = library.book_content(book, chapters)?;
-                                    (CachedKind::Org, author, Some(content))
-                                }
-                            };
-                            library.publish_book(&id, kind, &download.path)?;
-                            library.set_author(&id, author)?;
-                            Ok::<_, String>((kind, content))
-                        }
-                    })
-                    .await
-                    .ok_or("本地图书库已关闭")??
+                let mut refreshed = false;
+                loop {
+                    let staged = StagedBook(staged.clone());
+                    let target = staged.0.clone();
+                    let download = self
+                        .doc
+                        .download(&endpoint, &id, |_| target, &mut on_progress)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let verified = self
+                        .library
+                        .request_async({
+                            let endpoint = endpoint.clone();
+                            let id = id.clone();
+                            move |library| {
+                                let _staged = staged;
+                                library.check_open(request)?;
+                                library.accept_download(&endpoint, &id, download)
+                            }
+                        })
+                        .await
+                        .ok_or("本地图书库已关闭")??;
+                    if let Some(book) = verified {
+                        break book;
+                    }
+                    if refreshed {
+                        return Err("书籍校验失败，请稍后重试".into());
+                    }
+                    // 书目同步与分段下载之间，电脑上的文件可能再次变化。
+                    self.sync_endpoint(&endpoint).await?;
+                    self.library
+                        .request_async({
+                            let endpoint = endpoint.clone();
+                            let id = id.clone();
+                            move |library| {
+                                library.check_open(request)?;
+                                library.catalog_book(&endpoint, &id)
+                            }
+                        })
+                        .await
+                        .ok_or("本地图书库已关闭")??;
+                    refreshed = true;
+                }
             }
         };
         let plaintext = match kind {
@@ -240,6 +249,10 @@ impl Reader {
 
     pub async fn sync(&self) -> Result<SyncResult, String> {
         let endpoint = self.endpoint()?;
+        self.sync_endpoint(&endpoint).await
+    }
+
+    async fn sync_endpoint(&self, endpoint: &str) -> Result<SyncResult, String> {
         let guard_library = self.library.clone();
         let _guard = self
             .library
@@ -254,9 +267,10 @@ impl Reader {
             .ok_or("本地图书库已关闭")??;
         let books = self
             .client
-            .list(&endpoint)
+            .list(endpoint)
             .await
             .map_err(|error| error.to_string())?;
+        let endpoint = endpoint.to_owned();
         self.library
             .request_async(move |library| library.sync_books(&endpoint, &books))
             .await

@@ -98,7 +98,19 @@
           (cons 'domain (or (cdr (assoc directory loki-assistant-doc--domains)) "general"))
           (cons 'node_type (if (zerop (org-roam-node-level node)) "file" "heading"))
           (cons 'tags (vconcat (org-roam-node-tags node)))
-          (cons 'date (or date :null)))))
+          (cons 'date (or date :null))
+          (cons 'revision (loki-assistant-doc--revision file)))))
+
+(defun loki-assistant-doc--revision (file)
+  "计算 FILE 的下载版本，明文与下载时一样转换为 UTF-8，密文保留原始字节。"
+  (with-temp-buffer
+    (if (member (file-name-extension file) '("gpg" "age"))
+        (progn
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally file)
+          (secure-hash 'sha256 (current-buffer)))
+      (insert-file-contents file)
+      (secure-hash 'sha256 (encode-coding-string (buffer-string) 'utf-8-unix)))))
 
 (defun loki-assistant-doc--read-file (file)
   "将 FILE 的内容解码并插入当前临时缓冲区。"

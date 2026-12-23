@@ -78,7 +78,7 @@
 (autoload 'loki-assistant-slack-select-chat "loki-assistant-slack-chat"
   "通过 Consult 选择 Slack 聊天。" t)
 (autoload 'loki-assistant-format-org-prose "loki-assistant-org-prose"
-  "整理当前 Org 缓冲区的中文正文。" t)
+  "检查当前 Org 缓冲区的 UTF-8 编码并整理中文正文。" t)
 
 ;;;###autoload
 (autoload 'loki-assistant-command-map "loki-assistant-command-menu"

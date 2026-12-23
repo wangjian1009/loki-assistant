@@ -439,5 +439,109 @@
     (should (string-match-p "services 请求失败" feedback))
     (should (string-match-p "service-discovery-failed" feedback))))
 
+(ert-deftest loki-assistant-test-org-prose-valid-utf8 ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* 示例\n中文😀。下一句。  \n")
+    (cl-letf (((symbol-function 'yes-or-no-p)
+               (lambda (&rest _) (ert-fail "有效的 UTF-8 无须修复"))))
+      (loki-assistant-format-org-prose 8)
+      (should (equal (buffer-string) "* 示例\n\n中文😀。\n下一句。\n"))
+      (should (zerop (loki-assistant-format-org-prose 8))))))
+
+(ert-deftest loki-assistant-test-org-prose-decline-keeps-text-and-encoding ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* 标题\n正文" (string #x3fffe4 #x3fffb8 #x3fffad) "\n")
+    (setq buffer-file-coding-system 'chinese-gbk-dos)
+    (set-buffer-modified-p nil)
+    (let ((original (buffer-string)) preview)
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (&rest _)
+                   (setq preview (with-current-buffer "*Org UTF-8 检查*" (buffer-string)))
+                   nil)))
+        (should (zerop (loki-assistant-format-org-prose))))
+      (should (string-match-p "第 2 行，第 5 列.*E4 B8 AD.*中" preview))
+      (should (string-match-p "chinese-gbk-dos" preview))
+      (should (equal (buffer-string) original))
+      (should (eq buffer-file-coding-system 'chinese-gbk-dos))
+      (should-not (buffer-modified-p)))))
+
+(ert-deftest loki-assistant-test-org-prose-repair-before-formatting ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* " (string #x3fffe4 #x3fffb8 #x3fffad) "\n正文\n"
+            "#+begin_src text\n" (string #x3fffe4 #x3fffb8 #x3fffad) "\n#+end_src\n"
+            "末尾" (string #x3fffc2 #x3fffa0) "\n")
+    (save-restriction
+      (narrow-to-region (point-min) (line-end-position 0))
+      (let ((calls 0))
+        (cl-letf (((symbol-function 'yes-or-no-p)
+                   (lambda (&rest _) (setq calls (1+ calls)) t)))
+          (loki-assistant-format-org-prose 0))
+        (should (= calls 1))
+        (should (buffer-narrowed-p))))
+    (should (equal (buffer-string)
+                   "* 中\n\n正文\n#+begin_src text\n中\n#+end_src\n末尾\u00a0\n"))
+    (should (zerop (loki-assistant-format-org-prose 0)))))
+
+(ert-deftest loki-assistant-test-org-prose-recode-keeps-line-endings ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "已解码的正文\n")
+    (setq buffer-file-coding-system 'chinese-gbk-dos)
+    (set-buffer-modified-p nil)
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+      (should (= (loki-assistant-format-org-prose) 1)))
+    (should (eq buffer-file-coding-system 'utf-8-dos))
+    (should (equal (buffer-string) "已解码的正文\n"))
+    (should (buffer-modified-p))))
+
+(ert-deftest loki-assistant-test-org-prose-quit-leaves-no-edits ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* 示例\n正文" (string #x3fffc2 #x3fffa0) "\n")
+    (let ((original (buffer-string)))
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) (signal 'quit nil))))
+        (should (eq (condition-case nil (loki-assistant-format-org-prose)
+                      (quit 'cancelled))
+                    'cancelled)))
+      (should (equal (buffer-string) original)))))
+
+(ert-deftest loki-assistant-test-org-prose-stale-preview ()
+  (with-temp-buffer
+    (org-mode)
+    (insert "* 示例\n正文" (string #x3fffe4 #x3fffb8 #x3fffad) "\n")
+    (let ((source (current-buffer))
+          (original (buffer-string)))
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (&rest _)
+                   (with-current-buffer source
+                     (goto-char (point-min))
+                     (insert "新行\n"))
+                   t)))
+        (should-error (loki-assistant-format-org-prose) :type 'user-error))
+      (should (equal (buffer-string) (concat "新行\n" original))))))
+
+(ert-deftest loki-assistant-test-org-prose-no-lossy-replacement ()
+  (save-window-excursion
+    (with-temp-buffer
+      (org-mode)
+      (insert "* 标题\n" (string #x3fffe4 #x3fffb8 #x3fffad)
+              "\n" (string #x3fffff) "\n" (string #xd800 #x110000))
+      (set-buffer-modified-p nil)
+      (let ((original (buffer-string))
+            (buffers (buffer-list)))
+        (unwind-protect
+            (cl-letf (((symbol-function 'yes-or-no-p)
+                       (lambda (&rest _) (ert-fail "不能确认有损替换"))))
+              (should-error (loki-assistant-format-org-prose) :type 'user-error)
+              (should (equal (buffer-string) original))
+              (should-not (buffer-modified-p)))
+          (dolist (buffer (buffer-list))
+            (when (and (not (memq buffer buffers))
+                       (string-prefix-p "*Org UTF-8 检查*" (buffer-name buffer)))
+              (kill-buffer buffer))))))))
+
 (provide 'loki-assistant-tests)
 ;;; loki-assistant-tests.el ends here

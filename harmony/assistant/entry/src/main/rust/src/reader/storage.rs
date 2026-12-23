@@ -2,7 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,6 +14,7 @@ use loki_service_proxy::reading::ReadingDocument;
 use sha2::{Digest, Sha256};
 
 use super::{Book, BookContent, Chapter, Preferences, SyncResult, parse_book};
+use crate::doc::{DocumentFormat, DownloadedDocument};
 
 pub(super) struct Library {
     root: PathBuf,
@@ -43,6 +44,29 @@ struct CachedFile {
     path: PathBuf,
     kind: CachedKind,
     modified: SystemTime,
+}
+
+fn file_revision(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(hash
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect());
+        }
+        hash.update(&buffer[..count]);
+    }
+}
+
+impl CachedFile {
+    fn matches(&self, book: &ReadingDocument) -> bool {
+        file_revision(&self.path).is_ok_and(|revision| revision == book.revision)
+    }
 }
 
 impl Library {
@@ -135,7 +159,11 @@ impl Library {
         let cache = self.cached_books()?;
         Ok(read_catalog(&self.catalog_path(endpoint))?
             .into_iter()
-            .filter(|book| cache.contains_key(&path_key(&book.id)))
+            .filter(|book| {
+                cache
+                    .get(&path_key(&book.id))
+                    .is_some_and(|file| file.matches(book))
+            })
             .map(|book| book.id)
             .collect())
     }
@@ -145,10 +173,11 @@ impl Library {
         endpoint: &str,
         id: &str,
     ) -> Result<(u64, Option<CachedKind>, PathBuf), String> {
-        self.catalog_book(endpoint, id)?;
+        let book = self.catalog_book(endpoint, id)?;
         let kind = self
             .cached_books()?
             .get(&path_key(id))
+            .filter(|file| file.matches(&book))
             .map(|file| file.kind);
         self.open_request = self.open_request.wrapping_add(1);
         Ok((self.open_request, kind, self.staging_path()))
@@ -205,27 +234,46 @@ impl Library {
         self.prepare()?;
         let path = self.catalog_path(endpoint);
         let previous = read_catalog(&path)?;
-        let previous_titles: HashMap<_, _> = previous
-            .iter()
-            .map(|book| (book.id.as_str(), book.title.as_str()))
-            .collect();
+        let previous_books: HashMap<_, _> = previous.iter().map(|book| (&book.id, book)).collect();
         let mut ids = HashSet::new();
         let mut catalog = String::new();
         let mut updated = 0;
         for book in books {
+            if book.revision.len() != 64
+                || !book
+                    .revision
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err("电脑返回的书籍校验值无效".into());
+            }
             if !ids.insert(book.id.as_str()) {
                 continue;
             }
-            updated +=
-                u32::from(previous_titles.get(book.id.as_str()) != Some(&book.title.as_str()));
-            catalog.push_str(&format!("{}\t{}\n", escape(&book.id), escape(&book.title)));
+            updated += u32::from(
+                previous_books
+                    .get(&book.id)
+                    .is_none_or(|old| old.title != book.title || old.revision != book.revision),
+            );
+            catalog.push_str(&format!(
+                "{}\t{}\t{}\n",
+                escape(&book.id),
+                escape(&book.title),
+                book.revision
+            ));
         }
         let removed = previous
             .iter()
             .filter(|book| !ids.contains(book.id.as_str()))
             .count() as u32;
         // 多台电脑可索引同一 Org ID，共用的缓存随最后一个来源撤下而清理。
-        let mut retained: HashSet<_> = ids.iter().map(|id| path_key(id)).collect();
+        let mut retained: HashMap<String, HashSet<String>> = HashMap::new();
+        for book in books {
+            retained
+                .entry(path_key(&book.id))
+                .or_default()
+                .insert(book.revision.clone());
+        }
         for entry in fs::read_dir(self.root.join("catalogs")).map_err(storage_error)? {
             let entry = entry.map_err(storage_error)?;
             let entry_path = entry.path();
@@ -235,19 +283,22 @@ impl Library {
                     .extension()
                     .is_some_and(|extension| extension == "txt")
             {
-                retained.extend(
-                    read_catalog(&entry_path)?
-                        .iter()
-                        .map(|book| path_key(&book.id)),
-                );
+                for book in read_catalog(&entry_path)? {
+                    retained
+                        .entry(path_key(&book.id))
+                        .or_default()
+                        .insert(book.revision);
+                }
             }
         }
         let cached_files = self.cache_files()?;
         write_atomic(&path, catalog.as_bytes()).map_err(storage_error)?;
         let mut failed = 0;
         for file in cached_files {
-            if !retained.contains(&file.key) && ignore_missing(fs::remove_file(&file.path)).is_err()
-            {
+            let valid = retained.get(&file.key).is_some_and(|versions| {
+                file_revision(&file.path).is_ok_and(|revision| versions.contains(&revision))
+            });
+            if !valid && ignore_missing(fs::remove_file(&file.path)).is_err() {
                 failed += 1;
             }
         }
@@ -305,12 +356,34 @@ impl Library {
             .join(format!(".download-{}.tmp", uuid::Uuid::new_v4()))
     }
 
-    pub(super) fn publish_book(
+    /// 校验和发布在同一个库任务内完成，版本不符时交给调用方刷新书目。
+    pub(super) fn accept_download(
         &mut self,
+        endpoint: &str,
         id: &str,
-        kind: CachedKind,
-        staged: &Path,
-    ) -> Result<(), String> {
+        download: DownloadedDocument,
+    ) -> Result<Option<(CachedKind, Option<BookContent>)>, String> {
+        let book = self.catalog_book(endpoint, id)?;
+        let actual = file_revision(&download.path).map_err(|_| "无法校验下载的书籍")?;
+        if actual != book.revision {
+            return Ok(None);
+        }
+        let (kind, author, content) = match download.format {
+            DocumentFormat::Gpg { .. } => (CachedKind::Encrypted, String::new(), None),
+            DocumentFormat::Org => {
+                let source =
+                    fs::read_to_string(&download.path).map_err(|_| "无法读取下载的书籍")?;
+                let (author, chapters) = parse_book(&source);
+                let content = self.book_content(book, chapters)?;
+                (CachedKind::Org, author, Some(content))
+            }
+        };
+        self.publish_book(id, kind, &download.path)?;
+        self.set_author(id, author)?;
+        Ok(Some((kind, content)))
+    }
+
+    fn publish_book(&mut self, id: &str, kind: CachedKind, staged: &Path) -> Result<(), String> {
         self.prepare()?;
         let directory = self.root.join("books");
         let key = path_key(id);
@@ -504,16 +577,19 @@ impl ReaderState {
 }
 
 fn read_catalog(path: &Path) -> Result<Vec<ReadingDocument>, String> {
-    read_text(path)?
+    // 损坏的记录由下次同步重建，不能阻塞书目刷新。
+    Ok(read_text(path)?
         .lines()
-        .map(|line| {
-            let (id, title) = line.split_once('\t').ok_or("书目文件格式有误")?;
-            Ok(ReadingDocument {
-                id: unescape(id).ok_or("书目文件格式有误")?,
-                title: unescape(title).ok_or("书目文件格式有误")?,
+        .filter_map(|line| {
+            let (id, rest) = line.split_once('\t')?;
+            let (title, revision) = rest.split_once('\t')?;
+            Some(ReadingDocument {
+                id: unescape(id)?,
+                title: unescape(title)?,
+                revision: revision.to_owned(),
             })
         })
-        .collect()
+        .collect())
 }
 
 fn escape(value: &str) -> String {
@@ -605,6 +681,13 @@ fn storage_error(_: io::Error) -> String {
 mod tests {
     use super::*;
 
+    fn revision(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     fn save_book(library: &mut Library, id: &str, kind: CachedKind, data: &[u8]) {
         let staged = library.staging_path();
         fs::write(&staged, data).unwrap();
@@ -621,10 +704,12 @@ mod tests {
         let first = ReadingDocument {
             id: "book-a".into(),
             title: "书名\t甲\n续".into(),
+            revision: revision("正文".as_bytes()),
         };
         let second = ReadingDocument {
             id: "book-b".into(),
             title: "书名乙".into(),
+            revision: revision(&[0x85, 0xff, 0x00, 0x1f]),
         };
         library.sync_books("电脑甲", &[first]).unwrap();
         library.sync_books("电脑乙", &[second]).unwrap();
@@ -647,6 +732,7 @@ mod tests {
 
         let mut library = Library::new(root.clone());
         let book = library.catalog_book("电脑甲", "book-a").unwrap();
+        assert_eq!(book.revision, revision("正文".as_bytes()));
         let opened = library.open_book(book).unwrap();
         assert_eq!(opened.offset, 4);
         assert_eq!(opened.chapters[0].text, "正文");
@@ -667,6 +753,7 @@ mod tests {
         let book = ReadingDocument {
             id: "private-book".into(),
             title: "书目标题".into(),
+            revision: revision(&[0x85, 0xff, 0x00, 0x1f]),
         };
         library.sync_books("电脑", &[book]).unwrap();
         let ciphertext = [0x85, 0xff, 0x00, 0x1f];
@@ -706,6 +793,43 @@ mod tests {
                 .offset,
             2
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn 电脑文档版本变化时清理旧缓存() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let root = directory.join("reader");
+        let mut library = Library::new(root.clone());
+        let book = ReadingDocument {
+            id: "book".into(),
+            title: "书名".into(),
+            revision: revision(b"old"),
+        };
+        library.sync_books("电脑", &[book]).unwrap();
+        save_book(&mut library, "book", CachedKind::Org, b"old");
+        assert_eq!(library.cached_book_ids("电脑").unwrap(), ["book"]);
+
+        let changed = ReadingDocument {
+            id: "book".into(),
+            title: "书名".into(),
+            revision: revision(b"new"),
+        };
+        let result = library.sync_books("电脑", &[changed]).unwrap();
+        assert_eq!(result.updated, 1);
+        assert!(library.cached_book_ids("电脑").unwrap().is_empty());
+        assert!(!root.join("books/book.org").exists());
+
+        // 相同版本再次同步不会重复清理或计为更新。
+        save_book(&mut library, "book", CachedKind::Org, b"new");
+        let unchanged = ReadingDocument {
+            id: "book".into(),
+            title: "书名".into(),
+            revision: revision(b"new"),
+        };
+        let result = library.sync_books("电脑", &[unchanged]).unwrap();
+        assert_eq!(result.updated, 0);
+        assert_eq!(library.cached_book_ids("电脑").unwrap(), ["book"]);
         fs::remove_dir_all(directory).unwrap();
     }
 }

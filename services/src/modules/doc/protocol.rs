@@ -92,6 +92,8 @@ pub(crate) struct DocumentSummary {
     pub node_type: String,
     pub tags: Vec<String>,
     pub date: Option<String>,
+    /// 所属文件下载字节的 SHA-256。
+    pub revision: String,
 }
 
 #[derive(Deserialize)]

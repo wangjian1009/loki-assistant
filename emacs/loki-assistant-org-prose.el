@@ -74,9 +74,91 @@
                     (push (list (+ begin (length text)) eol "") edits)))))))))
     edits))
 
+(defconst loki-assistant-org-prose--invalid-utf8
+  "[^\x0-\xd7ff\xe000-\x10ffff]+"
+  "匹配不能表示为 Unicode 标量的连续字符，包括 Emacs 保留的原始字节。")
+
+(defun loki-assistant-org-prose--utf8-edits ()
+  "扫描当前缓冲区，按位置倒序返回待确认的 UTF-8 修复。"
+  (save-excursion
+    (goto-char (point-min))
+    (let ((case-fold-search nil) edits)
+      (unless enable-multibyte-characters
+        (when (re-search-forward "[^[:ascii:]]" nil t)
+          (user-error "第 %d 行含未解码的字节，请先按原文件编码重新打开"
+                      (line-number-at-pos))))
+      (while (re-search-forward loki-assistant-org-prose--invalid-utf8 nil t)
+        ;; 原始字节中可能含有完整的 UTF-8 序列，先还原这些字符。
+        (let* ((beg (match-beginning 0))
+               (end (match-end 0))
+               (bytes (encode-coding-string (match-string-no-properties 0) 'utf-8-unix))
+               (decoded (decode-coding-string bytes 'utf-8-unix))
+               (replacement (and (not (string-match-p loki-assistant-org-prose--invalid-utf8
+                                                      decoded))
+                                 (equal bytes (encode-coding-string decoded 'utf-8-unix))
+                                 decoded)))
+          (push (list beg end replacement) edits)))
+      edits)))
+
+(defun loki-assistant-org-prose--confirm-utf8 (edits recode)
+  "在本机预览 EDITS，确认是否修复字符并按 RECODE 切换保存编码。"
+  (when noninteractive
+    (user-error "发现编码问题，请交互执行排版命令确认修复"))
+  (with-temp-buffer-window (generate-new-buffer-name "*Org UTF-8 检查*") nil
+      (lambda (window _)
+        (if (seq-some (lambda (edit) (null (nth 2 edit))) edits)
+            (user-error "有字节无法无损还原，已停止排版。请查看 UTF-8 检查结果")
+          (unwind-protect
+              (yes-or-no-p "确认应用预览中的编码修改并继续排版？")
+            (quit-window t window))))
+    (princ "取消将保留原文、保存编码和排版。\n")
+    (when recode
+      (princ (format "保存编码将从 %s 改为 UTF-8，保留换行方式。\n"
+                     buffer-file-coding-system)))
+    (when edits
+      (princ (format "发现 %d 处异常。遇到无法还原的字节时，保留全文并停止排版。\n\n"
+                     (length edits)))
+      (save-excursion
+        (goto-char (point-min))
+        (let ((line 1))
+          (dolist (edit (reverse edits))
+            (setq line (+ line (count-matches "\n" (point) (car edit))))
+            (goto-char (car edit))
+            (let ((bytes (encode-coding-string
+                          (buffer-substring-no-properties (point) (cadr edit)) 'utf-8-unix)))
+              (princ (format "第 %d 行，第 %d 列    %s  →  %s\n"
+                             line (1+ (current-column))
+                             (mapconcat (lambda (byte) (format "%02X" byte)) bytes " ")
+                             (if (nth 2 edit)
+                                 (prin1-to-string (nth 2 edit))
+                               "无法无损还原，请核对原编码或备份"))))))))))
+
+(defun loki-assistant-org-prose--layout-edits (width)
+  "计算当前 Org 缓冲区按 WIDTH 排版的修改。"
+  (let (edits)
+    (org-element-map (org-element-parse-buffer 'element) '(headline paragraph)
+      (lambda (element)
+        (if (eq (org-element-type element) 'headline)
+            (let* ((begin (org-element-property :begin element))
+                   (gap (loki-assistant-org-prose--gap-start begin)))
+              (unless (or (= gap (point-min))
+                          (equal (buffer-substring-no-properties gap begin) "\n"))
+                (push (list gap begin "\n") edits)))
+          (setq edits (nconc (loki-assistant-org-prose--paragraph-edits element width)
+                             edits)))))
+    edits))
+
+(defun loki-assistant-org-prose--apply-edits (edits)
+  "按从后到前的顺序应用 EDITS。"
+  (dolist (edit edits)
+    (goto-char (car edit))
+    (delete-region (car edit) (cadr edit))
+    (insert (nth 2 edit))))
+
 ;;;###autoload
 (defun loki-assistant-format-org-prose (&optional width)
   "整理当前 Org 缓冲区的标题空行和中文正文。
+先检查全文的 UTF-8 字符和保存编码。发现异常时先预览，确认后才修改。
 相邻正文与标题之间使用一个空行，已有段落边界和场景留白保留。
 中文单行段落按句末标点折行，WIDTH 默认为 120 个显示列。
 用前缀参数可指定 WIDTH，0 只整理空行和段尾空白。
@@ -91,25 +173,30 @@
   (save-excursion
     (save-restriction
       (widen)
-      (let (edits)
-        (org-element-map (org-element-parse-buffer 'element) '(headline paragraph)
-          (lambda (element)
-            (if (eq (org-element-type element) 'headline)
-                (let* ((begin (org-element-property :begin element))
-                       (gap (loki-assistant-org-prose--gap-start begin)))
-                  (unless (or (= gap (point-min))
-                              (equal (buffer-substring-no-properties gap begin) "\n"))
-                    (push (list gap begin "\n") edits)))
-              (setq edits (nconc (loki-assistant-org-prose--paragraph-edits element width)
-                                 edits)))))
-        (atomic-change-group
-          (dolist (edit edits)
-            (goto-char (car edit))
-            (delete-region (car edit) (cadr edit))
-            (insert (nth 2 edit))))
-        (when (called-interactively-p 'interactive)
-          (message (if edits "已整理 Org 正文，可以检查后保存" "Org 正文格式已符合规则")))
-        (length edits)))))
+      (let* ((tick (buffer-chars-modified-tick))
+             (coding buffer-file-coding-system)
+             (recode (not (memq (coding-system-base coding) '(utf-8 utf-8-with-signature))))
+             (repairs (loki-assistant-org-prose--utf8-edits)))
+        (if (and (or recode repairs)
+                 (not (save-current-buffer
+                        (loki-assistant-org-prose--confirm-utf8 repairs recode))))
+            (progn (message "已取消，未修改正文或编码") 0)
+          (unless (and (= tick (buffer-chars-modified-tick))
+                       (eq coding buffer-file-coding-system))
+            (user-error "预览期间正文或编码发生变化，请重新执行排版"))
+          (let ((count (length repairs)))
+            (atomic-change-group
+              (loki-assistant-org-prose--apply-edits repairs)
+              ;; 修复可能改变字符数，按修复后的实际位置计算排版。
+              (let ((layout (loki-assistant-org-prose--layout-edits width)))
+                (loki-assistant-org-prose--apply-edits layout)
+                (setq count (+ count (length layout))))
+              (when recode
+                (set-buffer-file-coding-system 'utf-8)
+                (setq count (1+ count))))
+            (when (called-interactively-p 'interactive)
+              (message (if (zerop count) "编码和排版均符合要求" "已整理 Org 正文，请检查后保存")))
+            count))))))
 
 (provide 'loki-assistant-org-prose)
 ;;; loki-assistant-org-prose.el ends here

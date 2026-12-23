@@ -7,6 +7,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use super::DocService;
@@ -29,6 +30,7 @@ struct Runner {
 }
 
 const LARGE_DOCUMENT_SIZE: usize = 5 * 1024 * 1024;
+const ARTICLE: &str = "中文\n\"引号\" \\ 路径";
 
 impl CommandRunner for Runner {
     fn run<'a>(&'a self, _: &'a str, args: &'a [String]) -> ServiceFuture<'a, CommandOutput> {
@@ -46,13 +48,14 @@ impl CommandRunner for Runner {
             let request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             let document = json!({
                 "id": "article", "title": "中文标题", "kind": "article", "domain": "general",
-                "node_type": "file", "tags": [], "date": null
+                "node_type": "file", "tags": [], "date": null,
+                "revision": format!("{:x}", Sha256::digest(ARTICLE))
             });
             let reply = match request["operation"].as_str() {
                 Some("get") => {
                     assert_eq!(request["id"], "article");
                     let mut document = document;
-                    document["content"] = json!("中文\n\"引号\" \\ 路径");
+                    document["content"] = json!(ARTICLE);
                     json!({"result":document})
                 }
                 Some("download")
@@ -62,9 +65,11 @@ impl CommandRunner for Runner {
                     let mut document = document;
                     document["id"] = request["id"].clone();
                     document["content"] = if request["id"] == "large-article" {
-                        json!("x".repeat(LARGE_DOCUMENT_SIZE))
+                        let content = "x".repeat(LARGE_DOCUMENT_SIZE);
+                        document["revision"] = json!(format!("{:x}", Sha256::digest(&content)));
+                        json!(content)
                     } else {
-                        json!("中文\n\"引号\" \\ 路径")
+                        json!(ARTICLE)
                     };
                     json!({"result":document})
                 }
@@ -77,6 +82,10 @@ impl CommandRunner for Runner {
                         document["tags"] = json!(["阅读"]);
                     }
                     let ciphertext = self.ciphertext.as_ref().unwrap();
+                    document["revision"] = json!(format!(
+                        "{:x}",
+                        Sha256::digest(fs::read(ciphertext).unwrap())
+                    ));
                     document["ciphertext_path"] = json!(ciphertext);
                     document["filename"] = json!(ciphertext.file_name().unwrap().to_str().unwrap());
                     json!({"result":document})
@@ -427,6 +436,7 @@ async fn reading_book_id_uses_the_shared_document_download() {
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(body["api_version"], "1");
     assert_eq!(body["books"][0]["tags"], json!(["阅读"]));
+    let revision = body["books"][0]["revision"].as_str().unwrap();
     assert!(body["books"][0].get("content").is_none());
 
     let id = body["books"][0]["id"].as_str().unwrap();
@@ -450,10 +460,9 @@ async fn reading_book_id_uses_the_shared_document_download() {
         parts.headers[header::CONTENT_DISPOSITION],
         "attachment; filename=\"document.org\"; filename*=UTF-8''%E4%B8%AD%E6%96%87%E6%A0%87%E9%A2%98.org"
     );
-    assert_eq!(
-        to_bytes(body, 4096).await.unwrap(),
-        "中文\n\"引号\" \\ 路径".as_bytes()
-    );
+    let bytes = to_bytes(body, 4096).await.unwrap();
+    assert_eq!(bytes, ARTICLE.as_bytes());
+    assert_eq!(revision, format!("{:x}", Sha256::digest(&bytes)));
 
     let response = router
         .oneshot(

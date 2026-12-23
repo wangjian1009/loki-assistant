@@ -487,7 +487,11 @@ SSE 请求通过 ~Accept: text/event-stream~ 请求头声明，本机与远程�
 
 ** 阅读书目
 
-~GET /reading/books~ 读取 Org-roam 已索引的文件级节点，匹配完整的文件标签 ~阅读~ 。HTTP 200 返回 ~api_version~ 和 ~books~ ，每本书沿用文档摘要的 ~id~ 、 ~title~ 、 ~kind~ 、 ~domain~ 、 ~node_type~ 、 ~tags~ 和 ~date~ 。未匹配任何节点时 ~books~ 为空数组。书目的 ~id~ 可直接用于 ~GET /doc/{id}/download~ 。本机与已绑定设备均可读取书目。
+~GET /reading/books~ 读取 Org-roam 已索引的文件级节点，匹配完整的文件标签 ~阅读~ 。本机与已绑定设备均可读取书目。HTTP 200 返回 ~api_version~ 和 ~books~ ，每本书包含文档摘要的 ~id~ 、 ~title~ 、 ~kind~ 、 ~domain~ 、 ~node_type~ 、 ~tags~ 、 ~date~ 和 ~revision~ 。未匹配任何节点时 ~books~ 为空数组。
+
+~revision~ 是必填的 SHA-256 摘要，使用 64 位小写十六进制字符串表示。计算范围是 ~GET /doc/{id}/download~ 下载的完整文件。明文按 Emacs 解码后以 ~utf-8-unix~ 编码的 Org 正文计算， ~.org.gpg~ 按原始密文字节计算。
+
+手机同步书目时根据 ~revision~ 识别内容变化。打开书籍时，手机校验缓存文件，缺失或校验不符时重新下载。下载结果也须通过同一校验。若下载期间文档已变化，手机可重新获取书目并按最新版本下载。
 
 HTTP 方法决定路径段的含义。services 对 ~GET /doc/{id}~ 和 ~POST /doc/{target}~ 在同一路由模板上注册不同方法的处理器。~GET /doc/article~ 查询 ID 为 ~article~ 的文档，~POST /doc/article~ 将目标 ~article~ 交给 Emacs。新增提交目标由 Emacs 注册。
 
@@ -540,6 +544,7 @@ Emacs 将已注册的目标 ~article~ 映射到模块自己的模板 ~p~ ，再�
     "domain": "general",
     "node_type": "file",
     "tags": ["article"],
+    "revision": "6f0c24154c3233fd4b9a4e0efd8e2a6f8c07d0085c9f5b80e007651c2b5f67d2",
     "date": null
   }
 }
@@ -595,6 +600,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 | ~document.node_type~ | string | ~file~ 表示文件级节点，~heading~ 表示标题级节点 |
 | ~document.tags~ | array<string> | org-roam 为该节点索引的标签，空集合返回 ~[]~ |
 | ~document.date~ | string 或 null | ~daily~ 文档文件名中的有效日期，格式为 ~YYYY-MM-DD~ 。其他情况为 ~null~ |
+| ~document.revision~ | string | 所属文件的 SHA-256 摘要，文件级节点和标题级节点共用，计算方式见 [[*阅读书目][阅读书目]] |
 | ~document.content~ | string | 已保存的 Org 源码。文件级节点返回整篇文件，标题级节点返回该标题、正文及其全部子标题 |
 
 文档摘要包含上述字段中除 ~content~ 外的文档字段。HTTP 以 Org ID 寻址，磁盘路径由 Emacs 内部解析。
@@ -609,6 +615,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
     "domain": "general",
     "node_type": "file",
     "tags": ["article"],
+    "revision": "70c953c5ebf8b56a42b0275408339abca684329549b2c41e1be28968d6e0a50a",
     "date": null,
     "content": ":PROPERTIES:\n:ID: note-42\n:END:\n#+title: 示例文档\n\n正文\n"
   }

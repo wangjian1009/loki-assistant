@@ -462,6 +462,9 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
     let remote_config_service = remote_config.service();
     let original_book_name = "20240505211820-加密原名.org.gpg";
     let original_book = fixture.root.join(original_book_name);
+    let plain_book = fixture.root.join("同步测试书.org");
+    let plain_text = "#+TITLE: 同步测试书\n#+AUTHOR: 测试作者\n\n* 第一章\n这是第一段正文。\n";
+    fs::write(&plain_book, plain_text).unwrap();
     let mut ciphertext = [0x85, 0xf0, 0x00, 0xfe].repeat(768 * 1024);
     ciphertext.extend_from_slice(&[0x80, 0xff, 0x01]);
     let ciphertext = Arc::new(ciphertext);
@@ -472,6 +475,7 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             notification.clone(),
             fixture.status.clone(),
             Arc::new(AttachmentRunner {
+                plain_book: plain_book.clone(),
                 encrypted_book: original_book.clone(),
             }),
             Duration::from_secs(30),
@@ -976,6 +980,48 @@ async fn real_relay_handshake_authenticates_phone_identity_and_persists_binding(
             .contains(&encrypted_id.to_owned())
     );
     let cache = mobile_path.join("reader/books");
+    let saved_plain = cache.join(format!("{plain_id}.org"));
+    // 文件名、书名和字节数均保持不变，校验仍应发现电脑上的修改。
+    let revised = plain_text.replace("第一段", "第二段");
+    fs::write(&plain_book, &revised).unwrap();
+    assert_eq!(reader.sync().await.unwrap().updated, 1);
+    assert!(
+        !reader
+            .cached_books()
+            .await
+            .unwrap()
+            .contains(&plain_id.to_owned())
+    );
+    let book = reader
+        .open(plain_id.into(), &decryptor, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(book.chapters[0].text, "这是第二段正文。");
+    assert_eq!(book.offset, 3);
+    assert_eq!(fs::read_to_string(&saved_plain).unwrap(), revised);
+
+    // 手机缓存损坏时，即使书目版本未变也应重新下载。
+    fs::write(&saved_plain, plain_text).unwrap();
+    let book = reader
+        .open(plain_id.into(), &decryptor, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(book.chapters[0].text, "这是第二段正文。");
+    assert_eq!(fs::read_to_string(&saved_plain).unwrap(), revised);
+
+    // 书目同步后电脑再次修改文件，打开时自动刷新书目并重试下载。
+    let latest = plain_text.replace("第一段", "第三段");
+    fs::write(&plain_book, &latest).unwrap();
+    fs::write(&saved_plain, b"broken").unwrap();
+    let book = reader
+        .open(plain_id.into(), &decryptor, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(book.chapters[0].text, "这是第三段正文。");
+    assert_eq!(book.offset, 3);
+    assert_eq!(fs::read_to_string(&saved_plain).unwrap(), latest);
+    assert_eq!(reader.sync().await.unwrap().updated, 0);
+
     let saved_book = cache.join(format!("{encrypted_id}.org.gpg"));
     assert!(fs::read(&saved_book).unwrap().as_slice() == ciphertext.as_slice());
     assert!(!cache.join(format!("{encrypted_id}.org")).exists());
@@ -1667,6 +1713,7 @@ async fn check_service_proxy(
 /// emacsclient gateway 替身，提供书目和 Agent Shell 附件。
 #[derive(Debug)]
 struct AttachmentRunner {
+    plain_book: PathBuf,
     encrypted_book: PathBuf,
 }
 
@@ -1693,26 +1740,32 @@ impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
                 }
             };
             if script.contains("loki-assistant-doc-request") {
+                use sha2::{Digest, Sha256};
                 let pattern =
                     regex::Regex::new(r"base64-decode-string[^A-Za-z0-9+/=]+([A-Za-z0-9+/=]+)")
                         .unwrap();
                 let captures = pattern.captures(script).unwrap();
                 let path = String::from_utf8(STANDARD.decode(&captures[1]).unwrap()).unwrap();
                 let request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                let content = fs::read_to_string(&self.plain_book).unwrap();
                 let mut book = json!({
                     "id":"reading-fixture", "title":"同步测试书", "kind":"reading", "domain":"general",
                     "node_type":"file", "tags":["阅读"], "date":null,
+                    "revision": format!("{:x}", Sha256::digest(&content)),
                 });
-                let mut encrypted_book = json!({
-                    "id":"encrypted-reading-fixture", "title":"密文测试书", "kind":"reading", "domain":"general",
-                    "node_type":"file", "tags":["阅读"], "date":null,
-                });
+                let encrypted_book = || {
+                    json!({
+                        "id":"encrypted-reading-fixture", "title":"密文测试书", "kind":"reading", "domain":"general",
+                        "node_type":"file", "tags":["阅读"], "date":null,
+                        "revision": format!("{:x}", Sha256::digest(fs::read(&self.encrypted_book).unwrap())),
+                    })
+                };
                 let reply = match request["operation"].as_str() {
                     Some("list_by_file_tag") => {
                         assert_eq!(request["tag"], "阅读");
                         let mut documents = vec![book];
                         if self.encrypted_book.is_file() {
-                            documents.push(encrypted_book);
+                            documents.push(encrypted_book());
                         }
                         json!({"result":{"documents":documents}})
                     }
@@ -1720,12 +1773,11 @@ impl crate::modules::emacs::service::CommandRunner for AttachmentRunner {
                         assert_eq!(request["required_file_tag"], "阅读");
                         match request["id"].as_str() {
                             Some("reading-fixture") => {
-                                book["content"] = json!(
-                                    "#+TITLE: 同步测试书\n#+AUTHOR: 测试作者\n\n* 第一章\n这是第一段正文。\n"
-                                );
+                                book["content"] = json!(content);
                                 json!({"result":book})
                             }
                             Some("encrypted-reading-fixture") if self.encrypted_book.is_file() => {
+                                let mut encrypted_book = encrypted_book();
                                 encrypted_book["ciphertext_path"] = json!(self.encrypted_book);
                                 encrypted_book["filename"] = json!(
                                     self.encrypted_book.file_name().unwrap().to_str().unwrap()
