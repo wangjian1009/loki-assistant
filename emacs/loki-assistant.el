@@ -77,6 +77,8 @@
   "按 Message-ID 打开 mu4e 中的邮件。" t)
 (autoload 'loki-assistant-slack-select-chat "loki-assistant-slack-chat"
   "通过 Consult 选择 Slack 聊天。" t)
+(autoload 'loki-assistant-format-org-prose "loki-assistant-org-prose"
+  "整理当前 Org 缓冲区的中文正文。" t)
 
 ;;;###autoload
 (autoload 'loki-assistant-command-map "loki-assistant-command-menu"
