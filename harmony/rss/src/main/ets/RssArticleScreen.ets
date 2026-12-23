@@ -28,20 +28,35 @@ function articleHtml(entry: RssEntry): string {
   const inner = entry.content_type === 'text/plain'
     ? `<pre>${escapeHtml(body)}</pre>`
     : body
-  return `<html><head><meta name="viewport" content="width=device-width,initial-scale=1">` +
+  return `<!doctype html><html><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `${ARTICLE_STYLE}</head><body>${inner}</body></html>`
 }
 
 @Component
 export struct RssArticleScreen {
-  @Prop entry: RssEntry | undefined = undefined
+  @Watch('onEntryChange') @Prop entry: RssEntry | undefined = undefined
   onBack: () => void = () => {}
   onToggleRead: () => void = () => {}
   onNext: () => void = () => {}
   private controller: webview.WebviewController = new webview.WebviewController()
+  @State private attached: boolean = false
 
   private unread(): boolean {
     return (this.entry?.tags ?? []).includes('unread')
+  }
+
+  /** 详情异步到达或切换下一篇时重载正文；onAppear 只触发一次，覆盖不了异步赋值。 */
+  private onEntryChange(): void {
+    this.tryLoad()
+  }
+
+  /** controller 挂载前 loadData 无效，与 OrgRenderer 一致等 onControllerAttached 后再载。 */
+  private tryLoad(): void {
+    if (!this.attached || !this.entry) {
+      return
+    }
+    this.controller.loadData(articleHtml(this.entry), 'text/html', 'UTF-8', 'https://localhost/')
   }
 
   private openLink(url: string): void {
@@ -109,26 +124,36 @@ export struct RssArticleScreen {
       .alignItems(HorizontalAlign.Start)
       .padding({ left: 26, right: 26, top: 26 })
 
-      Web({ src: 'about:blank', controller: this.controller })
-        .layoutWeight(1)
-        .javaScriptAccess(false)
-        .domStorageAccess(false)
-        .fileAccess(false)
-        .zoomAccess(false)
-        .backgroundColor(RSS_BACKGROUND)
-        .onLoadIntercept(event => {
-          const url = event?.data?.getRequestUrl() ?? ''
-          if (event?.data?.isMainFrame() && event?.data?.isRequestGesture() && /^https?:\/\//i.test(url)) {
-            this.openLink(url)
-            return true
-          }
-          return url !== 'about:blank' && !url.startsWith('data:text/html')
-        })
-        .onAppear(() => {
-          if (this.entry) {
-            this.controller.loadData(articleHtml(this.entry), 'text/html', 'UTF-8')
-          }
-        })
+      Scroll() {
+        Web({ src: '', controller: this.controller })
+          .width('100%')
+          .layoutMode(WebLayoutMode.FIT_CONTENT)
+          .javaScriptAccess(false)
+          .domStorageAccess(false)
+          .fileAccess(false)
+          .zoomAccess(false)
+          .backgroundColor(Color.Transparent)
+          .onControllerAttached(() => {
+            this.attached = true
+            this.tryLoad()
+          })
+          .onLoadIntercept(event => {
+            const request = event?.data
+            if (!request) {
+              return false
+            }
+            const url = request.getRequestUrl()
+            // 只拦主帧手势外链交系统浏览器；其余（含主文档与正文子资源）一律放行。
+            if (request.isMainFrame() && request.isRequestGesture() && /^https?:\/\//i.test(url)) {
+              this.openLink(url)
+              return true
+            }
+            return false
+          })
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .backgroundColor(RSS_BACKGROUND)
 
       Row() {
         Circle({ width: 11, height: 11 })

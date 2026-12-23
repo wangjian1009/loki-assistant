@@ -73,6 +73,11 @@ struct Rss {
 
   private applyStatus(changed: RssStatusChanged): void {
     this.status = changed.status
+    // 选中态可能滞后于实际绑定；状态首帧携带真实 endpoint，兜底补拉列表。
+    if (this.endpoint.length === 0 && changed.endpoint_id) {
+      this.endpoint = changed.endpoint_id
+      this.loadEntries(true)
+    }
     const updating = changed.status?.update?.updating ?? false
     if (this.wasUpdating && !updating) {
       this.loadEntries(true)

@@ -2,6 +2,7 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
 import { Application } from '../app/Application'
 import { registerNavigationRoute } from '../app/HttpNavigation'
+import { registerTestBindingRoute } from '../app/TestBinding'
 import { NavigatorManager, launchPath } from '../app/NavigatorManager'
 import { sharedApplication } from '../app/SharedApplication'
 import { resumeApplicationArchive } from './ArchiveHost'
@@ -43,6 +44,7 @@ export default class EntryAbility extends UIAbility {
         const workspace = await application.workspace.open()
         if (this.application !== application || !this.httpEnabled) return
         registerNavigationRoute(workspace, navigator)
+        registerTestBindingRoute(workspace, application)
         workspace.startHttpServer(8787)
       } else {
         await (await application.workspace.open()).stopHttpServer()

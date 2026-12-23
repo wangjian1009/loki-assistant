@@ -9,9 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     actor::Actor,
-    network::{NetworkReason, QueryParameter, ResponsError, ServiceRequest, encode_path},
+    network::{NetworkReason, QueryParameter, ResponsError, ServiceRequest},
     service_proxy::{ServiceProxy, ServiceSnapshot, StatusSubscription},
 };
+
+/// 条目 id 通常是完整 URL，路由为单段 `{id}`，须整段编码（`/` 也转义）。
+/// 不能复用网络层 encode_path：它保留 `/` 作通配多段路径分隔。
+fn encode_segment(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
 
 const MODULE: &str = "elfeed";
 const ACTIVITY: &str = "update_activity";
@@ -309,7 +315,7 @@ impl Rss {
             .proxy
             .request::<RssEntryResponse>(
                 generation,
-                ServiceRequest::get(format!("/elfeed/entries/{}", encode_path(id))),
+                ServiceRequest::get(format!("/elfeed/entries/{}", encode_segment(id))),
             )
             .await?;
         if response.data.entry.summary.id != id {
@@ -331,7 +337,7 @@ impl Rss {
         let generation = self.proxy.bound_generation(endpoint)?;
         let request = ServiceRequest {
             method: http::Method::PATCH,
-            path: format!("/elfeed/entries/{}", encode_path(id)),
+            path: format!("/elfeed/entries/{}", encode_segment(id)),
             query: vec![],
             headers: vec![],
             body: Some(serde_json::json!({ "read": read })),
