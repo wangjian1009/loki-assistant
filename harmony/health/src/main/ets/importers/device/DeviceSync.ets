@@ -141,6 +141,13 @@ export struct DeviceSync {
             data: new Uint8Array(result.data)
           }
         })
+        // 临时诊断日志：核对休眠态仪表广播内容，定位后移除
+        for (const advertisement of batch) {
+          const bytes = Array.from(advertisement.data)
+            .map((byte): string => byte.toString(16).padStart(2, '0'))
+          hilog.info(0, 'HealthBLE', 'scan adv %{public}s name=%{public}s rssi=%{public}d data=%{public}s',
+            advertisement.deviceId, advertisement.name ?? '-', advertisement.rssi, bytes.join(''))
+        }
         try {
           this.scanned = scan.ingest(batch)
         } catch (_) {
