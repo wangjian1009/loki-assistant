@@ -6,7 +6,6 @@
 (require 'browse-url)
 (require 'json)
 (require 'org-capture)
-(require 'rx)
 (require 'tabulated-list)
 
 (declare-function loki-assistant-daily-capture "loki-assistant-daily" (key prepare fail))
@@ -33,10 +32,6 @@
 
 (defconst loki-assistant-read-later--tag "稍后阅读")
 (defconst loki-assistant-read-later--read-at "READED")
-(defconst loki-assistant-read-later--id-prefix "read-later:")
-(defconst loki-assistant-read-later--created-regexp
-  (rx string-start (= 4 digit) "-" (= 2 digit) "-" (= 2 digit) "T"
-      (= 2 digit) ":" (= 2 digit) ":" (= 2 digit) "." (= 6 digit) "Z" string-end))
 (defvar loki-assistant-read-later--pending-index (make-hash-table :test #'equal)
   "已保存但尚待索引的日记文件，按索引路径与文件名分组。")
 
@@ -68,23 +63,13 @@
   (when-let* ((time (ignore-errors (org-time-string-to-time stamp))))
     (format-time-string "%FT%TZ" time t)))
 
-(defun loki-assistant-read-later--precise-created-p (created)
-  "判断 CREATED 是否为稍后阅读捕获使用的 UTC 创建时间。"
-  (and (stringp created) (string-match-p loki-assistant-read-later--created-regexp created)))
-
-(defun loki-assistant-read-later--record-id (created org-id)
-  "返回基于 CREATED 或旧 ORG-ID 的稍后阅读接口标识。"
-  (cond
-   ((and (stringp org-id) (not (string-blank-p org-id))) org-id)
-   ((loki-assistant-read-later--precise-created-p created)
-    (concat loki-assistant-read-later--id-prefix created))))
-
-(defun loki-assistant-read-later--captured-at (created &optional legacy)
-  "将 CREATED 转为 API 的创建时间，兼容旧属性 LEGACY。"
-  (or (and (loki-assistant-read-later--precise-created-p created)
-           (concat (substring created 0 19) "Z"))
-      (loki-assistant-read-later--timestamp-utc created)
-      legacy
+(defun loki-assistant-read-later--captured-at (created)
+  "返回 CREATED 对应的 UTC 时间，缺少或无法解析时返回空值。"
+  (or (when (stringp created)
+        (if (string-prefix-p "[" created)
+            (loki-assistant-read-later--timestamp-utc created)
+          (ignore-errors
+            (format-time-string "%FT%TZ" (date-to-time created) t))))
       :null))
 
 (defun loki-assistant-read-later--daily-root ()
@@ -119,8 +104,7 @@
       (error (loki-assistant-doc--fail "read-later-index-failed")))))
 
 (defconst loki-assistant-read-later--unread-query
-  (list "--where" (concat "(prop:ID OR prop:CREATED) AND NOT prop:"
-                         loki-assistant-read-later--read-at)))
+  (list "--where" (concat "NOT prop:" loki-assistant-read-later--read-at)))
 
 (defun loki-assistant-read-later--search-command (filters)
   "返回查询 FILTERS 的命令，日记目录尚未创建时返回 nil。"
@@ -154,29 +138,27 @@
               (_ (loki-assistant-doc--fail "document-read-failed")))))
       (error (loki-assistant-doc--fail "document-read-failed")))))
 
+(defun loki-assistant-read-later--locator (file line title)
+  "用 FILE 的相对路径和 LINE 定位记录，附上 TITLE 校验值防止误操作。"
+  (format "%s:%d:%s" (file-relative-name file (loki-assistant-read-later--daily-root))
+          line (secure-hash 'sha256 (encode-coding-string title 'utf-8-unix))))
+
 (defun loki-assistant-read-later--entry (row)
-  "将 ROW 转成稍后阅读摘要，兼容有 Org ID 的旧记录。"
-  (let* ((properties (alist-get 'properties row))
-         (created (alist-get 'CREATED properties))
-         (id (loki-assistant-read-later--record-id created (alist-get 'ID properties)))
-         (title (alist-get 'title row)))
-    (unless (stringp title)
-      (error "无效的 org-daily 记录"))
-    (when id
-      `((id . ,id)
-        (title . ,(org-link-display-format title))
-        (url . ,(or (loki-assistant-read-later--heading-url title) :null))
-        (captured_at .
-         ,(loki-assistant-read-later--captured-at
-           created
-           (alist-get 'LOKI_READ_LATER_CAPTURED_AT properties)))))))
+  "将 org-daily 返回的 ROW 转成稍后阅读摘要。"
+  (let ((title (alist-get 'title row))
+        (created (alist-get 'CREATED (alist-get 'properties row))))
+    `((id . ,(loki-assistant-read-later--locator
+              (alist-get 'file row) (alist-get 'line row) title))
+      (title . ,(org-link-display-format title))
+      (url . ,(or (loki-assistant-read-later--heading-url title) :null))
+      (captured_at . ,(loki-assistant-read-later--captured-at created)))))
 
 (defun loki-assistant-read-later--list-entries ()
   "从磁盘查询未读标题，并按捕获时间倒序排列。"
   (condition-case nil
-      (sort (delq nil (mapcar #'loki-assistant-read-later--entry
-                             (apply #'loki-assistant-read-later--search
-                                    loki-assistant-read-later--unread-query)))
+      (sort (mapcar #'loki-assistant-read-later--entry
+                    (apply #'loki-assistant-read-later--search
+                           loki-assistant-read-later--unread-query))
             (lambda (first second)
               (let ((first-time (alist-get 'captured_at first))
                     (second-time (alist-get 'captured_at second)))
@@ -206,11 +188,10 @@
                (let* ((lines (split-string (concat pending chunk) "\n"))
                       (entries
                        (condition-case nil
-                           (delq nil (mapcar
-                                      (lambda (line)
-                                        (loki-assistant-read-later--entry
-                                         (loki-assistant-read-later--parse-row line)))
-                                      (butlast lines)))
+                           (mapcar (lambda (line)
+                                     (loki-assistant-read-later--entry
+                                      (loki-assistant-read-later--parse-row line)))
+                                   (butlast lines))
                          (error
                           (process-put process 'loki-assistant-read-later-invalid-output t)
                           (delete-process process)
@@ -237,25 +218,18 @@
   (loki-assistant-daily-check-buffer buffer
     (lambda (_) (loki-assistant-doc--fail "read-later-daily-conflict"))))
 
-(defun loki-assistant-read-later--new-created ()
-  "生成尚未用于稍后阅读记录的 UTC 创建时间。"
-  (let* ((instant (current-time))
-         (created (format-time-string "%FT%T.%6NZ" instant t)))
-    (while (loki-assistant-read-later--search "--property" (concat "CREATED=" created))
-      (setq instant (time-add instant '(1 . 1000000))
-            created (format-time-string "%FT%T.%6NZ" instant t)))
-    created))
-
 (defun loki-assistant-read-later--capture (title url)
   "通过日记捕获保存 TITLE 和 URL，返回新记录的摘要。"
   (require 'loki-assistant-daily)
-  (let* ((created (loki-assistant-read-later--new-created))
-         (id (loki-assistant-read-later--record-id created nil))
+  (let* ((created (format-time-string "%FT%T.%6NZ" nil t))
+         (heading (org-link-make-string url title))
+         line
          (file
           (loki-assistant-daily-capture
            loki-assistant-read-later-daily-template-key
            (lambda ()
-             (org-edit-headline (org-link-make-string url title))
+             (setq line (line-number-at-pos nil t))
+             (org-edit-headline heading)
              (org-set-tags (list loki-assistant-read-later--tag))
              (org-entry-put nil "CREATED" created))
            (lambda (reason)
@@ -265,7 +239,8 @@
                 ('conflict "read-later-daily-conflict")
                 ('save "read-later-save-failed")))))))
     (loki-assistant-read-later--index file)
-    `((id . ,id) (title . ,title) (url . ,url)
+    `((id . ,(loki-assistant-read-later--locator file line heading))
+      (title . ,title) (url . ,url)
       (captured_at . ,(loki-assistant-read-later--captured-at created)))))
 
 (defun loki-assistant-read-later-capture (info)
@@ -296,53 +271,42 @@
   (catch 'loki-assistant-doc-error
     `((result (entries . ,(vconcat (loki-assistant-read-later--list-entries)))))))
 
-(defun loki-assistant-read-later--entry-file (id)
-  "返回 ID 对应的稍后阅读日记文件。"
+(defun loki-assistant-read-later--find-entry (id)
+  "在 org-daily 返回的直属标签记录中查找 ID 对应的标题。"
   (unless (and (stringp id) (not (string-blank-p id))
                (not (string-match-p "[[:cntrl:]]" id)))
     (loki-assistant-doc--fail "invalid-request"))
-  (let* ((created (and (string-prefix-p loki-assistant-read-later--id-prefix id)
-                       (string-remove-prefix loki-assistant-read-later--id-prefix id)))
-         (rows (if (loki-assistant-read-later--precise-created-p created)
-                   (loki-assistant-read-later--search
-                    "--where" (concat "prop:ID=" (json-serialize id)
-                                      " OR prop:CREATED=" (json-serialize created)))
-                 (loki-assistant-read-later--search "--property" (concat "ID=" id))))
-         (matches (seq-filter
-                   (lambda (row)
-                     (let ((properties (alist-get 'properties row)))
-                       (equal id (loki-assistant-read-later--record-id
-                                  (alist-get 'CREATED properties) (alist-get 'ID properties)))))
-                   rows))
-         (file (alist-get 'file (car matches))))
-    (unless (and (null (cdr matches)) (stringp file) (file-regular-p file)
+  (let* ((row (seq-find
+               (lambda (row)
+                 (equal id (loki-assistant-read-later--locator
+                            (alist-get 'file row) (alist-get 'line row) (alist-get 'title row))))
+               (loki-assistant-read-later--search)))
+         (file (alist-get 'file row)))
+    (unless (and file (file-regular-p file)
                  (file-in-directory-p file (loki-assistant-read-later--daily-root)))
       (loki-assistant-doc--fail "read-later-not-found"))
-    file))
+    row))
 
-(defun loki-assistant-read-later--goto-entry (id)
-  "定位当前日记中 ID 对应的稍后阅读标题。"
-  (let (positions)
-    (org-map-entries
-     (lambda ()
-       (when (and (member loki-assistant-read-later--tag (org-get-tags nil t))
-                  (equal id (loki-assistant-read-later--record-id
-                             (org-entry-get nil "CREATED") (org-entry-get nil "ID"))))
-         (push (point) positions))))
-    (unless (and positions (null (cdr positions)))
-      (loki-assistant-doc--fail "read-later-not-found"))
-    (goto-char (car positions))))
+(defun loki-assistant-read-later--goto-entry (row)
+  "跳到 ROW 指定的行，确认仍是原来的稍后阅读标题。"
+  (goto-char (point-min))
+  (unless (and (zerop (forward-line (1- (alist-get 'line row))))
+               (org-at-heading-p)
+               (member loki-assistant-read-later--tag (org-get-tags nil t))
+               (equal (alist-get 'title row) (org-get-heading t t t)))
+    (loki-assistant-doc--fail "read-later-not-found")))
 
 (defun loki-assistant-read-later--update-entry (id update)
   "在 ID 对应的稍后阅读标题上执行 UPDATE，保存并更新索引后返回其结果。"
   (loki-assistant-read-later--require-roam)
-  (let ((file (loki-assistant-read-later--entry-file id))
-        result)
+  (let* ((location (loki-assistant-read-later--find-entry id))
+         (file (alist-get 'file location))
+         result)
     (condition-case nil
         (setq result
               (loki-assistant-daily-edit-file
                file (lambda ()
-                      (loki-assistant-read-later--goto-entry id)
+                      (loki-assistant-read-later--goto-entry location)
                       (funcall update))
                (lambda (_) (loki-assistant-doc--fail "read-later-daily-conflict")) t))
       (error (loki-assistant-doc--fail "read-later-save-failed")))
@@ -419,11 +383,10 @@
                      (let ((id (alist-get 'id entry))
                            (captured-at (alist-get 'captured_at entry))
                            (url (alist-get 'url entry)))
-                       (unless (member id (process-get process 'loki-assistant-read-later-marked))
-                         (push (list id (vector (if (stringp captured-at) captured-at "")
-                                                (alist-get 'title entry)
-                                                (if (stringp url) url "")))
-                               tabulated-list-entries))))
+                       (push (list id (vector (if (stringp captured-at) captured-at "")
+                                              (alist-get 'title entry)
+                                              (if (stringp url) url "")))
+                             tabulated-list-entries)))
                    (tabulated-list-print t)))))
            (lambda (process error-code)
              (when (buffer-live-p buffer)
@@ -439,17 +402,17 @@
   (force-mode-line-update))
 
 (defun loki-assistant-read-later--id-at-point ()
-  "返回当前行的 Org ID。"
+  "返回当前行的稍后阅读标识。"
   (or (tabulated-list-get-id) (user-error "请先选择一条未读记录")))
 
 (defun loki-assistant-read-later--entry-location (id)
   "返回 ID 对应的日记缓冲区及标题位置，或文档错误。"
   (catch 'loki-assistant-doc-error
-    (let* ((file (loki-assistant-read-later--entry-file id))
-           (buffer (find-file-noselect file)))
+    (let* ((location (loki-assistant-read-later--find-entry id))
+           (buffer (find-file-noselect (alist-get 'file location))))
       (with-current-buffer buffer
         (org-with-wide-buffer
-         (loki-assistant-read-later--goto-entry id)
+         (loki-assistant-read-later--goto-entry location)
          `((result . (,buffer . ,(point)))))))))
 
 (defun loki-assistant-read-later-open ()
@@ -478,11 +441,8 @@
   (interactive)
   (let ((id (loki-assistant-read-later--id-at-point)))
     (loki-assistant-read-later--result (loki-assistant-read-later-mark-read id))
-    (when-let* ((process loki-assistant-read-later--list-process))
-      (process-put process 'loki-assistant-read-later-marked
-                   (cons id (process-get process 'loki-assistant-read-later-marked))))
-    (setq tabulated-list-entries (assoc-delete-all id tabulated-list-entries))
-    (tabulated-list-print t)
+    ;; 写入 READED 可能改变同一日记中后续标题的行号。
+    (tabulated-list-revert)
     (message "已标记为已读")))
 
 (defun loki-assistant-read-later-help ()

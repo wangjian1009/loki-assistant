@@ -63,7 +63,7 @@
       (should (file-regular-p file))
       (setq entry (alist-get 'entry (alist-get 'result (loki-assistant-read-later-capture info)))
             id (alist-get 'id entry))
-      (should (string-prefix-p "read-later:" id))
+      (should (stringp id))
       (should (equal entry (alist-get 'entry (alist-get 'result (loki-assistant-read-later-capture info)))))
       (should (equal (alist-get 'title entry) (plist-get info :title)))
       (should (equal (alist-get 'url entry) url))
@@ -83,7 +83,8 @@
         (should (equal (alist-get 'id (alist-get 'result read)) id))
         (with-current-buffer (find-buffer-visiting file)
           (org-with-wide-buffer
-           (loki-assistant-read-later--goto-entry id)
+           (loki-assistant-read-later--goto-entry (loki-assistant-read-later--find-entry id))
+           (should (org-entry-get nil "CREATED"))
            (should-not (org-entry-get nil "ID"))
            (let ((stamp (org-entry-get nil "READED")))
              (should (string-match-p (rx string-start "[" (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)
@@ -109,35 +110,37 @@
   (loki-assistant-doc-test--with-library
     (let* ((org-roam-dailies-directory "journal/")
            (file (expand-file-name "journal/2026-06-01.org" root))
+           id
            (prefix "#+TITLE: 日记\n\n* 保留的上级\n")
            (suffix "** 保留的兄弟\n内容\n* 另一条记录\n")
            (before (concat prefix "** 网页标题 :稍后阅读:\n"
-                           ":PROPERTIES:\n:ID: deletable\n:CREATED: [2026-06-01 Mon 08:30]\n:END:\n"
                            "网页笔记\n"
                            "*** 子标题\n:PROPERTIES:\n:ID: child-id\n:END:\n"
                            suffix)))
       (make-directory (file-name-directory file) t)
       (with-temp-file file (insert before))
       (org-roam-db-update-file file)
-      (should (= 1 (length (alist-get 'entries (alist-get 'result (loki-assistant-read-later-list))))))
+      (let ((entries (loki-assistant-read-later--list-entries)))
+        (should (= 1 (length entries)))
+        (setq id (alist-get 'id (car entries)))
+        (should (eq :null (alist-get 'captured_at (car entries)))))
       (should (equal (alist-get 'error (loki-assistant-read-later-delete "child-id"))
                      "read-later-not-found"))
       (cl-letf (((symbol-function 'save-buffer)
                  (lambda (&rest _) (error "日记暂不可写"))))
-        (should (equal (loki-assistant-read-later-delete "deletable")
+        (should (equal (loki-assistant-read-later-delete id)
                        '((error . "read-later-save-failed")))))
       (with-current-buffer (find-buffer-visiting file)
         (should (equal (buffer-string) before)))
       (let ((kill-ring '("保留的剪切内容"))
+            (interprogram-paste-function nil)
             (interprogram-cut-function
              (lambda (&rest _) (ert-fail "删除记录写入了系统剪贴板"))))
-        (should (equal (loki-assistant-read-later-delete "deletable")
-                       '((result (id . "deletable")))))
+        (should (equal (loki-assistant-read-later-delete id)
+                       `((result (id . ,id)))))
         (should (equal kill-ring '("保留的剪切内容"))))
-      (should (equal (loki-assistant-read-later-delete "deletable") '((error . "read-later-not-found"))))
+      (should (equal (loki-assistant-read-later-delete id) '((error . "read-later-not-found"))))
       (should (equal (loki-assistant-read-later-list) '((result (entries . [])))))
-      (should-not (org-roam-node-from-id "deletable"))
-      (should (equal (loki-assistant-doc-get "deletable") '((error . "document-not-found"))))
       (should-not (org-roam-node-from-id "child-id"))
       (with-temp-buffer
         (insert-file-contents file)
@@ -150,26 +153,69 @@
            (url "https://example.org/guide#daily"))
       (make-directory (file-name-directory file) t)
       (with-temp-file file
-        (insert "* 日记中的网页 :稍后阅读:\n:PROPERTIES:\n:ID: older-link\n"
+        (insert "* 日记中的网页 :稍后阅读:\n:PROPERTIES:\n:CREATED: 2026-06-01T01:00:00.000000Z\n"
                 ":ROAM_REFS: https://example.org/reference\n:END:\n"
                 (org-link-make-string url "网页") "\n"
                 "** 子节点\n:PROPERTIES:\n:ID: child-link\n:END:\n"
                 "[[https://example.org/child]]\n"
-                "* 旧版删除记录 :稍后阅读:\n"
-                ":PROPERTIES:\n:CREATED: [2026-06-01 Mon 10:30]\n:END:\n"))
+                "* 已读条目 :稍后阅读:\n:PROPERTIES:\n:READED: [2026-06-01 Mon 10:30]\n:END:\n"))
       (org-roam-db-update-file file)
-      (should (equal (loki-assistant-read-later-list)
-                     '((result (entries . [((id . "older-link") (title . "日记中的网页")
-                                            (url . :null) (captured_at . :null))])))))
-      (let* ((reply (loki-assistant-read-later-capture (list :title "新标题" :url url)))
+      (let* ((entries (loki-assistant-read-later--list-entries))
+             (original (car entries))
+             (reply (loki-assistant-read-later-capture (list :title "新标题" :url url)))
              (entry (alist-get 'entry (alist-get 'result reply)))
              (id (alist-get 'id entry)))
+        (should (= 1 (length entries)))
+        (should (equal (alist-get 'title original) "日记中的网页"))
+        (should (eq (alist-get 'url original) :null))
+        (should (equal (alist-get 'captured_at original) "2026-06-01T01:00:00Z"))
         (should (stringp id))
-        (should-not (equal id "older-link"))
+        (should-not (equal id (alist-get 'id original)))
         (should (equal (loki-assistant-read-later-delete id) (list (list 'result (cons 'id id)))))
-        (should (equal (loki-assistant-read-later-delete id) '((error . "read-later-not-found")))))
-      (should (alist-get 'result (loki-assistant-read-later-mark-read "older-link")))
+        (should (equal (loki-assistant-read-later-delete id) '((error . "read-later-not-found"))))
+        (should (alist-get 'result (loki-assistant-read-later-mark-read (alist-get 'id original)))))
       (should (equal (loki-assistant-read-later-list) '((result (entries . []))))))))
+
+(ert-deftest loki-assistant-doc-test-read-later-tag-alone-and-stale-location ()
+  (loki-assistant-doc-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (file (expand-file-name "journal/inbox.org" root))
+           (url "https://example.org/no-time")
+           (first (concat "* " (org-link-make-string url "网页") " :稍后阅读:\n"))
+           (second "* 另一篇 :稍后阅读:\n"))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file (insert first second))
+      (let* ((entries (loki-assistant-read-later--list-entries))
+             (entry (seq-find (lambda (item) (equal url (alist-get 'url item))) entries))
+             (id (alist-get 'id entry)))
+        (should (= 2 (length entries)))
+        (should (eq :null (alist-get 'captured_at entry)))
+        (should (equal entry (alist-get 'entry
+                                        (alist-get 'result
+                                                   (loki-assistant-read-later-capture
+                                                    (list :title "重复提交" :url url))))))
+        (with-temp-file file (insert second))
+        (should (equal (loki-assistant-read-later-delete id) '((error . "read-later-not-found"))))
+        (should (equal (loki-assistant-read-later-mark-read id) '((error . "read-later-not-found"))))
+        (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string)) second))))))
+
+(ert-deftest loki-assistant-doc-test-read-later-repeated-created ()
+  (loki-assistant-doc-test--with-library
+    (let* ((org-roam-dailies-directory "journal/")
+           (file (expand-file-name "journal/2026-06-01.org" root)))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file
+        (dotimes (_ 2)
+          (insert "* 相同标题 :稍后阅读:\n:PROPERTIES:\n"
+                  ":CREATED: 2026-06-01T00:00:00.000000Z\n:END:\n")))
+      (let ((entries (loki-assistant-read-later--list-entries)))
+        (should (= 2 (length entries)))
+        (should-not (equal (alist-get 'id (car entries)) (alist-get 'id (cadr entries))))
+        (let* ((id (alist-get 'id (cadr entries)))
+               (read (loki-assistant-read-later-mark-read id)))
+          (should (alist-get 'result read))
+          (should (equal read (loki-assistant-read-later-mark-read id))))
+        (should (equal (loki-assistant-read-later--list-entries) (list (car entries))))))))
 
 (defun loki-assistant-doc-test--wait-for (predicate)
   "等待异步查询满足 PREDICATE。"
@@ -183,14 +229,12 @@
     (let* ((org-roam-dailies-directory "journal/")
            (file (expand-file-name "journal/inbox.org" root))
            (url "https://example.org/article")
-           opened-url)
+           opened-url id)
       (make-directory (file-name-directory file) t)
       (with-temp-file file
-        (insert "* 旧条目 :稍后阅读:\n:PROPERTIES:\n:ID: first\n:END:\n"
-                "* " (org-link-make-string url "新条目") " :稍后阅读:\n"
-                ":PROPERTIES:\n:ID: second\n:CREATED: [2026-06-01 Mon 09:30]\n:END:\n"
-                "网页笔记\n"))
-      (should-not (org-roam-node-from-id "second"))
+        (insert "* " (org-link-make-string url "新条目") " :稍后阅读:\n"
+                ":PROPERTIES:\n:CREATED: 2026-06-01T01:30:00.000000Z\n:END:\n"
+                "网页笔记\n* 无时间条目 :稍后阅读:\n"))
       (save-window-excursion
         (with-temp-buffer
           (loki-assistant-read-later-mode)
@@ -199,7 +243,8 @@
            (lambda () (not loki-assistant-read-later--list-process)))
           (should-not loki-assistant-read-later--list-error)
           (goto-char (point-min))
-          (should (equal (tabulated-list-get-id) "second"))
+          (setq id (tabulated-list-get-id))
+          (should (equal (aref (tabulated-list-get-entry) 1) "新条目"))
           (should (string-match-p "新条目" (buffer-string)))
           (cl-letf (((symbol-function 'browse-url)
                      (lambda (address &rest _) (setq opened-url address))))
@@ -209,23 +254,32 @@
             (save-current-buffer
               (call-interactively (key-binding (kbd "A-<return>")))
               (should (file-equal-p buffer-file-name file))
-              (should (equal (org-entry-get nil "ID") "second"))
+              (should (equal (org-entry-get nil "CREATED") "2026-06-01T01:30:00.000000Z"))
               (should-not (org-entry-get nil "READED"))))
           (let ((journal (find-buffer-visiting file)))
             (with-current-buffer journal (set-buffer-modified-p t))
             (unwind-protect
                 (should-error (call-interactively (key-binding (kbd "r"))) :type 'user-error)
               (with-current-buffer journal (set-buffer-modified-p nil))))
-          (should (equal (tabulated-list-get-id) "second"))
+          (should (equal (tabulated-list-get-id) id))
           (call-interactively (key-binding (kbd "r")))
-          (should (equal (tabulated-list-get-id) "first"))
-          (should-error (call-interactively (key-binding (kbd "RET"))) :type 'user-error)
-          (call-interactively (key-binding (kbd "g")))
           (loki-assistant-doc-test--wait-for
            (lambda () (not loki-assistant-read-later--list-process)))
-          (should (equal (mapcar #'car tabulated-list-entries) '("first")))
+          (should (equal (aref (tabulated-list-get-entry) 1) "无时间条目"))
+          (should-error (call-interactively (key-binding (kbd "RET"))) :type 'user-error)
+          (should (= 1 (length tabulated-list-entries)))
+          (should (equal (aref (tabulated-list-get-entry) 0) ""))
+          (save-window-excursion
+            (save-current-buffer
+              (call-interactively (key-binding (kbd "A-<return>")))
+              (should (equal (org-get-heading t t t) "无时间条目"))))
+          (call-interactively (key-binding (kbd "r")))
+          (loki-assistant-doc-test--wait-for
+           (lambda () (not loki-assistant-read-later--list-process)))
+          (should-not tabulated-list-entries)
           (with-current-buffer (find-buffer-visiting file)
-            (goto-char (org-find-entry-with-id "second"))
+            (goto-char (point-min))
+            (re-search-forward "^:CREATED: 2026-06-01T01:30")
             (should (org-entry-get nil "READED"))))))))
 
 (ert-deftest loki-assistant-doc-test-read-later-stream-renders-before-exit ()
@@ -237,10 +291,10 @@
       (with-temp-file program
         (insert "#!/bin/sh\nprintf '%s' '{\"title\":\"流式'\n"
                 "read -r gate || exit 2\n"
-                "printf '%s\\n' '记录\",\"properties\":{\"ID\":\"first\"}}'\n"
+                "printf '%s\\n' '记录\",\"file\":\"inbox.org\",\"line\":1}'\n"
                 "read -r gate || exit 2\n"
-                "printf '%s\\n' '{\"title\":\"较新记录\",\"properties\":{\"ID\":\"second\","
-                "\"CREATED\":\"[2026-06-01 Mon 09:30]\"}}'\n"))
+                "printf '%s\\n' '{\"title\":\"较新记录\",\"file\":\"inbox.org\",\"line\":2,"
+                "\"properties\":{\"CREATED\":\"2026-06-01T01:30:00.000000Z\"}}'\n"))
       (set-file-modes program #o700)
       (with-temp-buffer
         (loki-assistant-read-later-mode)
@@ -254,14 +308,16 @@
           (should-not tabulated-list-entries)
           (process-send-string process "第一条\n")
           (loki-assistant-doc-test--wait-for
-           (lambda () (equal (mapcar #'car tabulated-list-entries) '("first"))))
+           (lambda () (= (length tabulated-list-entries) 1)))
           (should (process-live-p process))
           (should (string-match-p "流式记录" (buffer-string)))
           (process-send-string process "第二条\n")
           (loki-assistant-doc-test--wait-for
            (lambda () (not loki-assistant-read-later--list-process)))
           (should-not loki-assistant-read-later--list-error)
-          (should (equal (mapcar #'car tabulated-list-entries) '("second" "first"))))))))
+          (should (equal (mapcar (lambda (entry) (aref (cadr entry) 1))
+                                 tabulated-list-entries)
+                         '("较新记录" "流式记录"))))))))
 
 (ert-deftest loki-assistant-doc-test-capture-and-retry-without-confirmation ()
   (loki-assistant-doc-test--with-library

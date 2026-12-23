@@ -654,7 +654,7 @@ HTTP 200 返回 UTF-8 JSON。响应使用 ~application/json~ 并携带 ~Cache-Co
 | ~PATCH /doc/read-later/entries/{id}~ | ~id~ 为 URL 路径段编码后的记录标识，请求体 ~{"read":true}~ ； ~read~ 为 ~false~ 或存在未知字段返回 400 ~invalid-request~ | ~id~ 和首次标记的 ~read_at~ ，采用 UTC ISO 8601。重复标记返回相同时间 |
 | ~DELETE /doc/read-later/entries/{id}~ | ~id~ 为 URL 路径段编码后的记录标识，无请求体 | ~id~ 为已删除的记录标识 |
 
-记录摘要含 ~id~ 、 ~title~ 、 ~url~ 和 ~captured_at~ 。新捕获以标题中的 Org 链接保存来源， ~CREATED~ 采用微秒精度的 UTC ISO 8601 时间，省去标题的 Org ~ID~ 。接口 ~id~ 由 ~CREATED~ 生成，旧记录继续使用已有的 Org ~ID~ 。客户端应原样使用接口返回的标识。列表从标题提取 HTTP(S) 链接，标题无此类链接时 ~url~ 为 ~null~ 。~captured_at~ 采用 UTC ISO 8601，旧记录兼容本地 Org 时间戳和 ~LOKI_READ_LATER_CAPTURED_AT~ ，无时间返回 ~null~ 。
+记录摘要含 ~id~ 、 ~title~ 、 ~url~ 和 ~captured_at~ 。Emacs 按标题直属的 ~稍后阅读~ 标签识别记录，未读列表排除带 ~READED~ 属性的标题。标题无需 Org ~ID~ 或 ~CREATED~ 属性。接口 ~id~ 用于定位日记中的标题，客户端应原样使用，标题或行号变化后需刷新列表。列表从标题提取 HTTP(S) 链接，标题无此类链接时 ~url~ 为 ~null~ 。 ~captured_at~ 取自 ~CREATED~ ，按 UTC ISO 8601 返回，缺少或无法解析时为 ~null~ 。
 
 标记已读会将首次已读时间以本地 Org 非激活时间戳写入 ~READED~ ，如 ~[2026-11-24 Tue 17:33]~ 。删除会移除对应的标题、正文、属性及全部子标题，保存日记并更新 org-roam 索引。
 
