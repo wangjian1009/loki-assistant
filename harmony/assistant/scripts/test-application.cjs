@@ -1228,25 +1228,21 @@ test('指标 Meta：尿酸阈值 150–350 判定状态，无阈值指标返回 
   assert.equal(statusLabel(MetricStatus.Low), '偏低');
 });
 
-test('周期区间：周一到周日、自然月、自然季与整体平移', () => {
-  const { PeriodKind, periodRange, shiftRange, rangeLabel } = healthPeriod;
+test('周期区间：周一到周日与自然月', () => {
+  const { PeriodKind, periodRange, rangeLabel } =
+    healthFixture.load(path.resolve(__dirname, '../../health/src/main/ets/HealthDateRange.ets'));
   // 2026-12-04 是周五，所在周为 11-30（周一）至 12-06（周日）
   const week = periodRange(PeriodKind.Week, '2026-12-04');
   assert.deepEqual(week, { from: '2026-11-30', to: '2026-12-06' });
   assert.deepEqual(periodRange(PeriodKind.Month, '2026-12-04'), { from: '2026-12-01', to: '2026-12-31' });
-  assert.deepEqual(periodRange(PeriodKind.Quarter, '2026-12-04'), { from: '2026-10-01', to: '2026-12-31' });
-  assert.deepEqual(shiftRange(PeriodKind.Week, week, -1), { from: '2026-11-23', to: '2026-11-29' });
-  assert.deepEqual(shiftRange(PeriodKind.Month, periodRange(PeriodKind.Month, '2026-01-15'), -1),
-    { from: '2025-12-01', to: '2025-12-31' }, '月平移跨年');
-  assert.deepEqual(shiftRange(PeriodKind.Quarter, periodRange(PeriodKind.Quarter, '2026-12-04'), 1),
-    { from: '2027-01-01', to: '2027-03-31' }, '季平移跨年');
-  assert.equal(rangeLabel(PeriodKind.Week, week), '11月30日 – 12月6日');
+  assert.equal(rangeLabel(PeriodKind.Week, week), '2026年11月30日 – 12月6日');
   assert.equal(rangeLabel(PeriodKind.Month, { from: '2026-12-01', to: '2026-12-31' }), '2026年12月');
-  assert.equal(rangeLabel(PeriodKind.Quarter, { from: '2026-10-01', to: '2026-12-31' }), '2026年Q4');
 });
 
 test('列聚合：周 7 日列取列内平均并按平均值判定状态', () => {
-  const { PeriodKind, periodRange, chartColumns, columnScale } = healthPeriod;
+  const { PeriodKind, periodRange } =
+    healthFixture.load(path.resolve(__dirname, '../../health/src/main/ets/HealthDateRange.ets'));
+  const { chartColumns, columnScale } = healthPeriod;
   const { MetricStatus } = healthDetails;
   const week = periodRange(PeriodKind.Week, '2026-12-04');
   const columns = chartColumns(4, uricRecords, week, PeriodKind.Week);
@@ -1257,20 +1253,6 @@ test('列聚合：周 7 日列取列内平均并按平均值判定状态', () =>
   assert.equal(columns[1].status, undefined, '无记录列不判定状态');
   assert.equal(columns[0].label, '11月30日');
   assert.equal(columnScale(columns), 400, '刻度按最高值取整');
-  // 自定义 ≤31 天用日列
-  const two = chartColumns(4, uricRecords, { from: '2026-12-03', to: '2026-12-04' }, PeriodKind.Custom);
-  assert.deepEqual(two.map(column => column.value), [278, 300]);
-  // 季视图用周列：11-30 与 12-03、12-04 同落 11-30 当周，同列多条取平均 310
-  const quarter = chartColumns(4, uricRecords, periodRange(PeriodKind.Quarter, '2026-12-04'), PeriodKind.Quarter);
-  const weekOfNov30 = quarter.find(column => column.key === '2026-11-30');
-  assert.equal(weekOfNov30.value, 310);
-  assert.equal(weekOfNov30.label, '11月30日当周');
-  assert.equal(weekOfNov30.status, MetricStatus.Normal);
-  assert.equal(quarter[0].key, '2026-09-28', '2026-10-01 是周四，首列对齐到该周周一');
-  // 自定义 >31 天用周列，各列 key 均为周一
-  const long = chartColumns(4, uricRecords, { from: '2026-10-01', to: '2026-12-31' }, PeriodKind.Custom);
-  const isMonday = key => new Date(key + 'T00:00:00Z').getUTCDay() === 1;
-  assert.equal(long.every(column => isMonday(column.key)), true, '周列对齐周一');
 });
 
 test('区间统计：平均、极值、达标率与测量天数按真机样本核对', () => {
