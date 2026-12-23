@@ -1,72 +1,51 @@
-/**
- * 阅读屏：Reeder 式极简 chrome + Web 正文，正文为不可信 HTML，
- * 关闭 JS/存储/文件访问，主帧手势外链交系统浏览器。
- */
-import { common } from '@kit.AbilityKit'
+/** 标题和正文整体滚动。RSS 内容禁用脚本，网页在单独的 Web 里加载。 */
 import { webview } from '@kit.ArkWeb'
-import { RssEntry } from 'liblokiworkspace.so'
+import { RssArticle } from 'liblokiworkspace.so'
 import { formatFullDate } from './RssModel'
-import { RSS_BACKGROUND, RSS_FAINT, RSS_MUTED, RSS_PLACEHOLDER, RSS_TEXT, RSS_TITLE } from './RssTheme'
-
-const ARTICLE_STYLE =
-  '<style>body{margin:0;padding:22px 26px 40px;font:16px/27px -apple-system,"PingFang SC",sans-serif;' +
-  'color:#555552;background:#EFEEE9;word-wrap:break-word}' +
-  'img{max-width:100%;height:auto;border-radius:6px}' +
-  'a{color:#555552;font-weight:600;text-decoration:underline}' +
-  'blockquote{margin:12px 0;padding-left:14px;border-left:3px solid #D8D5CE;color:#8B8B87}' +
-  'pre{white-space:pre-wrap;font-size:14px}</style>'
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-}
-
-function articleHtml(entry: RssEntry): string {
-  const body = entry.content ?? ''
-  const inner = entry.content_type === 'text/plain'
-    ? `<pre>${escapeHtml(body)}</pre>`
-    : body
-  return `<!doctype html><html><head><meta charset="utf-8">` +
-    `<meta name="viewport" content="width=device-width,initial-scale=1">` +
-    `${ARTICLE_STYLE}</head><body>${inner}</body></html>`
-}
+import { ARTICLE_ORIGIN, articleHtml, readingBackground, readingText, webAddress } from './RssArticleContent'
+import { RSS_FAINT, RSS_MUTED, RSS_TITLE } from './RssTheme'
+import { RssToolButton } from './RssToolButton'
 
 @Component
 export struct RssArticleScreen {
-  @Watch('onEntryChange') @Prop entry: RssEntry | undefined = undefined
+  @Watch('tryLoad') @Prop entry: RssArticle | undefined = undefined
   onBack: () => void = () => {}
   onToggleRead: () => void = () => {}
   onNext: () => void = () => {}
+  onOpenWeb: (address: string) => void = () => {}
+  private loadedId: string | undefined = undefined
   private controller: webview.WebviewController = new webview.WebviewController()
-  @State private attached: boolean = false
+  private attached: boolean = false
+  @State private settings: boolean = false
+  @LocalStorageLink('rssFontSize') @Watch('applyStyle') private bodySize: number = 16
+  @LocalStorageLink('rssSpaced') @Watch('applyStyle') private spaced: boolean = false
+  @LocalStorageLink('rssDark') @Watch('applyStyle') private dark: boolean = false
 
-  private unread(): boolean {
-    return (this.entry?.tags ?? []).includes('unread')
-  }
-
-  /** 详情异步到达或切换下一篇时重载正文；onAppear 只触发一次，覆盖不了异步赋值。 */
-  private onEntryChange(): void {
+  private applyStyle(): void {
+    this.loadedId = undefined
     this.tryLoad()
   }
 
-  /** controller 挂载前 loadData 无效，与 OrgRenderer 一致等 onControllerAttached 后再载。 */
   private tryLoad(): void {
-    if (!this.attached || !this.entry) {
+    if (!this.attached || !this.entry || this.loadedId === this.entry.id) {
       return
     }
-    this.controller.loadData(articleHtml(this.entry), 'text/html', 'UTF-8', 'https://localhost/')
+    try {
+      const html = articleHtml(this.entry, this.bodySize, this.spaced, this.dark)
+      this.controller.loadData(html, 'text/html', 'UTF-8', ARTICLE_ORIGIN)
+      // 自动已读回写只改变标签，保留正文与阅读位置。
+      this.loadedId = this.entry.id
+    } catch (_) {
+      this.toast('正文加载失败，可尝试查看网页原文')
+    }
   }
 
-  private openLink(url: string): void {
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      context.openLink(url, { appLinkingOnly: false }).catch(() => {
-        this.toast('无法打开网页链接')
-      })
-    } catch (_) {
-      this.toast('无法打开网页链接')
+  private showWebPage(value?: string): void {
+    const address = webAddress(value)
+    if (address) {
+      this.onOpenWeb(address.href)
+    } else {
+      this.toast('没有可查看的网页链接')
     }
   }
 
@@ -78,108 +57,113 @@ export struct RssArticleScreen {
     }
   }
 
+  private tint(): string {
+    return this.dark ? '#C5C4BF' : RSS_MUTED
+  }
+
+  @Builder
+  private header() {
+    Column({ space: 8 }) {
+      Text(this.entry ? formatFullDate(this.entry.date) : '')
+        .fontSize(12).fontColor(this.dark ? this.tint() : RSS_FAINT)
+      Text(this.entry?.title || '无标题')
+        .fontSize(29).lineHeight(35).fontWeight(FontWeight.Bold)
+        .fontColor(this.dark ? readingText(true) : RSS_TITLE)
+        .accessibilityDescription('点击在应用内查看网页原文')
+        .onClick(() => this.showWebPage(this.entry?.link))
+      Text((this.entry?.feed_title || '').toUpperCase())
+        .fontSize(11).fontColor(this.dark ? this.tint() : RSS_FAINT)
+        .letterSpacing(0.5).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%').alignItems(HorizontalAlign.Start)
+    .padding({ left: 20, right: 20, top: 32, bottom: 34 })
+  }
+
+  @Builder
+  private readingSettings() {
+    Row() {
+      RssToolButton({ icon: $r('sys.symbol.minus'), label: '缩小字号', tint: this.tint(),
+        action: () => { this.bodySize = Math.max(14, this.bodySize - 1) } })
+        .enabled(this.bodySize > 14)
+      Text(`${this.bodySize}`).fontSize(15).fontColor(this.tint())
+      RssToolButton({ icon: $r('sys.symbol.plus'), label: '放大字号', tint: this.tint(),
+        action: () => { this.bodySize = Math.min(24, this.bodySize + 1) } })
+        .enabled(this.bodySize < 24)
+      Text(this.spaced ? '宽松行距' : '标准行距')
+        .fontSize(14).fontColor(this.tint()).padding(10)
+        .onClick(() => { this.spaced = !this.spaced })
+      Text(this.dark ? '切换浅色' : '切换深色')
+        .fontSize(14).fontColor(this.tint()).padding(10)
+        .onClick(() => { this.dark = !this.dark })
+    }
+    .width('100%').justifyContent(FlexAlign.SpaceAround).padding({ left: 8, right: 8 })
+  }
+
   build() {
     Column() {
       Row() {
-        Text('✕')
-          .fontSize(18)
-          .fontColor(RSS_TEXT)
-          .onClick(() => this.onBack())
+        RssToolButton({ icon: $r('sys.symbol.xmark'), label: '返回列表', tint: this.tint(),
+          action: () => this.onBack() })
         Blank()
-        Circle({ width: 11, height: 11 })
-          .fill(this.unread() ? RSS_TEXT : RSS_PLACEHOLDER)
-          .onClick(() => this.onToggleRead())
-        Text('≡')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .margin({ left: 24 })
-          .onClick(() => {
-            const link = this.entry?.link
-            if (link) {
-              this.openLink(link)
-            }
-          })
+        if (webAddress(this.entry?.link)) {
+          RssToolButton({ icon: $r('sys.symbol.compass'), label: '查看网页原文', tint: this.tint(),
+            action: () => this.showWebPage(this.entry?.link) })
+        }
       }
-      .width('100%')
-      .padding({ left: 22, right: 22, top: 16 })
-
-      Column() {
-        Text(this.entry ? formatFullDate(this.entry.date) : '')
-          .fontSize(11)
-          .fontColor(RSS_FAINT)
-          .letterSpacing(1)
-        Text(this.entry?.title ?? '')
-          .fontSize(29)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(RSS_TITLE)
-          .lineHeight(37)
-          .margin({ top: 12 })
-        Text((this.entry?.feed_title ?? this.entry?.feed_id ?? '').toUpperCase())
-          .fontSize(11)
-          .fontColor(RSS_FAINT)
-          .letterSpacing(1)
-          .margin({ top: 10 })
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .padding({ left: 26, right: 26, top: 26 })
+      .width('100%').padding({ left: 10, right: 10, top: 6 })
 
       Scroll() {
-        Web({ src: '', controller: this.controller })
-          .width('100%')
-          .layoutMode(WebLayoutMode.FIT_CONTENT)
-          .javaScriptAccess(false)
-          .domStorageAccess(false)
-          .fileAccess(false)
-          .zoomAccess(false)
-          .backgroundColor(Color.Transparent)
-          .onControllerAttached(() => {
-            this.attached = true
-            this.tryLoad()
-          })
-          .onLoadIntercept(event => {
-            const request = event?.data
-            if (!request) {
-              return false
-            }
-            const url = request.getRequestUrl()
-            // 只拦主帧手势外链交系统浏览器；其余（含主文档与正文子资源）一律放行。
-            if (request.isMainFrame() && request.isRequestGesture() && /^https?:\/\//i.test(url)) {
-              this.openLink(url)
-              return true
-            }
-            return false
-          })
+        Column() {
+          this.header()
+          Web({ src: '', controller: this.controller })
+            .width('100%')
+            .layoutMode(WebLayoutMode.FIT_CONTENT)
+            .javaScriptAccess(false)
+            .domStorageAccess(false)
+            .fileAccess(false)
+            .zoomAccess(false)
+            .multiWindowAccess(false)
+            .backgroundColor(Color.Transparent)
+            .onControllerAttached(() => {
+              this.attached = true
+              this.tryLoad()
+            })
+            .onLoadIntercept(event => {
+              const request = event?.data
+              if (!request?.isMainFrame()) {
+                return false
+              }
+              const address = request.getRequestUrl()
+              if (request.isRequestGesture()) {
+                this.showWebPage(address)
+                return true
+              }
+              // 阻止订阅内容自动重定向阅读页。
+              return address !== 'about:blank' && address !== ARTICLE_ORIGIN &&
+                !address.startsWith('data:text/html')
+            })
+        }.width('100%')
       }
       .layoutWeight(1)
+      .align(Alignment.TopStart)
       .scrollBar(BarState.Off)
-      .backgroundColor(RSS_BACKGROUND)
 
-      Row() {
-        Circle({ width: 11, height: 11 })
-          .fill(RSS_TEXT)
-          .onClick(() => this.onToggleRead())
-        Text('⌄')
-          .fontSize(22)
-          .fontColor(RSS_MUTED)
-          .onClick(() => this.onNext())
-        Text('⇥')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .onClick(() => {
-            const link = this.entry?.link
-            if (link) {
-              this.openLink(link)
-            }
-          })
+      if (this.settings) {
+        this.readingSettings()
       }
-      .width('100%')
-      .height(62)
-      .justifyContent(FlexAlign.SpaceAround)
-      .alignItems(VerticalAlign.Center)
+      Row() {
+        RssToolButton({ icon: this.entry?.unread ? $r('sys.symbol.circle_fill') : $r('sys.symbol.circle'),
+          label: this.entry?.unread ? '标为已读' : '标为未读',
+          iconSize: 15, tint: this.tint(), action: () => this.onToggleRead() })
+        RssToolButton({ icon: $r('sys.symbol.chevron_down'), label: '下一篇未读', tint: this.tint(),
+          action: () => this.onNext() })
+        RssToolButton({ icon: $r('sys.symbol.textformat'), label: '阅读设置',
+          tint: this.settings ? readingText(this.dark) : this.tint(), action: () => { this.settings = !this.settings } })
+      }
+      .width('100%').height(54).padding({ left: 10, right: 10 })
+      .justifyContent(FlexAlign.SpaceBetween)
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(RSS_BACKGROUND)
+    .width('100%').height('100%')
+    .backgroundColor(readingBackground(this.dark))
   }
 }

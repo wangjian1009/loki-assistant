@@ -1,9 +1,13 @@
 //! Elfeed RSS 阅读业务类型与交互。
 //!
-//! 电脑 services 的 elfeed 模块提供订阅、条目、正文、打标与更新接口；
-//! 未读数与更新进度随 `/status` 聚合下发，本模块只做投影与请求编排。
+//! 通过电脑 services 的 elfeed 模块读取条目和正文、打标及触发更新。
+//! reader 管理阅读会话并合并 `/status` 状态，images 下载和缓存列表图片。
 
-use std::sync::Arc;
+mod images;
+mod reader;
+pub use reader::{RssReader, RssReaderSnapshot};
+
+use std::{path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +256,7 @@ pub struct RssStatusChanged {
 pub struct Rss {
     proxy: Arc<ServiceProxy>,
     update_state: Actor<UpdateState>,
+    image_directory: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -264,8 +269,15 @@ impl Rss {
     pub fn new(proxy: Arc<ServiceProxy>) -> Self {
         Self {
             proxy,
+            image_directory: None,
             update_state: Actor::start(UpdateState::default(), "loki-rss-update"),
         }
+    }
+
+    /// 仅在指定应用私有目录时跨阅读窗口缓存站点图标。
+    pub fn with_image_directory(mut self, directory: PathBuf) -> Self {
+        self.image_directory = Some(directory);
+        self
     }
 
     /// 条目分页列表；旧服务不认识 include 时去掉附加字段重试一次。

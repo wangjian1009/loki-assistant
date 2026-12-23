@@ -1,11 +1,9 @@
-/**
- * RSS 阅读的暖灰浅色色板，对照 design/harmony/rss-reader.fig 的 Reeder 风格三帧。
- */
-export const RSS_BACKGROUND = '#EFEEEA'
-export const RSS_SELECTED = '#DFDDD7'
-export const RSS_TEXT = '#3E3E3C'
-export const RSS_TITLE = '#454543'
-export const RSS_MUTED = '#8B8B87'
-export const RSS_FAINT = '#9A9A96'
-export const RSS_DIVIDER = '#E3E1DB'
-export const RSS_PLACEHOLDER = '#D8D5CE'
+/** RSS 列表与阅读页共用的暖灰色板。 */
+export const RSS_BACKGROUND = '#F7F6F3'
+export const RSS_SELECTED = '#E9E8E4'
+export const RSS_TEXT = '#373735'
+export const RSS_TITLE = '#424240'
+export const RSS_MUTED = '#696965'
+export const RSS_FAINT = '#797974'
+export const RSS_DIVIDER = '#E5E4E0'
+export const RSS_PLACEHOLDER = '#DFDED9'

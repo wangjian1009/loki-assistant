@@ -2685,6 +2685,8 @@ dependencies = [
  "percent-encoding",
  "pgp",
  "rand 0.8.8",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -2693,6 +2695,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

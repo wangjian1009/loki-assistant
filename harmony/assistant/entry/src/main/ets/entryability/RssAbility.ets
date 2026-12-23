@@ -14,10 +14,6 @@ class ApplicationRssHost implements RssHost {
     await this.application.prepare()
     return (await this.application.workspace.open()).rss()
   }
-
-  selectedEndpointId(): string {
-    return this.application.selectedEndpointId()
-  }
 }
 
 export default class RssAbility extends UIAbility {

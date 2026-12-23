@@ -1,60 +1,104 @@
-/**
- * 未读条目流屏：日期分节、未读圆点、大写源名、摘要与首图，Reeder 列表风格。
- * 作为根屏无返回键；顶栏提供全部已读与刷新。
- */
-import { RssEntrySummary } from 'liblokiworkspace.so'
-import { formatTime, groupEntriesByDay, isUnread, RssDayGroup } from './RssModel'
+/** 未读和全部文章共用列表，按日期分组。 */
+import { RssRow } from 'liblokiworkspace.so'
+import { RssToolButton } from './RssToolButton'
+import { fileUri } from '@kit.CoreFileKit'
+import { formatTime, listItems, RssListItem } from './RssModel'
 import {
   RSS_BACKGROUND, RSS_FAINT, RSS_MUTED, RSS_PLACEHOLDER, RSS_SELECTED, RSS_TEXT
 } from './RssTheme'
 
+type ImageSource = (id: string, icon: boolean) => Promise<string>
+
+@Component
+struct RssImage {
+  @Require @Prop entryId: string
+  @Prop icon: boolean = false
+  @Prop name: string = ''
+  onImage: ImageSource = async () => ''
+  @State private path: string = ''
+
+  aboutToAppear(): void {
+    this.onImage(this.entryId, this.icon).then(path => {
+      this.path = path
+    }).catch(() => { this.path = '' })
+  }
+
+  build() {
+    Stack() {
+      if (this.path) {
+        Image(fileUri.getUriFromPath(this.path)).width('100%').height('100%')
+          .objectFit(this.icon ? ImageFit.Contain : ImageFit.Cover)
+          .onError(() => { this.path = '' })
+      } else if (this.icon) {
+        Text(Array.from(this.name.trim())[0]?.toUpperCase() ?? '•')
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(RSS_MUTED)
+          .maxLines(1)
+      }
+    }
+    .width(this.icon ? 22 : 66).height(this.icon ? 22 : 66).borderRadius(5).clip(true)
+    .backgroundColor(this.icon ? (this.path ? Color.Transparent : RSS_SELECTED) : RSS_PLACEHOLDER)
+    .accessibilityLevel('no')
+  }
+}
+
 @Component
 export struct RssEntriesScreen {
   @Prop unreadCount: number | undefined = undefined
-  @Prop entries: RssEntrySummary[] = []
+  @Prop entries: RssRow[] = []
   @Prop hasMore: boolean = false
   @Prop updating: boolean = false
   @Prop pendingFeeds: number = 0
+  @Prop query: string = ''
   @Prop unreadOnly: boolean = true
   onMarkAllRead: () => void = () => {}
   onSearch: (query: string) => void = () => {}
   onToggleUnread: () => void = () => {}
-  onOpen: (entry: RssEntrySummary) => void = () => {}
+  onOpen: (id: string) => void = () => {}
+  onImage: ImageSource = async () => ''
   onReachEnd: () => void = () => {}
   onRefresh: () => void = () => {}
   @State private showSearch: boolean = false
   @State private searchText: string = ''
 
-  @Builder
-  private dayHeader(label: string) {
-    Text(label)
-      .fontSize(11)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(RSS_MUTED)
-      .letterSpacing(1.2)
-      .width('100%')
-      .padding({ left: 26, top: 12, bottom: 6 })
+  aboutToAppear(): void {
+    this.searchText = this.query
+    this.showSearch = this.query.length > 0
+  }
+
+  private closeSearch(): void {
+    this.showSearch = false
+    this.searchText = ''
+    if (this.query) {
+      this.onSearch('')
+    }
   }
 
   @Builder
-  private entryRow(entry: RssEntrySummary) {
+  private dayHeader(label: string) {
+    Text(label)
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(RSS_MUTED)
+      .width('100%')
+      .padding({ left: 48, top: 16, bottom: 4 })
+  }
+
+  @Builder
+  private entryRow(entry: RssRow) {
     Row() {
-      Column() {
-        if (isUnread(entry)) {
-          Circle({ width: 8, height: 8 }).fill(RSS_MUTED)
-        }
-      }
-      .width(22)
-      .height(22)
-      .justifyContent(FlexAlign.Center)
+      RssImage({ entryId: entry.id, icon: true, name: entry.feed_title, onImage: this.onImage })
+        .margin({ right: 8, top: 18 })
 
       Column() {
         Row() {
-          Text((entry.feed_title ?? entry.feed_id).toUpperCase())
-            .fontSize(10)
+          if (!this.unreadOnly && entry.unread) {
+            Circle({ width: 6, height: 6 }).fill(RSS_TEXT).margin({ right: 5 })
+          }
+          Text(entry.feed_title.toUpperCase())
+            .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(RSS_FAINT)
-            .letterSpacing(1)
+            .letterSpacing(0.4)
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -65,76 +109,56 @@ export struct RssEntriesScreen {
         .width('100%')
 
         Text(entry.title)
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(RSS_TEXT)
-          .lineHeight(20)
+          .fontSize(16)
+          .fontWeight(entry.unread ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(entry.unread ? RSS_TEXT : RSS_MUTED)
+          .lineHeight(22)
           .maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
-          .margin({ top: 4 })
+          .margin({ top: 2 })
 
         if (entry.summary) {
           Text(entry.summary)
-            .fontSize(12)
+            .fontSize(14)
             .fontColor(RSS_FAINT)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
-            .margin({ top: 3 })
+            .margin({ top: 2 })
         }
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      if (entry.thumbnail) {
-        Image(entry.thumbnail)
-          .width(62)
-          .height(62)
-          .borderRadius(8)
-          .objectFit(ImageFit.Cover)
-          .margin({ left: 10 })
-          .backgroundColor(RSS_PLACEHOLDER)
+      if (entry.has_thumbnail) {
+        RssImage({ entryId: entry.id, onImage: this.onImage })
+          .margin({ left: 10, top: 16 })
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 12, top: 13, bottom: 13 })
-    .onClick(() => this.onOpen(entry))
+    .alignItems(VerticalAlign.Top)
+    .padding({ left: 18, right: 18, top: 10, bottom: 10 })
+    .onClick(() => this.onOpen(entry.id))
   }
 
   build() {
     Column() {
       Row() {
-        Text('Unread')
-          .fontSize(28)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(RSS_TEXT)
-          .layoutWeight(1)
-        if (this.unreadCount !== undefined) {
-          Text(`${this.unreadCount}`)
-            .fontSize(13)
-            .fontColor(RSS_MUTED)
-            .margin({ right: 22 })
+        Column({ space: 2 }) {
+          Text(this.unreadOnly ? '未读' : '全部文章')
+            .fontSize(23).fontWeight(FontWeight.Bold).fontColor(RSS_TEXT)
+          if (this.unreadCount !== undefined) {
+            Text(`${this.unreadCount} 篇未读`).fontSize(12).fontColor(RSS_FAINT)
+          }
         }
-        Text('✓')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .onClick(() => this.onMarkAllRead())
-        Text('⌕')
-          .fontSize(20)
-          .fontColor(RSS_MUTED)
-          .margin({ left: 22 })
-          .onClick(() => {
-            this.showSearch = !this.showSearch
-          })
-        Text('⟳')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .margin({ left: 22 })
-          .onClick(() => this.onRefresh())
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        RssToolButton({ icon: $r('sys.symbol.arrow_clockwise'), label: '刷新订阅',
+          action: () => this.onRefresh() })
       }
       .width('100%')
-      .padding({ left: 26, right: 24, top: 16 })
+      .padding({ left: 48, right: 10, top: 14, bottom: 4 })
 
       if (this.showSearch) {
         Row() {
@@ -153,14 +177,10 @@ export struct RssEntriesScreen {
             .fontSize(13)
             .fontColor(RSS_MUTED)
             .margin({ left: 12 })
-            .onClick(() => {
-              this.showSearch = false
-              this.searchText = ''
-              this.onSearch('')
-            })
+            .onClick(() => this.closeSearch())
         }
         .width('100%')
-        .padding({ left: 26, right: 24, top: 4 })
+        .padding({ left: 18, right: 18, top: 8 })
       }
 
       if (this.updating) {
@@ -172,19 +192,20 @@ export struct RssEntriesScreen {
             .margin({ left: 8 })
         }
         .width('100%')
-        .padding({ left: 26, top: 6 })
+        .padding({ left: 48, top: 6 })
       }
 
       List() {
-        ForEach(groupEntriesByDay(this.entries), (group: RssDayGroup) => {
-          ListItemGroup({ header: this.dayHeader(group.label) }) {
-            ForEach(group.entries, (entry: RssEntrySummary) => {
-              ListItem() {
-                this.entryRow(entry)
+        ForEach(listItems(this.entries), (item: RssListItem) => {
+          ListItem() {
+            Column() {
+              if (item.dayHeader) {
+                this.dayHeader(item.dayHeader)
               }
-            }, (entry: RssEntrySummary) => entry.id)
+              this.entryRow(item.entry)
+            }
           }
-        }, (group: RssDayGroup) => group.label)
+        }, (item: RssListItem) => `${item.dayHeader}|${item.entry.unread}|${item.entry.id}`)
 
         if (this.hasMore) {
           ListItem() {
@@ -200,27 +221,34 @@ export struct RssEntriesScreen {
       }
       .layoutWeight(1)
       .scrollBar(BarState.Off)
-      .divider({ strokeWidth: 0.5, color: RSS_BACKGROUND, startMargin: 26, endMargin: 12 })
       .onReachEnd(() => this.onReachEnd())
 
       Row() {
-        Row() {
-          Circle({ width: 7, height: 7 }).fill(this.unreadOnly ? RSS_TEXT : RSS_MUTED)
-          Text('UNREAD')
-            .fontSize(10)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.unreadOnly ? RSS_TEXT : RSS_MUTED)
-            .letterSpacing(1)
-            .margin({ left: 7 })
+        RssToolButton({ icon: $r('sys.symbol.checkmark_circle'), label: '全部标为已读',
+          action: () => this.onMarkAllRead() })
+        Row({ space: 7 }) {
+          Circle({ width: 7, height: 7 }).fill(this.unreadOnly ? RSS_TEXT : Color.Transparent)
+            .stroke(RSS_MUTED).strokeWidth(1)
+          Text(this.unreadOnly ? '只看未读' : '全部文章')
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(RSS_TEXT)
         }
-        .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-        .borderRadius(16)
+        .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+        .borderRadius(18)
         .backgroundColor(RSS_SELECTED)
+        .accessibilityText(this.unreadOnly ? '当前只看未读，切换至全部文章' : '当前显示全部文章，切换至只看未读')
         .onClick(() => this.onToggleUnread())
+        RssToolButton({ icon: $r('sys.symbol.magnifyingglass'), label: this.showSearch ? '关闭搜索' : '搜索标题',
+          tint: this.showSearch ? RSS_TEXT : RSS_MUTED,
+          action: () => {
+            if (this.showSearch) {
+              this.closeSearch()
+            } else {
+              this.showSearch = true
+            }
+          } })
       }
-      .width('100%')
-      .height(56)
-      .justifyContent(FlexAlign.Center)
+      .width('100%').height(54).padding({ left: 10, right: 10 })
+      .justifyContent(FlexAlign.SpaceBetween)
     }
     .width('100%')
     .height('100%')

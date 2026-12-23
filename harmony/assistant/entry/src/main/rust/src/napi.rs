@@ -35,16 +35,13 @@ use crate::{
         device_transport as rust_device_transport,
     },
     mail::{Mail as RustMail, MailStatusChanged},
-    rss::{
-        Rss as RustRss, RssEntryList, RssEntryQuery as RustRssEntryQuery,
-        RssReadBatch as RustRssReadBatch, RssStatusChanged, RssUpdatedResult,
-    },
     network::{
         HeaderField, InvalidRequestReason, Network as RustNetwork, QueryParameter,
         RequestHandle as RustRequestHandle, RequestOptions as RustRequestOptions, ResponsError,
         ServiceRequest as RustServiceRequest,
     },
     password::{NewPasswordEntry, Password as RustPassword, gpg},
+    rss::{Rss as RustRss, RssReader as RustRssReader},
     service_proxy::StatusSubscription as RustStatusSubscription,
     slack::{Slack as RustSlack, SlackStatusChanged},
     workspace::ServiceConfiguration,
@@ -1372,79 +1369,88 @@ pub struct Rss {
     inner: RustRss,
 }
 
-fn rss_result<T: Serialize>(result: std::result::Result<T, ResponsError>) -> Result<Value> {
-    #[derive(Serialize)]
-    struct Success<T> {
-        kind: &'static str,
-        data: T,
-    }
-
-    match result {
-        Ok(data) => js_value(Success {
-            kind: "ok",
-            data,
-        }),
-        Err(error) => js_value(error),
+#[napi]
+impl Rss {
+    #[napi(ts_args_type = "changed: (snapshot: RssReaderSnapshot) => void")]
+    pub fn open_reader(&self, changed: Function<'_, Value, ()>) -> Result<RssReader> {
+        let changed = changed
+            .build_threadsafe_function()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        Ok(RssReader {
+            inner: self.inner.open_reader(move |snapshot| {
+                js_value(snapshot).is_ok_and(|value| changed.call(value, NonBlocking) == Status::Ok)
+            }),
+        })
     }
 }
 
 #[napi]
-impl Rss {
-    #[napi(
-        ts_args_type = "endpointId: string, query: RssEntryQuery",
-        ts_return_type = "Promise<RssResult<RssEntryList>>"
-    )]
-    pub async fn entries(&self, endpoint: String, query: Value) -> Result<Value> {
-        let query: RustRssEntryQuery = match serde_json::from_value(query) {
-            Ok(query) => query,
-            Err(_) => {
-                return rss_result(Err::<RssEntryList, _>(ResponsError::from(
-                    InvalidRequestReason::InvalidQuery,
-                )));
-            }
-        };
-        rss_result(self.inner.entries(&endpoint, &query).await)
-    }
+pub struct RssReader {
+    inner: RustRssReader,
+}
 
-    #[napi(ts_return_type = "Promise<RssResult<RssEntry>>")]
-    pub async fn entry(&self, endpoint: String, id: String) -> Result<Value> {
-        rss_result(
-            self.inner
-                .entry(&endpoint, &id)
-                .await
-                .map(|response| response.entry),
-        )
-    }
-
-    #[napi(ts_return_type = "Promise<RssResult<RssReadResult>>")]
-    pub async fn set_read(&self, endpoint: String, id: String, read: bool) -> Result<Value> {
-        rss_result(self.inner.set_read(&endpoint, &id, read).await)
-    }
-
-    #[napi(
-        ts_args_type = "endpointId: string, request: RssReadBatch",
-        ts_return_type = "Promise<RssResult<RssUpdatedResult>>"
-    )]
-    pub async fn mark_read(&self, endpoint: String, request: Value) -> Result<Value> {
-        let request: RustRssReadBatch = match serde_json::from_value(request) {
-            Ok(request) => request,
-            Err(_) => {
-                return rss_result(Err::<RssUpdatedResult, _>(ResponsError::from(
-                    InvalidRequestReason::InvalidBody,
-                )));
-            }
-        };
-        rss_result(self.inner.mark_read(&endpoint, &request).await)
+#[napi]
+impl RssReader {
+    #[napi]
+    pub fn search(&self, text: String) {
+        self.inner.search(text);
     }
 
     #[napi]
-    pub fn start_update(&self, env: Env, endpoint: String, feed_id: Option<String>) -> Result<()> {
-        typed_result(env, self.inner.start_update(&endpoint, feed_id))
+    pub fn toggle_filter(&self) {
+        self.inner.toggle_filter();
     }
 
-    #[napi(ts_args_type = "changed: (snapshot: RssStatusChanged) => void")]
-    pub fn watch_status(&self, changed: Function<'_, Value, ()>) -> Result<StatusSubscription> {
-        subscribe::<RssStatusChanged>(changed, |changed| self.inner.watch_status(changed))
+    #[napi]
+    pub fn load_more(&self) {
+        self.inner.load_more();
+    }
+
+    #[napi]
+    pub fn open_article(&self, id: String) {
+        self.inner.open_article(id);
+    }
+
+    #[napi]
+    pub fn close_article(&self) {
+        self.inner.close_article();
+    }
+
+    #[napi]
+    pub fn next_unread(&self) {
+        self.inner.next_unread();
+    }
+
+    #[napi]
+    pub fn toggle_read(&self) {
+        self.inner.toggle_read();
+    }
+
+    #[napi]
+    pub fn mark_all_read(&self) {
+        self.inner.mark_all_read();
+    }
+
+    #[napi]
+    pub fn refresh(&self) {
+        self.inner.refresh();
+    }
+
+    #[napi]
+    pub fn dismiss_failure(&self) {
+        self.inner.dismiss_failure();
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.inner.close();
+    }
+
+    #[napi]
+    pub async fn image(&self, id: String, icon: bool) -> Option<String> {
+        self.inner.image(id, icon).await
     }
 }
 

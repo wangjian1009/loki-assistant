@@ -1347,3 +1347,63 @@ test('记录分组：按月分组、组按月份倒序、组内保留查询顺�
   assert.deepEqual(groups[0].records.map(record => record.date), ['2026-12-04', '2026-12-03']);
   assert.equal(groups[1].records.length, 1);
 });
+
+test('RSS 同日追加分页只显示一次日期，移除首篇后日期随下一篇显示', () => {
+  const { listItems } = fixture({}).load(path.resolve(__dirname, '../../rss/src/main/ets/RssModel.ets'));
+  const date = new Date(2020, 0, 2, 12).getTime() / 1000;
+  const entries = [{ id: 'a', date }, { id: 'b', date }, { id: 'c', date: date - 86400 }];
+  const rows = listItems(entries);
+  assert.deepEqual(rows.map(item => item.entry.id), ['a', 'b', 'c']);
+  assert.deepEqual(rows.map(item => item.dayHeader), ['2020年1月2日', '', '2020年1月1日']);
+  assert.equal(listItems(entries.slice(1))[0].dayHeader, '2020年1月2日');
+});
+
+// RSS 网页使用 ArkTS URL 解析，Node 用标准 URL 替代平台边界。
+const rssContent = fixture({}, { '@kit.ArkTS': { url: { URL: { parseURL: value => new URL(value) } } } })
+  .load(path.resolve(__dirname, '../../rss/src/main/ets/RssArticleContent.ets'));
+
+test('RSS 网页只接受有效的 HTTP 和 HTTPS 地址，排除正文占位地址和带凭据的链接', () => {
+  const { webAddress, ARTICLE_ORIGIN } = rssContent;
+  assert.equal(webAddress(' https://news.example/story?q=1#top ').href, 'https://news.example/story?q=1#top');
+  assert.equal(webAddress('http://news.example').host, 'news.example');
+  for (const address of [undefined, '', 'https://', '/story', 'file:///tmp/article', 'javascript:void(0)',
+    'app://open', 'https://user:password@news.example/', ARTICLE_ORIGIN + 'related']) {
+    assert.equal(webAddress(address), undefined);
+  }
+});
+
+test('RSS 正文用网页原文地址解析相对链接，并转义地址和纯文本', () => {
+  const { articleHtml } = rssContent;
+  const html = articleHtml({ link: 'https://news.example/posts/1?a=1&b=2', content: '<a href="next">下篇</a>' });
+  assert.ok(html.includes('<base href="https://news.example/posts/1?a=1&amp;b=2">'));
+  assert.ok(html.includes('<a href="next">下篇</a>'));
+  const text = articleHtml({ link: 'file:///tmp/story', content_type: 'text/plain', content: '<img src="x">' });
+  assert.ok(!text.includes('<base'));
+  assert.ok(text.includes('<pre>&lt;img src="x"&gt;</pre>'));
+});
+
+test('RSS 网页正文提取只返回可见文章文字，缺少正文时留在网页', () => {
+  const { EXTRACT_ARTICLE_TEXT } = rssContent;
+  const block = (innerText, visible, navigation) => ({
+    innerText, getClientRects: () => visible ? [1] : [], closest: () => navigation,
+    parentElement: { closest: () => null }
+  });
+  const article = { querySelectorAll: () => [
+    block(' 文章标题 ', true, false), block('隐藏', false, false),
+    block('导航', true, true), block('第一段', true, false)
+  ] };
+  function extract(node) {
+    return vm.runInNewContext(EXTRACT_ARTICLE_TEXT, { document: { querySelector: () => node } });
+  }
+  assert.equal(extract(article), '文章标题\n\n第一段');
+  assert.equal(extract(null), '');
+});
+
+test('RSS 字号、行距和深色设置应用到正文，保留原有纯文本转义', () => {
+  const { articleHtml, readingBackground, readingText } = rssContent;
+  const html = articleHtml({ content_type: 'text/plain', content: '<script>' }, 20, true, true);
+  assert.ok(html.includes('font:20px/1.85'));
+  assert.ok(html.includes('background:' + readingBackground(true)));
+  assert.ok(html.includes('color:' + readingText(true)));
+  assert.ok(html.includes('<pre>&lt;script&gt;</pre>'));
+});
