@@ -5,6 +5,19 @@ use super::{
     protocol::{detect_advertisement, lookup},
 };
 
+/// 部分扫描回调没有填充设备名。只取完整本地名称，缩略名不能用作序列号。
+fn complete_local_name(mut data: &[u8]) -> Option<&str> {
+    while let Some((&length, rest)) = data.split_first() {
+        let (field, tail) = rest.split_at_checked(usize::from(length))?;
+        let (&kind, value) = field.split_first()?;
+        if kind == 0x09 {
+            return std::str::from_utf8(value).ok().filter(|s| !s.is_empty());
+        }
+        data = tail;
+    }
+    None
+}
+
 /// 平台 BLE 扫描回调收到的一条广播。
 pub struct BleAdvertisement {
     pub device_id: String,
@@ -57,7 +70,9 @@ impl DeviceScan {
                 index
             });
             let device = &mut self.devices[*index];
-            if let Some(name) = name.filter(|name| !name.is_empty()) {
+            if let Some(name) = complete_local_name(&data) {
+                device.name = Some(name.to_owned());
+            } else if let Some(name) = name.filter(|name| !name.is_empty()) {
                 device.name = Some(name);
             }
             device.rssi = rssi;
@@ -132,6 +147,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn 完整广播名与协议标识分批到达时按地址合并() {
+        let mut scan = DeviceScan::new();
+        let name = b"\x02\x01\x06\x08\x09SN-1234";
+        let first = scan.ingest(vec![
+            advertisement("new", Some(""), -60, name),
+            advertisement("other", None, -40, METER_ADVERTISEMENT),
+        ]);
+        assert_eq!(first[0].name.as_deref(), Some("SN-1234"));
+        assert_eq!(first[0].device_type, None);
+        assert_eq!(first[1].stable_id.as_deref(), Some("other"));
+        let found = scan.ingest(vec![advertisement("new", None, -60, METER_ADVERTISEMENT)]);
+        assert_eq!(found[0].stable_id.as_deref(), Some("SN-1234"));
+    }
+
+    #[test]
+    fn 忽略缩略名与损坏的广播字段() {
+        assert_eq!(complete_local_name(b"\x08\x08SN-1234"), None);
+        assert_eq!(complete_local_name(b"\x09\x09SN-1234"), None);
+        assert_eq!(complete_local_name(b"\x02\x09\xff"), None);
+        assert_eq!(complete_local_name(b"\x00\x08\x09SN-1234"), None);
     }
 
     #[test]

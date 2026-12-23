@@ -202,8 +202,8 @@ function fixture(initial = {}, modules = {}) {
     if (cache.has(filename)) return cache.get(filename).exports;
     const module = { exports: {} }; cache.set(filename, module);
     const code = ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText;
-    const localRequire = name => name === 'liblokiworkspace.so' ? native :
-      modules[name] ?? load(path.resolve(path.dirname(filename), `${name}.ets`));
+    const localRequire = name => modules[name] ?? (name === 'liblokiworkspace.so' ? native :
+      load(path.resolve(path.dirname(filename), `${name}.ets`)));
     const observed = value => value;
     vm.runInThisContext(`(function(require,module,exports,Observed){${code}\n})`, { filename })(localRequire, module, module.exports, observed);
     return module.exports;
@@ -1199,6 +1199,60 @@ test('解密窗口进入前台后自动授权，切换前后台时只发起一�
 test('密码掩码与 TOTP 展示格式', () => {
   assert.equal(passwordModel.maskPassword(), '••••••••••••');
   assert.equal(passwordModel.formatOtp('592841'), '592 841');
+});
+
+function meterFixture(connected = {}) {
+  const radio = {
+    ScanDuty: { SCAN_MODE_LOW_LATENCY: 2 },
+    getConnectedBLEDevices() { return Object.keys(connected); },
+    on(event, callback) { this.listener = callback; },
+    off(event, callback) { assert.equal(callback, this.listener); this.listener = undefined; },
+    startBLEScan(filters, options) { this.options = options; },
+    stopBLEScan() { this.stopped = true; },
+    report(deviceId, deviceName) { this.listener([{ deviceId, deviceName, rssi: -45, data: new ArrayBuffer(0) }]); }
+  };
+  const connection = {
+    getRemoteDeviceName(id, alias) {
+      if (alias !== false || !connected[id]) throw new Error('无原名');
+      return connected[id];
+    }
+  };
+  class DeviceScan {
+    ingest(batch) { return batch; }
+  }
+  const { load } = fixture({}, {
+    '@kit.ConnectivityKit': { ble: radio, connection, access: { BluetoothState: { STATE_ON: 2 }, getState: () => 2 } },
+    '@kit.AbilityKit': {}, '@kit.PerformanceAnalysisKit': {}, 'liblokiworkspace.so': { DeviceScan }
+  });
+  const { DeviceRunner } = load(path.resolve(__dirname, '../../health/src/main/ets/importers/device/DeviceRunner.ets'));
+  return { radio, runner: new DeviceRunner({}) };
+}
+
+test('血糖仪已连接且停止广播时按完整原名重连', async () => {
+  const { runner, radio } = meterFixture({ unknown: '', other: 'SN-12345', current: 'SN-1234' });
+  assert.equal(await runner.discoverAddress('SN-1234', 'SN-1234'), 'current');
+  assert.equal(radio.options, undefined);
+});
+
+test('血糖仪地址轮换且广播字段不全时只接受与档案身份一致的名称', async () => {
+  const { runner, radio } = meterFixture({ other: 'SN-4321' });
+  const address = runner.discoverAddress('SN-1234', 'SN-1234');
+  assert.equal(radio.options.dutyMode, radio.ScanDuty.SCAN_MODE_LOW_LATENCY);
+  radio.report('wrong', 'SN-123');
+  radio.report('new', 'SN-1234');
+  assert.equal(await address, 'new');
+  assert.equal(radio.stopped, true);
+  assert.equal(radio.listener, undefined);
+});
+
+test('以地址登记的设备不按同名重连，退出时停止扫描', async () => {
+  const { runner, radio } = meterFixture({ other: 'EA-19' });
+  const address = runner.discoverAddress('old', 'EA-19');
+  radio.report('wrong', 'EA-19');
+  runner.dispose();
+  await assert.rejects(address, /已取消查找设备/);
+  assert.equal(radio.stopped, true);
+  assert.equal(radio.listener, undefined);
 });
 
 // 健康指标详情纯逻辑：展示 Meta 的阈值判定与区间、列聚合、统计口径。

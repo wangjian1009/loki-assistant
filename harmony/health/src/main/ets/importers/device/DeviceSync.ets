@@ -27,7 +27,7 @@ import {
   HEALTH_MUTED,
   HEALTH_TEXT
 } from '../../HealthTrend'
-import { DeviceRunner } from './DeviceRunner'
+import { DEVICE_SCAN_OPTIONS, DeviceRunner } from './DeviceRunner'
 import { DeviceSection } from '../../DeviceSection'
 import { HealthButton } from '../../HealthButton'
 import { HEALTH_SHADE } from '../../HealthTrend'
@@ -141,13 +141,6 @@ export struct DeviceSync {
             data: new Uint8Array(result.data)
           }
         })
-        // 临时诊断日志：核对休眠态仪表广播内容，定位后移除
-        for (const advertisement of batch) {
-          const bytes = Array.from(advertisement.data)
-            .map((byte): string => byte.toString(16).padStart(2, '0'))
-          hilog.info(0, 'HealthBLE', 'scan adv %{public}s name=%{public}s rssi=%{public}d data=%{public}s',
-            advertisement.deviceId, advertisement.name ?? '-', advertisement.rssi, bytes.join(''))
-        }
         try {
           this.scanned = scan.ingest(batch)
         } catch (_) {
@@ -158,7 +151,7 @@ export struct DeviceSync {
       this.scanListener = listener
       ble.on('BLEDeviceFind', listener)
       // 系统要求无过滤扫描传 null，当前 SDK 的类型声明只接受数组。
-      ble.startBLEScan(null!)
+      ble.startBLEScan(null!, DEVICE_SCAN_OPTIONS)
       this.scanning = true
       this.hasScanned = true
       this.scanTimer = setTimeout(() => { this.stopScan() }, 10000)
@@ -227,7 +220,7 @@ export struct DeviceSync {
         Text(this.scanning ? '正在扫描附近设备' : (this.bleEnabled ? '蓝牙已开启' : '蓝牙已关闭'))
           .fontSize(14).fontWeight(FontWeight.Medium).fontColor(HEALTH_TEXT).width('100%')
         if (!this.bleEnabled || this.scanning || this.summary.length === 0) {
-          Text(this.bleEnabled ? '打开设备电源并靠近手机。' : '开启蓝牙后可搜索测量设备。')
+          Text(this.bleEnabled ? '请将测量设备靠近手机。' : '开启蓝牙后可搜索测量设备。')
             .fontSize(12).fontColor(HEALTH_MUTED).lineHeight(17).width('100%')
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)

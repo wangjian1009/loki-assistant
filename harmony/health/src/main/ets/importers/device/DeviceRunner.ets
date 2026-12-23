@@ -10,7 +10,7 @@
  * 附近设备扫描属于设备页自己的交互，留在 DeviceSync 组件，不进 runner；
  * 组件在调用 `sync` 前自行停止扫描。
  */
-import { access, ble } from '@kit.ConnectivityKit'
+import { access, ble, connection } from '@kit.ConnectivityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
@@ -29,6 +29,24 @@ import { deviceTypeNameText } from './DeviceAppearance'
 function matchesGattUuid(reported: string, shortUuid: string): boolean {
   const uuid = reported.toUpperCase()
   return uuid === shortUuid || uuid === `0000${shortUuid}-0000-1000-8000-00805F9B34FB`
+}
+
+// 手动扫描期间连续监听，减少漏掉休眠仪表低频广播的机会。
+export const DEVICE_SCAN_OPTIONS: ble.ScanOptions = { dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY }
+
+/** 已连接的外设可能停止广播。仅按与绑定身份一致的原名查找，忽略系统别名。 */
+function connectedAddress(stableName: string): string | undefined {
+  try {
+    return ble.getConnectedBLEDevices().find(address => {
+      try {
+        return connection.getRemoteDeviceName(address, false) === stableName
+      } catch (_) {
+        return false
+      }
+    })
+  } catch (_) {
+    return undefined
+  }
 }
 
 /** DeviceRunner 依赖的页面能力，构造时注入。 */
@@ -61,6 +79,7 @@ export class DeviceRunner {
   readonly host: DeviceRunnerHost
 
   private disposed: boolean = false
+  private cancelDiscovery: (() => void) | null = null
   private client: ble.GattClientDevice | null = null
   private characteristic: ble.BLECharacteristic | null = null
   private session: HealthDeviceSession | null = null
@@ -86,6 +105,7 @@ export class DeviceRunner {
   /** 页面销毁时调用：注销蓝牙开关监听并断开连接。 */
   dispose(): void {
     this.disposed = true
+    this.cancelDiscovery?.()
     const listener = this.stateListener
     this.stateListener = null
     if (listener !== null) {
@@ -176,8 +196,7 @@ export class DeviceRunner {
   /**
    * 绑定设备并拉取一次历史数据，读完即入库；`commit` 幂等，重复同步不产生重复记录。
    *
-   * `stableId` 非空表示档案地址可能已过期（设备轮换随机地址），先扫描发现
-   * 当前地址再连接；扫描结果直接绑定时地址是新鲜的，传 `null` 跳过发现。
+   * 已绑定设备按稳定身份查找当前地址。扫描结果直接绑定时传 `null` 跳过发现。
    */
   async sync(deviceId: string, name: string, deviceType: string,
     stableId: string | null): Promise<void> {
@@ -197,12 +216,13 @@ export class DeviceRunner {
       if (stableId !== null) {
         this.status = '正在查找设备…'
         this.emit()
-        address = await this.discoverAddress(stableId)
+        address = await this.discoverAddress(stableId, name)
       }
       this.status = '正在连接 ' +
         (deviceTypeNameText(this.host.context(), deviceType) ?? name)
       this.emit()
       const health = await this.host.openHealth()
+      if (this.disposed) { return }
       const transport = deviceTransport(deviceType)
       const client = ble.createGattClientDevice(address)
       this.client = client
@@ -308,12 +328,18 @@ export class DeviceRunner {
   }
 
   /**
-   * 扫描发现设备的当前蓝牙地址。
+   * 发现设备的当前蓝牙地址。
    *
    * 设备可能使用周期性轮换的随机地址，档案里的地址只是上次见到的记录；
    * 身份匹配值由 Rust 协议层给出，本层不解释其内容。
    */
-  private async discoverAddress(stableId: string): Promise<string> {
+  private async discoverAddress(stableId: string, name: string): Promise<string> {
+    // 只有协议以设备原名为稳定身份时，才可在缺少完整广播的情况下按原名重连。
+    const byName = name.length > 0 && name === stableId
+    if (byName) {
+      const connected = connectedAddress(name)
+      if (connected !== undefined) { return connected }
+    }
     return new Promise<string>((resolve, reject) => {
       const scan = new DeviceScan()
       let settled = false
@@ -332,9 +358,11 @@ export class DeviceRunner {
         try {
           devices = scan.ingest(batch)
         } catch (_) {
+          fail('无法处理扫描结果')
           return
         }
-        const found = devices.find(device => device.stableId === stableId)
+        const found = devices.find(device => device.stableId === stableId ||
+          (byName && !device.deviceType && device.name === name))
         if (found !== undefined) {
           settled = true
           cleanup()
@@ -342,6 +370,7 @@ export class DeviceRunner {
         }
       }
       const cleanup = (): void => {
+        this.cancelDiscovery = null
         clearTimeout(timer)
         try {
           ble.off('BLEDeviceFind', listener)
@@ -350,20 +379,20 @@ export class DeviceRunner {
           ble.stopBLEScan()
         } catch (_) { /* 已停止时忽略 */ }
       }
-      timer = setTimeout(() => {
+      const fail = (message: string): void => {
         if (settled) { return }
         settled = true
         cleanup()
-        reject(new Error('未找到设备，请确认设备已开机并靠近手机'))
-      }, 10000)
+        reject(new Error(message))
+      }
+      this.cancelDiscovery = () => { fail('已取消查找设备') }
+      timer = setTimeout(() => { fail('未找到设备，请靠近手机并检查其他应用是否已连接') }, 20000)
       try {
         ble.on('BLEDeviceFind', listener)
         // 系统要求无过滤扫描传 null，当前 SDK 的类型声明只接受数组。
-        ble.startBLEScan(null!)
+        ble.startBLEScan(null!, DEVICE_SCAN_OPTIONS)
       } catch (_) {
-        settled = true
-        cleanup()
-        reject(new Error('扫描启动失败，请重试'))
+        fail('扫描启动失败，请重试')
       }
     })
   }
@@ -375,7 +404,7 @@ export class DeviceRunner {
         try {
           client.off('BLEConnectionStateChange')
         } catch (_) { /* 已释放时忽略 */ }
-        reject(new Error('连接设备超时，请确认设备已开机并靠近手机'))
+        reject(new Error('连接设备超时，请靠近手机后重试'))
       }, 15000)
       client.on('BLEConnectionStateChange', (data: ble.BLEConnectionChangeState) => {
         if (data.state === 2) {
@@ -409,7 +438,7 @@ export class DeviceRunner {
         // 逐条回溯历史时，设备对已无记录的序号可能不再应答；
         // 已有读数则按读完收尾，否则维持无响应报错
         if (session.readings().length > 0) { return }
-        throw new Error('设备没有响应，请确认设备已开机')
+        throw new Error('设备没有响应，请靠近手机后重试')
       }
       if (this.feedError.length > 0) { throw new Error(this.feedError) }
     }

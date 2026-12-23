@@ -472,9 +472,8 @@ impl Protocol for SinocareSn {
     }
 
     fn stable_id(&self, device_id: &str, advertised_name: Option<&str>, _data: &[u8]) -> String {
-        // EA-19 的广播名即设备序列号（`SN-` 前缀），不随蓝牙地址轮换；
-        // 设备使用可解析随机地址（RPA），绑定时记录的地址会过期，
-        // 因此以序列号为稳定身份，广播名缺失时退回地址。
+        // EA-19 的广播名即设备序列号（`SN-` 前缀），优先用它归属读数。
+        // 即使平台返回的连接地址变化，也能沿用同一档案。
         match advertised_name {
             Some(name) if name.starts_with(SERIAL_NAME_PREFIX) => name.to_owned(),
             _ => device_id.to_owned(),
