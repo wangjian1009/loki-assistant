@@ -2,7 +2,9 @@
 
 * 产品目标
 
-Health 用于采集和查看个人健康记录。HarmonyOS 健康概览已接入本机步数，支持步数详情、两段步数对照和指标详情默认插件（体重、血糖、尿酸的摘要与记录，见[[*指标详情][指标详情]]）。华为运动健康导入与设备管理从首页「…」菜单进入，设备同步可直接在首页设备区触发，血糖与尿酸读数解析均已按真机抓包核对。血糖和尿酸可在手机与电脑日记间双向同步。睡眠详情和更多指标属于后续规划。
+Health 用于采集和查看个人健康记录。电脑日记是健康记录的持久层。手机从华为运动健康和蓝牙设备采集数据，离线时暂存待同步记录，同步后由电脑日记长期保存。手机保留日记记录的副本，供离线查看和统计。
+
+HarmonyOS 健康概览支持运动记录、步数详情、两段步数对照和指标详情默认插件（活动热量、体重、血糖、尿酸的摘要与记录，见[[*指标详情][指标详情]]）。华为运动健康导入与设备管理从首页「…」菜单进入，设备同步可直接在首页设备区触发，血糖与尿酸读数解析均已按真机抓包核对。血糖和尿酸可在手机与电脑日记间双向同步。睡眠详情和更多指标属于后续规划。
 
 * 页面与导航
 
@@ -110,12 +112,41 @@ Health 用于采集和查看个人健康记录。HarmonyOS 健康概览已接入
 
 ** 华为运动健康首条导入流程
 
-1. 用户点击「导入步数」。需要授权时由 Health Service Kit 的 ~requestAuthorizations~ 拉起华为账号登录和授权页面，申请日常活动数据的读权限。授权成功后通过 Account Kit 获取当前账号的 ~OpenID~ 。
+1. 用户从「健康概览」右上角的「…」进入「运动健康」，点击「继续授权」或「立即导入」。需要授权时由 Health Service Kit 的 ~requestAuthorizations~ 拉起华为账号登录和授权页面，申请日常活动数据的读权限。授权成功后通过 Account Kit 获取当前账号的 ~OpenID~ 。
 2. 每次按设备的本地日期读取含今天在内的最近 30 天，使用华为返回的每日 ~step.sum~ 和日期。应用在写入前再次核对账号。此流程直接重读当前日期范围。
 3. ~Health::write~ 将 ~OpenID~ 的 SHA-256 摘要编码到 ~source_id~ ，按 ~(source_id, date)~ 在同一个 SQLite 表中定位记录。原始 ~OpenID~ 仅用于本次导入。相同步数重复导入时复用记录，步数变化时更新并标记待同步。整批在同一个事务中写入。
 4. 页面展示本机已有的步数及待同步条数。授权和真实步数读取待 HarmonyOS 真机验证。
 
-真机授权要求在 HarmonyOS 开发者中心为当前应用开通相应数据权限，添加当前 HAP 签名证书的公钥指纹，并将应用的 Client ID 写入 ~entry/src/main/module.json5~ 的模块级 ~metadata~ ，字段名为 ~client_id~ 。用户授权和开发者中心获批的权限共同决定应用可读取的数据。2026-12-15 已在开发者中心提交测试权限申请，状态待审核（人工审核约 10 个工作日），申请范围为日常活动数据（读）、锻炼记录概要（读）与读取历史数据（一月），对应 scope ~dailyactivitysummary.read~ 、 ~activityrecord.read~ 、 ~historydata.open.month~ ；申请材料为五子表清单附真机界面截图，隐私政策与用户协议发布于 GitHub Pages（[[https://wangjian1009.github.io/loki-assistant/privacy-policy.html][隐私政策]] · [[https://wangjian1009.github.io/loki-assistant/user-agreement.html][用户协议]]）。获批后为限 100 名用户的测试权限，需在一年内提交验证申请解除限制；审核结果以短信和邮件通知，获批前真机读取仍不可用。 [[https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/health-apply][申请运动健康服务]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-configuration-client-id][配置 Client ID]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-add-permissions][管理用户授权]]
+真机授权要求在 HarmonyOS 开发者中心为当前应用开通相应数据权限，添加当前 HAP 签名证书的公钥指纹，并将应用的 Client ID 写入 ~entry/src/main/module.json5~ 的模块级 ~metadata~ ，字段名为 ~client_id~ 。用户授权和开发者中心获批的权限共同决定应用可读取的数据。
+
+*** Health Kit 测试权限申请
+
+2026-12-15 为「Loki的助理」（APPID 6917622858714305908）提交的测试权限申请已被驳回。首次申请只勾选了「月历史」。月历史只扩展已选数据项的可读时间范围，单独勾选无法读取数据。
+
+2026-12-23 已重新提交测试权限申请。提交前返回权限页，确认以下三项均已勾选。华为开发者中心显示提交成功，等待人工审核，预计约 10 个工作日。
+
+| 权限 | scope | 用途 |
+|------+-------+------|
+| 日常活动数据（读） | ~dailyactivitysummary.read~ | 健康概览和活动热量详情展示每日活动热量。步数页展示最近 7 天或 30 天的趋势和记录，对照页比较连续两段各 7 天的步数 |
+| 锻炼记录概要（读） | ~activityrecord.read~ | 首页展示最近一次运动，历史页按运动类型和年份筛选，按月汇总。读取运动类型、起止时间、时长及可用的距离、消耗热量、平均和最高心率 |
+| 读取历史数据（一月） | ~historydata.open.month~ | 首次导入和后续补采时，回读最近 30 天的日常活动和锻炼概要 |
+
+**** 界面功能与采集范围
+
+- 每日步数和活动热量分别取 ~dailyActivities~ 的 ~step.sum~ 和 ~calorie.sum~ 。单次运动消耗用于运动统计，不与每日活动热量相加。
+- 运动历史按单次概要计算次数、总时长、总距离、总消耗和配速。SDK 的 ~ExerciseSequence.summaries~ 可包含 ~exerciseHeartRate.avg~ 和 ~exerciseHeartRate.max~ ，实际返回情况待真机验证。缺失时省略对应显示。本次不申请独立心率、逐点运动明细或位置轨迹。
+- 年份筛选、跨月统计和「全量同步」使用电脑日记及其手机副本。月历史只限制向华为回读的范围。同步到用户自己的电脑不需要向华为运动健康写入数据，也不调用华为端云同步。
+- 血糖、尿酸由三诺蓝牙设备采集。体重详情可查看已有记录，本次不从 Health Kit 采集体重。服药计划和记录由用药模块管理。睡眠详情和静息心率仍在规划中，均不在本次申请范围内。
+
+**** 实现与申请材料
+
+手机端已实现[[file:../harmony/health/src/main/ets/importers/huawei/HuaweiSteps.ets][从华为运动健康导入步数]]，授权说明和查询字段目前仅覆盖步数。活动热量与[[*单次运动导入][锻炼概要]]已有展示和日记同步功能，手机直接从 Health Kit 采集这两类数据尚待接入。接入后需同步更新「运动健康」页的读取范围、用途和导入结果，说明记录会同步到用户自己的电脑日记。
+
+本次沿用开发者中心已上传的申请资料清单，以及 GitHub Pages 上的[[https://wangjian1009.github.io/loki-assistant/privacy-policy.html][隐私政策]]和[[https://wangjian1009.github.io/loki-assistant/user-agreement.html][用户协议]]链接。
+
+测试权限获批后限 100 名用户，需在一年内提交验证申请解除限制。审核结果以短信和邮件通知为准，获批前真机读取仍不可用。
+
+[[https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/health-apply][申请运动健康服务]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-configuration-client-id][配置 Client ID]] · [[https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/health-add-permissions][管理用户授权]]
 
 ** 测量设备接入
 
@@ -213,7 +244,7 @@ BLE 传输参数为服务 ~FFB0~ 、特征值 ~FFB2~ （写无响应 + 通知）
 
 按日期、完整开始时间和来源链接匹配同一次运动。有毫秒时保留毫秒。重复导入时内容相同便复用原行，摘要有变化便更新原行。命令报告新增、更新和跳过的条数，并列出华为标记为异常的运动。
 
-手机健康概览在测量设备下方设有「运动记录」分区。分区显示本机最近一条运动摘要，点按进入按开始时间倒序排列的历史记录。首页与历史记录按整分钟显示单次运动时长，短于 1 分钟时显示「不到 1 分钟」。历史记录显示可用的心率数据，接近列表底部时自动预加载更早的记录。手机同步从电脑日记下载摘要，以日期、开始时间和来源为键写入本机 ~health_workout~ 。
+手机健康概览顶部的「运动记录」显示本机最近一条运动摘要，点按进入按开始时间倒序排列的历史记录。首页与历史记录按整分钟显示单次运动时长，短于 1 分钟时显示「不到 1 分钟」。历史记录显示可用的心率数据，接近列表底部时自动预加载更早的记录。电脑日记长期保存锻炼概要。手机同步时以日期、开始时间和来源为键，将日记副本保存在本机 ~health_workout~ 表中。
 
 *** 服药记录
 
