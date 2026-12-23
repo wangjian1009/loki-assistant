@@ -14,8 +14,8 @@ use serde::Deserialize;
 use super::{
     ElfeedService,
     protocol::{
-        Entry, EntryFilter, EntryInclude, EntryList, EntryResponse, Failure, FeedList, ReadResult,
-        Request, UpdateResult, UpdatedResult,
+        Entry, EntryFilter, EntryInclude, EntryList, EntryResponse, Failure, ReadResult, Request,
+        UpdateResult, UpdatedResult,
     },
     service::{ElfeedError, invalid_reply},
 };
@@ -35,8 +35,6 @@ impl ElfeedService {
 #[serde(deny_unknown_fields)]
 struct EntryQuery {
     feed_id: Option<String>,
-    #[serde(default)]
-    tag: Vec<String>,
     unread: Option<bool>,
     q: Option<String>,
     since: Option<i64>,
@@ -61,11 +59,10 @@ impl EntryQuery {
                 "q 去除首尾空白后不能为空，且不能包含控制字符。",
             ));
         }
-        validate_filter(&self.feed_id, &self.tag, &q)?;
+        validate_filter(&self.feed_id, &q)?;
         Ok((
             EntryFilter {
                 feed_id: self.feed_id,
-                tag: self.tag,
                 unread: self.unread,
                 q,
                 since: self.since,
@@ -81,7 +78,6 @@ impl EntryQuery {
 fn parse_entry_query(raw: Option<String>) -> Result<EntryQuery, Response> {
     let mut query = EntryQuery {
         feed_id: None,
-        tag: Vec::new(),
         unread: None,
         q: None,
         since: None,
@@ -97,7 +93,6 @@ fn parse_entry_query(raw: Option<String>) -> Result<EntryQuery, Response> {
         let value = value.into_owned();
         match key.as_ref() {
             "feed_id" => query.feed_id = Some(value),
-            "tag" => query.tag.push(value),
             "unread" => {
                 query.unread = Some(
                     value
@@ -142,31 +137,6 @@ fn parse_entry_query(raw: Option<String>) -> Result<EntryQuery, Response> {
         }
     }
     Ok(query)
-}
-
-#[loki_api(
-    module = "elfeed",
-    mount = "ElfeedService",
-    id = "list-feeds",
-    method = "GET",
-    path = "/elfeed/feeds",
-    access = "paired",
-    summary = "查询 Elfeed 订阅",
-    description = "返回 Emacs elfeed 的订阅列表及条目统计。"
-)]
-async fn list_feeds(State(service): State<ElfeedService>) -> Result<Json<FeedList>, Response> {
-    let result: FeedList = service
-        .call(Request::ListFeeds)
-        .await
-        .map_err(error_response)?;
-    if result
-        .feeds
-        .iter()
-        .any(|feed| !valid_text(&feed.id) || feed.unread_count < 0 || feed.entry_count < 0)
-    {
-        return Err(error_response(invalid_reply()));
-    }
-    Ok(Json(result))
 }
 
 #[loki_api(
@@ -262,30 +232,28 @@ async fn set_read(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PatchTagsRequest {
+struct ReadBatchRequest {
     ids: Option<Vec<String>>,
     filter: Option<EntryFilter>,
-    #[serde(default)]
-    add_tags: Vec<String>,
-    #[serde(default)]
-    remove_tags: Vec<String>,
+    read: bool,
 }
 
 #[loki_api(
     module = "elfeed",
     mount = "ElfeedService",
-    id = "patch-entry-tags",
+    id = "set-entries-read",
     method = "PATCH",
     path = "/elfeed/entries",
     access = "paired",
-    summary = "批量修改 Elfeed 标签",
-    description = "按 ID 或筛选条件添加或移除条目标签。"
+    summary = "批量标记 Elfeed 条目阅读状态",
+    description = "按 ID 或筛选条件批量标记条目已读或未读。"
 )]
-async fn patch_tags(
+async fn set_read_batch(
     State(service): State<ElfeedService>,
-    body: Result<Json<PatchTagsRequest>, JsonRejection>,
+    body: Result<Json<ReadBatchRequest>, JsonRejection>,
 ) -> Result<Json<UpdatedResult>, Response> {
-    let Json(body) = body.map_err(|_| invalid_request("请求体无效。"))?;
+    let Json(body) =
+        body.map_err(|_| invalid_request("请求体必须包含 ids 或 filter 之一以及必填布尔 read。"))?;
     if body.ids.is_some() == body.filter.is_some() {
         return Err(invalid_request("ids 与 filter 必须恰选其一。"));
     }
@@ -304,15 +272,13 @@ async fn patch_tags(
                 "q 去除首尾空白后不能为空，且不能包含控制字符。",
             ));
         }
-        validate_filter(&filter.feed_id, &filter.tag, &filter.q)?;
+        validate_filter(&filter.feed_id, &filter.q)?;
     }
-    validate_tags(&body.add_tags, &body.remove_tags)?;
     let result: UpdatedResult = service
-        .call(Request::PatchTags {
+        .call(Request::SetReadBatch {
             ids: body.ids,
             filter,
-            add_tags: body.add_tags,
-            remove_tags: body.remove_tags,
+            read: body.read,
         })
         .await
         .map_err(error_response)?;
@@ -365,33 +331,12 @@ fn path_segment(path: Result<Path<String>, PathRejection>) -> Result<String, Res
         _ => Err(invalid_request("请提供有效的 Elfeed 条目 ID。")),
     }
 }
-fn validate_filter(
-    feed_id: &Option<String>,
-    tags: &[String],
-    q: &Option<String>,
-) -> Result<(), Response> {
+fn validate_filter(feed_id: &Option<String>, q: &Option<String>) -> Result<(), Response> {
     if feed_id.as_ref().is_some_and(|id| !valid_text(id))
-        || tags.iter().any(|tag| !valid_tag(tag))
         || q.as_ref()
             .is_some_and(|value| value.chars().any(char::is_control))
     {
         return Err(invalid_request("筛选条件无效。"));
-    }
-    Ok(())
-}
-fn valid_tag(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-fn validate_tags(add: &[String], remove: &[String]) -> Result<(), Response> {
-    if add.is_empty() && remove.is_empty()
-        || add.iter().chain(remove).any(|tag| !valid_tag(tag))
-        || add.iter().any(|tag| remove.contains(tag))
-    {
-        return Err(invalid_request(
-            "标签必须非空、合法且不能同时添加和移除同一标签。",
-        ));
     }
     Ok(())
 }

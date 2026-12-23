@@ -70,9 +70,6 @@ impl CommandRunner for Runner {
 
 fn default_reply(request: &Value) -> Value {
     match request["operation"].as_str().unwrap() {
-        "list_feeds" => {
-            json!({"result":{"feeds":[{"id":"https://example.org/feed","title":"示例","author":null,"tags":["科技"],"unread_count":2,"entry_count":3,"last_entry_date":1734800000}]}})
-        }
         "list_entries" => {
             // 按请求中的 include 返回附加字段，模拟 Emacs 侧行为。
             let include: Vec<&str> = request["include"]
@@ -92,7 +89,7 @@ fn default_reply(request: &Value) -> Value {
             json!({"result":{"entry":{"id":"https://example.org/post","title":"文章","link":"https://example.org/post","date":1734800000,"feed_id":"https://example.org/feed","feed_title":"示例","tags":["unread"],"has_enclosures":false,"content_type":"text/plain","content":"正文","enclosures":[]}}})
         }
         "set_read" => json!({"result":{"id":request["id"],"read":request["read"]}}),
-        "patch_tags" => json!({"result":{"updated":1}}),
+        "set_read_batch" => json!({"result":{"updated":1}}),
         "update" => json!({"result":{"updating":true,"pending_feeds":1}}),
         other => panic!("未知操作 {other}"),
     }
@@ -136,13 +133,10 @@ async fn request(router: &Router, method: &str, uri: &str, body: Value) -> (Stat
 #[tokio::test]
 async fn elfeed_routes_forward_queries_and_responses() {
     let router = router();
-    let (status, body) = request(&router, "GET", "/elfeed/feeds", json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["feeds"][0]["id"], "https://example.org/feed");
     let (status, body) = request(
         &router,
         "GET",
-        "/elfeed/entries?tag=unread&limit=1",
+        "/elfeed/entries?unread=true&limit=1",
         json!({}),
     )
     .await;
@@ -160,22 +154,69 @@ async fn elfeed_routes_forward_queries_and_responses() {
 }
 
 #[tokio::test]
-async fn elfeed_routes_validate_batch_requests_and_forward_updates() {
-    let router = router();
+async fn elfeed_routes_validate_read_batch_requests_and_forward_updates() {
+    let runner = Arc::new(Runner::default());
+    let router = router_with(runner.clone());
+    // ids 变体：read 必填，请求按 set_read_batch 转发
     let (status, body) = request(
         &router,
         "PATCH",
         "/elfeed/entries",
-        json!({"ids":["a"],"add_tags":["starred"]}),
+        json!({"ids":["a"],"read":true}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["updated"], 1);
+    // filter 变体：按筛选条件标记未读
     let (status, body) = request(
         &router,
         "PATCH",
         "/elfeed/entries",
-        json!({"ids":["a"],"filter":{},"add_tags":["starred"]}),
+        json!({"filter":{"unread":true},"read":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["updated"], 1);
+    let forwarded = runner.requests.lock().unwrap();
+    assert_eq!(forwarded[0]["operation"], "set_read_batch");
+    assert_eq!(forwarded[0]["ids"], json!(["a"]));
+    assert_eq!(forwarded[0]["read"], json!(true));
+    assert!(forwarded[0].get("filter").is_none());
+    assert_eq!(forwarded[1]["operation"], "set_read_batch");
+    assert_eq!(forwarded[1]["filter"], json!({"unread":true}));
+    assert_eq!(forwarded[1]["read"], json!(false));
+    assert!(forwarded[1].get("ids").is_none());
+    drop(forwarded);
+    // ids 与 filter 同时提供返回 400
+    let (status, body) = request(
+        &router,
+        "PATCH",
+        "/elfeed/entries",
+        json!({"ids":["a"],"filter":{},"read":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid-request");
+    // 缺失 read 返回 400
+    let (status, body) = request(&router, "PATCH", "/elfeed/entries", json!({"ids":["a"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid-request");
+    // 旧的标签字段作为未知字段返回 400
+    let (status, body) = request(
+        &router,
+        "PATCH",
+        "/elfeed/entries",
+        json!({"ids":["a"],"read":true,"add_tags":["starred"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid-request");
+    // filter 中的 tag 键已删除，出现即返回 400
+    let (status, body) = request(
+        &router,
+        "PATCH",
+        "/elfeed/entries",
+        json!({"filter":{"tag":["unread"]},"read":true}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -183,6 +224,16 @@ async fn elfeed_routes_validate_batch_requests_and_forward_updates() {
     let (status, body) = request(&router, "POST", "/elfeed/updates", json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["pending_feeds"], 1);
+}
+
+#[tokio::test]
+async fn elfeed_list_entries_rejects_tag_query() {
+    // 条目列表不再接受 tag 查询参数，出现即按无效参数处理
+    let router = router();
+    let (status, body) = request(&router, "GET", "/elfeed/entries?tag=unread", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["source"], "business");
+    assert_eq!(body["error"]["code"], "invalid-request");
 }
 
 #[tokio::test]

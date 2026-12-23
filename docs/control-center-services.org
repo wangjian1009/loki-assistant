@@ -22,7 +22,7 @@
 | ~modules/dy~                     | 直连上游视频搜索、缩略图代理与下载发起                        | 已实现                           |
 | ~modules/download~               | 字节流分块、累计确认与下载缓冲回收                          | 已实现                           |
 | ~modules/doc~                    | 提交网页全文、按 Org ID 查询文档和管理稍后阅读              | 已实现                           |
-| ~modules/elfeed~                 | 经 Emacs 查询 elfeed 订阅与条目、标记阅读状态、触发更新     | 已实现                           |
+| ~modules/elfeed~                 | 经 Emacs 查询 elfeed 条目、标记阅读状态、触发更新           | 已实现                           |
 | ~modules/llm~                    | 转发 Codex 和 Claude HTTP 请求，管理本机客户端绑定及用量    | 已实现                           |
 | ~modules/status~                 | 通用状态发布、内存存储与查询                                | 已实现                           |
 | ~modules/alert~                  | 发布和清理活跃告警，变更时触发系统通知                      | 已实现                           |
@@ -64,7 +64,7 @@ services/
     │   ├── control_center/ 控制中心配置和登录启动处理器
     │   ├── discover/       模块/API 静态描述和发现路由
     │   ├── doc/            网页全文提交与 Org 文档查询
-    │   ├── elfeed/         Elfeed RSS 订阅、条目查询与更新
+    │   ├── elfeed/         Elfeed RSS 条目查询、阅读标记与更新
     │   ├── download/       通用字节流分块与确认
     │   ├── dy/             视频搜索、缩略图与下载
     │   ├── emacs/          Lisp 求值、buffer 查询和激活、Emacs 通知转换
@@ -114,11 +114,10 @@ Rust Workspace、Network 实例接口与通用请求的调用方式见 [[file:se
 | POST | ~/emacs/eval~ | 执行 Lisp 并返回打印表示 |
 | POST | ~/emacs/apps/open~ | 按 app 查询参数打开 Emacs 应用 |
 | POST | ~/emacs/elfeed/open~ | 在 Emacs 中打开 elfeed 阅读界面 |
-| GET | ~/elfeed/feeds~ | 查询 elfeed 订阅及统计，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
 | GET | ~/elfeed/entries~ | 分页查询 elfeed 条目摘要，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
 | GET | ~/elfeed/entries/{id}~ | 查询单条 elfeed 条目正文，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
 | PATCH | ~/elfeed/entries/{id}~ | 标记单条 elfeed 条目阅读状态，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
-| PATCH | ~/elfeed/entries~ | 批量修改 elfeed 条目标签，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
+| PATCH | ~/elfeed/entries~ | 批量标记 elfeed 条目阅读状态，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
 | POST | ~/elfeed/updates~ | 触发 elfeed 订阅更新，详见 [[file:elfeed-http-interface.org][Elfeed RSS HTTP 接口]] |
 | POST | ~/doc/article~ | 保存浏览器生成的 Org 全文并返回文档摘要 |
 | GET | ~/doc/{id}~ | 按 Org ID 读取已保存的文档 |

@@ -98,27 +98,6 @@
     (loki-assistant-elfeed-test--entry
      "https://b.example/feed" "https://b.example/4" "Fourth" 300.0 '(unread)))))
 
-(ert-deftest loki-assistant-elfeed-test-list-feeds ()
-  (loki-assistant-elfeed-test--with-db
-    (loki-assistant-elfeed-test--seed)
-    (let* ((reply (loki-assistant-elfeed-test--call '((operation . "list_feeds"))))
-           (feeds (plist-get (plist-get reply :result) :feeds)))
-      (should (null (plist-get reply :error)))
-      (should (= (length feeds) 2))
-      (let ((first (aref feeds 0)))
-        (should (equal (plist-get first :id) "https://a.example/feed"))
-        (should (equal (plist-get first :title) "A Blog"))
-        (should (equal (plist-get first :author) "Author A"))
-        (should (equal (plist-get first :tags) ["技术"]))
-        (should (= (plist-get first :unread_count) 2))
-        (should (= (plist-get first :entry_count) 3))
-        (should (= (plist-get first :last_entry_date) 200)))
-      (let ((second (aref feeds 1)))
-        (should (equal (plist-get second :id) "https://b.example/feed"))
-        (should (equal (plist-get second :title) :null))
-        (should (= (plist-get second :unread_count) 1))
-        (should (= (plist-get second :entry_count) 1))))))
-
 (ert-deftest loki-assistant-elfeed-test-list-entries-order-and-paging ()
   (loki-assistant-elfeed-test--with-db
     (loki-assistant-elfeed-test--seed)
@@ -175,9 +154,6 @@
                      '("https://a.example/2")))
       (should (equal (ids '((q . " hello ")))
                      '("https://a.example/3" "https://a.example/1")))
-      (should (equal (ids '((tag . ["unread"])))
-                     '("https://b.example/4" "https://a.example/3"
-                       "https://a.example/1")))
       (should (equal (ids '((since . 200)))
                      '("https://b.example/4" "https://a.example/3"
                        "https://a.example/2")))
@@ -261,61 +237,61 @@
                                 :error)
                      "invalid-request")))))
 
-(ert-deftest loki-assistant-elfeed-test-patch-tags ()
+(ert-deftest loki-assistant-elfeed-test-set-read-batch ()
   (loki-assistant-elfeed-test--with-db
     (loki-assistant-elfeed-test--seed)
-    ;; ids 模式：加星并标已读。
+    ;; ids 模式：批量标已读。
     (let* ((reply (loki-assistant-elfeed-test--call
-                   '((operation . "patch_tags")
+                   '((operation . "set_read_batch")
                      (ids . ["https://a.example/1" "https://a.example/3"])
-                     (add_tags . ["Starred"]) (remove_tags . ["unread"]))))
+                     (read . t))))
            (entry (loki-assistant-elfeed--find-entry "https://a.example/1")))
       (should (= (plist-get (plist-get reply :result) :updated) 2))
-      (should (memq 'starred (elfeed-entry-tags entry)))
       (should-not (memq 'unread (elfeed-entry-tags entry))))
-    ;; 重复提交无变化，updated 为 0（starred 已存在且大小写归一）。
+    ;; 重复提交无变化，updated 为 0。
     (let ((reply (loki-assistant-elfeed-test--call
-                  '((operation . "patch_tags")
-                    (ids . ["https://a.example/1"])
-                    (add_tags . ["starred"])))))
+                  '((operation . "set_read_batch")
+                    (ids . ["https://a.example/1"]) (read . t)))))
       (should (= (plist-get (plist-get reply :result) :updated) 0)))
+    ;; 恢复未读。
+    (let ((reply (loki-assistant-elfeed-test--call
+                  '((operation . "set_read_batch")
+                    (ids . ["https://a.example/1"]) (read . :false)))))
+      (should (= (plist-get (plist-get reply :result) :updated) 1))
+      (should (memq 'unread
+                    (elfeed-entry-tags
+                     (loki-assistant-elfeed--find-entry "https://a.example/1")))))
     ;; ids 含未知条目时整体失败且不改动其他条目。
     (let ((reply (loki-assistant-elfeed-test--call
-                  '((operation . "patch_tags")
-                    (ids . ["https://b.example/4" "missing"])
-                    (remove_tags . ["unread"])))))
+                  '((operation . "set_read_batch")
+                    (ids . ["https://b.example/4" "missing"]) (read . t)))))
       (should (equal (plist-get reply :error) "elfeed-entry-not-found"))
       (should (memq 'unread
                     (elfeed-entry-tags
                      (loki-assistant-elfeed--find-entry "https://b.example/4")))))
-    ;; filter 模式：整个订阅全部已读。
+    ;; filter 模式：整个订阅全部已读；再跑匹配 0 条按成功处理。
     (let ((reply (loki-assistant-elfeed-test--call
-                  '((operation . "patch_tags")
+                  '((operation . "set_read_batch")
                     (filter . ((feed_id . "https://b.example/feed")
                                (unread . t)))
-                    (remove_tags . ["unread"])))))
+                    (read . t)))))
       (should (= (plist-get (plist-get reply :result) :updated) 1))
       (should-not (memq 'unread
                         (elfeed-entry-tags
                          (loki-assistant-elfeed--find-entry "https://b.example/4")))))
-    ;; filter 匹配 0 条按成功处理。
     (let ((reply (loki-assistant-elfeed-test--call
-                  '((operation . "patch_tags")
+                  '((operation . "set_read_batch")
                     (filter . ((feed_id . "https://b.example/feed")
                                (unread . t)))
-                    (remove_tags . ["unread"])))))
+                    (read . t)))))
       (should (= (plist-get (plist-get reply :result) :updated) 0)))
-    ;; 校验：ids 与 filter 同传、空变更、两侧同标签、非法标签。
+    ;; 校验：ids 与 filter 同传、缺 read、read 非布尔。
     (dolist (request
-             (list '((operation . "patch_tags") (ids . ["https://a.example/1"])
-                     (filter . ((unread . t))) (add_tags . ["x"]))
-                   '((operation . "patch_tags") (ids . ["https://a.example/1"]))
-                   '((operation . "patch_tags") (ids . ["https://a.example/1"])
-                     (add_tags . ["x"]) (remove_tags . ["X"]))
-                   '((operation . "patch_tags") (ids . ["https://a.example/1"])
-                     (add_tags . ["has space"]))
-                   '((operation . "patch_tags")
-                     (filter . ((unread . t))))))
+             (list '((operation . "set_read_batch") (ids . ["https://a.example/1"])
+                     (filter . ((unread . t))) (read . t))
+                   '((operation . "set_read_batch") (ids . ["https://a.example/1"]))
+                   '((operation . "set_read_batch") (ids . ["https://a.example/1"])
+                     (read . "yes"))))
       (should (equal (plist-get (loki-assistant-elfeed-test--call request) :error)
                      "invalid-request")))))
 

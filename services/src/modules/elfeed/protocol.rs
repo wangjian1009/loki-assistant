@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum Request {
-    ListFeeds,
     ListEntries {
         filter: EntryFilter,
         limit: u16,
@@ -19,13 +18,12 @@ pub(super) enum Request {
         id: String,
         read: bool,
     },
-    PatchTags {
+    SetReadBatch {
         #[serde(skip_serializing_if = "Option::is_none")]
         ids: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         filter: Option<EntryFilter>,
-        add_tags: Vec<String>,
-        remove_tags: Vec<String>,
+        read: bool,
     },
     Update {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,8 +36,6 @@ pub(super) enum Request {
 pub(super) struct EntryFilter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feed_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tag: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,22 +52,6 @@ pub(super) struct EntryFilter {
 pub(super) enum EntryInclude {
     Summary,
     Thumbnail,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct FeedList {
-    pub feeds: Vec<Feed>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Feed {
-    pub id: String,
-    pub title: Option<String>,
-    pub author: Option<String>,
-    pub tags: Vec<String>,
-    pub unread_count: i64,
-    pub entry_count: i64,
-    pub last_entry_date: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

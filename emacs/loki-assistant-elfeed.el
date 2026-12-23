@@ -157,20 +157,10 @@ FILTER 为 nil 时返回恒真断言。"
     (unless (listp filter)
       (loki-assistant-elfeed--invalid))
     (let* ((feed-id (plist-get filter :feed_id))
-           (tag-vector (plist-get filter :tag))
            (unread (plist-get filter :unread))
            (q (plist-get filter :q))
            (since (plist-get filter :since))
            (until (plist-get filter :until))
-           (wanted
-            (cond
-             ((null tag-vector) nil)
-             ((vectorp tag-vector)
-              (cl-loop for tag across tag-vector
-                       unless (and (stringp tag) (not (string-empty-p tag)))
-                       do (loki-assistant-elfeed--invalid)
-                       collect (downcase tag)))
-             (t (loki-assistant-elfeed--invalid))))
            (needle (cond ((null q) nil)
                          ((stringp q)
                           (let ((trimmed (string-trim q)))
@@ -191,13 +181,6 @@ FILTER 为 nil 时返回恒真断言。"
              (or (null unread)
                  (eq (and (memq 'unread (elfeed-entry-tags entry)) t)
                      (eq unread t)))
-             (or (null wanted)
-                 (cl-every
-                  (lambda (want)
-                    (cl-some (lambda (tag)
-                               (string= (downcase (symbol-name tag)) want))
-                             (elfeed-entry-tags entry)))
-                  wanted))
              (or (null needle)
                  (let ((title (elfeed-entry-title entry)))
                    (and title (search needle (downcase title)))))
@@ -214,15 +197,6 @@ FILTER 为 nil 时返回恒真断言。"
     (nreverse found)))
 
 ;;;; 序列化
-
-(defun loki-assistant-elfeed--author-name (author)
-  "从 elfeed 作者数据 AUTHOR 中提取显示名，无法提取返回 nil。"
-  (cond
-   ((stringp author) (loki-assistant-elfeed--clean-string author))
-   ((keywordp (car-safe author))
-    (or (plist-get author :name) (plist-get author :email)))
-   ((consp author) (loki-assistant-elfeed--author-name (car author)))
-   (t nil)))
 
 (defun loki-assistant-elfeed--feed-title (feed-id)
   "返回 FEED-ID 对应订阅的标题，缺失返回 nil。"
@@ -343,41 +317,6 @@ EXTRA 为 include 请求生成的附加字段 alist，无请求时传 nil 使键
 
 ;;;; 业务操作
 
-(defun loki-assistant-elfeed--list-feeds ()
-  "返回全部订阅及其未读统计，保持订阅配置顺序。"
-  (elfeed-db-ensure)
-  (let ((stats (make-hash-table :test 'equal)))
-    (elfeed-db-visit (entry)
-      (let* ((feed-id (elfeed-entry-feed-id entry))
-             (row (or (gethash feed-id stats)
-                      (puthash feed-id (vector 0 0 nil) stats))))
-        (cl-incf (aref row 0))
-        (when (memq 'unread (elfeed-entry-tags entry))
-          (cl-incf (aref row 1)))
-        (when (or (null (aref row 2))
-                  (> (elfeed-entry-date entry) (aref row 2)))
-          (aset row 2 (elfeed-entry-date entry)))))
-    (loki-assistant-elfeed--ok
-     `((feeds .
-              ,(vconcat
-                (cl-loop for url in (elfeed-feed-list t)
-                         for feed = (gethash url elfeed-db-feeds)
-                         for row = (gethash url stats)
-                         collect
-                         `((id . ,(loki-assistant-elfeed--clean-string url))
-                           (title . ,(or (and feed (loki-assistant-elfeed--feed-title url)) :null))
-                           (author . ,(or (and feed
-                                               (loki-assistant-elfeed--author-name
-                                                (elfeed-feed-author feed)))
-                                          :null))
-                           (tags . ,(vconcat (mapcar #'symbol-name
-                                                     (elfeed-feed-autotags url))))
-                           (unread_count . ,(if row (aref row 1) 0))
-                           (entry_count . ,(if row (aref row 0) 0))
-                           (last_entry_date . ,(if (and row (aref row 2))
-                                                   (floor (aref row 2))
-                                                 :null))))))))))
-
 (defun loki-assistant-elfeed--list-entries (request)
   "按 REQUEST 中的筛选、limit 和 cursor 返回一页条目摘要。"
   (elfeed-db-ensure)
@@ -453,26 +392,13 @@ EXTRA 为 include 请求生成的附加字段 alist，无请求时传 nil 使键
     (loki-assistant-elfeed--ok
      `((id . ,local-id) (read . ,(if (eq read t) t :false))))))
 
-(defun loki-assistant-elfeed--normalize-tags (tags)
-  "校验标签数组 TAGS 并转换为小写 symbol 列表。"
-  (cond
-   ((null tags) nil)
-   ((not (vectorp tags)) (loki-assistant-elfeed--invalid))
-   (t (cl-loop for tag across tags
-               unless (and (stringp tag)
-                           (not (string-empty-p tag))
-                           (not (string-match-p "[[:space:][:cntrl:]]" tag))
-                           (<= (length (encode-coding-string tag 'utf-8)) 64))
-               do (loki-assistant-elfeed--invalid)
-               collect (intern (downcase tag))))))
-
-(defun loki-assistant-elfeed--patch-tags (request)
-  "按 REQUEST 中的 ids 或 filter 批量增删标签，返回实际变更条数。"
+(defun loki-assistant-elfeed--set-read-batch (request)
+  "按 REQUEST 中的 ids 或 filter 批量设置阅读状态，返回实际变更条数。
+read 为真移除 unread 标签，为假添加 unread 标签。"
   (elfeed-db-ensure)
   (let* ((ids (plist-get request :ids))
          (filter (plist-get request :filter))
-         (add (loki-assistant-elfeed--normalize-tags (plist-get request :add_tags)))
-         (remove (loki-assistant-elfeed--normalize-tags (plist-get request :remove_tags)))
+         (read (plist-get request :read))
          (entries
           (cond
            ((and ids filter) (loki-assistant-elfeed--invalid))
@@ -486,23 +412,12 @@ EXTRA 为 include 请求生成的附加字段 alist，无请求时传 nil 使键
                      collect entry))
            (filter (loki-assistant-elfeed--filter-entries filter))
            (t (loki-assistant-elfeed--invalid)))))
-    (unless (or add remove)
+    (unless (memq read '(t :false))
       (loki-assistant-elfeed--invalid))
-    (when (cl-intersection add remove :test #'eq)
-      (loki-assistant-elfeed--invalid))
-    (let ((changed nil))
-      (when (and entries add)
-        (setq changed (append (apply #'elfeed-tag entries add) changed)))
-      (when (and entries remove)
-        (setq changed (append (apply #'elfeed-untag entries remove) changed)))
-      (let ((seen (make-hash-table :test 'equal))
-            (count 0))
-        (dolist (entry changed)
-          (let ((id (elfeed-entry-id entry)))
-            (unless (gethash id seen)
-              (puthash id t seen)
-              (cl-incf count))))
-        (loki-assistant-elfeed--ok `((updated . ,count)))))))
+    (let ((changed (if (eq read t)
+                       (elfeed-untag entries 'unread)
+                     (elfeed-tag entries 'unread))))
+      (loki-assistant-elfeed--ok `((updated . ,(length changed)))))))
 
 (defun loki-assistant-elfeed--update (request)
   "按 REQUEST 触发全部或单个订阅更新，返回入队后的队列状态。"
@@ -609,7 +524,6 @@ EXTRA 为 include 请求生成的附加字段 alist，无请求时传 nil 使键
                   (insert-file-contents file))
                 (let ((request (json-parse-buffer :object-type 'plist)))
                   (pcase (plist-get request :operation)
-                    ("list_feeds" (loki-assistant-elfeed--list-feeds))
                     ("list_entries" (loki-assistant-elfeed--list-entries request))
                     ("get_entry"
                      (let ((output (plist-get request :reply_file)))
@@ -620,7 +534,7 @@ EXTRA 为 include 请求生成的附加字段 alist，无请求时传 nil 使键
                     ("set_read"
                      (loki-assistant-elfeed--set-read (plist-get request :id)
                                                       (plist-get request :read)))
-                    ("patch_tags" (loki-assistant-elfeed--patch-tags request))
+                    ("set_read_batch" (loki-assistant-elfeed--set-read-batch request))
                     ("update" (loki-assistant-elfeed--update request))
                     (_ (loki-assistant-elfeed--fail "invalid-request")))))
             (loki-assistant-elfeed-error
