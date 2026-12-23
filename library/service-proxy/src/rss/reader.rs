@@ -10,6 +10,7 @@ use futures_util::{
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
+use super::translation::{self, Mode, Store, Translation};
 use super::{
     ResponsError, Rss, RssEntry, RssEntryFilter, RssEntryInclude, RssEntryList, RssEntryQuery,
     RssEntrySummary, RssReadBatch, RssReadResult, RssStatusChanged, images,
@@ -27,6 +28,8 @@ enum Action {
     Next,
     ToggleRead,
     MarkAll,
+    Translate(Mode),
+    Automatic(bool),
     Refresh,
     Dismiss,
     Image(String, bool, images::Reply),
@@ -72,6 +75,7 @@ struct Article<'a> {
     content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content_type: Option<&'a str>,
+    translation: Option<&'a translation::View>,
 }
 
 #[derive(Serialize)]
@@ -224,6 +228,7 @@ impl Rss {
                     Some(result) = session.writes.next(), if !session.writes.is_empty() => {
                         session.written(result);
                     },
+                    () = Translation::update(&mut session.translation, &session.store) => {}
                     Some(result) = session.images.jobs.next(), if !session.images.jobs.is_empty() => {
                         session.images.finish(result);
                         continue;
@@ -262,6 +267,18 @@ impl RssReader {
     pub fn toggle_read(&self) {
         self.send(Action::ToggleRead);
     }
+    pub fn translate(&self) {
+        self.send(Action::Translate(Mode::Chinese));
+    }
+    pub fn show_original(&self) {
+        self.send(Action::Translate(Mode::Original));
+    }
+    pub fn show_bilingual(&self) {
+        self.send(Action::Translate(Mode::Bilingual));
+    }
+    pub fn set_automatic_translation(&self, enabled: bool) {
+        self.send(Action::Automatic(enabled));
+    }
     pub fn mark_all_read(&self) {
         self.send(Action::MarkAll);
     }
@@ -295,12 +312,16 @@ struct Session {
     article: Fuse<BoxFuture<'static, Result<RssEntry, ResponsError>>>,
     writes: FuturesUnordered<BoxFuture<'static, Write>>,
     images: images::Images,
+    store: Store,
+    translation: Option<Translation>,
 }
 
 impl Session {
     fn new(client: Rss) -> Self {
         Self {
-            images: images::Images::new(client.image_directory.as_deref()),
+            store: Store::new(client.data_directory.as_deref()),
+            translation: None,
+            images: images::Images::new(client.data_directory.as_deref()),
             client,
             state: State::default(),
             target: None,
@@ -320,6 +341,7 @@ impl Session {
                 link: a.summary.link.as_deref(),
                 content: a.content.as_deref(),
                 content_type: a.content_type.as_deref(),
+                translation: self.translation.as_ref().map(|t| &t.view),
             }),
             opening: !self.article.is_terminated(),
             unread_only: !self.state.all,
@@ -400,6 +422,16 @@ impl Session {
                     self.set_read(article.summary.id.clone(), unread(&article.summary));
                 }
             }
+            Action::Translate(mode) => {
+                if let (Some(t), Some(target)) = (&mut self.translation, &self.target) {
+                    t.show(mode, &self.store, &self.client.proxy, target.generation);
+                }
+            }
+            Action::Automatic(enabled) => {
+                if let Some(t) = &mut self.translation {
+                    t.set_automatic(&self.store, enabled);
+                }
+            }
             Action::MarkAll if !self.state.marking_all => {
                 let Some(endpoint) = self.endpoint() else {
                     return;
@@ -466,6 +498,7 @@ impl Session {
     fn close_article(&mut self) {
         self.article = Fuse::terminated();
         self.state.article = None;
+        self.translation = None;
     }
 
     fn open(&mut self, id: String) {
@@ -486,7 +519,17 @@ impl Session {
                 if unread(&article.summary) {
                     self.set_read(article.summary.id.clone(), true);
                 }
+                self.translation = self
+                    .endpoint()
+                    .map(|endpoint| Translation::new(&article, &endpoint, &self.store));
                 self.state.article = Some(article);
+                if self
+                    .translation
+                    .as_ref()
+                    .is_some_and(Translation::automatic)
+                {
+                    self.act(Action::Translate(Mode::Chinese));
+                }
             }
             Err(error) => self.fail("article", error),
         }

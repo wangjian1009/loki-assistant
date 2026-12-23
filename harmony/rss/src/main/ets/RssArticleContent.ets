@@ -30,6 +30,7 @@ function articleStyle(size: number, spaced: boolean, dark: boolean): string {
   return '<style>' +
     `body{margin:0;padding:0 20px 36px;font:${size}px/${spaced ? 1.85 : 1.6} -apple-system,"PingFang SC",sans-serif;` +
     `color:${readingText(dark)};background:${readingBackground(dark)};overflow-wrap:anywhere}` +
+    `.rss-original{display:block;margin-bottom:.38em;font-size:.94em;color:${dark ? '#A6A6A1' : '#74756F'}}` +
     'body>:first-child{margin-top:0}p{margin:0 0 1em}a{color:inherit;text-underline-offset:3px}' +
     'h1,h2,h3,h4{line-height:1.35;margin:1.2em 0 .6em}h1{font-size:1.5em}h2{font-size:1.25em}' +
     'figure{margin:1em 0}img,video,iframe{max-width:100%}img{height:auto}' +
@@ -53,9 +54,9 @@ export function articleHtml(entry: RssArticle, size: number = 16, spaced: boolea
   const link = webAddress(entry.link)
   const base = link ? `<base href="${escapeHtml(link.href).replace(/"/g, '&quot;')}">` : ''
   const body = entry.content ?? ''
-  const inner = entry.content_type === 'text/plain'
+  const inner = entry.translation?.html ?? (entry.content_type === 'text/plain'
     ? `<pre>${escapeHtml(body)}</pre>`
-    : body
+    : body)
   return `<!doctype html><html><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `${base}${articleStyle(size, spaced, dark)}</head><body>${inner}</body></html>`

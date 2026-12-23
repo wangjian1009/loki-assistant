@@ -24,6 +24,7 @@
 | ~modules/doc~                    | 提交网页全文、按 Org ID 查询文档和管理稍后阅读              | 已实现                           |
 | ~modules/elfeed~                 | 经 Emacs 查询 elfeed 条目、标记阅读状态、触发更新           | 已实现                           |
 | ~modules/llm~                    | 转发 Codex 和 Claude HTTP 请求，管理本机客户端绑定及用量    | 已实现                           |
+| ~modules/translation~            | 通过本机 AI 统一代理分批翻译文本，按段返回译文              | 已实现                           |
 | ~modules/status~                 | 通用状态发布、内存存储与查询                                | 已实现                           |
 | ~modules/alert~                  | 发布和清理活跃告警，变更时触发系统通知                      | 已实现                           |
 | ~modules/mail~                   | 同步 Maildir、更新 mu 索引、通知新邮件及转交 Emacs 撰写草稿 | 已实现                           |
@@ -1105,6 +1106,51 @@ Codex 使用 Responses HTTP/SSE，客户端的自定义供应商可设置 ~wire_
 Codex 入口依次读取原生请求头 ~thread-id~ 、 ~session-id~ 和 ~session_id~ ，以第一个有效值为准。每种头只接受一个非空值，最多 128 个可见 ASCII 字符，逗号除外。会话头随请求透传。Claude 入口的 ~session_id~ 为 ~null~ 。
 
 历史明细返回可空的 ~session_id~ 。~GET /llm/usage/sessions~ 的每行比累计用量多一个 ~session_id~ ，同一客户端的会话切换供应商后按实际供应商分别显示。带标识的请求同时计入客户端和供应商的总量。缺少标识的请求和旧版累计数据只计入总量。会话累计从 SQLite 明细和迁移的旧累计值恢复。
+
+* AI 翻译
+
+** 本机设置
+
+1. 在配置中心的「AI 统一代理」中选择或新增供应商，创建名为 ~translation~ 的 LLM 客户端并绑定该供应商。参见 [[*管理客户端和查看用量][管理客户端和查看用量]] 。
+2. 在「AI 翻译」中填写 ~translation.model~ ，取值为该供应商支持的完整模型名。~translation.protocol~ 默认为 ~responses~ ，也可填写 ~chat-completions~ 或 ~anthropic~ 。两项设置只允许本机读写，保存后下次翻译请求生效。
+
+服务随控制中心启动，使用 ~rpi-ai~ 的 ~providers~ 功能调用本机实际监听的 HTTP 端口。前两种协议分别请求 ~/llm/codex/v1/responses~ 和 ~/llm/codex/v1/chat/completions~ ，第三种请求 ~/llm/claude/v1/messages~ 。模型请求使用 ~translation~ 客户端令牌，手机只使用已有的设备绑定凭据。调用方不能指定模型、供应商、代理地址或密钥。
+
+翻译会把标题和待译文字经代理发送给绑定的供应商。代理依照现有用量及监控设置记录请求。开启详情采集且条件匹配时会保留正文，见 [[file:llm-usage-storage.org::*请求详情缓存][请求详情缓存]] 。
+
+** 翻译请求与事件
+
+~POST /translation/translations~ 的访问范围是 ~paired~ 。请求携带 ~Content-Type: application/json~ 和 ~Accept: text/event-stream~ 。正文示例如下。
+
+#+begin_src json
+{
+  "source_language": "auto",
+  "target_language": "zh-CN",
+  "segments": [
+    {"id": "0", "kind": "title", "text": "A day on the trail"},
+    {"id": "1", "kind": "paragraph", "text": "We set out at dawn."}
+  ]
+}
+#+end_src
+
+~source_language~ 可填 ~auto~ 让模型按段识别语言。两项语言参数接受不超过 35 字节、由连字符分隔的字母数字标记，目标语言须明确指定。~segments~ 含 1 至 2048 段。每段 ~id~ 是唯一非空字符串，最长 128 字节。~kind~ 可选 ~title~ 、 ~heading~ 或 ~paragraph~ 。~text~ 是非空纯文本，单段最多 16 KiB，全篇合计最多 1 MiB，均按 UTF-8 计算。
+
+输入无效返回 HTTP 400 ~invalid-request~ 。未要求 SSE 返回 406 ~translation-sse-required~ 。模型或本机代理客户端未配置返回 503 ~translation-not-configured~ 。成功开流后，服务只发送 ~translation~ 事件，按 ~data.kind~ 解释 JSON 数据。
+
+| ~kind~ | 其他字段 | 含义 |
+|--------+----------+------|
+| ~started~ | ~total~ | 本次请求的段落总数 |
+| ~segment~ | ~id~, ~text~ | 原始段落 ID 与纯文本译文，按请求顺序发送 |
+| ~completed~ | 无 | 所有段落都已发送 |
+| ~failed~ | ~message~ | 模型请求或结果校验失败，终止本次翻译 |
+
+客户端须以 ~completed~ 确认成功，提前断流视为中断。连接空闲时服务每 15 秒发送 SSE 注释心跳。关闭连接会取消后续批次，没有其他调用者使用的在途批次随之取消。
+
+** 分批与缓存
+
+首批至多 3 段，后续每批至多 24 段。批内文字合计超过 6000 字节时另开一批，单独超长的段落独占一批。每批附带标题前 256 个字符供模型参考。单次请求最多并行处理 2 批，全局最多并行调用模型 4 次。服务核对全部段落 ID、顺序和数量，拒绝空译文或单段超过 64 KiB 的结果。
+
+相同供应商 ID、模型、协议、提示词和批次输入共享在途请求。校验通过的译文保存于 =~/.cache/assistant/translation/translations.sqlite3= ，按最近使用时间淘汰，目标容量 1 GiB。数据库用摘要标识输入，保存段落 ID 和译文。缓存不可用时仍可在线翻译。
 
 * 邮件模块
 

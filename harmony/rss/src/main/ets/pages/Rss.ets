@@ -95,6 +95,10 @@ struct Rss {
           onBack: () => this.reader?.closeArticle(),
           onToggleRead: () => this.reader?.toggleRead(),
           onNext: () => this.reader?.nextUnread(),
+          onTranslate: () => this.reader?.translate(),
+          onOriginal: () => this.reader?.showOriginal(),
+          onBilingual: () => this.reader?.showBilingual(),
+          onAutomatic: (enabled: boolean) => this.reader?.setAutomaticTranslation(enabled),
           onOpenWeb: (address: string) => { this.webUrl = address }
         })
           .visibility(this.webUrl ? Visibility.Hidden : Visibility.Visible)

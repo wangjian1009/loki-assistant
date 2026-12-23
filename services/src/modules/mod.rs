@@ -19,6 +19,7 @@ pub mod password;
 pub(crate) mod reading;
 pub mod service;
 pub mod slack;
+mod translation;
 pub(crate) mod webdav;
 pub mod xbloom;
 

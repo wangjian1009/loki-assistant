@@ -107,7 +107,7 @@ pub struct Workspace {
     dy_directory: PathBuf,
     password: OnceLock<Password>,
     password_directory: PathBuf,
-    rss_image_directory: PathBuf,
+    rss_data_directory: PathBuf,
     #[cfg(target_env = "ohos")]
     agent_conversations: Arc<ConversationSubscriptions>,
     storage: Actor<WorkspaceStorage>,
@@ -274,7 +274,7 @@ impl Workspace {
             dy_directory: options.directory.join("dy"),
             password: OnceLock::new(),
             password_directory: options.directory.join("password"),
-            rss_image_directory: options.directory.clone(),
+            rss_data_directory: options.directory.clone(),
             storage,
             lifecycle,
             executor,
@@ -429,7 +429,7 @@ impl Workspace {
 
     pub fn rss(&self) -> loki_service_proxy::rss::Rss {
         loki_service_proxy::rss::Rss::new(self.proxy.clone())
-            .with_image_directory(self.rss_image_directory.clone())
+            .with_data_directory(self.rss_data_directory.clone())
     }
 
     pub fn register_http_route(

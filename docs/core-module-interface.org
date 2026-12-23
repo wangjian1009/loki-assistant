@@ -197,6 +197,10 @@ impl SseEvent for SyncEvent {
 }
 #+end_src
 
+** AI 翻译
+
+~POST /translation/translations~ 向本机客户端和已绑定设备开放。请求携带 ~Accept: text/event-stream~ ，提交源语言、目标语言及有序段落。事件名为 ~translation~ ，~started~ 之后按请求顺序发送 ~segment~ 。调用方收到 ~completed~ 才能认定全文翻译成功，~failed~ 和提前断流均表示全文未完成。模型和协议由本机配置中心设置。 [[file:control-center-services.org::*AI 翻译][翻译请求、事件与缓存]]
+
 ** 健康日记同步
 
 健康日记通过 ~GET /health/days~ 统一查询。携带 ~Accept: text/event-stream~ 逐日接收 ~health-days~ 事件。~from~ 和 ~through~ 限定闭区间，两者相同时查询单日。~kind~ 可指定 ~measurements~ 、 ~workouts~ 或 ~medication_records~ ，省略时查询三类。Services 通过同一个 Emacs Health ~stream_days~ 请求读取符合条件的日记块。

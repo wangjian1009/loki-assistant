@@ -1429,6 +1429,26 @@ impl RssReader {
     }
 
     #[napi]
+    pub fn translate(&self) {
+        self.inner.translate();
+    }
+
+    #[napi]
+    pub fn show_original(&self) {
+        self.inner.show_original();
+    }
+
+    #[napi]
+    pub fn show_bilingual(&self) {
+        self.inner.show_bilingual();
+    }
+
+    #[napi]
+    pub fn set_automatic_translation(&self, enabled: bool) {
+        self.inner.set_automatic_translation(enabled);
+    }
+
+    #[napi]
     pub fn mark_all_read(&self) {
         self.inner.mark_all_read();
     }

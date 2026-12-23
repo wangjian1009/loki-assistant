@@ -540,7 +540,22 @@ export interface RssRow {
   has_thumbnail: boolean
 }
 
+export interface RssTranslation {
+  mode: 'original' | 'chinese' | 'bilingual'
+  available: boolean
+  consent: boolean
+  automatic: boolean
+  busy: boolean
+  completed: number
+  total: number
+  revision: number
+  error?: string
+  title?: string
+  html?: string
+}
+
 export interface RssArticle extends RssRow {
+  translation?: RssTranslation
   link?: string
   content?: string
   content_type?: string
@@ -986,6 +1001,10 @@ export class RssReader {
   closeArticle(): void
   nextUnread(): void
   toggleRead(): void
+  translate(): void
+  showOriginal(): void
+  showBilingual(): void
+  setAutomaticTranslation(enabled: boolean): void
   markAllRead(): void
   refresh(): void
   dismissFailure(): void

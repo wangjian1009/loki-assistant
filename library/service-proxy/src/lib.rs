@@ -17,3 +17,4 @@ pub mod pairing;
 pub mod password;
 pub mod service_proxy;
 pub mod slack;
+mod translation;

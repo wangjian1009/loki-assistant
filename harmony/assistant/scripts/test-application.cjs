@@ -1407,3 +1407,15 @@ test('RSS 字号、行距和深色设置应用到正文，保留原有纯文本�
   assert.ok(html.includes('color:' + readingText(true)));
   assert.ok(html.includes('<pre>&lt;script&gt;</pre>'));
 });
+
+test('RSS 译文沿用正文样式和相对链接基准，切回原文还原纯文本转义', () => {
+  const { articleHtml } = rssContent;
+  const entry = { link: 'https://example.com/post', content_type: 'text/plain', content: '<original>' };
+  const translation = { html: '<span class="rss-original">&lt;original&gt;</span>原文' };
+  const result = articleHtml({ ...entry, translation }, 18, true, true);
+  assert.ok(result.includes('<base href="https://example.com/post">'));
+  assert.ok(result.includes('<body>' + translation.html + '</body>'));
+  assert.ok(result.includes('.rss-original{display:block'));
+  assert.ok(result.includes('font:18px/1.85'));
+  assert.ok(articleHtml(entry).includes('<pre>&lt;original&gt;</pre>'));
+});

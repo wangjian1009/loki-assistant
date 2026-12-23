@@ -5,6 +5,7 @@
 
 mod images;
 mod reader;
+mod translation;
 pub use reader::{RssReader, RssReaderSnapshot};
 
 use std::{path::PathBuf, sync::Arc};
@@ -256,7 +257,7 @@ pub struct RssStatusChanged {
 pub struct Rss {
     proxy: Arc<ServiceProxy>,
     update_state: Actor<UpdateState>,
-    image_directory: Option<PathBuf>,
+    data_directory: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -269,14 +270,14 @@ impl Rss {
     pub fn new(proxy: Arc<ServiceProxy>) -> Self {
         Self {
             proxy,
-            image_directory: None,
+            data_directory: None,
             update_state: Actor::start(UpdateState::default(), "loki-rss-update"),
         }
     }
 
-    /// 仅在指定应用私有目录时跨阅读窗口缓存站点图标。
-    pub fn with_image_directory(mut self, directory: PathBuf) -> Self {
-        self.image_directory = Some(directory);
+    /// 仅在指定应用私有目录时跨阅读窗口缓存站点图标、译文和订阅偏好。
+    pub fn with_data_directory(mut self, directory: PathBuf) -> Self {
+        self.data_directory = Some(directory);
         self
     }
 

@@ -2142,6 +2142,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
+ "html5ever",
  "http",
  "http-body-util",
  "hyper",
@@ -2151,6 +2152,7 @@ dependencies = [
  "pgp",
  "rand 0.8.8",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
