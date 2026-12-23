@@ -36,8 +36,8 @@ use crate::{
     },
     mail::{Mail as RustMail, MailStatusChanged},
     rss::{
-        Rss as RustRss, RssEntryList, RssEntryQuery as RustRssEntryQuery, RssStatusChanged,
-        RssTagRequest as RustRssTagRequest, RssUpdatedResult,
+        Rss as RustRss, RssEntryList, RssEntryQuery as RustRssEntryQuery,
+        RssReadBatch as RustRssReadBatch, RssStatusChanged, RssUpdatedResult,
     },
     network::{
         HeaderField, InvalidRequestReason, Network as RustNetwork, QueryParameter,
@@ -1390,11 +1390,6 @@ fn rss_result<T: Serialize>(result: std::result::Result<T, ResponsError>) -> Res
 
 #[napi]
 impl Rss {
-    #[napi(ts_return_type = "Promise<RssResult<RssFeedList>>")]
-    pub async fn feeds(&self, endpoint: String) -> Result<Value> {
-        rss_result(self.inner.feeds(&endpoint).await)
-    }
-
     #[napi(
         ts_args_type = "endpointId: string, query: RssEntryQuery",
         ts_return_type = "Promise<RssResult<RssEntryList>>"
@@ -1427,11 +1422,11 @@ impl Rss {
     }
 
     #[napi(
-        ts_args_type = "endpointId: string, request: RssTagRequest",
+        ts_args_type = "endpointId: string, request: RssReadBatch",
         ts_return_type = "Promise<RssResult<RssUpdatedResult>>"
     )]
-    pub async fn patch_tags(&self, endpoint: String, request: Value) -> Result<Value> {
-        let request: RustRssTagRequest = match serde_json::from_value(request) {
+    pub async fn mark_read(&self, endpoint: String, request: Value) -> Result<Value> {
+        let request: RustRssReadBatch = match serde_json::from_value(request) {
             Ok(request) => request,
             Err(_) => {
                 return rss_result(Err::<RssUpdatedResult, _>(ResponsError::from(
@@ -1439,7 +1434,7 @@ impl Rss {
                 )));
             }
         };
-        rss_result(self.inner.patch_tags(&endpoint, &request).await)
+        rss_result(self.inner.mark_read(&endpoint, &request).await)
     }
 
     #[napi]

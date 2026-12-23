@@ -38,8 +38,6 @@ impl RssEntryInclude {
 pub struct RssEntryQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tag: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,12 +61,6 @@ impl RssEntryQuery {
             query.push(QueryParameter {
                 name: "feed_id".into(),
                 value: feed_id.clone(),
-            });
-        }
-        for tag in &self.tag {
-            query.push(QueryParameter {
-                name: "tag".into(),
-                value: tag.clone(),
             });
         }
         if let Some(unread) = self.unread {
@@ -124,8 +116,6 @@ impl RssEntryQuery {
 pub struct RssEntryFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tag: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,24 +124,6 @@ pub struct RssEntryFilter {
     pub since: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct RssFeed {
-    pub id: String,
-    pub title: Option<String>,
-    pub author: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    pub unread_count: i64,
-    pub entry_count: i64,
-    pub last_entry_date: Option<i64>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct RssFeedList {
-    #[serde(default)]
-    pub feeds: Vec<RssFeed>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -209,15 +181,12 @@ pub struct RssReadResult {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RssTagRequest {
+pub struct RssReadBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<RssEntryFilter>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub add_tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remove_tags: Vec<String>,
+    pub read: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -291,16 +260,6 @@ impl Rss {
             proxy,
             update_state: Actor::start(UpdateState::default(), "loki-rss-update"),
         }
-    }
-
-    /// 订阅列表及每源统计。
-    pub async fn feeds(&self, endpoint: &str) -> Result<RssFeedList, ResponsError> {
-        let generation = self.proxy.bound_generation(endpoint)?;
-        let response = self
-            .proxy
-            .request::<RssFeedList>(generation, ServiceRequest::get("/elfeed/feeds"))
-            .await?;
-        Ok(response.data)
     }
 
     /// 条目分页列表；旧服务不认识 include 时去掉附加字段重试一次。
@@ -387,11 +346,11 @@ impl Rss {
         Ok(response.data)
     }
 
-    /// 批量增删标签；ids 与 filter 恰选其一由服务端校验。
-    pub async fn patch_tags(
+    /// 批量设置阅读状态；ids 与 filter 恰选其一由服务端校验。
+    pub async fn mark_read(
         &self,
         endpoint: &str,
-        tags: &RssTagRequest,
+        batch: &RssReadBatch,
     ) -> Result<RssUpdatedResult, ResponsError> {
         let generation = self.proxy.bound_generation(endpoint)?;
         let request = ServiceRequest {
@@ -399,7 +358,7 @@ impl Rss {
             path: "/elfeed/entries".into(),
             query: vec![],
             headers: vec![],
-            body: Some(serde_json::to_value(tags).unwrap_or_default()),
+            body: Some(serde_json::to_value(batch).unwrap_or_default()),
         };
         let response = self
             .proxy
@@ -560,9 +519,8 @@ mod tests {
     }
 
     #[test]
-    fn query_parameters_repeat_tag_and_include() {
+    fn query_parameters_repeat_include() {
         let query = RssEntryQuery {
-            tag: vec!["unread".into(), "Emacs".into()],
             unread: Some(true),
             limit: Some(20),
             include: vec![RssEntryInclude::Summary, RssEntryInclude::Thumbnail],
@@ -576,8 +534,6 @@ mod tests {
         assert_eq!(
             pairs,
             vec![
-                ("tag".into(), "unread".into()),
-                ("tag".into(), "Emacs".into()),
                 ("unread".into(), "true".into()),
                 ("limit".into(), "20".into()),
                 ("include".into(), "summary".into()),

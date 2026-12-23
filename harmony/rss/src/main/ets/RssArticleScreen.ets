@@ -37,16 +37,11 @@ export struct RssArticleScreen {
   @Prop entry: RssEntry | undefined = undefined
   onBack: () => void = () => {}
   onToggleRead: () => void = () => {}
-  onToggleStar: () => void = () => {}
   onNext: () => void = () => {}
   private controller: webview.WebviewController = new webview.WebviewController()
 
   private unread(): boolean {
     return (this.entry?.tags ?? []).includes('unread')
-  }
-
-  private starred(): boolean {
-    return (this.entry?.tags ?? []).includes('starred')
   }
 
   private openLink(url: string): void {
@@ -79,11 +74,6 @@ export struct RssArticleScreen {
         Circle({ width: 11, height: 11 })
           .fill(this.unread() ? RSS_TEXT : RSS_PLACEHOLDER)
           .onClick(() => this.onToggleRead())
-        Text(this.starred() ? '★' : '☆')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .margin({ left: 24 })
-          .onClick(() => this.onToggleStar())
         Text('≡')
           .fontSize(19)
           .fontColor(RSS_MUTED)
@@ -144,10 +134,6 @@ export struct RssArticleScreen {
         Circle({ width: 11, height: 11 })
           .fill(RSS_TEXT)
           .onClick(() => this.onToggleRead())
-        Text(this.starred() ? '★' : '☆')
-          .fontSize(20)
-          .fontColor(RSS_MUTED)
-          .onClick(() => this.onToggleStar())
         Text('⌄')
           .fontSize(22)
           .fontColor(RSS_MUTED)

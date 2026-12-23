@@ -530,25 +530,10 @@ export interface ReaderSyncResult {
   failed: number
 }
 
-export interface RssFeed {
-  id: string
-  title?: string
-  author?: string
-  tags: string[]
-  unread_count: number
-  entry_count: number
-  last_entry_date?: number
-}
-
-export interface RssFeedList {
-  feeds: RssFeed[]
-}
-
 export type RssEntryInclude = 'summary' | 'thumbnail'
 
 export interface RssEntryQuery {
   feed_id?: string
-  tag?: string[]
   unread?: boolean
   q?: string
   since?: number
@@ -560,7 +545,6 @@ export interface RssEntryQuery {
 
 export interface RssEntryFilter {
   feed_id?: string
-  tag?: string[]
   unread?: boolean
   q?: string
   since?: number
@@ -603,11 +587,10 @@ export interface RssReadResult {
   read: boolean
 }
 
-export interface RssTagRequest {
+export interface RssReadBatch {
   ids?: string[]
   filter?: RssEntryFilter
-  add_tags?: string[]
-  remove_tags?: string[]
+  read: boolean
 }
 
 export interface RssUpdatedResult {
@@ -1060,11 +1043,10 @@ export class Mail {
 
 export class Rss {
   private constructor()
-  feeds(endpoint: string): Promise<RssResult<RssFeedList>>
   entries(endpointId: string, query: RssEntryQuery): Promise<RssResult<RssEntryList>>
   entry(endpoint: string, id: string): Promise<RssResult<RssEntry>>
   setRead(endpoint: string, id: string, read: boolean): Promise<RssResult<RssReadResult>>
-  patchTags(endpointId: string, request: RssTagRequest): Promise<RssResult<RssUpdatedResult>>
+  markRead(endpointId: string, request: RssReadBatch): Promise<RssResult<RssUpdatedResult>>
   startUpdate(endpoint: string, feedId?: string | undefined | null): void
   watchStatus(changed: (snapshot: RssStatusChanged) => void): StatusSubscription
 }

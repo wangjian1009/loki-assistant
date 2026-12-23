@@ -1,17 +1,17 @@
 /**
- * RSS 阅读根页面：三屏切换与数据编排。
+ * RSS 阅读根页面：未读列表与阅读页两屏。
  *
- * 页面只消费 Rust 句柄给出的数据与订阅：请求、分页、打标、更新触发与
- * 状态投影全部在 library/service-proxy 的 rss 模块完成，本文件不做业务计算。
+ * 启动直达 Unread 列表，不提供订阅选择与目录切换；页面只消费 Rust 句柄
+ * 给出的数据与订阅，请求、分页、打标、更新触发与状态投影全部在
+ * library/service-proxy 的 rss 模块完成，本文件不做业务计算。
  */
 import {
-  Rss as NativeRss, RssEntry, RssEntryFilter, RssEntryQuery, RssEntrySummary, RssFeed,
-  RssResult, RssStatus, RssStatusChanged, RssTagRequest, RssUpdateActivity, StatusSubscription
+  Rss as NativeRss, RssEntry, RssEntryQuery, RssEntrySummary, RssEntryFilter, RssResult,
+  RssStatus, RssStatusChanged, RssReadBatch, StatusSubscription
 } from 'liblokiworkspace.so'
 import { RssArticleScreen } from '../RssArticleScreen'
 import { RssEntriesScreen } from '../RssEntriesScreen'
-import { RssFeedsScreen } from '../RssFeedsScreen'
-import { isStarred, isUnread } from '../RssModel'
+import { isUnread } from '../RssModel'
 
 /** entry 的 Ability 注入宿主：提供 Rust 句柄与当前电脑标识 */
 export interface RssHost {
@@ -19,34 +19,27 @@ export interface RssHost {
   selectedEndpointId(): string
 }
 
-interface RssFilter {
-  feedId: string
-  title: string
-  unreadOnly: boolean
-  starredOnly: boolean
-  query: string
-}
-
-const DEFAULT_FILTER: RssFilter = {
-  feedId: '', title: 'Unread', unreadOnly: true, starredOnly: false, query: ''
-}
-
 function okOf<T>(result: RssResult<T>): T | undefined {
   return result.kind === 'ok' ? result.data : undefined
 }
 
+interface RssFilter {
+  unreadOnly: boolean
+  query: string
+}
+
+const DEFAULT_FILTER: RssFilter = { unreadOnly: true, query: '' }
+
 @Entry({ routeName: 'Rss' })
 @Component
 struct Rss {
-  @State private screen: number = 0
-  @State private feeds: RssFeed[] = []
+  @State private showArticle: boolean = false
   @State private status: RssStatus | undefined = undefined
-  @State private activity: RssUpdateActivity | undefined = undefined
-  @State private filter: RssFilter = DEFAULT_FILTER
   @State private entries: RssEntrySummary[] = []
   @State private hasMore: boolean = false
   @State private article: RssEntry | undefined = undefined
   @State private notice: string = ''
+  @State private filter: RssFilter = DEFAULT_FILTER
   private rss: NativeRss | undefined = undefined
   private endpoint: string = ''
   private subscription: StatusSubscription | undefined = undefined
@@ -67,7 +60,6 @@ struct Rss {
       this.subscription = rss.watchStatus((changed: RssStatusChanged) => {
         this.applyStatus(changed)
       })
-      this.loadFeeds()
       this.loadEntries(true)
     }).catch(() => {
       this.notice = '工作区未就绪'
@@ -81,10 +73,8 @@ struct Rss {
 
   private applyStatus(changed: RssStatusChanged): void {
     this.status = changed.status
-    this.activity = changed.activity
     const updating = changed.status?.update?.updating ?? false
     if (this.wasUpdating && !updating) {
-      this.loadFeeds()
       this.loadEntries(true)
     }
     this.wasUpdating = updating
@@ -92,12 +82,6 @@ struct Rss {
 
   private query(): RssEntryQuery {
     const query: RssEntryQuery = { limit: 50, include: ['summary', 'thumbnail'] }
-    if (this.filter.feedId.length > 0) {
-      query.feed_id = this.filter.feedId
-    }
-    if (this.filter.starredOnly) {
-      query.tag = ['starred']
-    }
     if (this.filter.unreadOnly) {
       query.unread = true
     }
@@ -105,25 +89,6 @@ struct Rss {
       query.q = this.filter.query
     }
     return query
-  }
-
-  private loadFeeds(): void {
-    const rss = this.rss
-    if (!rss || this.endpoint.length === 0) {
-      return
-    }
-    const revision = ++this.revision
-    rss.feeds(this.endpoint).then(result => {
-      if (revision !== this.revision) {
-        return
-      }
-      const data = okOf(result)
-      if (data) {
-        this.feeds = data.feeds
-      } else {
-        this.notice = '订阅列表加载失败'
-      }
-    })
   }
 
   private loadEntries(reset: boolean): void {
@@ -162,7 +127,7 @@ struct Rss {
     if (!rss) {
       return
     }
-    this.screen = 2
+    this.showArticle = true
     rss.entry(this.endpoint, entry.id).then(result => {
       const data = okOf(result)
       this.article = data
@@ -178,18 +143,11 @@ struct Rss {
         this.notice = '阅读状态标记失败'
         return
       }
-      this.entries = this.entries.map(entry => {
-        if (entry.id !== id) {
-          return entry
-        }
-        const updated: RssEntrySummary = {
-          id: entry.id, title: entry.title, link: entry.link, date: entry.date,
-          feed_id: entry.feed_id, feed_title: entry.feed_title,
-          tags: read ? entry.tags.filter(tag => tag !== 'unread') : entry.tags.concat(['unread']),
-          has_enclosures: entry.has_enclosures, summary: entry.summary, thumbnail: entry.thumbnail
-        }
-        return updated
-      })
+      if (read) {
+        this.entries = this.entries.filter(entry => entry.id !== id)
+      } else {
+        this.loadEntries(true)
+      }
       if (this.article && this.article.id === id) {
         const tags = read
           ? this.article.tags.filter(tag => tag !== 'unread')
@@ -206,29 +164,13 @@ struct Rss {
     })
   }
 
-  private toggleStar(id: string, starred: boolean): void {
-    this.rss?.patchTags(this.endpoint, {
-      ids: [id],
-      add_tags: starred ? [] : ['starred'],
-      remove_tags: starred ? ['starred'] : []
-    }).then(result => {
-      if (result.kind !== 'ok') {
-        this.notice = '星标操作失败'
-      }
-    })
-  }
-
   private markAllRead(): void {
-    const filter: RssEntryFilter = {
-      feed_id: this.filter.feedId.length > 0 ? this.filter.feedId : undefined,
-      tag: this.filter.starredOnly ? ['starred'] : [],
-      unread: true
-    }
-    const request: RssTagRequest = {
+    const filter: RssEntryFilter = { unread: true }
+    const request: RssReadBatch = {
       filter: filter,
-      remove_tags: ['unread']
+      read: true
     }
-    this.rss?.patchTags(this.endpoint, request).then(result => {
+    this.rss?.markRead(this.endpoint, request).then(result => {
       if (result.kind === 'ok') {
         this.loadEntries(true)
       } else {
@@ -251,77 +193,17 @@ struct Rss {
     if (next) {
       this.openArticle(next)
     } else {
-      this.screen = 1
+      this.showArticle = false
     }
   }
 
   build() {
     Stack() {
-      if (this.screen === 0) {
-        RssFeedsScreen({
-          feeds: this.feeds,
-          status: this.status,
-          onRefresh: () => this.refresh(),
-          onOpenUnread: () => {
-            this.filter = DEFAULT_FILTER
-            this.screen = 1
-            this.loadEntries(true)
-          },
-          onOpenFeed: (feed: RssFeed) => {
-            this.filter = {
-              feedId: feed.id, title: feed.title ?? feed.id,
-              unreadOnly: false, starredOnly: false, query: ''
-            }
-            this.screen = 1
-            this.loadEntries(true)
-          }
-        })
-      } else if (this.screen === 1) {
-        RssEntriesScreen({
-          title: this.filter.title,
-          entries: this.entries,
-          hasMore: this.hasMore,
-          updating: this.status?.update?.updating ?? false,
-          pendingFeeds: this.status?.update?.pending_feeds ?? 0,
-          unreadOnly: this.filter.unreadOnly,
-          starredOnly: this.filter.starredOnly,
-          onBack: () => {
-            this.screen = 0
-            this.loadFeeds()
-          },
-          onMarkAllRead: () => this.markAllRead(),
-          onSearch: (query: string) => {
-            this.filter = {
-              feedId: this.filter.feedId, title: query.length > 0 ? `搜索：${query}` : this.filter.title,
-              unreadOnly: false, starredOnly: this.filter.starredOnly, query: query
-            }
-            this.loadEntries(true)
-          },
-          onToggleUnread: () => {
-            this.filter = {
-              feedId: this.filter.feedId, title: this.filter.title,
-              unreadOnly: !this.filter.unreadOnly, starredOnly: this.filter.starredOnly,
-              query: this.filter.query
-            }
-            this.loadEntries(true)
-          },
-          onToggleStarred: () => {
-            this.filter = {
-              feedId: this.filter.feedId, title: this.filter.title,
-              unreadOnly: this.filter.unreadOnly, starredOnly: !this.filter.starredOnly,
-              query: this.filter.query
-            }
-            this.loadEntries(true)
-          },
-          onOpen: (entry: RssEntrySummary) => this.openArticle(entry),
-          onReachEnd: () => this.loadEntries(false),
-          onRefresh: () => this.refresh()
-        })
-      } else {
+      if (this.showArticle) {
         RssArticleScreen({
           entry: this.article,
           onBack: () => {
-            this.screen = 1
+            this.showArticle = false
           },
           onToggleRead: () => {
             const article = this.article
@@ -329,13 +211,28 @@ struct Rss {
               this.setRead(article.id, !isUnread(article))
             }
           },
-          onToggleStar: () => {
-            const article = this.article
-            if (article) {
-              this.toggleStar(article.id, isStarred(article))
-            }
-          },
           onNext: () => this.nextUnread()
+        })
+      } else {
+        RssEntriesScreen({
+          unreadCount: this.status?.unread_count,
+          entries: this.entries,
+          hasMore: this.hasMore,
+          updating: this.status?.update?.updating ?? false,
+          pendingFeeds: this.status?.update?.pending_feeds ?? 0,
+          unreadOnly: this.filter.unreadOnly,
+          onMarkAllRead: () => this.markAllRead(),
+          onSearch: (query: string) => {
+            this.filter = { unreadOnly: this.filter.unreadOnly, query: query }
+            this.loadEntries(true)
+          },
+          onToggleUnread: () => {
+            this.filter = { unreadOnly: !this.filter.unreadOnly, query: this.filter.query }
+            this.loadEntries(true)
+          },
+          onOpen: (entry: RssEntrySummary) => this.openArticle(entry),
+          onReachEnd: () => this.loadEntries(false),
+          onRefresh: () => this.refresh()
         })
       }
 

@@ -529,25 +529,10 @@ export interface ReaderSyncResult {
   failed: number
 }
 
-export interface RssFeed {
-  id: string
-  title?: string
-  author?: string
-  tags: string[]
-  unread_count: number
-  entry_count: number
-  last_entry_date?: number
-}
-
-export interface RssFeedList {
-  feeds: RssFeed[]
-}
-
 export type RssEntryInclude = 'summary' | 'thumbnail'
 
 export interface RssEntryQuery {
   feed_id?: string
-  tag?: string[]
   unread?: boolean
   q?: string
   since?: number
@@ -559,7 +544,6 @@ export interface RssEntryQuery {
 
 export interface RssEntryFilter {
   feed_id?: string
-  tag?: string[]
   unread?: boolean
   q?: string
   since?: number
@@ -602,11 +586,10 @@ export interface RssReadResult {
   read: boolean
 }
 
-export interface RssTagRequest {
+export interface RssReadBatch {
   ids?: string[]
   filter?: RssEntryFilter
-  add_tags?: string[]
-  remove_tags?: string[]
+  read: boolean
 }
 
 export interface RssUpdatedResult {

@@ -1,29 +1,29 @@
 /**
- * 条目流屏：日期分节、未读圆点、大写源名、摘要与首图，Reeder 列表风格。
+ * 未读条目流屏：日期分节、未读圆点、大写源名、摘要与首图，Reeder 列表风格。
+ * 作为根屏无返回键；顶栏提供全部已读与刷新。
  */
 import { RssEntrySummary } from 'liblokiworkspace.so'
-import { formatTime, groupEntriesByDay, isStarred, isUnread, RssDayGroup } from './RssModel'
+import { formatTime, groupEntriesByDay, isUnread, RssDayGroup } from './RssModel'
 import {
-  RSS_BACKGROUND, RSS_FAINT, RSS_MUTED, RSS_PLACEHOLDER, RSS_SELECTED, RSS_TEXT, RSS_TITLE
+  RSS_BACKGROUND, RSS_FAINT, RSS_MUTED, RSS_PLACEHOLDER, RSS_SELECTED, RSS_TEXT
 } from './RssTheme'
 
 @Component
 export struct RssEntriesScreen {
-  @Prop title: string = 'Unread'
+  @Prop unreadCount: number | undefined = undefined
   @Prop entries: RssEntrySummary[] = []
   @Prop hasMore: boolean = false
   @Prop updating: boolean = false
   @Prop pendingFeeds: number = 0
   @Prop unreadOnly: boolean = true
-  @Prop starredOnly: boolean = false
-  onBack: () => void = () => {}
   onMarkAllRead: () => void = () => {}
   onSearch: (query: string) => void = () => {}
   onToggleUnread: () => void = () => {}
-  onToggleStarred: () => void = () => {}
   onOpen: (entry: RssEntrySummary) => void = () => {}
   onReachEnd: () => void = () => {}
   onRefresh: () => void = () => {}
+  @State private showSearch: boolean = false
+  @State private searchText: string = ''
 
   @Builder
   private dayHeader(label: string) {
@@ -58,12 +58,6 @@ export struct RssEntriesScreen {
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (isStarred(entry)) {
-            Text('★')
-              .fontSize(11)
-              .fontColor(RSS_FAINT)
-              .margin({ right: 6 })
-          }
           Text(formatTime(entry.date))
             .fontSize(11)
             .fontColor(RSS_FAINT)
@@ -72,8 +66,8 @@ export struct RssEntriesScreen {
 
         Text(entry.title)
           .fontSize(15)
-          .fontWeight(isUnread(entry) ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(isUnread(entry) ? RSS_TEXT : RSS_MUTED)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(RSS_TEXT)
           .lineHeight(20)
           .maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -111,18 +105,17 @@ export struct RssEntriesScreen {
   build() {
     Column() {
       Row() {
-        Text('←')
-          .fontSize(20)
-          .fontColor(RSS_TEXT)
-          .onClick(() => this.onBack())
-        Text(this.title)
-          .fontSize(26)
+        Text('Unread')
+          .fontSize(28)
           .fontWeight(FontWeight.Bold)
           .fontColor(RSS_TEXT)
           .layoutWeight(1)
-          .margin({ left: 12 })
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.unreadCount !== undefined) {
+          Text(`${this.unreadCount}`)
+            .fontSize(13)
+            .fontColor(RSS_MUTED)
+            .margin({ right: 22 })
+        }
         Text('✓')
           .fontSize(19)
           .fontColor(RSS_MUTED)
@@ -131,10 +124,44 @@ export struct RssEntriesScreen {
           .fontSize(20)
           .fontColor(RSS_MUTED)
           .margin({ left: 22 })
-          .onClick(() => this.onSearch(''))
+          .onClick(() => {
+            this.showSearch = !this.showSearch
+          })
+        Text('⟳')
+          .fontSize(19)
+          .fontColor(RSS_MUTED)
+          .margin({ left: 22 })
+          .onClick(() => this.onRefresh())
       }
       .width('100%')
-      .padding({ left: 20, right: 24, top: 16 })
+      .padding({ left: 26, right: 24, top: 16 })
+
+      if (this.showSearch) {
+        Row() {
+          TextInput({ text: this.searchText, placeholder: '搜索标题' })
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor(RSS_PLACEHOLDER)
+            .borderRadius(10)
+            .onChange((value: string) => {
+              this.searchText = value
+            })
+            .onSubmit(() => {
+              this.onSearch(this.searchText.trim())
+            })
+          Text('取消')
+            .fontSize(13)
+            .fontColor(RSS_MUTED)
+            .margin({ left: 12 })
+            .onClick(() => {
+              this.showSearch = false
+              this.searchText = ''
+              this.onSearch('')
+            })
+        }
+        .width('100%')
+        .padding({ left: 26, right: 24, top: 4 })
+      }
 
       if (this.updating) {
         Row() {
@@ -177,10 +204,6 @@ export struct RssEntriesScreen {
       .onReachEnd(() => this.onReachEnd())
 
       Row() {
-        Text(this.starredOnly ? '★' : '☆')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .onClick(() => this.onToggleStarred())
         Row() {
           Circle({ width: 7, height: 7 }).fill(this.unreadOnly ? RSS_TEXT : RSS_MUTED)
           Text('UNREAD')
@@ -194,15 +217,10 @@ export struct RssEntriesScreen {
         .borderRadius(16)
         .backgroundColor(RSS_SELECTED)
         .onClick(() => this.onToggleUnread())
-        Text('≡')
-          .fontSize(19)
-          .fontColor(RSS_MUTED)
-          .onClick(() => this.onRefresh())
       }
       .width('100%')
-      .height(64)
-      .justifyContent(FlexAlign.SpaceAround)
-      .alignItems(VerticalAlign.Center)
+      .height(56)
+      .justifyContent(FlexAlign.Center)
     }
     .width('100%')
     .height('100%')
