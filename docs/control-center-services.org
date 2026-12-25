@@ -1340,7 +1340,7 @@ HTTP 201 响应包含 ~session_id~ 。响应中的会话标识是 Emacs 缓冲�
 | ~closed~ | 无 | 会话已关闭，结束订阅。 |
 | ~error~ | ~message~ | 读取会话失败，显示错误并结束订阅。 |
 
-~blocks~ 为会话内容块数组。每个块包含字符串 ~id~ 、 ~kind~ 和 ~text~ ，可带字符串 ~title~ 和 ~parent_id~ ，布尔字段 ~collapsed~ ，以及权限请求的结构化字段 ~permission~ 。 ~user~ 、 ~assistant~ 、 ~thought~ 、 ~tool~ 、 ~permission~ 和 ~system~ 分别表示用户消息、Agent 回复、思考片段、工具调用、权限请求和系统内容。 ~group~ 表示 Agent Shell 的活动分组标题。客户端按数组顺序显示同级块，并将带 ~parent_id~ 的普通子块归入对应分组。 ~collapsed~ 为 ~true~ 时初始折叠，为 ~false~ 时初始展开。缺少字段的块沿用客户端默认展示方式。
+~blocks~ 为会话内容块数组。每个块包含字符串 ~id~ 、 ~kind~ 和 ~text~ ，可带字符串 ~title~ 和 ~parent_id~ ，布尔字段 ~collapsed~ ，以及权限请求的结构化字段 ~permission~ 或表单请求的结构化字段 ~form~ 。 ~user~ 、 ~assistant~ 、 ~thought~ 、 ~tool~ 、 ~permission~ 、 ~form~ 和 ~system~ 分别表示用户消息、Agent 回复、思考片段、工具调用、权限请求、结构化表单和系统内容。 ~group~ 表示 Agent Shell 的活动分组标题。客户端按数组顺序显示同级块，并将带 ~parent_id~ 的普通子块归入对应分组。 ~collapsed~ 为 ~true~ 时初始折叠，为 ~false~ 时初始展开。缺少字段的块沿用客户端默认展示方式。
 
 仍待确认的权限请求块可携带 ~permission~ 对象，客户端据此渲染远程确认入口。 ~id~ 是 Agent 的工具调用标识，用作权限确认接口的 ~permission_id~ ； ~title~ 和 ~tool_kind~ 可选，分别是权限请求的正文摘要和工具类别； ~options~ 为候选选项数组，至少一项，每项包含 ~option_id~ 、 ~kind~ 和 ~label~ 。权限请求已回应或不再待确认时，块不含 ~permission~ 字段。 [[*Agent Shell 权限确认][权限确认接口]]
 
@@ -1356,6 +1356,17 @@ HTTP 201 响应包含 ~session_id~ 。响应中的会话标识是 Emacs 缓冲�
  "permission":{"id":"call_demo","title":"```console\nrm -rf /tmp/demo\n```","tool_kind":"execute",
                "options":[{"option_id":"allow_once","kind":"allow_once","label":"Allow"},
                           {"option_id":"reject_once","kind":"reject_once","label":"Reject"}]}}
+#+end_src
+
+Agent 通过 ~elicitation/create~ 提问时，会话流中的待答表单块携带 ~form~ 对象。 ~form.id~ 是包含当前轮次的表单标识，客户端应原样使用。块的 ~id~ 另带同名片段的出现序号。 ~message~ 为可选的提问说明， ~fields~ 按表单顺序列出字段。每个字段包含 ~key~ 、 ~type~ 和 ~required~ ，可带 ~title~ 、 ~description~ 、当前 ~value~ 及候选项数组 ~options~ 。字段类型包括 ~string~ 、 ~integer~ 、 ~number~ 、 ~boolean~ 、 ~single-select~ 和 ~multi-select~ 。每个候选项包含 ~value~ 、 ~title~ 和可选的 ~description~ 。回应后，后续事件会更新或移除该块，已结束的请求不再携带 ~form~ 。 [[*Agent Shell 表单回应][表单回应接口]]
+
+#+begin_src json
+{"id":"3-elicitation-4:1","kind":"form","text":"请选择部署方式",
+ "form":{"id":"3-elicitation-4","message":"请选择部署方式",
+          "fields":[{"key":"strategy","type":"single-select","title":"部署方式",
+                     "required":true,
+                     "options":[{"value":"safe","title":"安全"},
+                                {"value":"fast","title":"快速"}]}]}}
 #+end_src
 
 超长正文可分为首块和若干 ~continuation~ 续片。续片的 ~parent_id~ 指向首块的 ~id~ ，客户端按顺序拼接各个续片的 ~text~ ，与首块一起显示和折叠。续片可以在后续的 ~update~ 批次到达。
@@ -1486,6 +1497,27 @@ HarmonyOS 将待发送的本地副本保存在草稿目录。发送时先按摘�
 | 409 | ~agent-shell-upload-referenced~ | 上传已被消息引用，释放请求被拒绝。 |
 | 502 | ~invalid-emacs-response~ | Emacs 返回的数据无效。 |
 | 503 | ~emacs-unavailable~ | Emacs、会话或附件存储暂不可用。 |
+| 504 | ~emacs-timeout~ | Emacs 网关超时。 |
+
+** Agent Shell 表单回应
+
+本机和已绑定设备通过 ~PUT /agent-shell/sessions/{session_id}/forms/{form_id}/response~ 回应待答表单。 ~session_id~ 取会话订阅所用的 buffer 名称， ~form_id~ 取 ~form.id~ 。两个标识均须包含非空白字符且不含控制字符，分别按单一路径段编码。
+
+请求使用 ~application/json~ 。 ~action~ 取 ~accept~ 、 ~decline~ 或 ~cancel~ 。提交答案时， ~accept~ 必须附带对象 ~values~ ，键取自 ~fields~ 中的 ~key~ 。单选提交候选项的 ~value~ ，多选提交选中值组成的数组，其他字段按对应的 JSON 类型提交。拒绝和取消时可省略 ~values~ 。
+
+#+begin_src json
+{"action":"accept","values":{"strategy":"safe"}}
+#+end_src
+
+services 将两个标识、动作和 JSON 字段值交给 Emacs 的 ~loki-assistant-agent-shell-respond-form~ ，由 Emacs 核对表单状态与回答。Emacs 提交回应后，services 返回 HTTP 202 和 ~{"accepted":true}~ ，并带 ~Cache-Control: no-store~ 。客户端通过会话订阅接收后续变化。
+
+| HTTP 状态 | 错误码 | 含义 |
+|-----------+--------+------|
+| 400 | ~invalid-request~ | 路径编码、表单标识、动作或字段值格式无效。 |
+| 404 | ~agent-shell-session-not-found~ | 会话不存在。 |
+| 404 | ~agent-shell-form-not-found~ | 表单请求已被回应或不存在。 |
+| 502 | ~invalid-emacs-response~ | Emacs 返回的数据无效。 |
+| 503 | ~emacs-unavailable~ | Emacs 或 Agent 进程暂不可用。 |
 | 504 | ~emacs-timeout~ | Emacs 网关超时。 |
 
 ** Agent Shell 权限确认

@@ -27,6 +27,9 @@
 (declare-function agent-shell--get-files-context "agent-shell")
 (declare-function agent-shell--parse-file-mentions "agent-shell")
 (declare-function agent-shell--permission-title "agent-shell")
+(declare-function agent-shell-elicitation--field "agent-shell-elicitation")
+(declare-function agent-shell-elicitation--blocker "agent-shell-elicitation")
+(declare-function agent-shell-elicitation--respond "agent-shell-elicitation")
 (declare-function agent-shell--prompt-input-start "agent-shell-prompt")
 (declare-function agent-shell--prompt-queue-enqueue "agent-shell-prompt-queue")
 (declare-function agent-shell--prompt-queue-process-next "agent-shell-prompt-queue")
@@ -323,7 +326,8 @@
   (cond ((string-match-p "user_message_chunk" id) "user")
         ((string-match-p "agent_message_chunk" id) "assistant")
         ((string-match-p "agent_thought_chunk" id) "thought")
-        ((string-match-p "permission\\|elicitation" id) "permission")
+        ((string-match-p "permission" id) "permission")
+        ((string-match-p "-elicitation-" id) "form")
         ((string-match-p "activity\\|tool\\|exec" id) "tool")
         (t "system")))
 
@@ -447,6 +451,53 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
             `((tool_kind . ,tool-kind)))
         (options . ,(vconcat options))))))
 
+(defun loki-assistant-agent-shell-stream--form-entry (id)
+  "按完整片段 ID 查找本轮仍待回应的表单，保留请求标识中的冒号。"
+  (when (and (stringp id) (string-match-p "-elicitation-" id))
+    (let ((turn (map-elt agent-shell--state :request-count)))
+      (seq-find (lambda (entry)
+                  (and (eq (map-elt (cdr entry) :status) 'pending)
+                       (equal id (format "%s-elicitation-%s" turn (car entry)))))
+                (map-elt agent-shell--state :elicitations)))))
+
+(defun loki-assistant-agent-shell-stream--form-option (option)
+  "导出 OPTION 的显示名称、说明与预览。"
+  (let ((details (delq nil (list (map-elt option :description) (map-elt option :preview)))))
+    `((value . ,(map-elt option :value))
+      (title . ,(map-elt option :title))
+      ,@(when details `((description . ,(string-join details "\n")))))))
+
+(defun loki-assistant-agent-shell-stream--form-field (field values)
+  "导出 FIELD 及其在 VALUES 中的当前值，自定义回答保留为独立文本字段。"
+  (let* ((key (map-elt field :key))
+         (type (map-elt field :type))
+         (answer (assoc key values)))
+    `((key . ,key)
+      (type . ,(symbol-name type))
+      (title . ,(or (map-elt field :title) (and (map-elt field :folded-into) "其他") key))
+      ,@(when-let* ((description (map-elt field :description)))
+          `((description . ,description)))
+      (required . ,(if (map-elt field :required) t :json-false))
+      (options . ,(vconcat (mapcar #'loki-assistant-agent-shell-stream--form-option
+                                   (map-elt field :options))))
+      ,@(when answer
+          `((value . ,(pcase type
+                        ('multi-select (vconcat (cdr answer)))
+                        ('boolean (if (cdr answer) t :json-false))
+                        (_ (cdr answer)))))))))
+
+(defun loki-assistant-agent-shell-stream--form (id)
+  "为片段 ID 生成待回应的 Agent Shell 表单。"
+  (when-let* ((entry (loki-assistant-agent-shell-stream--form-entry id))
+              (form (cdr entry)))
+    `((id . ,id)
+      ,@(when-let* ((message (map-elt form :message))) `((message . ,message)))
+      (fields . ,(vconcat
+                  (mapcar (lambda (field)
+                            (loki-assistant-agent-shell-stream--form-field
+                             field (map-elt form :values)))
+                          (map-elt form :fields)))))))
+
 (defun loki-assistant-agent-shell-stream--fragment (from to state)
   "提取 FROM 到 TO 的片段 STATE 及其折叠信息。"
   (let* ((id (alist-get :qualified-id state))
@@ -472,15 +523,18 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
                                   (string-join (nreverse labels) " "))))
              (content (string-trim (loki-assistant-agent-shell-stream--plain
                                     (apply #'concat (nreverse body)))))
-             (permission (loki-assistant-agent-shell-stream--permission id)))
+             (permission (loki-assistant-agent-shell-stream--permission id))
+             (form (loki-assistant-agent-shell-stream--form id))
+             (kind (cond (form "form") (permission "permission") (t kind))))
         ;; 片段 ID 由各 Agent 自行拼接，未必含 permission 字样，因此以是否存在
         ;; 待确认请求为准判定类型；待确认时即使正文为空也要导出该块。
-        (unless (and (string-empty-p title) (string-empty-p content) (null permission))
+        (unless (and (string-empty-p title) (string-empty-p content)
+                     (null permission) (null form))
           ;; 普通正文虽然也有 :collapsed，但没有实际折叠控件。
-          (list id (if permission "permission" kind) title content (alist-get :group-id state)
+          (list id kind title content (alist-get :group-id state)
                 (when (or group (and indicator (not (string-empty-p title)) body))
                   (if (alist-get :collapsed state) t :json-false))
-                permission))))))
+                permission form))))))
 
 (defun loki-assistant-agent-shell-stream--blocks (&optional original-links)
   "读取当前 Shell 已提交区域。ORIGINAL-LINKS 保留原始附件链接。"
@@ -509,9 +563,9 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
                                   (loki-assistant-agent-shell-stream--plain
                                    (loki-assistant-agent-shell-stream--submitted-user-text position next)))))
                     (unless (string-empty-p content)
-                      (list (or id "submitted-user") "user" "" content nil nil nil))))))
+                      (list (or id "submitted-user") "user" "" content nil nil nil nil))))))
           (when fragment
-            (pcase-let ((`(,id ,kind ,title ,body ,group-id ,collapsed ,permission) fragment))
+            (pcase-let ((`(,id ,kind ,title ,body ,group-id ,collapsed ,permission ,form) fragment))
               ;; 位置会随前文更新而移动。使用片段标识与同名片段出现次序。
               (let* ((count (1+ (gethash id counts 0)))
                      (key (format "%s:%d" id count))
@@ -531,6 +585,7 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
                                 `((parent_id . ,(if first parent key))))
                             ,@(when (and first collapsed) `((collapsed . ,collapsed)))
                             ,@(when (and first permission) `((permission . ,permission)))
+                            ,@(when (and first form) `((form . ,form)))
                             ,@(when (and first (not (string-empty-p title)))
                                 `((title . ,(substring title 0 (min 256 (length title))))))
                             (text . ,(substring body offset (min length (+ offset loki-assistant-agent-shell-stream--block-size)))))
@@ -1128,6 +1183,65 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
                         "accepted")
                     (error "unavailable")))))))))
     (json-encode (list (cons 'kind kind)))))
+
+(defun loki-assistant-agent-shell-stream--form-values (form json)
+  "按 FORM 校验 JSON 中的完整回答，并转换为 Agent Shell 的值类型。"
+  (condition-case nil
+      (let ((input (json-parse-string json :object-type 'hash-table))
+            values)
+        (maphash
+         (lambda (key value)
+           (let* ((field (agent-shell-elicitation--field form key))
+                  (options (mapcar (lambda (option) (map-elt option :value))
+                                   (map-elt field :options))))
+             (unless (pcase (map-elt field :type)
+                       ('string (stringp value))
+                       ('integer (and (numberp value) (= value (truncate value))))
+                       ('number (numberp value))
+                       ('boolean (memq value '(t :false)))
+                       ('single-select (member value options))
+                       ('multi-select
+                        (and (vectorp value)
+                             (seq-every-p (lambda (item) (member item options)) value))))
+               (error "表单字段无效"))
+             (push (cons key (cond ((vectorp value) (append value nil))
+                                   ((eq value :false) nil)
+                                   (t value)))
+                   values)))
+         input)
+        (if (agent-shell-elicitation--blocker (cons (cons :values values) form))
+            :invalid
+          values))
+    (error :invalid)))
+
+(defun loki-assistant-agent-shell-respond-form (session-id form-id action values-json)
+  "以 ACTION 和 VALUES-JSON 回应 SESSION-ID 中的表单 FORM-ID。"
+  (json-encode
+   (list
+    (cons 'kind
+          (if-let* ((buffer (loki-assistant-agent-shell-stream--session-buffer session-id)))
+              (with-current-buffer buffer
+                (let* ((state agent-shell--state)
+                       (entry (loki-assistant-agent-shell-stream--form-entry form-id))
+                       (form (cdr entry))
+                       (values (and form (equal action "accept")
+                                    (loki-assistant-agent-shell-stream--form-values form values-json))))
+                  (cond
+                   ((not entry) "not_found")
+                   ((not (process-live-p (map-nested-elt state '(:client :process)))) "unavailable")
+                   ((or (eq values :invalid) (not (member action '("accept" "decline" "cancel"))))
+                    "invalid")
+                   (t
+                    (condition-case nil
+                        (progn
+                          (when (equal action "accept")
+                            (map-put! form :values values))
+                          (if (agent-shell-elicitation--respond
+                               :state state :id (car entry) :action (intern action))
+                              "accepted"
+                            "not_found"))
+                      (error "unavailable"))))))
+            "missing")))))
 
 (defun loki-assistant-agent-shell-stream--attachment-reference-p (source)
   "判断 SOURCE 是否是已提交会话中存在的链接目标。"

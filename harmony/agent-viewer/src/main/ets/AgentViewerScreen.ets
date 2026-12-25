@@ -11,6 +11,8 @@ import { ConversationAttachmentPreview, ViewerAttachment, ViewerAttachmentPrevie
   isPreviewImage } from './ConversationAttachmentPreview'
 import { ConversationImagePreview } from './ConversationImagePreview'
 import { ConversationRow, ViewerBlock, conversationRows } from './ConversationLayout'
+import { FormPrompt } from './FormPrompt'
+import { ViewerFormAction, ViewerFormValues } from './FormValues'
 import { PermissionPrompt } from './PermissionPrompt'
 import { adjacentSessionIndex } from './SessionNavigation'
 
@@ -131,6 +133,13 @@ function samePermission(current: ConversationRow, next: ConversationRow): boolea
   return left.id === right.id && left.title === right.title && left.options.length === right.options.length
 }
 
+function sameForm(current: ConversationRow, next: ConversationRow): boolean {
+  const left = current.form
+  const right = next.form
+  if (!left || !right) return !left && !right
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
 @Observed
 class MessageRow {
   readonly key: string
@@ -145,7 +154,7 @@ class MessageRow {
     const current = this.content
     if (current.kind !== next.kind || current.title !== next.title || current.text !== next.text ||
         current.depth !== next.depth || current.foldable !== next.foldable || current.collapsed !== next.collapsed ||
-        !samePermission(current, next)) {
+        !samePermission(current, next) || !sameForm(current, next)) {
       this.content = next
     }
   }
@@ -167,6 +176,11 @@ struct ConversationMessage {
   onOpenWebLink: (url: string) => void = () => {}
   onContentReady: () => void = () => {}
   onRespondPermission: (permissionId: string, optionId: string) => void = () => {}
+  @Prop respondingForm: string = ''
+  @Prop respondedForms: string[] = []
+  @Prop formErrorId: string = ''
+  @Prop formError: string = ''
+  onRespondForm: (formId: string, action: ViewerFormAction, values: ViewerFormValues) => void = () => {}
   @State private inlineImageDownloads: number = 0
 
   private label(): string {
@@ -230,7 +244,14 @@ struct ConversationMessage {
   build() {
     Row() {
       Column({ space: 6 }) {
-        if (this.row.content.permission) {
+        if (this.row.content.form) {
+          FormPrompt({
+            form: this.row.content.form,
+            busy: this.respondingForm === this.row.content.form.id,
+            submitted: this.respondedForms.includes(this.row.content.form.id),
+            error: this.formErrorId === this.row.content.form.id ? this.formError : '',
+            onRespond: this.onRespondForm })
+        } else if (this.row.content.permission) {
           PermissionPrompt({
             permission: this.row.content.permission,
             fallbackText: this.row.content.text,
@@ -283,6 +304,8 @@ export struct AgentViewerScreen {
   onSend: (text: string) => Promise<string> = () => Promise.resolve('无法发送消息')
   onRespondPermission: (permissionId: string, optionId: string) => Promise<string> =
     () => Promise.resolve('无法提交回应')
+  onRespondForm: (formId: string, action: ViewerFormAction, values: ViewerFormValues) => Promise<string> =
+    () => Promise.resolve('无法提交表单')
   onRequestCommands: () => void = () => {}
   onOpenModel: () => void = () => {}
   onOpenMode: () => void = () => {}
@@ -308,6 +331,10 @@ export struct AgentViewerScreen {
   @State private respondedPermissions: string[] = []
   @State private permissionErrorId: string = ''
   @State private permissionError: string = ''
+  @State private respondingForm: string = ''
+  @State private respondedForms: string[] = []
+  @State private formErrorId: string = ''
+  @State private formError: string = ''
   private attachmentLoading: boolean = false
   @State private sessionOffset: number = 0
   @State private switchingTo: string = ''
@@ -337,6 +364,10 @@ export struct AgentViewerScreen {
     this.respondedPermissions = []
     this.permissionErrorId = ''
     this.permissionError = ''
+    this.respondingForm = ''
+    this.respondedForms = []
+    this.formErrorId = ''
+    this.formError = ''
     this.attachmentLoading = false
     this.preview = null
   }
@@ -464,6 +495,31 @@ export struct AgentViewerScreen {
         this.respondingPermission = ''
         this.respondingOption = ''
       }
+    }
+  }
+
+  private async respondForm(formId: string, action: ViewerFormAction, values: ViewerFormValues): Promise<void> {
+    if (!this.sessionId || this.respondingForm || this.respondedForms.includes(formId)) return
+    const key = this.conversationKey
+    this.respondingForm = formId
+    this.formErrorId = ''
+    this.formError = ''
+    try {
+      const error = await this.onRespondForm(formId, action, values)
+      if (this.conversationKey !== key) return
+      if (error) {
+        this.formErrorId = formId
+        this.formError = error
+      } else {
+        this.respondedForms.push(formId)
+      }
+    } catch (_) {
+      if (this.conversationKey === key) {
+        this.formErrorId = formId
+        this.formError = '无法提交表单'
+      }
+    } finally {
+      if (this.conversationKey === key) this.respondingForm = ''
     }
   }
 
@@ -767,6 +823,10 @@ export struct AgentViewerScreen {
               respondedPermissions: this.respondedPermissions,
               permissionErrorId: this.permissionErrorId,
               permissionError: this.permissionError,
+              respondingForm: this.respondingForm,
+              respondedForms: this.respondedForms,
+              formErrorId: this.formErrorId,
+              formError: this.formError,
               onToggle: (item: ConversationRow): void => { if (this.isCurrent(id)) this.toggleFold(item) },
               onOpenAttachment: (source: string, onDownload: () => void): Promise<AttachmentOpenIssue | undefined> | null =>
                 this.openAttachment(source, id, onDownload),
@@ -774,6 +834,9 @@ export struct AgentViewerScreen {
               onContentReady: (): void => { if (this.isCurrent(id)) this.followLatest() },
               onRespondPermission: (permissionId: string, optionId: string): void => {
                 if (this.isCurrent(id)) this.respondPermission(permissionId, optionId)
+              },
+              onRespondForm: (formId: string, action: ViewerFormAction, values: ViewerFormValues): void => {
+                if (this.isCurrent(id)) this.respondForm(formId, action, values)
               } })
           }
         }, (row: MessageRow) => row.key)

@@ -114,6 +114,34 @@ pub struct AgentShellBlock {
     pub parent_id: Option<String>,
     pub collapsed: Option<bool>,
     pub permission: Option<AgentShellPermission>,
+    pub form: Option<AgentShellForm>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct AgentShellForm {
+    pub id: String,
+    pub message: Option<String>,
+    pub fields: Vec<AgentShellFormField>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct AgentShellFormField {
+    pub key: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    #[serde(default)]
+    pub options: Vec<AgentShellFormOption>,
+    pub value: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct AgentShellFormOption {
+    pub value: serde_json::Value,
+    pub title: String,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -592,6 +620,29 @@ impl AgentShell {
             query: vec![],
             headers: vec![],
             body: Some(serde_json::json!({ "option_id": option_id })),
+        };
+        self.request::<serde_json::Value>(self.proxy.snapshot().generation, request)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn respond_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        action: &str,
+        values: serde_json::Value,
+    ) -> Result<(), ResponsError> {
+        let request = ServiceRequest {
+            method: Method::PUT,
+            path: format!(
+                "{}/forms/{}/response",
+                Self::session_path(session_id)?,
+                Self::path_segment(form_id)?
+            ),
+            query: vec![],
+            headers: vec![],
+            body: Some(serde_json::json!({ "action": action, "values": values })),
         };
         self.request::<serde_json::Value>(self.proxy.snapshot().generation, request)
             .await

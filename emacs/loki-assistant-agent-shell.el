@@ -44,6 +44,7 @@
 (autoload 'loki-assistant-agent-shell-find-upload "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-release-upload "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-respond-permission "loki-assistant-agent-shell-stream")
+(autoload 'loki-assistant-agent-shell-respond-form "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-stream-capture-event "loki-assistant-agent-shell-stream")
 (autoload 'loki-assistant-agent-shell-list-history "loki-assistant-agent-shell-history")
 (autoload 'loki-assistant-agent-shell-resume-session "loki-assistant-agent-shell-history")

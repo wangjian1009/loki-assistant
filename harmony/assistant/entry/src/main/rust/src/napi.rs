@@ -1981,6 +1981,25 @@ impl AgentShell {
         )
     }
 
+    #[napi(
+        ts_args_type = "sessionId: string, formId: string, action: 'accept' | 'decline' | 'cancel', values: Record<string, string | number | boolean | string[]>",
+        ts_return_type = "Promise<ResponsError | null>"
+    )]
+    pub async fn respond_form(
+        &self,
+        session_id: String,
+        form_id: String,
+        action: String,
+        values: Value,
+    ) -> Result<Value> {
+        js_value(
+            self.inner
+                .respond_form(&session_id, &form_id, &action, values)
+                .await
+                .err(),
+        )
+    }
+
     #[napi(ts_return_type = "Promise<ResponsError | null>")]
     pub async fn restart_session(&self, session_id: String) -> Result<Value> {
         js_value(self.inner.restart_session(&session_id).await.err())

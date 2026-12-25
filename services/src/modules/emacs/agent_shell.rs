@@ -698,6 +698,38 @@ struct ConversationPermission {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+struct ConversationFormOption {
+    value: serde_json::Value,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct ConversationFormField {
+    key: String,
+    #[serde(rename = "type")]
+    field_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<Vec<ConversationFormOption>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct ConversationForm {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    fields: Vec<ConversationFormField>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct ConversationBlock {
     id: String,
     kind: String,
@@ -710,6 +742,8 @@ struct ConversationBlock {
     collapsed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     permission: Option<ConversationPermission>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form: Option<ConversationForm>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1323,6 +1357,106 @@ async fn respond_permission(
             "当前权限请求没有此选项。",
         )),
         PermissionOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormResponseRequest {
+    action: FormResponseAction,
+    #[serde(default)]
+    values: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FormResponseAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+impl FormResponseAction {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FormOutcome {
+    Accepted,
+    Missing,
+    NotFound,
+    Invalid,
+    Unavailable,
+}
+
+#[loki_api(
+    module = "emacs",
+    mount = "Arc<EmacsService>",
+    id = "agent-shell-respond-form",
+    method = "PUT",
+    path = "/agent-shell/sessions/{session_id}/forms/{form_id}/response",
+    access = "paired",
+    summary = "回应 Agent Shell 表单请求",
+    description = "向仍待回应的 elicitation form 提交选择或取消动作，HTTP 202 表示 Emacs 已提交回应。"
+)]
+async fn respond_form(
+    State(emacs): State<Arc<EmacsService>>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    body: Result<Json<FormResponseRequest>, JsonRejection>,
+) -> Result<Response, Response> {
+    let Path((session_id, form_id)) = path.map_err(|_| conversation_path_error())?;
+    let Json(body) = body
+        .ok()
+        .filter(|Json(body)| {
+            valid_creation_id(&session_id)
+                && valid_creation_id(&form_id)
+                && body
+                    .values
+                    .as_ref()
+                    .is_none_or(serde_json::Value::is_object)
+                && (!matches!(body.action, FormResponseAction::Accept)
+                    || body
+                        .values
+                        .as_ref()
+                        .is_some_and(serde_json::Value::is_object))
+        })
+        .ok_or_else(|| conversation_input_error("表单标识、动作或字段值无效。"))?;
+    let values = body
+        .values
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let values = serde_json::to_string(&values).expect("表单值可序列化");
+    let action = body.action.as_str();
+    let outcome: FormOutcome = agent_shell_reply(
+        &emacs,
+        &conversation_call(
+            "loki-assistant-agent-shell-respond-form",
+            &[
+                ("name", &session_id),
+                ("form_id", &form_id),
+                ("action", action),
+                ("values", &values),
+            ],
+        ),
+    )
+    .await?;
+    match outcome {
+        FormOutcome::Accepted => Ok(accepted_response()),
+        FormOutcome::Missing => Err(ReadError::Missing.into_response()),
+        FormOutcome::NotFound => Err(error_response(
+            StatusCode::NOT_FOUND,
+            ErrorSource::Business,
+            "agent-shell-form-not-found",
+            "该表单请求已被回应或不存在。",
+        )),
+        FormOutcome::Invalid => Err(conversation_input_error("表单字段值不符合请求。")),
+        FormOutcome::Unavailable => Err(ReadError::Unavailable.into_response()),
     }
 }
 

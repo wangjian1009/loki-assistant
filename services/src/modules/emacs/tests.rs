@@ -424,6 +424,11 @@ async fn agent_shell_stream_forwards_pending_permission_blocks() {
          "permission": permission},
         {"id": "4-permission-call_min:1", "kind": "permission", "text": "╭─ 读取文件 ╰─",
          "permission": minimal},
+        {"id": "5-form-demo:1", "kind": "form", "text": "请选择部署方式",
+         "form": {"id": "form-demo", "message": "请选择部署方式", "fields": [
+             {"key": "strategy", "type": "single-select", "title": "部署方式", "required": true,
+              "options": [{"value": "safe", "title": "安全"}, {"value": "fast", "title": "快速"}]}
+         ]}},
         {"id": "message-1", "kind": "assistant", "text": "等待确认"}
     ]);
     let (emacs, runner, _) = service(vec![
@@ -449,7 +454,9 @@ async fn agent_shell_stream_forwards_pending_permission_blocks() {
     assert_eq!(forwarded[0]["permission"], permission);
     assert_eq!(forwarded[1]["permission"], minimal);
     assert_eq!(forwarded[1]["permission"].as_object().unwrap().len(), 2);
-    assert!(!forwarded[2].as_object().unwrap().contains_key("permission"));
+    assert_eq!(forwarded[2]["form"]["id"], "form-demo");
+    assert_eq!(forwarded[2]["form"]["fields"][0]["type"], "single-select");
+    assert!(!forwarded[3].as_object().unwrap().contains_key("permission"));
     assert_eq!(messages[1].1["kind"], "closed");
     assert_eq!(runner.calls.lock().unwrap().len(), 2);
 }
@@ -974,6 +981,90 @@ async fn agent_shell_permission_response_forwards_the_selected_option() {
         assert!(args[3].contains(&STANDARD.encode("*中文/\"quoted\"*")));
         assert!(args[3].contains(&STANDARD.encode("call_demo")));
         assert!(args[3].contains(&STANDARD.encode("allow_once")));
+    }
+}
+
+#[tokio::test]
+async fn agent_shell_form_response_forwards_action_and_values() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let cases = [
+        ("accepted", StatusCode::ACCEPTED, None),
+        (
+            "missing",
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-session-not-found"),
+        ),
+        (
+            "not_found",
+            StatusCode::NOT_FOUND,
+            Some("agent-shell-form-not-found"),
+        ),
+        ("invalid", StatusCode::BAD_REQUEST, Some("invalid-request")),
+        (
+            "unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("emacs-unavailable"),
+        ),
+    ];
+    let (emacs, runner, _) = service(
+        cases
+            .iter()
+            .map(|(kind, _, _)| conversation_reply(json!({"kind": kind})))
+            .collect(),
+    );
+    let route =
+        "/agent-shell/sessions/%2A%E4%B8%AD%E6%96%87%2F%22quoted%22%2A/forms/form_demo/response";
+    for (path, body) in [
+        (route, json!({"action": "accept"})),
+        (route, json!({"action": "accept", "values": []})),
+        (route, json!({"action": "invalid", "values": {}})),
+        (
+            route,
+            json!({"action": "accept", "values": {}, "extra": true}),
+        ),
+        (
+            "/agent-shell/sessions/%2A%2A/forms/%20/response",
+            json!({"action": "decline"}),
+        ),
+        (
+            "/agent-shell/sessions/%FF/forms/form_demo/response",
+            json!({"action": "decline"}),
+        ),
+    ] {
+        let (status, reply) = request(emacs.clone(), "PUT", path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid-request");
+    }
+    assert!(runner.calls.lock().unwrap().is_empty());
+
+    for (_, expected, code) in cases {
+        let (status, reply) = request(
+            emacs.clone(),
+            "PUT",
+            route,
+            json!({"action": "accept", "values": {"choice": "blue"}}),
+        )
+        .await;
+        assert_eq!(status, expected);
+        if let Some(code) = code {
+            assert_eq!(reply["error"]["code"], code);
+        } else {
+            assert_eq!(reply, json!({"accepted": true}));
+        }
+    }
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), cases.len());
+    for (_, args) in calls.iter() {
+        assert_conversation_lisp(args);
+        assert!(
+            args[3]
+                .contains("(loki-assistant-agent-shell-respond-form name form_id action values)")
+        );
+        assert!(args[3].contains(&STANDARD.encode("*中文/\"quoted\"*")));
+        assert!(args[3].contains(&STANDARD.encode("form_demo")));
+        assert!(args[3].contains(&STANDARD.encode("accept")));
+        assert!(args[3].contains(&STANDARD.encode("{\"choice\":\"blue\"}")));
     }
 }
 
@@ -1878,7 +1969,7 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         if path == "/discover/modules/emacs" {
-            assert_eq!(body["apis"].as_array().unwrap().len(), 29);
+            assert_eq!(body["apis"].as_array().unwrap().len(), 30);
             let conversation = body["apis"]
                 .as_array()
                 .unwrap()
@@ -1921,6 +2012,11 @@ async fn composition_registers_emacs_routes_metadata_and_config() {
                     "agent-shell-respond-permission",
                     "PUT",
                     "/agent-shell/sessions/{session_id}/permissions/{permission_id}/response",
+                ),
+                (
+                    "agent-shell-respond-form",
+                    "PUT",
+                    "/agent-shell/sessions/{session_id}/forms/{form_id}/response",
                 ),
                 (
                     "agent-shell-restarts",

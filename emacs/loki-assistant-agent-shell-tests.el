@@ -228,7 +228,9 @@
                                 (should (equal cwd default-directory))
                                 (funcall on-success sessions))))
                 ((symbol-function 'agent-shell--initiate-session-resume-by-id)
-                 (cl-function (lambda (&key session-id on-failure &allow-other-keys)
+                 (cl-function (lambda (&key session-id session-title on-session-init on-failure)
+                                (should (equal session-title "当前项目"))
+                                (should (functionp on-session-init))
                                 (setq restore session-id)
                                 (funcall on-failure)))))
         (agent-shell--initiate-session :shell-buffer (current-buffer) :on-session-init #'ignore)
@@ -1000,6 +1002,109 @@
                   (should (equal submitted "第一条\n\n第二条"))
                   (should-not (map-elt agent-shell--state :pending-prompts))))))
         (delete-process process)))))
+
+(ert-deftest loki-assistant-agent-shell-history-returns-renamed-buffer ()
+  "恢复后返回标题更新过的会话名，参数不兼容时立即报告失败。"
+  (require 'loki-assistant-agent-shell-history)
+  (with-temp-buffer
+    (let ((entry '((id . "past") (title . "历史标题")))
+          (initialized nil))
+      (cl-letf (((symbol-function 'agent-shell--emit-event) #'ignore)
+                ((symbol-function 'agent-shell--initiate-session-resume-by-id)
+                 (cl-function
+                  (lambda (&key session-id session-title on-session-init on-failure)
+                    (when (and (equal session-id "past") (equal session-title "历史标题")
+                               (functionp on-failure))
+                      (funcall on-session-init)))))
+                ((symbol-function 'agent-shell-session-title) (lambda () nil))
+                ((symbol-function 'agent-shell--set-session-title)
+                 (lambda (title) (rename-buffer title t))))
+        (loki-assistant-agent-shell--restore-history-entry entry (lambda () (setq initialized t)))
+        (should initialized)
+        (should (string-prefix-p "历史标题" (buffer-name)))
+        (should (equal loki-assistant-agent-shell--history-result
+                       `((kind . "created") (session_id . ,(buffer-name)))))
+        (cl-letf (((symbol-function 'agent-shell--initiate-session-resume-by-id)
+                   (lambda (&rest _) (error "接口不匹配"))))
+          (loki-assistant-agent-shell--restore-history-entry entry #'ignore)
+          (should (equal loki-assistant-agent-shell--history-result '((kind . "failed")))))))))
+
+(ert-deftest loki-assistant-agent-shell-stream-exports-elicitation-form ()
+  "保留轮次、含冒号的请求标识、自定义回答以及多选默认值。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (let* ((fields (agent-shell-elicitation--parse-schema
+                    :infer-custom-by-name t
+                    :requested-schema
+                    '((properties
+                       (pick (type . "string") (enum . ["a" "b"]))
+                       (pick_custom (type . "string"))
+                       (tags (type . "array") (items (enum . ["x" "y"])) (default . ["x"])))
+                      (required . ["pick"]))))
+           (id "3-elicitation-q:1")
+           (form `((:status . pending) (:fields . ,fields)
+                   (:values . ,(agent-shell-elicitation--initial-values fields)))))
+      (setq-local agent-shell--state `((:request-count . 3) (:elicitations ("q:1" . ,form))))
+      (insert (propertize "请选择" 'agent-shell-ui-state `((:qualified-id . ,id))
+                          'agent-shell-ui-section 'body))
+      (cl-letf (((symbol-function 'agent-shell--live-prompt-start) #'point-max))
+        (let* ((block (car (loki-assistant-agent-shell-stream--blocks)))
+               (data (alist-get 'form block))
+               (items (alist-get 'fields data)))
+          (should (equal (alist-get 'kind block) "form"))
+          (should (equal (alist-get 'id data) id))
+          (should (equal (alist-get 'id block) (concat id ":1")))
+          (should (equal (mapcar (lambda (field) (alist-get 'type field)) items)
+                         '("single-select" "string" "multi-select")))
+          (should (equal (alist-get 'value (aref items 2)) ["x"]))
+          (should (equal (loki-assistant-agent-shell-stream--form-values
+                          form "{\"pick_custom\":\"其他\"}") '(("pick_custom" . "其他")))))
+        (should-not (loki-assistant-agent-shell-stream--form "2-elicitation-q:1"))
+        (map-put! form :status 'answered)
+        (should-not (loki-assistant-agent-shell-stream--form id))))))
+
+(ert-deftest loki-assistant-agent-shell-stream-responds-to-pending-form-once ()
+  "错误输入不改变表单，有效输入按 ACP 类型提交且不能重复回应。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (let* ((fields (agent-shell-elicitation--parse-schema
+                    :requested-schema
+                    '((properties
+                       (pick (type . "string") (enum . ["a" "b"]))
+                       (tags (type . "array") (items (enum . ["x" "y"])))
+                       (flag (type . "boolean")) (count (type . "integer")))
+                      (required . ["tags" "flag"]))))
+           (form `((:status . pending) (:fields . ,fields) (:values ("pick" . "a"))))
+           (reply (lambda (json)
+                    (alist-get 'kind (json-parse-string
+                                      (loki-assistant-agent-shell-respond-form
+                                       (buffer-name) "1-elicitation-7" "accept" json)
+                                      :object-type 'alist))))
+           response)
+      (setq-local agent-shell--state `((:request-count . 1) (:elicitations (7 . ,form))
+                                     (:client (:process . test))))
+      (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list (current-buffer))))
+                ((symbol-function 'process-live-p) (lambda (process) (eq process 'test)))
+                ((symbol-function 'agent-shell-elicitation--respond)
+                 (cl-function
+                  (lambda (&key state id action)
+                    (let ((pending (agent-shell-elicitation--get state id)))
+                      (setq response (agent-shell-elicitation--make-response
+                                      :request-id id :action action :fields fields
+                                      :values (map-elt pending :values)))
+                      (map-put! pending :status 'answered)
+                      t)))))
+        (dolist (bad '("{}" "{\"tags\":[]}" "{\"tags\":[\"z\"]}"
+                       "{\"tags\":[\"x\"],\"other\":5}" "{\"tags\":[\"x\"],\"count\":1.2}"))
+          (should (equal (funcall reply bad) "invalid")))
+        (should-not response)
+        (should (equal (map-elt form :values) '(("pick" . "a"))))
+        (should (equal (funcall reply "{\"tags\":[\"y\",\"x\"],\"flag\":false,\"count\":2}")
+                       "accepted"))
+        (should (equal (map-elt response :request-id) 7))
+        (should (equal (map-nested-elt response '(:result content))
+                       '((tags . ["y" "x"]) (flag . :false) (count . 2))))
+        (should (equal (funcall reply "{}") "not_found"))))))
 
 (ert-deftest loki-assistant-agent-shell-stream-exports-pending-permission-options ()
   "待确认权限块随会话内容一起导出结构化选项。"

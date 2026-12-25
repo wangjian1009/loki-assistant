@@ -179,7 +179,19 @@ export interface AgentShellBlock {
   parent_id: string | null
   collapsed: boolean | null
   permission: AgentShellPermission | null
+  form: AgentShellForm | null
 }
+export interface AgentShellFormOption { value: string; title: string; description: string | null }
+export interface AgentShellFormField {
+  key: string
+  type: string
+  title: string | null
+  description: string | null
+  required: boolean
+  options: AgentShellFormOption[]
+  value: string | number | boolean | string[] | null
+}
+export interface AgentShellForm { id: string; message: string | null; fields: AgentShellFormField[] }
 export interface AgentShellPermissionOption { option_id: string; kind: string; label: string }
 export interface AgentShellPermission {
   id: string

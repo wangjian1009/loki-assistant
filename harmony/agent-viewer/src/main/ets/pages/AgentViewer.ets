@@ -3,14 +3,15 @@ import { KeyboardAvoidMode } from '@kit.ArkUI'
 import { AgentAvatar } from '../AgentAvatar'
 import { AgentViewerScreen, ViewerAgent, ViewerCommandState, ViewerSession, ViewerSessionPreview,
   ViewerComposerSeed } from '../AgentViewerScreen'
-import { ViewerBlock, ViewerPermission, ViewerPermissionOption } from '../ConversationLayout'
+import { ViewerBlock, ViewerForm, ViewerFormField, ViewerFormOption, ViewerPermission, ViewerPermissionOption } from '../ConversationLayout'
 import { ViewerAttachment, ViewerAttachmentPreview } from '../ConversationAttachmentPreview'
 import { AgentShell, AgentShellAgent, AgentShellBlock, AgentShellHistorySession, AgentShellProject, AgentShellSession, AgentShellConversationChange,
-  AgentShellSessionMetadata, AgentShellSessionOption, AgentShellPermission, AgentShellPermissionOption,
+  AgentShellSessionMetadata, AgentShellSessionOption, AgentShellPermission, AgentShellPermissionOption, AgentShellForm,
   ConversationSubscription, ResponsError, renderDocument } from 'liblokiworkspace.so'
 import { AgentViewerDeviceSubscription, AgentViewerHost } from '../AgentViewerHost'
 import { DraftStore } from '../DraftStore'
 import { DraftComposer } from './DraftComposer'
+import { ViewerFormAction, ViewerFormValues } from '../FormValues'
 import { ACCENT, ACCENT_TEXT, AppPage, BODY_SIZE, BORDER, ERROR_TEXT, META_SIZE, PAGE_BACKGROUND, PAGE_MAX_WIDTH,
   ComputerConnection, PANEL_RADIUS, PRIMARY_TEXT, SECONDARY_TEXT, SURFACE, TOUCH_SIZE, PopupMenu } from 'app_ui'
 
@@ -42,10 +43,23 @@ function viewerPermission(permission: AgentShellPermission | null): ViewerPermis
       optionId: option.option_id, kind: option.kind, label: option.label })) }
 }
 
+function viewerForm(form: AgentShellForm | null): ViewerForm | null {
+  if (!form) return null
+  return {
+    id: form.id, message: form.message ?? '',
+    fields: form.fields.map((field): ViewerFormField => ({
+      key: field.key, type: field.type, title: field.title ?? field.key, description: field.description ?? '',
+      required: field.required, value: field.value ?? null,
+      options: field.options.map((option): ViewerFormOption => ({
+        value: option.value, title: option.title, description: option.description ?? '' }))
+    }))
+  }
+}
+
 function viewerBlock(block: AgentShellBlock): ViewerBlock {
   return { id: block.id, kind: block.kind, title: block.title ?? '', text: block.text,
     parentId: block.parent_id ?? '', collapsed: block.collapsed,
-    permission: viewerPermission(block.permission) }
+    permission: viewerPermission(block.permission), form: viewerForm(block.form) }
 }
 
 @Entry({ routeName: 'AgentViewer' })
@@ -565,6 +579,17 @@ struct AgentViewer {
       return error?.message ?? ''
     } catch (_) {
       return '无法提交回应'
+    }
+  }
+
+  private async respondForm(formId: string, action: ViewerFormAction, values: ViewerFormValues): Promise<string> {
+    const shell = this.shell
+    if (!shell || !this.selected) return '无法连接电脑'
+    try {
+      const error = await shell.respondForm(this.selected, formId, action, values)
+      return error?.message ?? ''
+    } catch (_) {
+      return '无法提交表单'
     }
   }
 
@@ -1330,6 +1355,8 @@ struct AgentViewer {
         onSend: (value: string): Promise<string> => this.submit(value),
         onRespondPermission: (permissionId: string, optionId: string): Promise<string> =>
           this.respondPermission(permissionId, optionId),
+        onRespondForm: (formId: string, action: ViewerFormAction, values: ViewerFormValues): Promise<string> =>
+          this.respondForm(formId, action, values),
         onRequestCommands: (): void => { this.loadSessionMetadata() },
         onOpenModel: (): void => { this.openModelPicker() },
         onOpenMode: (): void => { this.openModePicker() },

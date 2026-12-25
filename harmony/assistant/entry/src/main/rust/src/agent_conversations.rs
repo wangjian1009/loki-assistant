@@ -632,6 +632,7 @@ mod tests {
             parent_id: None,
             collapsed: None,
             permission: None,
+            form: None,
         }
     }
 
@@ -675,6 +676,27 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].index, changes[0].delete_count), (3, 0));
         assert_eq!(changes[0].blocks[0].id, "new");
+    }
+
+    #[test]
+    fn conversation_changes_report_form_updates() {
+        let pending: AgentShellBlock = serde_json::from_value(serde_json::json!({
+            "id": "f", "kind": "form", "text": "",
+            "form": {"id": "1-elicitation-4", "fields": [
+                {"key": "bool", "type": "boolean", "required": true, "value": false},
+                {"key": "tags", "type": "multi-select", "required": false,
+                 "options": [{"value": "a", "title": "A"}], "value": ["a"]}
+            ]}
+        }))
+        .unwrap();
+        let form = pending.form.as_ref().unwrap();
+        assert_eq!(form.fields[0].value, Some(serde_json::json!(false)));
+        assert!(form.fields[0].options.is_empty());
+        assert_eq!(form.fields[1].value, Some(serde_json::json!(["a"])));
+        let resolved = [block("f", "form", "")];
+        let changes = conversation_splices(&[pending], &resolved);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].blocks[0].form.is_none());
     }
 
     #[test]

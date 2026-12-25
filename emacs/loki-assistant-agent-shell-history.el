@@ -51,15 +51,33 @@
                 ((not entry)
                  (setq loki-assistant-agent-shell--history-result '((kind . "history_session_not_found"))))
                 (t
-                 (agent-shell--emit-event :event 'session-selected :data `((:session-id . ,id)))
-                 (agent-shell--initiate-session-resume-by-id
-                  :session-id id :session-title (alist-get 'title entry) :shell-buffer shell-buffer
-                  :on-session-init (lambda ()
-                                     (funcall on-session-init)
-                                     (setq loki-assistant-agent-shell--history-result
-                                           `((kind . "created") (session_id . ,(buffer-name)))))
-                  :on-failure (lambda ()
-                                (setq loki-assistant-agent-shell--history-result '((kind . "failed")))))))))))))))
+                 (loki-assistant-agent-shell--restore-history-entry entry on-session-init)))))))))))
+
+(defun loki-assistant-agent-shell--restore-history-entry (entry on-session-init)
+  "在当前会话恢复 ENTRY，初始化完成时执行 ON-SESSION-INIT。"
+  (let ((id (alist-get 'id entry))
+        (title (alist-get 'title entry)))
+    (cl-labels ((failed ()
+                  (setq loki-assistant-agent-shell--history-result '((kind . "failed")))))
+      ;; 新版恢复函数使用当前 buffer。异步回调出错时立即结束等待。
+      (condition-case nil
+          (progn
+            (agent-shell--emit-event :event 'session-selected :data `((:session-id . ,id)))
+            (agent-shell--initiate-session-resume-by-id
+             :session-id id :session-title title
+             :on-failure #'failed
+             :on-session-init
+             (lambda ()
+               (condition-case nil
+                   (progn
+                     (funcall on-session-init)
+                     ;; 手机以 buffer 名为标识，先应用已知标题，避免异步改名后无法选中。
+                     (unless (agent-shell-session-title)
+                       (agent-shell--set-session-title title))
+                     (setq loki-assistant-agent-shell--history-result
+                           `((kind . "created") (session_id . ,(buffer-name)))))
+                 (error (failed))))))
+        (error (failed))))))
 
 (advice-add 'agent-shell--initiate-session :around #'loki-assistant-agent-shell--history-init)
 

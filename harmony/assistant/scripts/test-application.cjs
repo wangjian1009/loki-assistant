@@ -388,6 +388,42 @@ test('会话展示保留已收到的问答，按消息 ID 合并正文续片', (
   assert.equal(rows[0].text, '问题的续片');
 });
 
+test('折叠的活动组保留待答表单和权限卡片，回应后隐藏已处理的子块', () => {
+  const { load } = fixture();
+  const { conversationRows } = load(path.join(__dirname, '../../agent-viewer/src/main/ets/ConversationLayout.ets'));
+  const group = { id: 'g', kind: 'group', collapsed: true, text: '' };
+  const form = { id: 'f', kind: 'form', parentId: 'g', text: '', form: { id: '1-elicitation-2' } };
+  const permission = { id: 'p', kind: 'permission', parentId: 'g', text: '', permission: { id: 'tool' } };
+  const rows = conversationRows([group, form, permission], new Map());
+  assert.deepEqual(rows.map(row => row.id), ['g', 'f', 'p']);
+  assert.equal(rows[1].form.id, '1-elicitation-2');
+  assert.equal(rows[2].permission.id, 'tool');
+  assert.equal(conversationRows([group, { ...form, form: null }], new Map()).length, 1);
+});
+
+test('表单可清空默认单选、编辑多选与自定义回答，数值和布尔值保留原类型', () => {
+  const { load } = fixture();
+  const { initialFormValues, toggleFormOption, formResponse } =
+    load(path.join(__dirname, '../../agent-viewer/src/main/ets/FormValues.ets'));
+  const single = { key: 'pick', type: 'single-select', value: 'a', required: true };
+  const multi = { key: 'colors', type: 'multi-select', value: ['red'] };
+  const form = { fields: [single, multi, { key: 'pick_custom', type: 'string', value: null },
+    { key: 'retry', type: 'boolean', value: false }, { key: 'count', type: 'integer', value: 0 },
+    { key: 'ratio', type: 'number', value: -0.25 }] };
+  const values = initialFormValues(form);
+  assert.equal(formResponse(form, values).values.pick, 'a');
+  values.set('pick', toggleFormOption(single, values.get('pick'), 'a'));
+  values.set('pick_custom', ['另一种方案']);
+  values.set('colors', toggleFormOption(multi, values.get('colors'), 'blue'));
+  assert.deepEqual(formResponse(form, values), { error: '', values: {
+    pick_custom: '另一种方案', colors: ['red', 'blue'], count: 0, ratio: -0.25, retry: false } });
+  values.set('count', ['1.5']);
+  assert.match(formResponse(form, values).error, /整数/);
+  values.set('count', ['3']);
+  values.set('ratio', ['-']);
+  assert.match(formResponse(form, values).error, /数字/);
+});
+
 async function observedDevices(app) {
   let subscription;
   try {

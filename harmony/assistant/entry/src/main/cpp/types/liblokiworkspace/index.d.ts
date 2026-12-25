@@ -180,7 +180,19 @@ export interface AgentShellBlock {
   parent_id: string | null
   collapsed: boolean | null
   permission: AgentShellPermission | null
+  form: AgentShellForm | null
 }
+export interface AgentShellFormOption { value: string; title: string; description: string | null }
+export interface AgentShellFormField {
+  key: string
+  type: string
+  title: string | null
+  description: string | null
+  required: boolean
+  options: AgentShellFormOption[]
+  value: string | number | boolean | string[] | null
+}
+export interface AgentShellForm { id: string; message: string | null; fields: AgentShellFormField[] }
 export interface AgentShellPermissionOption { option_id: string; kind: string; label: string }
 export interface AgentShellPermission {
   id: string
@@ -1078,6 +1090,7 @@ export class AgentShell {
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>
   sendDraft(cacheDir: string, endpointId: string, sessionId: string, text: string, files: Array<DraftUploadFile>): Promise<void>
   respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<ResponsError | null>
+  respondForm(sessionId: string, formId: string, action: 'accept' | 'decline' | 'cancel', values: Record<string, string | number | boolean | string[]>): Promise<ResponsError | null>
   restartSession(sessionId: string): Promise<ResponsError | null>
   clearBuffer(sessionId: string): Promise<ResponsError | null>
   closeSession(sessionId: string): Promise<ResponsError | null>
