@@ -427,10 +427,13 @@ impl AgentShell {
         mut changed: impl FnMut(AgentShellConversationEvent) + Send + 'static,
         ended: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> Result<RequestHandle, ResponsError> {
-        let query = (!full).then(|| QueryParameter {
-            name: "recent".into(),
-            value: "10".into(),
-        });
+        let query = (!full)
+            .then(|| QueryParameter {
+                name: "recent".into(),
+                value: "10".into(),
+            })
+            .into_iter()
+            .collect();
         self.watch_conversation_with(
             generation,
             session_id,
@@ -452,10 +455,54 @@ impl AgentShell {
         changed: impl FnMut(SseUpdate<AgentShellConversationEvent>) + Send + 'static,
         ended: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> Result<RequestHandle, ResponsError> {
-        let query = after.map(|revision| QueryParameter {
-            name: "after".into(),
-            value: revision.to_string(),
-        });
+        self.watch_conversation_from_range(generation, session_id, None, after, changed, ended)
+    }
+
+    /// 按指定的最近记录范围恢复会话。范围校验由 services 执行。
+    pub fn watch_conversation_from_range(
+        &self,
+        generation: u64,
+        session_id: String,
+        recent: Option<u8>,
+        after: Option<u64>,
+        changed: impl FnMut(SseUpdate<AgentShellConversationEvent>) + Send + 'static,
+        ended: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
+    ) -> Result<RequestHandle, ResponsError> {
+        let mut query = Vec::with_capacity(2);
+        if let Some(recent) = recent {
+            query.push(QueryParameter {
+                name: "recent".into(),
+                value: recent.to_string(),
+            });
+        }
+        if let Some(revision) = after {
+            query.push(QueryParameter {
+                name: "after".into(),
+                value: revision.to_string(),
+            });
+        }
+        self.watch_conversation_with(generation, session_id, query, changed, ended)
+    }
+
+    /// 按服务端的 `current` 范围恢复当前请求周期，并保留版本游标。
+    pub fn watch_conversation_current(
+        &self,
+        generation: u64,
+        session_id: String,
+        after: Option<u64>,
+        changed: impl FnMut(SseUpdate<AgentShellConversationEvent>) + Send + 'static,
+        ended: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
+    ) -> Result<RequestHandle, ResponsError> {
+        let mut query = vec![QueryParameter {
+            name: "scope".into(),
+            value: "current".into(),
+        }];
+        if let Some(revision) = after {
+            query.push(QueryParameter {
+                name: "after".into(),
+                value: revision.to_string(),
+            });
+        }
         self.watch_conversation_with(generation, session_id, query, changed, ended)
     }
 
@@ -463,7 +510,7 @@ impl AgentShell {
         &self,
         generation: u64,
         session_id: String,
-        query: Option<QueryParameter>,
+        query: Vec<QueryParameter>,
         mut changed: impl FnMut(SseUpdate<AgentShellConversationEvent>) + Send + 'static,
         ended: impl FnOnce(Result<(), ResponsError>) + Send + 'static,
     ) -> Result<RequestHandle, ResponsError> {

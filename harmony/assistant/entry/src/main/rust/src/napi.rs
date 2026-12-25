@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Workspace as RustWorkspace, WorkspaceOptions as RustWorkspaceOptions,
-    agent_conversations::{ConversationObserver, ConversationSubscriptions},
+    agent_conversations::{ConversationObserver, ConversationRange, ConversationSubscriptions},
     agent_shell::{AgentShell as RustAgentShell, AgentShellSession},
     agent_shell_attachments::{AttachmentCache, CachedAttachment, DraftUploadFile},
     health::{
@@ -1918,21 +1918,26 @@ impl AgentShell {
     }
 
     #[napi(
-        ts_args_type = "sessionId: string, changed: (change: AgentShellConversationChange) => void"
+        ts_args_type = "sessionId: string, changed: (change: AgentShellConversationChange) => void, range?: 'last' | 'current'"
     )]
     pub fn register_conversation(
         &self,
         env: Env,
         session_id: String,
         changed: Function<'_, Value, ()>,
+        range: Option<String>,
     ) -> Result<ConversationSubscription> {
         let changed = changed
             .build_threadsafe_function()
             .callee_handled::<false>()
             .weak::<true>()
             .build()?;
-        let observer = self.conversations.observe(session_id, move |view| {
-            js_value(view).is_ok_and(|value| changed.call(value, NonBlocking) == Status::Ok)
+        let range = ConversationRange::parse(range.as_deref());
+        let observer = range.and_then(|range| {
+            self.conversations
+                .observe_with_range(session_id, range, move |view| {
+                    js_value(view).is_ok_and(|value| changed.call(value, NonBlocking) == Status::Ok)
+                })
         });
         Ok(ConversationSubscription {
             inner: typed_result(env, observer)?,

@@ -784,7 +784,37 @@ struct ConversationRead {
 #[serde(deny_unknown_fields)]
 struct ConversationQuery {
     recent: Option<u8>,
+    scope: Option<ConversationScope>,
     after: Option<u64>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ConversationScope {
+    All,
+    Current,
+}
+
+#[derive(Clone, Copy)]
+enum ConversationRange {
+    Recent(u8),
+    Scope(ConversationScope),
+}
+
+impl ConversationRange {
+    fn recent(self) -> Option<u8> {
+        match self {
+            Self::Recent(count) => Some(count),
+            Self::Scope(_) => None,
+        }
+    }
+
+    fn scope(self) -> Option<ConversationScope> {
+        match self {
+            Self::Recent(_) => None,
+            Self::Scope(scope) => Some(scope),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -873,7 +903,7 @@ fn conversation_path_error() -> Response {
     access = "paired",
     sse_event = ConversationEvent,
     summary = "订阅 Agent Shell 会话内容",
-    description = "按状态中心公布的会话标识订阅内容。after 可指定已收到的最后版本，版本失效时返回快照。recent=10 从最近十条开始，省略时覆盖完整历史。"
+    description = "按状态中心公布的会话标识订阅内容。after 可指定已收到的最后版本，版本失效时返回快照。默认从最近一条开始，recent=N 可指定最近 N 条，scope=current 仅返回当前 request-count 周期。"
 )]
 async fn conversation_events(
     State(emacs): State<Arc<EmacsService>>,
@@ -892,11 +922,26 @@ async fn conversation_events(
     }
     let Query(query) = query
         .ok()
-        .filter(|Query(query)| matches!(query.recent, None | Some(10)))
-        .ok_or_else(|| conversation_input_error("recent 只能取 10，after 必须是非负整数。"))?;
-    let recent = query.recent.is_some();
+        .ok_or_else(|| conversation_input_error("recent、scope 或 after 参数无效。"))?;
+    if query.recent == Some(0) || query.recent.is_some_and(|count| count > 100) {
+        return Err(conversation_input_error("recent 必须是 1 到 100 的整数。"));
+    }
+    if query.recent.is_some() && query.scope.is_some() {
+        return Err(conversation_input_error("recent 与 scope 不能同时指定。"));
+    }
+    let range = query
+        .recent
+        .map(ConversationRange::Recent)
+        .or_else(|| query.scope.map(ConversationRange::Scope))
+        .unwrap_or_else(|| {
+            if query.after.is_some() {
+                ConversationRange::Scope(ConversationScope::All)
+            } else {
+                ConversationRange::Recent(1)
+            }
+        });
 
-    let (initial, source) = open_conversation(emacs, &session_id, recent, query.after)
+    let (initial, source) = open_conversation(emacs, &session_id, range, query.after)
         .await
         .map_err(ReadError::into_response)?;
     if initial
@@ -952,7 +997,7 @@ enum ConversationSource {
     },
     Poll {
         emacs: Arc<EmacsService>,
-        recent: bool,
+        range: ConversationRange,
     },
 }
 
@@ -972,9 +1017,9 @@ impl ConversationSource {
                 *needs_ack = true;
                 Ok(event)
             }
-            Self::Poll { emacs, recent } => loop {
+            Self::Poll { emacs, range } => loop {
                 if let Some(update) =
-                    read_conversation(emacs, session_id, Some(revision), *recent).await?
+                    read_conversation(emacs, session_id, Some(revision), *range).await?
                 {
                     return Ok(update);
                 }
@@ -987,7 +1032,7 @@ impl ConversationSource {
 async fn open_conversation(
     emacs: Arc<EmacsService>,
     session_id: &str,
-    recent: bool,
+    range: ConversationRange,
     after: Option<u64>,
 ) -> Result<(Option<ConversationRead>, ConversationSource), ReadError> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -999,13 +1044,12 @@ async fn open_conversation(
         .port();
     let token = Uuid::new_v4().simple().to_string();
     let name = STANDARD.encode(session_id);
-    let limit = if recent { " 10" } else { "" };
-    let read = conversation_read_expression("nil", limit);
+    let (recent, scope) = conversation_range_arguments(range);
+    let read = conversation_read_expression("nil", &recent, &scope);
     let resume = after.map(|after| {
-        let scope = if recent { "10" } else { "nil" };
         format!(
             "((fboundp 'loki-assistant-agent-shell-stream-resume) \
-              (if (loki-assistant-agent-shell-stream-resume name {port} \"{token}\" {scope} {after}) 'resuming 'missing))"
+              (if (loki-assistant-agent-shell-stream-resume name {port} \"{token}\" {recent} {scope} {after}) 'resuming 'missing))"
         )
     }).unwrap_or_default();
     let script = format!(
@@ -1013,7 +1057,7 @@ async fn open_conversation(
            (let ((name (decode-coding-string (base64-decode-string \"{name}\") 'utf-8))) \
              (cond {resume} \
                    ((fboundp 'loki-assistant-agent-shell-stream-subscribe) \
-                    (if (loki-assistant-agent-shell-stream-subscribe name {port} \"{token}\"{limit}) t 'missing)) \
+                    (if (loki-assistant-agent-shell-stream-subscribe name {port} \"{token}\" {recent} {scope}) t 'missing)) \
                    (t {read}))))"
     );
     let reply = eval_conversation(&emacs, &script).await?;
@@ -1054,7 +1098,7 @@ async fn open_conversation(
         _ => {
             let first =
                 decode_conversation_reply(&reply, None)?.ok_or(ReadError::InvalidResponse)?;
-            Ok((Some(first), ConversationSource::Poll { emacs, recent }))
+            Ok((Some(first), ConversationSource::Poll { emacs, range }))
         }
     }
 }
@@ -1084,10 +1128,21 @@ async fn read_pushed_event(
     parse_conversation_reply(&line, revision)?.ok_or(ReadError::InvalidResponse)
 }
 
-fn conversation_read_expression(cursor: &str, limit: &str) -> String {
+fn conversation_range_arguments(range: ConversationRange) -> (String, String) {
+    let recent = range
+        .recent()
+        .map_or_else(|| "nil".to_owned(), |count| count.to_string());
+    let scope = match range.scope() {
+        Some(ConversationScope::Current) => "\"current\"".to_owned(),
+        Some(ConversationScope::All) | None => "nil".to_owned(),
+    };
+    (recent, scope)
+}
+
+fn conversation_read_expression(cursor: &str, recent: &str, scope: &str) -> String {
     format!(
         "(when (fboundp 'loki-assistant-agent-shell-stream-read) \
-           (let ((reply (loki-assistant-agent-shell-stream-read name {cursor}{limit}))) \
+           (let ((reply (loki-assistant-agent-shell-stream-read name {cursor} {recent} {scope}))) \
              (when (stringp reply) \
                (base64-encode-string (encode-coding-string reply 'utf-8) t))))"
     )
@@ -1097,12 +1152,12 @@ async fn read_conversation(
     emacs: &EmacsService,
     session_id: &str,
     revision: Option<u64>,
-    recent: bool,
+    range: ConversationRange,
 ) -> Result<Option<ConversationRead>, ReadError> {
     let cursor = revision.map_or_else(|| "nil".to_owned(), |revision| revision.to_string());
-    let limit = if recent { " 10" } else { "" };
+    let (recent, scope) = conversation_range_arguments(range);
     let name = STANDARD.encode(session_id);
-    let read = conversation_read_expression(&cursor, limit);
+    let read = conversation_read_expression(&cursor, &recent, &scope);
     let script = format!(
         "(when (require 'loki-assistant-agent-shell nil t) \
            (let ((name (decode-coding-string (base64-decode-string \"{name}\") 'utf-8))) \

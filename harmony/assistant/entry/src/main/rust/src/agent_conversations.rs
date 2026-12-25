@@ -33,6 +33,30 @@ enum ConversationPhase {
     Error,
 }
 
+/// 会话首帧的读取范围。历史会话只读取最近记录，活动会话读取当前请求周期。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConversationRange {
+    Last,
+    Current,
+}
+
+impl ConversationRange {
+    pub(crate) fn parse(value: Option<&str>) -> Result<Self, ResponsError> {
+        match value.unwrap_or("last") {
+            "last" => Ok(Self::Last),
+            "current" => Ok(Self::Current),
+            _ => Err(InvalidRequestReason::InvalidPath.into()),
+        }
+    }
+
+    fn recent(self) -> Option<u8> {
+        match self {
+            Self::Last => Some(1),
+            Self::Current => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ConversationState {
     phase: ConversationPhase,
@@ -122,6 +146,7 @@ impl Drop for ConversationObserver {
 }
 
 struct ConversationEntry {
+    range: ConversationRange,
     task: JoinHandle<()>,
     view: watch::Receiver<ConversationState>,
 }
@@ -215,9 +240,19 @@ impl ConversationSubscriptions {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn observe(
         &self,
         session: String,
+        changed: impl FnMut(ConversationChange<'_>) -> bool + Send + 'static,
+    ) -> Result<ConversationObserver, ResponsError> {
+        self.observe_with_range(session, ConversationRange::Last, changed)
+    }
+
+    pub(crate) fn observe_with_range(
+        &self,
+        session: String,
+        range: ConversationRange,
         mut changed: impl FnMut(ConversationChange<'_>) -> bool + Send + 'static,
     ) -> Result<ConversationObserver, ResponsError> {
         if session.is_empty() || session.chars().any(char::is_control) {
@@ -235,11 +270,18 @@ impl ConversationSubscriptions {
             scope
                 .status
                 .get_or_insert_with(|| Self::watch_device(&proxy, owner.clone()));
+            if scope
+                .entries
+                .get(&session)
+                .is_some_and(|entry| entry.range != range)
+            {
+                scope.entries.remove(&session);
+            }
             let entry = scope.entries.entry(session.clone()).or_insert_with(|| {
                 let (publish, view) = watch::channel(ConversationState::default());
                 let channel = view.clone();
                 let task = executor.spawn(async move {
-                    if monitor(proxy, generation, &session, publish).await
+                    if monitor(proxy, generation, &session, range, publish).await
                         && let Some(owner) = owner.upgrade()
                     {
                         owner.post(move |scope| {
@@ -255,7 +297,7 @@ impl ConversationSubscriptions {
                         });
                     }
                 });
-                ConversationEntry { task, view }
+                ConversationEntry { range, task, view }
             });
             Ok::<_, CancelledReason>(entry.view.clone())
         })?;
@@ -414,6 +456,7 @@ async fn monitor(
     proxy: Arc<ServiceProxy>,
     generation: u64,
     session: &str,
+    range: ConversationRange,
     view: watch::Sender<ConversationState>,
 ) -> bool {
     let shell = AgentShell::new(proxy.clone());
@@ -438,17 +481,31 @@ async fn monitor(
         fresh_snapshot = false;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let events = tx.clone();
-        let request = shell.watch_conversation_from(
-            generation,
-            session.to_owned(),
-            after,
-            move |update| {
-                let _ = events.send(StreamMessage::Stream(update));
-            },
-            move |end| {
-                let _ = tx.send(StreamMessage::End(end));
-            },
-        );
+        let request = match range {
+            ConversationRange::Last => shell.watch_conversation_from_range(
+                generation,
+                session.to_owned(),
+                range.recent(),
+                after,
+                move |update| {
+                    let _ = events.send(StreamMessage::Stream(update));
+                },
+                move |end| {
+                    let _ = tx.send(StreamMessage::End(end));
+                },
+            ),
+            ConversationRange::Current => shell.watch_conversation_current(
+                generation,
+                session.to_owned(),
+                after,
+                move |update| {
+                    let _ = events.send(StreamMessage::Stream(update));
+                },
+                move |end| {
+                    let _ = tx.send(StreamMessage::End(end));
+                },
+            ),
+        };
         let request = match request {
             Ok(request) => StreamRequest(request),
             Err(_) => {
@@ -562,11 +619,14 @@ mod tests {
         });
         let id = id.to_owned();
         scope.conversations.call(move |state| {
-            state
-                .as_mut()
-                .unwrap()
-                .entries
-                .insert(id, ConversationEntry { task, view });
+            state.as_mut().unwrap().entries.insert(
+                id,
+                ConversationEntry {
+                    range: ConversationRange::Last,
+                    task,
+                    view,
+                },
+            );
         });
         (publish, ended)
     }
@@ -676,6 +736,21 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].index, changes[0].delete_count), (3, 0));
         assert_eq!(changes[0].blocks[0].id, "new");
+    }
+
+    #[test]
+    fn conversation_range_defaults_to_last_and_accepts_current() {
+        assert_eq!(
+            ConversationRange::parse(None).unwrap(),
+            ConversationRange::Last
+        );
+        assert_eq!(ConversationRange::Last.recent(), Some(1));
+        assert_eq!(ConversationRange::Current.recent(), None);
+        assert_eq!(
+            ConversationRange::parse(Some("current")).unwrap(),
+            ConversationRange::Current
+        );
+        assert!(ConversationRange::parse(Some("unknown")).is_err());
     }
 
     #[test]

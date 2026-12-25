@@ -398,7 +398,7 @@ async fn agent_shell_stream_sends_snapshot_increment_and_closure() {
     for ((_, args), cursor) in calls.iter().zip(["nil", "0", "1"]) {
         assert!(args[3].contains(&format!(r#"base64-decode-string \"{lisp_argument}\""#)));
         assert!(args[3].contains(&format!(
-            "loki-assistant-agent-shell-stream-read name {cursor})"
+            "loki-assistant-agent-shell-stream-read name {cursor} 1 nil)"
         )));
         assert!(!args[3].contains(session_id));
     }
@@ -575,7 +575,7 @@ async fn agent_shell_stream_resume_opens_before_next_update() {
             Box::pin(async move {
                 let live = self.0.lock().unwrap().take().expect("只应调用一次 gateway");
                 let pattern = regex::Regex::new(
-                    r#"loki-assistant-agent-shell-stream-resume name (\d+) \\"([0-9a-f]+)\\" nil 12\)"#,
+                    r#"loki-assistant-agent-shell-stream-resume name (\d+) \\"([0-9a-f]+)\\" nil nil 12\)"#,
                 )
                 .unwrap();
                 let args = pattern.captures(&args[3]).unwrap();
@@ -665,9 +665,39 @@ async fn agent_shell_stream_keeps_recent_scope_across_revisions() {
     assert_eq!(calls.len(), 3);
     for ((_, args), cursor) in calls.iter().zip(["nil", "12", "13"]) {
         assert!(args[3].contains(&format!(
-            "loki-assistant-agent-shell-stream-read name {cursor} 10)"
+            "loki-assistant-agent-shell-stream-read name {cursor} 10 nil)"
         )));
     }
+}
+
+#[tokio::test]
+async fn agent_shell_stream_forwards_current_scope() {
+    let (emacs, runner, _) = service(vec![
+        conversation_reply(json!({"kind": "snapshot", "revision": 20, "blocks": []})),
+        conversation_reply(json!({"kind": "missing"})),
+    ]);
+    let response = routes::router(emacs)
+        .oneshot(
+            Request::builder()
+                .uri("/agent-shell/sessions/session/events?scope=current")
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0].1[3]
+            .contains(r#"loki-assistant-agent-shell-stream-read name nil nil \"current\")"#)
+    );
+    assert!(
+        calls[1].1[3]
+            .contains(r#"loki-assistant-agent-shell-stream-read name 20 nil \"current\")"#)
+    );
 }
 
 #[tokio::test]
@@ -1567,9 +1597,13 @@ async fn agent_shell_stream_validates_request_before_reading_emacs() {
         assert_eq!(response.status(), expected);
     }
     for query in [
-        "recent=9",
+        "recent=0",
+        "recent=101",
         "recent=abc",
         "recent=10&recent=10",
+        "recent=10&scope=current",
+        "scope=unknown",
+        "scope=current&scope=current",
         "after=-1",
         "after=18446744073709551616",
         "after=5&after=5",

@@ -1106,6 +1106,21 @@
                        '((tags . ["y" "x"]) (flag . :false) (count . 2))))
         (should (equal (funcall reply "{}") "not_found"))))))
 
+(ert-deftest loki-assistant-agent-shell-stream-current-scope-keeps-one-request-cycle ()
+  "当前范围只导出当前 request-count 周期，并保留该周期的用户输入。"
+  (require 'loki-assistant-agent-shell-stream)
+  (with-temp-buffer
+    (setq-local agent-shell--state '((:request-count . 6)))
+    (let ((blocks '(((id . "submitted-user:5") (kind . "user"))
+                    ((id . "5-agent_message_chunk") (kind . "assistant"))
+                    ((id . "submitted-user:6") (kind . "user"))
+                    ((id . "6-activity-1") (kind . "group"))
+                    ((id . "6-agent_message_chunk") (kind . "assistant"))
+                    ((id . "7-agent_message_chunk") (kind . "assistant")))))
+      (should (equal (mapcar (lambda (block) (alist-get 'id block))
+                             (loki-assistant-agent-shell-stream--current blocks))
+                     '("submitted-user:6" "6-activity-1" "6-agent_message_chunk"))))))
+
 (ert-deftest loki-assistant-agent-shell-stream-exports-pending-permission-options ()
   "待确认权限块随会话内容一起导出结构化选项。"
   (require 'loki-assistant-agent-shell-stream)

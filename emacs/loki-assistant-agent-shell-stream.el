@@ -56,6 +56,7 @@
 
 (defvar-local loki-assistant-agent-shell-stream--state nil)
 (defvar-local loki-assistant-agent-shell-stream--recent-state nil)
+(defvar-local loki-assistant-agent-shell-stream--current-state nil)
 (defvar-local loki-assistant-agent-shell-stream--init-subscription nil)
 (defvar-local loki-assistant-agent-shell-stream--clients nil)
 (defvar-local loki-assistant-agent-shell-stream--flush-timer nil)
@@ -664,14 +665,33 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
                            (gethash (alist-get 'parent_id row) included))))
                 blocks)))
 
-(defun loki-assistant-agent-shell-stream--refresh (state &optional recent)
+(defun loki-assistant-agent-shell-stream--current (blocks)
+  "返回当前 Agent Shell 请求周期中的所有片段。"
+  (let* ((request-count (and agent-shell--state
+                             (map-elt agent-shell--state :request-count)))
+         (prefix (and request-count (format "%s-" request-count)))
+         (submitted (and request-count (format "submitted-user:%s" request-count))))
+    (if (not prefix)
+        nil
+      (seq-filter
+       (lambda (row)
+         (let ((id (alist-get 'id row)))
+           (or (and (stringp id) (string-prefix-p prefix id))
+               (equal id submitted))))
+       blocks))))
+
+(defun loki-assistant-agent-shell-stream--refresh (state &optional recent scope)
   "更新 STATE 的片段和变更记录。"
   (let ((tick (buffer-modified-tick))
         (json-false :json-false))
     (unless (eql tick (loki-assistant-agent-shell-stream--state-tick state))
       (let* ((old (loki-assistant-agent-shell-stream--state-blocks state))
              (all-blocks (loki-assistant-agent-shell-stream--blocks))
-             (blocks (if recent (loki-assistant-agent-shell-stream--recent all-blocks recent) all-blocks))
+             (blocks (cond
+                     ((or (eq scope 'current) (equal scope "current"))
+                      (loki-assistant-agent-shell-stream--current all-blocks))
+                     (recent (loki-assistant-agent-shell-stream--recent all-blocks recent))
+                     (t all-blocks)))
              (rest blocks) (reset nil) changes)
         (dolist (row old)
           (if (equal (alist-get 'id row) (alist-get 'id (car rest)))
@@ -694,16 +714,19 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
         (setf (loki-assistant-agent-shell-stream--state-tick state) tick
               (loki-assistant-agent-shell-stream--state-blocks state) blocks)))))
 
-(defun loki-assistant-agent-shell-stream--current-state (recent)
-  "返回当前 buffer 的会话状态，RECENT 可限制记录条数。"
-  (let* ((slot (if recent 'loki-assistant-agent-shell-stream--recent-state
-                 'loki-assistant-agent-shell-stream--state))
+(defun loki-assistant-agent-shell-stream--current-state (recent &optional scope)
+  "返回当前 buffer 的会话状态，可按 RECENT 或 SCOPE 限制范围。"
+  (let* ((slot (cond
+                ((or (eq scope 'current) (equal scope "current"))
+                 'loki-assistant-agent-shell-stream--current-state)
+                (recent 'loki-assistant-agent-shell-stream--recent-state)
+                (t 'loki-assistant-agent-shell-stream--state)))
          (state (symbol-value slot)))
     (unless (and state (ignore-errors (loki-assistant-agent-shell-stream--state-epoch-end state)))
       ;; 已运行 Emacs 可能保留更新前格式的会话状态。
       (setq state (set slot (make-loki-assistant-agent-shell-stream--state)))
       (loki-assistant-agent-shell-stream--reset-revision state))
-    (loki-assistant-agent-shell-stream--refresh state recent)
+    (loki-assistant-agent-shell-stream--refresh state recent scope)
     state))
 
 (defun loki-assistant-agent-shell-stream--next-event (state revision)
@@ -719,12 +742,12 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
               ((memq buffer (agent-shell-buffers))))
     buffer))
 
-(defun loki-assistant-agent-shell-stream-read (session-id revision &optional recent)
+(defun loki-assistant-agent-shell-stream-read (session-id revision &optional recent scope)
   "返回 SESSION-ID 自 REVISION 之后的一批可读会话事件 JSON。"
   (if-let* ((buffer (loki-assistant-agent-shell-stream--session-buffer session-id)))
       (with-current-buffer buffer
         (let ((event (loki-assistant-agent-shell-stream--next-event
-                      (loki-assistant-agent-shell-stream--current-state recent) revision)))
+                      (loki-assistant-agent-shell-stream--current-state recent scope) revision)))
           (if event (json-encode event) "null")))
     (json-encode `((kind . ,(if revision "closed" "missing")) (revision . ,(or revision 0))))))
 
@@ -743,7 +766,8 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
   "发送 CLIENT 等待中的一批内容。"
   (when (and (eq (process-status client) 'open) (process-get client :ready))
     (let* ((revision (process-get client :revision))
-           (state (loki-assistant-agent-shell-stream--current-state (process-get client :recent)))
+           (state (loki-assistant-agent-shell-stream--current-state
+                   (process-get client :recent) (process-get client :scope)))
            (first (loki-assistant-agent-shell-stream--state-snapshot-index state))
            (last (loki-assistant-agent-shell-stream--state-revision state)))
       (when (and (not (process-get client :replay))
@@ -871,13 +895,18 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
                   (loki-assistant-agent-shell-stream--schedule-flush))
               (loki-assistant-agent-shell-stream--close-client client))))))))
 
-(defun loki-assistant-agent-shell-stream-subscribe (session-id port token &optional recent)
+(defun loki-assistant-agent-shell-stream-subscribe (session-id port token &optional recent scope)
   "向回环 PORT 的一次性 TOKEN 连接推送 SESSION-ID 的内容，可用 RECENT 限制初始范围。"
-  (loki-assistant-agent-shell-stream-resume session-id port token recent nil))
+  (loki-assistant-agent-shell-stream-resume session-id port token recent scope nil))
 
-(defun loki-assistant-agent-shell-stream-resume (session-id port token recent after)
+(defun loki-assistant-agent-shell-stream-resume (session-id port token recent scope &optional after)
   "向回环 PORT 的一次性 TOKEN 连接推送 SESSION-ID 自 AFTER 之后的内容。
-RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
+RECENT 可限制会话范围，SCOPE 为 `current' 时只推送当前请求周期。
+AFTER 为空或已失效时推送指定范围的快照。"
+  ;; 兼容旧版五参数调用，其中第五个参数是 AFTER。
+  (when (and (numberp scope) (null after))
+    (setq after scope
+          scope nil))
   (when-let* ((buffer (loki-assistant-agent-shell-stream--session-buffer session-id)))
     (with-current-buffer buffer
       (let ((client (make-network-process :name "loki-agent-shell-stream"
@@ -888,6 +917,7 @@ RECENT 可限制会话范围。AFTER 为空或已失效时推送完整快照。"
         (process-put client :session session-id)
         (process-put client :token token)
         (process-put client :recent recent)
+        (process-put client :scope scope)
         (process-put client :revision after)
         (loki-assistant-agent-shell-stream--attach-client client)
         (loki-assistant-agent-shell-stream--client-status client nil)

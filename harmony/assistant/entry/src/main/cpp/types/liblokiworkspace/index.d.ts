@@ -1086,7 +1086,7 @@ export class AgentShell {
   setSessionModel(endpointId: string, sessionId: string, modelId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   setSessionMode(endpointId: string, sessionId: string, modeId: string, onSuccess: (metadata: AgentShellSessionMetadata) => void, onError: (error: ResponsError) => void): void
   watchStatus(changed: (sessions: AgentShellSession[] | null) => void): StatusSubscription
-  registerConversation(sessionId: string, changed: (change: AgentShellConversationChange) => void): ConversationSubscription
+  registerConversation(sessionId: string, changed: (change: AgentShellConversationChange) => void, range?: 'last' | 'current'): ConversationSubscription
   sendMessage(sessionId: string, text: string): Promise<ResponsError | null>
   sendDraft(cacheDir: string, endpointId: string, sessionId: string, text: string, files: Array<DraftUploadFile>): Promise<void>
   respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<ResponsError | null>

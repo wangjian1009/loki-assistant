@@ -131,6 +131,7 @@ struct AgentViewer {
   private shell?: AgentShell
   private devices?: AgentViewerDeviceSubscription
   private readonly conversations: Map<string, ConversationSubscription> = new Map()
+  private readonly conversationRanges: Map<string, 'last' | 'current'> = new Map()
   private latestConversationViews: ViewerSessionPreview[] = []
   private nextRevision: number = 0
   private draftPageVersion: number = 0
@@ -357,6 +358,7 @@ struct AgentViewer {
       if (!live.has(id) && id !== this.pendingSessionId) {
         subscription.cancel()
         this.conversations.delete(id)
+        this.conversationRanges.delete(id)
       }
     })
     if (this.latestConversationViews.some(view => !live.has(view.sessionId) && view.sessionId !== this.pendingSessionId)) {
@@ -381,11 +383,20 @@ struct AgentViewer {
         ?? this.sessions[0]
       this.select(first.id)
     }
+    const active = this.sessions.find(item => item.id === this.selected)
+    if (active && (active.phase === 'running' || active.phase === 'waiting_input') &&
+        this.conversationRanges.get(active.id) === 'last') {
+      this.conversations.get(active.id)?.cancel()
+      this.conversations.delete(active.id)
+      this.conversationRanges.delete(active.id)
+      this.registerConversation(active.id, 'current')
+    }
   }
 
   private clearConversations(): void {
     this.conversations.forEach(subscription => subscription.cancel())
     this.conversations.clear()
+    this.conversationRanges.clear()
     this.latestConversationViews = []
     this.conversationViews = []
   }
@@ -398,7 +409,10 @@ struct AgentViewer {
     this.resetModePicker()
     this.restoreMetadata()
     this.conversationKey += 1
-    this.registerConversation(sessionId)
+    const session = this.sessions.find(item => item.id === sessionId)
+    const range: 'last' | 'current' = session &&
+      (session.phase === 'running' || session.phase === 'waiting_input') ? 'current' : 'last'
+    this.registerConversation(sessionId, range)
   }
 
   private restoreMetadata(): void {
@@ -1266,14 +1280,15 @@ struct AgentViewer {
     return shell.cacheAttachment(directory, session, source)
   }
 
-  private registerConversation(session: string): void {
+  private registerConversation(session: string, range: 'last' | 'current' = 'last'): void {
     const shell = this.shell
     if (!shell || this.conversations.has(session)) return
     try {
       const subscription = shell.registerConversation(session, (change: AgentShellConversationChange) => {
         if (this.conversations.get(session) === subscription) this.applyConversationChange(session, change)
-      })
+      }, range)
       this.conversations.set(session, subscription)
+      this.conversationRanges.set(session, range)
     } catch (_) {
       this.notice = { text: '无法打开会话' }
     }
