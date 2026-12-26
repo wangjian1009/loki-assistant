@@ -1121,6 +1121,21 @@
                              (loki-assistant-agent-shell-stream--current blocks))
                      '("submitted-user:6" "6-activity-1" "6-agent_message_chunk"))))))
 
+(ert-deftest loki-assistant-agent-shell-stream-recent-starts-at-last-user-question ()
+  "最近一条逻辑记录从用户提问开始，不被 Context 或工具块截断。"
+  (let ((blocks '(((id . "1-user") (kind . "user"))
+                  ((id . "1-context") (kind . "system"))
+                  ((id . "1-tool") (kind . "tool"))
+                  ((id . "2-user") (kind . "user"))
+                  ((id . "2-context") (kind . "system"))
+                  ((id . "2-answer") (kind . "assistant")))))
+    (should (equal (mapcar (lambda (block) (alist-get 'id block))
+                           (loki-assistant-agent-shell-stream--recent blocks 1))
+                   '("2-user" "2-context" "2-answer")))
+    (should (equal (mapcar (lambda (block) (alist-get 'id block))
+                           (loki-assistant-agent-shell-stream--recent blocks 2))
+                   '("1-user" "1-context" "1-tool" "2-user" "2-context" "2-answer")))))
+
 (ert-deftest loki-assistant-agent-shell-stream-exports-pending-permission-options ()
   "待确认权限块随会话内容一起导出结构化选项。"
   (require 'loki-assistant-agent-shell-stream)

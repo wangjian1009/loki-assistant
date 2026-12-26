@@ -650,20 +650,37 @@ Agent Shell 为待确认请求渲染两个片段：工具调用记录片段以�
       (setq kind "update" snapshot-end nil))))
 
 (defun loki-assistant-agent-shell-stream--recent (blocks count)
-  "返回 BLOCKS 最后 COUNT 条逻辑片段，保留祖先和完整正文。"
-  (let ((remaining count) (included (make-hash-table :test #'equal)))
-    (dolist (row (reverse blocks))
-      (let ((id (alist-get 'id row)) (kind (alist-get 'kind row)))
-        (when (or (gethash id included)
-                  (and (> remaining 0) (not (member kind '("group" "continuation")))))
-          (unless (equal kind "group") (cl-decf remaining))
-          (puthash id t included)
-          (when-let* ((parent (alist-get 'parent_id row))) (puthash parent t included)))))
-    (seq-filter (lambda (row)
-                  (or (gethash (alist-get 'id row) included)
-                      (and (equal (alist-get 'kind row) "continuation")
-                           (gethash (alist-get 'parent_id row) included))))
-                blocks)))
+  "返回从最后 COUNT 个用户提问开始的内容，保留祖先和完整正文。
+
+逻辑记录以 `user' 块为边界。Agent 追加的 Context、工具块和系统块不
+会消耗 COUNT，因此最近一条记录始终从用户提问开始。"
+  (let* ((user-indices
+          (cl-loop for row in blocks
+                   for index from 0
+                   when (equal (alist-get 'kind row) "user") collect index))
+         (anchor (nth (1- count) (reverse user-indices)))
+         (included (make-hash-table :test #'equal)))
+    (if (null anchor)
+        blocks
+      ;; 先保留从目标用户提问到末尾的所有块。
+      (dolist (row (nthcdr anchor blocks))
+        (puthash (alist-get 'id row) t included))
+      ;; 再补上这些块引用的分组祖先，直到关系闭合。
+      (let (changed)
+        (cl-loop do
+                 (setq changed nil)
+                 (dolist (row blocks)
+                   (when (and (gethash (alist-get 'id row) included)
+                              (alist-get 'parent_id row)
+                              (not (gethash (alist-get 'parent_id row) included)))
+                     (puthash (alist-get 'parent_id row) t included)
+                     (setq changed t)))
+                 while changed))
+      (seq-filter (lambda (row)
+                    (or (gethash (alist-get 'id row) included)
+                        (and (equal (alist-get 'kind row) "continuation")
+                             (gethash (alist-get 'parent_id row) included))))
+                  blocks))))
 
 (defun loki-assistant-agent-shell-stream--current (blocks)
   "返回当前 Agent Shell 请求周期中的所有片段。"
